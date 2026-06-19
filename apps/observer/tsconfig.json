@@ -1,0 +1,8 @@
+{
+    "extends": "@vhs-plus/tsconfig/tsconfig.node.json",
+    "compilerOptions": {
+        "rootDir": "src"
+    },
+    "include": ["src/**/*.ts"],
+    "exclude": ["src/**/.gitkeep"]
+}

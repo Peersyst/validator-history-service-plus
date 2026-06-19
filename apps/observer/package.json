@@ -1,0 +1,16 @@
+{
+    "name": "@vhs-plus/observer",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "build": "tsc --project tsconfig.build.json",
+        "test": "node --test \"src/**/*.test.ts\"",
+        "lint": "eslint . --max-warnings 0",
+        "check-types": "tsc --project tsconfig.json --noEmit",
+        "clean": "rimraf dist"
+    },
+    "devDependencies": {
+        "@vhs-plus/tsconfig": "workspace:*"
+    },
+    "version": "0.0.0"
+}
