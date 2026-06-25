@@ -1,0 +1,35 @@
+OBSERVER := @vhs-plus/observer
+
+.DEFAULT_GOAL := help
+
+.PHONY: help install run dev start build test lint typecheck clean
+
+help: ## Show this help
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
+		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
+
+install: ## Install workspace dependencies
+	pnpm install
+
+run: ## Run the observer in watch mode (alias: dev)
+	pnpm --filter $(OBSERVER) dev
+
+dev: run ## Alias for run
+
+start: build ## Build then run the compiled observer
+	pnpm --filter $(OBSERVER) start
+
+build: ## Build all packages (turbo)
+	pnpm build
+
+test: ## Run all tests (turbo)
+	pnpm test
+
+lint: ## Lint all packages (turbo)
+	pnpm lint
+
+typecheck: ## Type-check all packages (turbo)
+	pnpm check-types
+
+clean: ## Remove build artifacts (turbo)
+	pnpm clean

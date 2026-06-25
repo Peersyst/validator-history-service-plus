@@ -16,4 +16,12 @@ export default tseslint.config(
             globals: globals.node,
         },
     },
+    {
+        files: ['**/*.cjs'],
+        languageOptions: {
+            ecmaVersion: 2022,
+            sourceType: 'commonjs',
+            globals: globals.node,
+        },
+    },
 );
