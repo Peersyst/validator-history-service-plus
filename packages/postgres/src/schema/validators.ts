@@ -1,0 +1,41 @@
+import { sql } from 'drizzle-orm';
+import { pgTable, text, bigint, timestamp, primaryKey, index, check } from 'drizzle-orm/pg-core';
+
+// Thin identity anchor. first_seen is write-once. last_seen is derived from observations.
+export const validator = pgTable('validator', {
+    masterKey: text('master_key').primaryKey(),
+    firstSeen: timestamp('first_seen', { withTimezone: true }).notNull(),
+});
+
+// One row per observed validation. No FK to ledger because validations can arrive first.
+// signing_time stays nullable because malformed messages can omit it.
+export const validation = pgTable(
+    'validation',
+    {
+        validatorMasterKey: text('validator_master_key')
+            .notNull()
+            .references(() => validator.masterKey),
+        ledgerIndex: bigint('ledger_index', { mode: 'number' }).notNull(),
+        ledgerHash: text('ledger_hash').notNull(),
+        status: text('status', { enum: ['full', 'partial'] }).notNull(),
+        signingTime: timestamp('signing_time', { withTimezone: true }),
+        arrivalTime: timestamp('arrival_time', { withTimezone: true }).notNull(),
+    },
+    (t) => [
+        primaryKey({ columns: [t.validatorMasterKey, t.ledgerIndex, t.ledgerHash] }),
+        index('validation_ledger_brin').using('brin', t.ledgerIndex),
+        check('validation_status_check', sql`${t.status} in ('full', 'partial')`),
+    ],
+);
+
+export const validatorStatus = pgTable(
+    'validator_status',
+    {
+        masterKey: text('master_key')
+            .notNull()
+            .references(() => validator.masterKey),
+        changedAt: timestamp('changed_at', { withTimezone: true }).notNull(),
+        version: text('version').notNull(),
+    },
+    (t) => [primaryKey({ columns: [t.masterKey, t.changedAt] })],
+);

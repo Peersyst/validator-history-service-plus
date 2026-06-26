@@ -1,0 +1,24 @@
+# Local Postgres for development and manual migration checks.
+# The automated Jest suite uses @testcontainers/postgresql and does NOT need this.
+# Start:   docker compose up -d
+# Connect: postgres://vhs:vhs@localhost:55432/vhs_plus
+services:
+    postgres:
+        image: postgres:16-alpine
+        container_name: vhs-plus-postgres
+        environment:
+            POSTGRES_USER: vhs
+            POSTGRES_PASSWORD: vhs
+            POSTGRES_DB: vhs_plus
+        ports:
+            - '55432:5432'
+        volumes:
+            - vhs-plus-pgdata:/var/lib/postgresql/data
+        healthcheck:
+            test: ['CMD-SHELL', 'pg_isready -U vhs -d vhs_plus']
+            interval: 5s
+            timeout: 5s
+            retries: 5
+
+volumes:
+    vhs-plus-pgdata:

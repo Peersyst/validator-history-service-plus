@@ -2,11 +2,11 @@ OBSERVER := @vhs-plus/observer
 
 .DEFAULT_GOAL := help
 
-.PHONY: help install run dev start build test lint typecheck clean
+.PHONY: help install run dev start build test lint typecheck generate-migrations migrate dev-migrate clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
-		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
+		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
 install: ## Install workspace dependencies
 	pnpm install
@@ -30,6 +30,15 @@ lint: ## Lint all packages (turbo)
 
 typecheck: ## Type-check all packages (turbo)
 	pnpm check-types
+
+generate-migrations: ## Generate Postgres migration files from the Drizzle schema
+	pnpm db:generate
+
+migrate: ## Apply existing Postgres migrations using DATABASE_URL
+	pnpm db:migrate
+
+dev-migrate: ## Apply existing Postgres migrations to the local Docker database
+	pnpm db:migrate:dev
 
 clean: ## Remove build artifacts (turbo)
 	pnpm clean

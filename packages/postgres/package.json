@@ -2,5 +2,33 @@
     "name": "@vhs-plus/postgres",
     "private": true,
     "type": "module",
-    "version": "0.0.0"
+    "exports": {
+        ".": {
+            "types": "./src/index.ts",
+            "import": "./dist/index.js"
+        }
+    },
+    "main": "./dist/index.js",
+    "types": "./src/index.ts",
+    "scripts": {
+        "build": "tsc --project tsconfig.build.json",
+        "db:generate": "drizzle-kit generate",
+        "db:migrate": "drizzle-kit migrate",
+        "test": "NODE_OPTIONS=--experimental-vm-modules jest",
+        "lint": "eslint . --max-warnings 0",
+        "check-types": "tsc --project tsconfig.json --noEmit",
+        "clean": "rimraf dist"
+    },
+    "devDependencies": {
+        "@testcontainers/postgresql": "^12.0.3",
+        "@types/pg": "^8.20.0",
+        "@vhs-plus/tsconfig": "workspace:*",
+        "drizzle-kit": "^0.31.10"
+    },
+    "version": "0.0.0",
+    "dependencies": {
+        "@vhs-plus/domain": "workspace:*",
+        "drizzle-orm": "^0.45.2",
+        "pg": "^8.22.0"
+    }
 }

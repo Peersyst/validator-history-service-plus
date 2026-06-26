@@ -1,0 +1,75 @@
+import { execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { describe, expect } from '@jest/globals';
+import { sql } from 'drizzle-orm';
+import { migrate } from 'drizzle-orm/node-postgres/migrator';
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
+import { createDb, type Db } from '../../src/db.ts';
+
+const migrationsFolder = fileURLToPath(new URL('../../migrations', import.meta.url));
+
+function applyMigrations(db: Db): Promise<void> {
+    return migrate(db, { migrationsFolder });
+}
+
+export function dockerAvailable(): boolean {
+    try {
+        execSync('docker info', { stdio: 'ignore' });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+// Run DB tests when Docker is present. REQUIRE_DB_TESTS=1 (set in CI) keeps the
+// suite enabled even without Docker, so beforeAll fails loudly instead of skipping.
+// Explicit callable type: jest's inferred `describe`/`describe.skip` common type is an
+// unexported internal that cannot be named in this package's emitted declarations.
+type DescribeDb = (name: string, fn: () => void) => void;
+export const describeDb: DescribeDb =
+    process.env.REQUIRE_DB_TESTS === '1' || dockerAvailable() ? describe : describe.skip;
+
+export interface TestDb {
+    db: Db;
+    connectionString: string;
+    stop: () => Promise<void>;
+}
+
+export async function startTestDb(): Promise<TestDb> {
+    const container = await new PostgreSqlContainer('postgres:16-alpine').start();
+    const connectionString = container.getConnectionUri();
+    const { db, close } = createDb(connectionString);
+    await applyMigrations(db);
+    return {
+        db,
+        connectionString,
+        stop: async () => {
+            await close();
+            await container.stop();
+        },
+    };
+}
+
+// Assert a query rejects with a specific Postgres SQLSTATE (23503 FK, 23505 unique, 23514 check),
+// reading the code from the error or its cause so it holds regardless of driver error wrapping.
+export async function expectRejectsWithCode(promise: Promise<unknown>, code: string): Promise<void> {
+    let caught: unknown;
+    try {
+        await promise;
+    } catch (err) {
+        caught = err;
+    }
+    expect(caught).toBeDefined();
+    const e = caught as { code?: string; cause?: { code?: string } };
+    expect(e.code ?? e.cause?.code).toBe(code);
+}
+
+export async function truncateAll(db: Db): Promise<void> {
+    await db.execute(sql`TRUNCATE TABLE
+        validation, validator_status, validator,
+        amendment_vote, amendment_status, manifest, amendment,
+        node_geo, node_status, node_probe, node,
+        unl_list_entry, unl_list, negative_unl, publisher,
+        ledger, observer_status, crawl_run, collector_event
+        RESTART IDENTITY CASCADE`);
+}

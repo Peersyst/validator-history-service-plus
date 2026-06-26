@@ -1,0 +1,183 @@
+CREATE TABLE "validation" (
+	"validator_master_key" text NOT NULL,
+	"ledger_index" bigint NOT NULL,
+	"ledger_hash" text NOT NULL,
+	"status" text NOT NULL,
+	"signing_time" timestamp with time zone,
+	"arrival_time" timestamp with time zone NOT NULL,
+	CONSTRAINT "validation_validator_master_key_ledger_index_ledger_hash_pk" PRIMARY KEY("validator_master_key","ledger_index","ledger_hash"),
+	CONSTRAINT "validation_status_check" CHECK ("validation"."status" in ('full', 'partial'))
+);
+--> statement-breakpoint
+CREATE TABLE "validator" (
+	"master_key" text PRIMARY KEY NOT NULL,
+	"first_seen" timestamp with time zone NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE "validator_status" (
+	"master_key" text NOT NULL,
+	"changed_at" timestamp with time zone NOT NULL,
+	"version" text NOT NULL,
+	CONSTRAINT "validator_status_master_key_changed_at_pk" PRIMARY KEY("master_key","changed_at")
+);
+--> statement-breakpoint
+CREATE TABLE "ledger" (
+	"ledger_index" bigint PRIMARY KEY NOT NULL,
+	"close_time" timestamp with time zone NOT NULL,
+	"ledger_hash" text NOT NULL,
+	"txn_count" integer NOT NULL,
+	"fork_detected" boolean DEFAULT false NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE "amendment" (
+	"amendment_id" text PRIMARY KEY NOT NULL,
+	"name" text
+);
+--> statement-breakpoint
+CREATE TABLE "amendment_status" (
+	"amendment_id" text NOT NULL,
+	"changed_at" timestamp with time zone NOT NULL,
+	"enabled" boolean,
+	"supported" boolean,
+	CONSTRAINT "amendment_status_amendment_id_changed_at_pk" PRIMARY KEY("amendment_id","changed_at")
+);
+--> statement-breakpoint
+CREATE TABLE "amendment_vote" (
+	"validator_master_key" text NOT NULL,
+	"amendment_id" text NOT NULL,
+	"changed_at" timestamp with time zone NOT NULL,
+	"vote" boolean NOT NULL,
+	"flag_ledger_index" bigint NOT NULL,
+	CONSTRAINT "amendment_vote_validator_master_key_amendment_id_changed_at_pk" PRIMARY KEY("validator_master_key","amendment_id","changed_at")
+);
+--> statement-breakpoint
+CREATE TABLE "manifest" (
+	"master_key" text NOT NULL,
+	"seq" bigint NOT NULL,
+	"observed_at" timestamp with time zone NOT NULL,
+	"signing_key" text,
+	"domain" text,
+	"revoked" boolean DEFAULT false NOT NULL,
+	CONSTRAINT "manifest_master_key_seq_pk" PRIMARY KEY("master_key","seq")
+);
+--> statement-breakpoint
+CREATE TABLE "node" (
+	"public_key" text PRIMARY KEY NOT NULL,
+	"first_seen" timestamp with time zone NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE "node_geo" (
+	"node_public_key" text NOT NULL,
+	"changed_at" timestamp with time zone NOT NULL,
+	"lat" double precision NOT NULL,
+	"lon" double precision NOT NULL,
+	"country" text,
+	"country_code" text,
+	"region" text,
+	"region_code" text,
+	CONSTRAINT "node_geo_node_public_key_changed_at_pk" PRIMARY KEY("node_public_key","changed_at")
+);
+--> statement-breakpoint
+CREATE TABLE "node_probe" (
+	"node_public_key" text NOT NULL,
+	"observed_at" timestamp with time zone NOT NULL,
+	"rtt_ms" integer,
+	"result" text NOT NULL,
+	CONSTRAINT "node_probe_node_public_key_observed_at_pk" PRIMARY KEY("node_public_key","observed_at")
+);
+--> statement-breakpoint
+CREATE TABLE "node_status" (
+	"node_public_key" text NOT NULL,
+	"observed_at" timestamp with time zone NOT NULL,
+	"server_state" text,
+	"version" text,
+	"io_latency_ms" integer,
+	"load_factor_server" double precision,
+	"uptime_s" bigint,
+	"oldest_ledger" bigint,
+	"newest_ledger" bigint,
+	"ledger_ranges" integer,
+	"ledger_count" bigint,
+	"inbound_count" integer,
+	"outbound_count" integer,
+	CONSTRAINT "node_status_node_public_key_observed_at_pk" PRIMARY KEY("node_public_key","observed_at")
+);
+--> statement-breakpoint
+CREATE TABLE "negative_unl" (
+	"validator_master_key" text NOT NULL,
+	"disabled_from_index" bigint NOT NULL,
+	"disabled_from_time" timestamp with time zone,
+	"disabled_to_index" bigint,
+	"disabled_to_time" timestamp with time zone,
+	CONSTRAINT "negative_unl_validator_master_key_disabled_from_index_pk" PRIMARY KEY("validator_master_key","disabled_from_index"),
+	CONSTRAINT "negative_unl_interval_order" CHECK ("negative_unl"."disabled_to_index" is null or "negative_unl"."disabled_to_index" >= "negative_unl"."disabled_from_index")
+);
+--> statement-breakpoint
+CREATE TABLE "publisher" (
+	"publisher_id" text PRIMARY KEY NOT NULL,
+	"uri" text,
+	"name" text
+);
+--> statement-breakpoint
+CREATE TABLE "unl_list" (
+	"publisher_id" text NOT NULL,
+	"list_sequence" bigint NOT NULL,
+	"effective_time" timestamp with time zone,
+	"expiration_time" timestamp with time zone,
+	"accepted_at" timestamp with time zone NOT NULL,
+	CONSTRAINT "unl_list_publisher_id_list_sequence_pk" PRIMARY KEY("publisher_id","list_sequence")
+);
+--> statement-breakpoint
+CREATE TABLE "unl_list_entry" (
+	"publisher_id" text NOT NULL,
+	"list_sequence" bigint NOT NULL,
+	"validator_master_key" text NOT NULL,
+	CONSTRAINT "unl_list_entry_publisher_id_list_sequence_validator_master_key_pk" PRIMARY KEY("publisher_id","list_sequence","validator_master_key")
+);
+--> statement-breakpoint
+CREATE TABLE "collector_event" (
+	"id" bigserial PRIMARY KEY NOT NULL,
+	"observed_at" timestamp with time zone NOT NULL,
+	"kind" text NOT NULL,
+	"subject" text,
+	"ledger_index" bigint,
+	"reason" text
+);
+--> statement-breakpoint
+CREATE TABLE "crawl_run" (
+	"crawl_id" bigserial PRIMARY KEY NOT NULL,
+	"started_at" timestamp with time zone NOT NULL,
+	"finished_at" timestamp with time zone,
+	"nodes_discovered" integer,
+	"result" text,
+	CONSTRAINT "crawl_run_result_check" CHECK ("crawl_run"."result" is null or "crawl_run"."result" in ('success', 'timeout', 'error'))
+);
+--> statement-breakpoint
+CREATE TABLE "observer_status" (
+	"observed_at" timestamp with time zone PRIMARY KEY NOT NULL,
+	"connected_nodes" integer,
+	"ledger_stream_last_msg" timestamp with time zone,
+	"validations_stream_last_msg" timestamp with time zone,
+	"manifests_stream_last_msg" timestamp with time zone,
+	"version" text
+);
+--> statement-breakpoint
+ALTER TABLE "validation" ADD CONSTRAINT "validation_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "validator_status" ADD CONSTRAINT "validator_status_master_key_validator_master_key_fk" FOREIGN KEY ("master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "amendment_status" ADD CONSTRAINT "amendment_status_amendment_id_amendment_amendment_id_fk" FOREIGN KEY ("amendment_id") REFERENCES "public"."amendment"("amendment_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "amendment_vote" ADD CONSTRAINT "amendment_vote_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "amendment_vote" ADD CONSTRAINT "amendment_vote_amendment_id_amendment_amendment_id_fk" FOREIGN KEY ("amendment_id") REFERENCES "public"."amendment"("amendment_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "manifest" ADD CONSTRAINT "manifest_master_key_validator_master_key_fk" FOREIGN KEY ("master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_geo" ADD CONSTRAINT "node_geo_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_probe" ADD CONSTRAINT "node_probe_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_status" ADD CONSTRAINT "node_status_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "negative_unl" ADD CONSTRAINT "negative_unl_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "unl_list" ADD CONSTRAINT "unl_list_publisher_id_publisher_publisher_id_fk" FOREIGN KEY ("publisher_id") REFERENCES "public"."publisher"("publisher_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "unl_list_entry" ADD CONSTRAINT "unl_list_entry_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "unl_list_entry" ADD CONSTRAINT "unl_list_entry_publisher_id_list_sequence_unl_list_publisher_id_list_sequence_fk" FOREIGN KEY ("publisher_id","list_sequence") REFERENCES "public"."unl_list"("publisher_id","list_sequence") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+CREATE INDEX "validation_ledger_brin" ON "validation" USING brin ("ledger_index");--> statement-breakpoint
+CREATE INDEX "ledger_close_brin" ON "ledger" USING brin ("close_time");--> statement-breakpoint
+CREATE INDEX "node_probe_observed_brin" ON "node_probe" USING brin ("observed_at");--> statement-breakpoint
+CREATE INDEX "node_status_observed_brin" ON "node_status" USING brin ("observed_at");--> statement-breakpoint
+CREATE UNIQUE INDEX "negative_unl_one_open" ON "negative_unl" USING btree ("validator_master_key") WHERE "negative_unl"."disabled_to_index" is null;--> statement-breakpoint
+CREATE INDEX "collector_event_observed_brin" ON "collector_event" USING brin ("observed_at");
