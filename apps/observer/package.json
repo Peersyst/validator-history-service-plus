@@ -5,7 +5,7 @@
     "scripts": {
         "build": "tsc --project tsconfig.build.json",
         "start": "node dist/main.js",
-        "dev": "node --watch src/main.ts",
+        "dev": "pnpm -w exec turbo run build --filter=@vhs-plus/postgres && node --watch src/main.ts",
         "test": "NODE_OPTIONS=--experimental-vm-modules jest",
         "lint": "eslint . --max-warnings 0",
         "check-types": "tsc --project tsconfig.json --noEmit",
@@ -13,6 +13,7 @@
     },
     "dependencies": {
         "@vhs-plus/domain": "workspace:*",
+        "@vhs-plus/postgres": "workspace:*",
         "pino": "^10.3.1"
     },
     "devDependencies": {

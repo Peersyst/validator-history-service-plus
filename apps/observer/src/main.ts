@@ -1,8 +1,10 @@
+import { createFactSink, createPostgresStore } from '@vhs-plus/postgres';
 import { loadConfig } from './runtime/config.ts';
 import { HealthServer, type HealthInfo } from './runtime/health-server.ts';
-import { Application, installSignalHandlers } from './runtime/lifecycle.ts';
+import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
 import { createLogger } from './runtime/logger.ts';
 import { Scheduler } from './runtime/scheduler.ts';
+import { Writer } from './writer/index.ts';
 
 async function main(): Promise<void> {
     const config = loadConfig();
@@ -19,6 +21,22 @@ async function main(): Promise<void> {
 
     const startedAt = Date.now();
     const uptimeSeconds = (): number => Math.floor((Date.now() - startedAt) / 1000);
+
+    const store = createPostgresStore(config.databaseUrl);
+    // The pool closes after the writer drains: registered first so it stops last (reverse order).
+    const datastore: Component = {
+        name: 'postgres',
+        start: () => store.ping(),
+        stop: () => store.close(),
+    };
+
+    const writer = new Writer({
+        sink: createFactSink(store),
+        logger,
+        maxBufferedFacts: config.writerMaxBufferedFacts,
+        batchSize: config.writerBatchSize,
+        flushIntervalMs: config.writerFlushIntervalMs,
+    });
 
     const scheduler = new Scheduler({ logger });
     scheduler.register({
@@ -38,7 +56,7 @@ async function main(): Promise<void> {
     });
     const health = new HealthServer({ logger, port: config.healthPort, info });
 
-    const app = new Application({ logger, components: [scheduler, health] });
+    const app = new Application({ logger, components: [datastore, writer, scheduler, health] });
 
     try {
         await app.start();

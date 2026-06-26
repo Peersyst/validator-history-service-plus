@@ -1,20 +1,32 @@
+import type { LedgerHash } from './ledger-hash.ts';
+import type { LedgerIndex } from './ledger-index.ts';
+
 export type ValidationStatus = 'full' | 'partial';
 
 export interface LedgerClose {
-    ledgerIndex: number;
+    ledgerIndex: LedgerIndex;
     closeTime: Date;
-    ledgerHash: string;
+    ledgerHash: LedgerHash;
     txnCount: number;
     forkDetected?: boolean;
 }
 
 export interface ValidationObservation {
     validatorMasterKey: string;
-    ledgerIndex: number;
-    ledgerHash: string;
+    ledgerIndex: LedgerIndex;
+    ledgerHash: LedgerHash;
     status: ValidationStatus;
     signingTime?: Date | null;
     arrivalTime: Date;
+}
+
+// Diagnostic event a collector (or the writer itself) records so ingestion health is queryable.
+export interface CollectorEvent {
+    observedAt: Date;
+    kind: string;
+    subject?: string | null;
+    ledgerIndex?: LedgerIndex | null;
+    reason?: string | null;
 }
 
 // Intern one identity per key, keeping the row with the earliest first_seen. That a key's anchor

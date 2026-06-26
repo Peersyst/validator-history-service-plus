@@ -7,8 +7,14 @@ export interface Config {
     logLevel: LogLevel; // LOG_LEVEL (default 'info'), validated against the union
     healthPort: number; // HEALTH_PORT (default 8080), positive int
     heartbeatIntervalMs: number; // HEARTBEAT_INTERVAL_MS (default 30000), positive int
+    databaseUrl: string; // DATABASE_URL (default local docker-compose), the single product datastore
+    writerMaxBufferedFacts: number; // WRITER_MAX_BUFFERED_FACTS (default 100000), emergency queue limit before dropping oldest samples
+    writerBatchSize: number; // WRITER_BATCH_SIZE (default 1000), queue depth that triggers an immediate flush
+    writerFlushIntervalMs: number; // WRITER_FLUSH_INTERVAL_MS (default 1000), flush cadence regardless of size
     version: string; // read from package.json
 }
+
+const DEFAULT_DATABASE_URL = 'postgres://vhs:vhs@localhost:55432/vhs_plus';
 
 const LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error'];
 
@@ -40,12 +46,28 @@ function readVersion(): string {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+    const writerMaxBufferedFacts = parsePositiveInt(
+        'WRITER_MAX_BUFFERED_FACTS',
+        env.WRITER_MAX_BUFFERED_FACTS,
+        100000,
+    );
+    const writerBatchSize = parsePositiveInt('WRITER_BATCH_SIZE', env.WRITER_BATCH_SIZE, 1000);
+    if (writerBatchSize > writerMaxBufferedFacts) {
+        // Otherwise the size-triggered flush never fires: drops keep the queue pinned below batchSize.
+        throw new Error(
+            `Invalid WRITER_BATCH_SIZE '${writerBatchSize}', must not exceed WRITER_MAX_BUFFERED_FACTS '${writerMaxBufferedFacts}'`,
+        );
+    }
     return {
         network: env.NETWORK ?? 'mainnet',
         nodeEnv: env.NODE_ENV ?? 'development',
         logLevel: parseLogLevel(env.LOG_LEVEL),
         healthPort: parsePositiveInt('HEALTH_PORT', env.HEALTH_PORT, 8080),
         heartbeatIntervalMs: parsePositiveInt('HEARTBEAT_INTERVAL_MS', env.HEARTBEAT_INTERVAL_MS, 30000),
+        databaseUrl: env.DATABASE_URL || DEFAULT_DATABASE_URL,
+        writerMaxBufferedFacts,
+        writerBatchSize,
+        writerFlushIntervalMs: parsePositiveInt('WRITER_FLUSH_INTERVAL_MS', env.WRITER_FLUSH_INTERVAL_MS, 1000),
         version: readVersion(),
     };
 }

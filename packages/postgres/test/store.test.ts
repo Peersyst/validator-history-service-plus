@@ -1,8 +1,17 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq } from 'drizzle-orm';
+import { parseLedgerHash, parseLedgerIndex, type LedgerHash } from '@vhs-plus/domain';
 import { createPostgresStore, type ObserverStore } from '../src/index.ts';
 import { describeDb, expectRejectsWithCode, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
-import { ledger, validation, validator } from '../src/schema/index.ts';
+import { collectorEvent, ledger, validation, validator } from '../src/schema/index.ts';
+
+function ledgerIndex(value: number) {
+    return parseLedgerIndex(value);
+}
+
+function ledgerHash(value: string) {
+    return parseLedgerHash(value);
+}
 
 describeDb('observer store', () => {
     let h: TestDb;
@@ -28,8 +37,8 @@ describeDb('observer store', () => {
     it('writes ledger closes through the app-facing store API', async () => {
         const rows = [
             {
-                ledgerIndex: 10,
-                ledgerHash: 'H1',
+                ledgerIndex: ledgerIndex(10),
+                ledgerHash: ledgerHash('A'.repeat(64)),
                 closeTime: new Date('2026-01-01T00:00:01.000Z'),
                 txnCount: 3,
             },
@@ -46,8 +55,8 @@ describeDb('observer store', () => {
         const rows = [
             {
                 validatorMasterKey: 'V1',
-                ledgerIndex: 10,
-                ledgerHash: 'H1',
+                ledgerIndex: ledgerIndex(10),
+                ledgerHash: ledgerHash('A'.repeat(64)),
                 status: 'full' as const,
                 signingTime: null,
                 arrivalTime: new Date('2026-01-01T00:00:02.000Z'),
@@ -65,15 +74,15 @@ describeDb('observer store', () => {
         await store.writeValidationObservations([
             {
                 validatorMasterKey: 'V1',
-                ledgerIndex: 11,
-                ledgerHash: 'H2',
+                ledgerIndex: ledgerIndex(11),
+                ledgerHash: ledgerHash('B'.repeat(64)),
                 status: 'full',
                 arrivalTime: new Date('2026-01-01T00:00:03.000Z'),
             },
             {
                 validatorMasterKey: 'V1',
-                ledgerIndex: 10,
-                ledgerHash: 'H1',
+                ledgerIndex: ledgerIndex(10),
+                ledgerHash: ledgerHash('A'.repeat(64)),
                 status: 'full',
                 arrivalTime: new Date('2026-01-01T00:00:02.000Z'),
             },
@@ -83,13 +92,29 @@ describeDb('observer store', () => {
         expect(row.firstSeen.toISOString()).toBe('2026-01-01T00:00:02.000Z');
     });
 
+    it('writes collector events through the app-facing store API', async () => {
+        await store.writeCollectorEvents([
+            {
+                observedAt: new Date('2026-01-01T00:00:05.000Z'),
+                kind: 'writer_backpressure',
+                subject: 'sample',
+                reason: 'dropped 7 sample facts',
+            },
+        ]);
+
+        const rows = await h.db.select().from(collectorEvent);
+        expect(rows).toHaveLength(1);
+        expect(rows[0].kind).toBe('writer_backpressure');
+        expect(rows[0].reason).toBe('dropped 7 sample facts');
+    });
+
     it('rolls back validator anchors when a validation cannot be written', async () => {
         await expectRejectsWithCode(
             store.writeValidationObservations([
                 {
                     validatorMasterKey: 'V1',
-                    ledgerIndex: 10,
-                    ledgerHash: null as unknown as string,
+                    ledgerIndex: ledgerIndex(10),
+                    ledgerHash: null as unknown as LedgerHash,
                     status: 'full',
                     arrivalTime: new Date('2026-01-01T00:00:02.000Z'),
                 },

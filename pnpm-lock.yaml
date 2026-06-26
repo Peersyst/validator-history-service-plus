@@ -53,6 +53,9 @@ importers:
       '@vhs-plus/domain':
         specifier: workspace:*
         version: link:../../packages/domain
+      '@vhs-plus/postgres':
+        specifier: workspace:*
+        version: link:../../packages/postgres
       pino:
         specifier: ^10.3.1
         version: 10.3.1

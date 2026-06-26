@@ -1,16 +1,23 @@
 import type { Component } from './lifecycle.ts';
 import type { Logger } from './logger.ts';
 
+export interface TaskContext {
+    readonly task: string;
+    readonly signal: AbortSignal;
+    readonly logger: Logger;
+}
+
 export interface ScheduledTask {
     name: string;
     intervalMs: number;
-    run: () => void | Promise<void>;
+    run: (ctx: TaskContext) => void | Promise<void>;
     runOnStart?: boolean;
 }
 
 interface TaskState {
     task: ScheduledTask;
     timer?: NodeJS.Timeout;
+    abortController?: AbortController;
     inFlight?: Promise<void>;
 }
 
@@ -48,6 +55,7 @@ export class Scheduler implements Component {
                 clearInterval(state.timer);
                 state.timer = undefined;
             }
+            state.abortController?.abort();
         }
         await Promise.all(this.tasks.map((state) => state.inFlight ?? Promise.resolve()));
     }
@@ -57,12 +65,25 @@ export class Scheduler implements Component {
             this.logger.debug({ task: state.task.name }, 'skipping tick, previous run still in flight');
             return;
         }
+        const abortController = new AbortController();
+        state.abortController = abortController;
         const run = (async () => {
             try {
-                await state.task.run();
+                await state.task.run({
+                    task: state.task.name,
+                    signal: abortController.signal,
+                    logger: this.logger,
+                });
             } catch (error) {
+                if (abortController.signal.aborted) {
+                    this.logger.debug({ task: state.task.name, errorTag: 'TaskCancelled' }, 'scheduled task cancelled');
+                    return;
+                }
                 this.logger.error({ task: state.task.name, err: error }, 'scheduled task failed');
             } finally {
+                if (state.abortController === abortController) {
+                    state.abortController = undefined;
+                }
                 state.inFlight = undefined;
             }
         })();
