@@ -64,6 +64,16 @@ export async function expectRejectsWithCode(promise: Promise<unknown>, code: str
     expect(e.code ?? e.cause?.code).toBe(code);
 }
 
+// Read the first row, asserting the query returned at least one. Keeps assertions honest under
+// noUncheckedIndexedAccess without scattering non-null assertions through the suite.
+export function firstRow<T>(rows: readonly T[]): T {
+    const [row] = rows;
+    if (row === undefined) {
+        throw new Error('expected at least one row');
+    }
+    return row;
+}
+
 export async function truncateAll(db: Db): Promise<void> {
     await db.execute(sql`TRUNCATE TABLE
         validation, validator_status, validator,

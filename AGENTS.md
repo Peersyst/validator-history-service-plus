@@ -74,6 +74,11 @@ Health endpoint: `GET /healthz`.
 ## Implementation Notes
 
 - Add tests with non-trivial logic. A branch, parser, scheduler behavior, retention rule, or SQL derivation should have a focused check.
+- When adding a fact family, wire one vertical path at a time: domain observation type -> writer fact table -> Postgres fact route -> store method -> focused tests.
+- Keep the writer generic. New fact tables should not require writer grouping or retry changes.
+- Add domain parsers only for values used by the current path. Do not add future identifier modules, constructors, or store methods before their collector or write path exists.
+- Parse boundary values into domain values, then let `packages/postgres` project them back to primitive DB columns at the persistence boundary.
+- Do not invent XRPL canonical key parsing rules. Use an XRPL-backed source or codec when adding validator, node, signing-key, amendment, or publisher identifier parsers.
 - For schema work, prefer constraints and views over duplicated application-side derivation.
 - For retention work, stay scoped to the table family requested. Do not generalize across the whole model unless asked.
 - For XRPL observations, keep observer-relative language precise. Do not claim global network truth when the observer can only see its own vantage point.

@@ -35,6 +35,63 @@ describe('scheduler', () => {
         await scheduler.stop();
     });
 
+    it('passes task context into scheduled work', async () => {
+        const logger = silentLogger();
+        const scheduler = new Scheduler({ logger });
+        let seenTask: string | undefined;
+        let seenAborted: boolean | undefined;
+        let seenLogger = false;
+
+        scheduler.register({
+            name: 'contextual',
+            intervalMs: 100000,
+            runOnStart: true,
+            run: ({ task, signal, logger: taskLogger }) => {
+                seenTask = task;
+                seenAborted = signal.aborted;
+                seenLogger = taskLogger === logger;
+            },
+        });
+        await scheduler.start();
+        await flush();
+
+        expect(seenTask).toBe('contextual');
+        expect(seenAborted).toBe(false);
+        expect(seenLogger).toBe(true);
+        await scheduler.stop();
+    });
+
+    it('aborts in-flight tasks on stop without logging cancellation as a task failure', async () => {
+        let errors = 0;
+        let cancellations = 0;
+        const logger = silentLogger();
+        logger.error = () => void errors++;
+        logger.debug = () => void cancellations++;
+        const scheduler = new Scheduler({ logger });
+        let resolveAbort: () => void = () => undefined;
+        const aborted = new Promise<void>((resolve) => {
+            resolveAbort = resolve;
+        });
+
+        scheduler.register({
+            name: 'cancellable',
+            intervalMs: 100000,
+            runOnStart: true,
+            run: async ({ signal }) => {
+                signal.addEventListener('abort', resolveAbort, { once: true });
+                await aborted;
+                throw new Error('cancelled by task dependency');
+            },
+        });
+
+        await scheduler.start();
+        await flush();
+        await scheduler.stop();
+
+        expect(errors).toBe(0);
+        expect(cancellations).toBe(1);
+    });
+
     it('isolates and logs task errors without crashing', async () => {
         let errors = 0;
         const logger = silentLogger();

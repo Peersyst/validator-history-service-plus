@@ -7,8 +7,8 @@ export type Schema = typeof schema;
 // Repository helpers accept the plain Drizzle executor so transaction handles can use them too.
 export type Db = NodePgDatabase<Schema>;
 
-export function createDb(connectionString: string) {
+export function createDb(connectionString: string): { db: Db; close: () => Promise<void> } {
     const pool = new pg.Pool({ connectionString });
     const db = drizzle(pool, { schema });
-    return { db, pool, close: () => pool.end() };
+    return { db, close: () => pool.end() };
 }

@@ -1,0 +1,109 @@
+import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
+import { parseLedgerHash, parseLedgerIndex, Result, type FactForTable } from '@vhs-plus/domain';
+import { createPersistFactBatch, createPostgresStore, type ObserverStore } from '../src/index.ts';
+import { describeDb, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
+import { collectorEvent, ledger, validation, validator } from '../src/schema/index.ts';
+
+const observedAt = new Date('2026-06-26T00:00:00.000Z');
+const canonicalLedgerHash = 'A'.repeat(64);
+
+function ledgerIndex(value: number) {
+    const result = parseLedgerIndex(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function ledgerHash(value: string) {
+    const result = parseLedgerHash(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+const ledgerFact = (): FactForTable<'ledger'> => ({
+    table: 'ledger',
+    shape: 'sample',
+    observedAt,
+    payload: {
+        ledgerIndex: ledgerIndex(10),
+        ledgerHash: ledgerHash(canonicalLedgerHash),
+        closeTime: observedAt,
+        txnCount: 3,
+    },
+});
+
+const validationFact = (): FactForTable<'validation'> => ({
+    table: 'validation',
+    shape: 'sample',
+    observedAt,
+    payload: {
+        validatorMasterKey: 'V1',
+        ledgerIndex: ledgerIndex(10),
+        ledgerHash: ledgerHash(canonicalLedgerHash),
+        status: 'full',
+        arrivalTime: observedAt,
+    },
+});
+
+const collectorEventFact = (): FactForTable<'collector_event'> => ({
+    table: 'collector_event',
+    shape: 'sample',
+    observedAt,
+    payload: {
+        observedAt,
+        kind: 'writer_backpressure',
+        subject: 'sample',
+        reason: 'buffer_over_capacity',
+        count: 2,
+    },
+});
+
+describeDb('persist fact batch', () => {
+    let h: TestDb;
+    let store: ObserverStore;
+    let persistFactBatch: ReturnType<typeof createPersistFactBatch>;
+
+    beforeAll(async () => {
+        h = await startTestDb();
+        store = createPostgresStore(h.connectionString);
+        persistFactBatch = createPersistFactBatch(store);
+    }, 120_000);
+
+    afterEach(async () => {
+        await truncateAll(h.db);
+    });
+
+    afterAll(async () => {
+        try {
+            await store?.close();
+        } finally {
+            await h?.stop();
+        }
+    });
+
+    it('routes ledger facts to the ledger write path', async () => {
+        await persistFactBatch({ table: 'ledger', facts: [ledgerFact()] });
+
+        expect(await h.db.select().from(ledger)).toHaveLength(1);
+    });
+
+    it('routes validation facts, keeping the earliest validator anchor', async () => {
+        await persistFactBatch({ table: 'validation', facts: [validationFact()] });
+
+        expect(await h.db.select().from(validator)).toHaveLength(1);
+        expect(await h.db.select().from(validation)).toHaveLength(1);
+    });
+
+    it('routes collector_event facts (the writer backpressure path) to the event log', async () => {
+        await persistFactBatch({ table: 'collector_event', facts: [collectorEventFact()] });
+
+        const rows = await h.db.select().from(collectorEvent);
+        expect(rows).toHaveLength(1);
+        expect(firstRow(rows).kind).toBe('writer_backpressure');
+        expect(firstRow(rows).reason).toBe('buffer_over_capacity');
+        expect(firstRow(rows).count).toBe(2);
+    });
+});

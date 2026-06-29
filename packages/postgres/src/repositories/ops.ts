@@ -1,3 +1,4 @@
+import { ledgerIndexToNumber, type CollectorEvent } from '@vhs-plus/domain';
 import { eq } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { observerStatus, crawlRun, collectorEvent } from '../schema/index.ts';
@@ -5,6 +6,18 @@ import { observerStatus, crawlRun, collectorEvent } from '../schema/index.ts';
 export type ObserverStatusInsert = typeof observerStatus.$inferInsert;
 export type CrawlRunInsert = typeof crawlRun.$inferInsert;
 export type CollectorEventInsert = typeof collectorEvent.$inferInsert;
+
+/** Persistence projection: a domain collector event to its `collector_event` insert row. */
+export function toCollectorEventRow(c: CollectorEvent): CollectorEventInsert {
+    return {
+        observedAt: c.observedAt,
+        kind: c.kind,
+        subject: c.subject ?? null,
+        ledgerIndex: c.ledgerIndex == null ? null : ledgerIndexToNumber(c.ledgerIndex),
+        reason: c.reason ?? null,
+        count: c.count ?? null,
+    };
+}
 
 export async function insertObserverStatus(db: Db, rows: ObserverStatusInsert[]): Promise<void> {
     if (rows.length === 0) return;
@@ -14,6 +27,9 @@ export async function insertObserverStatus(db: Db, rows: ObserverStatusInsert[])
 // crawl_run is a deliberate synchronous two-phase write (start mints the id, finish closes it).
 export async function startCrawl(db: Db, startedAt: Date): Promise<number> {
     const [row] = await db.insert(crawlRun).values({ startedAt }).returning({ crawlId: crawlRun.crawlId });
+    if (row === undefined) {
+        throw new Error('crawl_run insert returned no row');
+    }
     return row.crawlId;
 }
 
