@@ -3,38 +3,43 @@ import type { LedgerIndex } from './ledger-index.ts';
 
 export type ValidationStatus = 'full' | 'partial';
 
+/** One observed ledger close. `forkDetected` flags that a conflicting hash was seen for this index. */
 export interface LedgerClose {
-    ledgerIndex: LedgerIndex;
-    closeTime: Date;
-    ledgerHash: LedgerHash;
-    txnCount: number;
-    forkDetected?: boolean;
+    readonly ledgerIndex: LedgerIndex;
+    readonly closeTime: Date;
+    readonly ledgerHash: LedgerHash;
+    readonly txnCount: number;
+    readonly forkDetected?: boolean;
 }
 
+/** One validation the observer saw a validator publish for a ledger. `full` carries a signing time. `partial` may not. */
 export interface ValidationObservation {
-    validatorMasterKey: string;
-    ledgerIndex: LedgerIndex;
-    ledgerHash: LedgerHash;
-    status: ValidationStatus;
-    signingTime?: Date | null;
-    arrivalTime: Date;
+    readonly validatorMasterKey: string;
+    readonly ledgerIndex: LedgerIndex;
+    readonly ledgerHash: LedgerHash;
+    readonly status: ValidationStatus;
+    readonly signingTime?: Date | null;
+    readonly arrivalTime: Date;
 }
 
-// Diagnostic event a collector (or the writer itself) records so ingestion health is queryable.
+/** Diagnostic event a collector (or the writer itself) records so ingestion health is queryable. */
 export interface CollectorEvent {
-    observedAt: Date;
-    kind: string;
-    subject?: string | null;
-    ledgerIndex?: LedgerIndex | null;
-    reason?: string | null;
+    readonly observedAt: Date;
+    readonly kind: string;
+    readonly subject?: string | null;
+    readonly ledgerIndex?: LedgerIndex | null;
+    readonly reason?: string | null;
+    readonly count?: number | null;
 }
 
-// Intern one identity per key, keeping the row with the earliest first_seen. That a key's anchor
-// time is its earliest observation is a domain rule, not a write-path detail, so it lives here.
-export function internFirstSeen<I extends { firstSeen: Date }>(
+/**
+ * Keep one identity per key, choosing the row with the earliest firstSeen. That a key's anchor time
+ * is its earliest observation is a domain rule, not a write-path detail, so it lives here.
+ */
+export function keepEarliestFirstSeenByKey<I extends { readonly firstSeen: Date }>(
     identities: readonly I[],
     key: (identity: I) => string,
-): I[] {
+): readonly I[] {
     const earliest = new Map<string, I>();
 
     for (const identity of identities) {

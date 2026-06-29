@@ -1,16 +1,17 @@
-import type { Fact, FactBatch, FactForTable, FactSink } from '@vhs-plus/domain';
+import { makeBackpressureEvent, type Fact, type FactBatch, type PersistFactBatch } from '@vhs-plus/domain';
 import type { Component } from '../runtime/lifecycle.ts';
 import type { Logger } from '../runtime/logger.ts';
 
-export type { FactSink };
+export type { PersistFactBatch };
 
+/** Construction options for {@link Writer}. `now` is an injectable clock for drop-event timestamps. */
 export interface WriterOptions {
-    sink: FactSink;
-    logger: Logger;
-    maxBufferedFacts: number; // emergency queue limit before dropping oldest samples
-    batchSize: number; // queue depth that triggers an immediate flush
-    flushIntervalMs: number; // flush cadence regardless of size
-    now?: () => Date; // injectable clock for drop-event timestamps
+    readonly persistFactBatch: PersistFactBatch;
+    readonly logger: Logger;
+    readonly maxBufferedFacts: number; // emergency queue limit before dropping oldest samples
+    readonly batchSize: number; // queue depth that triggers an immediate flush
+    readonly flushIntervalMs: number; // flush cadence regardless of size
+    readonly now?: () => Date; // injectable clock for drop-event timestamps
 }
 
 type FactTable = Fact['table'];
@@ -20,13 +21,15 @@ interface FactGroup {
     readonly facts: Fact[];
 }
 
-// Bounded in-process queue between collectors and Postgres. Collectors `enqueue` typed facts
-// without awaiting the database; the writer flushes them in batches grouped by table. Under
-// overload it drops the oldest `sample` facts (never `changelog`) and records the loss as a
-// `collector_event` so operators can see ingestion gaps.
+/**
+ * Bounded in-process queue between collectors and Postgres. Collectors `enqueue` typed facts
+ * without awaiting the database. The writer flushes them in batches grouped by table. Under
+ * overload it drops the oldest `sample` facts (never `changelog`) and records the loss as a
+ * `collector_event` so operators can see ingestion gaps.
+ */
 export class Writer implements Component {
     readonly name = 'writer';
-    private readonly sink: FactSink;
+    private readonly persistFactBatch: PersistFactBatch;
     private readonly logger: Logger;
     private readonly maxBufferedFacts: number;
     private readonly batchSize: number;
@@ -35,12 +38,12 @@ export class Writer implements Component {
 
     private queue: Fact[] = [];
     private droppedSinceFlush = 0;
-    private timer?: NodeJS.Timeout;
-    private flushing?: Promise<void>;
+    private timer?: NodeJS.Timeout | undefined;
+    private flushing?: Promise<void> | undefined;
     private running = false;
 
     constructor(opts: WriterOptions) {
-        this.sink = opts.sink;
+        this.persistFactBatch = opts.persistFactBatch;
         this.logger = opts.logger;
         this.maxBufferedFacts = opts.maxBufferedFacts;
         this.batchSize = opts.batchSize;
@@ -54,12 +57,16 @@ export class Writer implements Component {
             this.dropOldestSamples();
         }
         if (this.queue.length >= this.batchSize) {
+            // Detached flush: rejection-safe because doFlush handles every persistence failure per-group in
+            // flushGroup, so the detached flush never rejects.
             void this.flush();
         }
     }
 
     async start(): Promise<void> {
         this.running = true;
+        // Detached periodic flush: rejection-safe for the same reason as enqueue (flushGroup catches
+        // every persistence failure), so the interval callback never sees a rejected promise.
         this.timer = setInterval(() => void this.flush(), this.flushIntervalMs);
     }
 
@@ -76,7 +83,11 @@ export class Writer implements Component {
         await this.flush(); // final drain
     }
 
-    // Coalesces concurrent callers onto a single in-flight flush so the queue is drained once.
+    /**
+     * The controlled-flush seam: drain the queue once, coalescing concurrent callers onto a single
+     * in-flight flush. Called by {@link Writer.stop} and by deterministic tests. `enqueue` and
+     * `start` trigger it fire-and-forget.
+     */
     flush(): Promise<void> {
         if (this.flushing) {
             return this.flushing;
@@ -102,7 +113,9 @@ export class Writer implements Component {
             appendGroupedFact(groups, fact);
         }
         if (dropped > 0) {
-            appendGroupedFact(groups, this.backpressureEvent(dropped));
+            // One summary event per flush keeps the diagnostic channel from amplifying the overload
+            // it reports. The dropped count is stored separately for SQL aggregation.
+            appendGroupedFact(groups, makeBackpressureEvent({ observedAt: this.now(), dropped }));
         }
 
         const failed: Fact[] = [];
@@ -120,7 +133,7 @@ export class Writer implements Component {
             return;
         }
         try {
-            await this.sink(toFactBatch(group));
+            await this.persistFactBatch(toFactBatch(group));
         } catch (error) {
             failed.push(...group.facts);
             this.logger.error({ table: group.table, count: group.facts.length, err: error }, 'writer flush failed');
@@ -134,7 +147,8 @@ export class Writer implements Component {
         let toRemove = this.queue.length - this.maxBufferedFacts;
         let i = 0;
         while (toRemove > 0 && i < this.queue.length) {
-            if (this.queue[i].shape === 'sample') {
+            const fact = this.queue[i];
+            if (fact !== undefined && fact.shape === 'sample') {
                 this.queue.splice(i, 1);
                 this.droppedSinceFlush++;
                 toRemove--;
@@ -142,24 +156,6 @@ export class Writer implements Component {
                 i++;
             }
         }
-    }
-
-    // One summary event per flush keeps the diagnostic channel from amplifying the overload it
-    // reports; the dropped count rides in `reason`. This stays sample-shaped because it is
-    // best-effort telemetry, not product history, and must remain eligible for the memory fuse.
-    private backpressureEvent(dropped: number): FactForTable<'collector_event'> {
-        const observedAt = this.now();
-        return {
-            table: 'collector_event',
-            shape: 'sample',
-            observedAt,
-            payload: {
-                observedAt,
-                kind: 'writer_backpressure',
-                subject: 'sample',
-                reason: `dropped ${dropped} sample facts`,
-            },
-        };
     }
 }
 
@@ -172,7 +168,10 @@ function appendGroupedFact(groups: FactGroup[], fact: Fact): void {
     group.facts.push(fact);
 }
 
+/**
+ * Convert one table group into a batch. Every fact in group.facts must have the same table as
+ * group.table.
+ */
 function toFactBatch(group: FactGroup): FactBatch {
-    // SAFETY: appendGroupedFact only appends facts to the group matching fact.table.
     return { table: group.table, facts: group.facts } as FactBatch;
 }

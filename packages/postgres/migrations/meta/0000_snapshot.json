@@ -1,5 +1,5 @@
 {
-  "id": "4b169b4c-5468-4bb4-a68a-780be31d6b80",
+  "id": "e193812d-068a-4afc-b170-77dbde454672",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -1071,6 +1071,12 @@
         "reason": {
           "name": "reason",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "count": {
+          "name": "count",
+          "type": "integer",
           "primaryKey": false,
           "notNull": false
         }

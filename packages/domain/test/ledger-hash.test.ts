@@ -1,25 +1,25 @@
 import { describe, expect, it } from '@jest/globals';
-import { InvalidLedgerHashError, ledgerHashToString, parseLedgerHash, type InvalidLedgerHashReason } from '../src/index.ts';
+import { InvalidLedgerHashError, ledgerHashToString, parseLedgerHash, Result, type InvalidLedgerHashReason } from '../src/index.ts';
 
 const canonicalLedgerHash = 'A'.repeat(64);
 
 function expectInvalidLedgerHash(input: unknown, reason: InvalidLedgerHashReason): void {
-    try {
-        parseLedgerHash(input);
-    } catch (error: unknown) {
-        expect(error).toBeInstanceOf(InvalidLedgerHashError);
-        expect(error).toMatchObject({ _tag: 'InvalidLedgerHash', reason });
-        return;
+    const result = parseLedgerHash(input);
+    if (!Result.isError(result)) {
+        throw new Error('expected ledger hash parse to fail');
     }
-
-    throw new Error('expected ledger hash parse to fail');
+    expect(result.error).toBeInstanceOf(InvalidLedgerHashError);
+    expect(result.error).toMatchObject({ _tag: 'InvalidLedgerHash', reason });
 }
 
 describe('parseLedgerHash', () => {
     it('accepts canonical uppercase hex ledger hashes', () => {
-        const parsed = parseLedgerHash(canonicalLedgerHash);
+        const result = parseLedgerHash(canonicalLedgerHash);
+        if (Result.isError(result)) {
+            throw result.error;
+        }
 
-        expect(ledgerHashToString(parsed)).toBe(canonicalLedgerHash);
+        expect(ledgerHashToString(result.value)).toBe(canonicalLedgerHash);
     });
 
     it('rejects non-canonical ledger hashes', () => {

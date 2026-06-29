@@ -16,9 +16,9 @@ export interface ScheduledTask {
 
 interface TaskState {
     task: ScheduledTask;
-    timer?: NodeJS.Timeout;
-    abortController?: AbortController;
-    inFlight?: Promise<void>;
+    timer?: NodeJS.Timeout | undefined;
+    abortController?: AbortController | undefined;
+    inFlight?: Promise<void> | undefined;
 }
 
 export class Scheduler implements Component {
@@ -27,7 +27,7 @@ export class Scheduler implements Component {
     private readonly tasks: TaskState[] = [];
     private running = false;
 
-    constructor(deps: { logger: Logger }) {
+    constructor(deps: { readonly logger: Logger }) {
         this.logger = deps.logger;
     }
 

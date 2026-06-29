@@ -1,1 +1,1 @@
-export { Writer, type FactSink, type WriterOptions } from './writer.ts';
+export { Writer, type PersistFactBatch, type WriterOptions } from './writer.ts';

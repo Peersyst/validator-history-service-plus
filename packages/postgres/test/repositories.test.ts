@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq } from 'drizzle-orm';
-import { startTestDb, describeDb, truncateAll, expectRejectsWithCode, type TestDb } from './support/pg.ts';
+import { startTestDb, describeDb, truncateAll, expectRejectsWithCode, firstRow, type TestDb } from './support/pg.ts';
 import * as identity from '../src/repositories/identity.ts';
 import * as validators from '../src/repositories/validators.ts';
 import * as ledgers from '../src/repositories/ledgers.ts';
@@ -50,7 +50,7 @@ describeDb('repositories', () => {
             await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t2 }]);
             const rows = await h.db.select().from(validator).where(eq(validator.masterKey, 'V1'));
             expect(rows).toHaveLength(1);
-            expect(rows[0].firstSeen.toISOString()).toBe(t1.toISOString());
+            expect(firstRow(rows).firstSeen.toISOString()).toBe(t1.toISOString());
         });
 
         it('insertNodeIdentities is idempotent and keeps the first first_seen', async () => {
@@ -61,14 +61,14 @@ describeDb('repositories', () => {
             ]);
             const rows = await h.db.select().from(node).where(eq(node.publicKey, 'N1'));
             expect(rows).toHaveLength(1);
-            expect(rows[0].firstSeen.toISOString()).toBe(t1.toISOString());
+            expect(firstRow(rows).firstSeen.toISOString()).toBe(t1.toISOString());
         });
 
         it('insertAmendmentIds does not clobber existing metadata', async () => {
             await identity.upsertAmendments(h.db, [{ amendmentId: 'A1', name: 'Foo' }]);
             await identity.insertAmendmentIds(h.db, ['A1']);
             const rows = await h.db.select().from(amendment).where(eq(amendment.amendmentId, 'A1'));
-            expect(rows[0].name).toBe('Foo');
+            expect(firstRow(rows).name).toBe('Foo');
         });
 
         it('upsertPublishers updates non-null uri and name on conflict', async () => {
@@ -76,8 +76,8 @@ describeDb('repositories', () => {
             await identity.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'b', name: null }]);
             const rows = await h.db.select().from(publisher).where(eq(publisher.publisherId, 'P1'));
             expect(rows).toHaveLength(1);
-            expect(rows[0].uri).toBe('b');
-            expect(rows[0].name).toBe('one');
+            expect(firstRow(rows).uri).toBe('b');
+            expect(firstRow(rows).name).toBe('one');
         });
 
         it('upsertAmendments updates non-null name on conflict', async () => {
@@ -85,7 +85,7 @@ describeDb('repositories', () => {
             await identity.upsertAmendments(h.db, [{ amendmentId: 'A1', name: null }]);
             const rows = await h.db.select().from(amendment).where(eq(amendment.amendmentId, 'A1'));
             expect(rows).toHaveLength(1);
-            expect(rows[0].name).toBe('Old');
+            expect(firstRow(rows).name).toBe('Old');
         });
 
         it('upsertPublishers merges in-batch duplicate keys before writing', async () => {
@@ -95,8 +95,8 @@ describeDb('repositories', () => {
             ]);
             const rows = await h.db.select().from(publisher).where(eq(publisher.publisherId, 'P1'));
             expect(rows).toHaveLength(1);
-            expect(rows[0].uri).toBe('a');
-            expect(rows[0].name).toBe('one');
+            expect(firstRow(rows).uri).toBe('a');
+            expect(firstRow(rows).name).toBe('one');
         });
 
         it('upsertAmendments merges in-batch duplicate keys before writing', async () => {
@@ -106,7 +106,7 @@ describeDb('repositories', () => {
             ]);
             const rows = await h.db.select().from(amendment).where(eq(amendment.amendmentId, 'A1'));
             expect(rows).toHaveLength(1);
-            expect(rows[0].name).toBe('Feature');
+            expect(firstRow(rows).name).toBe('Feature');
         });
     });
 
@@ -156,7 +156,7 @@ describeDb('repositories', () => {
                     arrivalTime: new Date('2026-01-01T00:00:04.000Z'),
                 },
             ]);
-            const [row] = await h.db.select().from(validation);
+            const row = firstRow(await h.db.select().from(validation));
             expect(row.status).toBe('full');
             expect(row.signingTime?.toISOString()).toBe('2026-01-01T00:00:02.000Z');
             expect(row.arrivalTime.toISOString()).toBe('2026-01-01T00:00:03.000Z');
@@ -182,7 +182,7 @@ describeDb('repositories', () => {
             ]);
             const rows = await h.db.select().from(validation);
             expect(rows).toHaveLength(1);
-            expect(rows[0].status).toBe('full');
+            expect(firstRow(rows).status).toBe('full');
         });
 
         it('insertLedgers is idempotent on ledger_index for the same hash', async () => {
@@ -191,8 +191,8 @@ describeDb('repositories', () => {
             await ledgers.insertLedgers(h.db, [{ ...row, txnCount: 99 }]);
             const rows = await h.db.select().from(ledger);
             expect(rows).toHaveLength(1);
-            expect(rows[0].txnCount).toBe(3); // first write wins
-            expect(rows[0].forkDetected).toBe(false);
+            expect(firstRow(rows).txnCount).toBe(3); // first write wins
+            expect(firstRow(rows).forkDetected).toBe(false);
         });
 
         it('insertLedgers preserves the first canonical hash and marks a conflicting hash as a fork', async () => {
@@ -202,7 +202,7 @@ describeDb('repositories', () => {
             await ledgers.insertLedgers(h.db, [
                 { ledgerIndex: 5, closeTime: new Date('2026-01-01T00:00:02.000Z'), ledgerHash: 'H2', txnCount: 4 },
             ]);
-            const [row] = await h.db.select().from(ledger);
+            const row = firstRow(await h.db.select().from(ledger));
             expect(row.ledgerHash).toBe('H1');
             expect(row.txnCount).toBe(3);
             expect(row.forkDetected).toBe(true);
@@ -213,7 +213,7 @@ describeDb('repositories', () => {
                 { ledgerIndex: 5, closeTime: new Date('2026-01-01T00:00:01.000Z'), ledgerHash: 'H1', txnCount: 3 },
                 { ledgerIndex: 5, closeTime: new Date('2026-01-01T00:00:02.000Z'), ledgerHash: 'H2', txnCount: 4 },
             ]);
-            const [row] = await h.db.select().from(ledger);
+            const row = firstRow(await h.db.select().from(ledger));
             expect(row.ledgerHash).toBe('H1');
             expect(row.forkDetected).toBe(true);
         });
@@ -230,7 +230,7 @@ describeDb('repositories', () => {
             await changelog.appendValidatorStatus(h.db, [{ masterKey: 'V1', changedAt: t2, version: '9.9.9' }]);
             const rows = await h.db.select().from(validatorStatus).where(eq(validatorStatus.changedAt, t2));
             expect(await h.db.select().from(validatorStatus)).toHaveLength(2);
-            expect(rows[0].version).toBe('2.1.0');
+            expect(firstRow(rows).version).toBe('2.1.0');
         });
 
         it('appendAmendmentVotes resolves the amendment FK and is idempotent on (validator, amendment, changed_at)', async () => {
@@ -316,8 +316,8 @@ describeDb('repositories', () => {
             ]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
-            expect(rows[0].signingKey).toBeNull();
-            expect(rows[0].revoked).toBe(true);
+            expect(firstRow(rows).signingKey).toBeNull();
+            expect(firstRow(rows).revoked).toBe(true);
         });
 
         it('appendManifests is idempotent on (master_key, seq) and keeps the first row', async () => {
@@ -331,7 +331,7 @@ describeDb('repositories', () => {
             ]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
-            expect(rows[0].signingKey).toBe('SK');
+            expect(firstRow(rows).signingKey).toBe('SK');
         });
 
         it('appendNodeGeo stores one row per placement change and dedupes on (node, changed_at)', async () => {
@@ -356,8 +356,12 @@ describeDb('repositories', () => {
             ]);
             const rows = await h.db.select().from(nodeGeo).orderBy(nodeGeo.changedAt);
             expect(rows).toHaveLength(2);
-            expect(rows[0].regionCode).toBe('OR');
-            expect(rows[1].country).toBe('DE');
+            const [first, second] = rows;
+            if (first === undefined || second === undefined) {
+                throw new Error('expected two node_geo rows');
+            }
+            expect(first.regionCode).toBe('OR');
+            expect(second.country).toBe('DE');
         });
     });
 
@@ -370,7 +374,7 @@ describeDb('repositories', () => {
             await nodes.insertNodeStatus(h.db, [{ nodePublicKey: 'N1', observedAt: at, serverState: 'proposing' }]);
             const rows = await h.db.select().from(nodeStatus);
             expect(rows).toHaveLength(1);
-            expect(rows[0].serverState).toBe('full');
+            expect(firstRow(rows).serverState).toBe('full');
         });
 
         it('insertNodeProbe stores one row per probe', async () => {
@@ -421,7 +425,7 @@ describeDb('repositories', () => {
             });
             const rows = await h.db.select().from(negativeUnl);
             expect(rows).toHaveLength(1);
-            expect(rows[0].disabledToIndex).toBe(200);
+            expect(firstRow(rows).disabledToIndex).toBe(200);
         });
 
         it('openNegativeUnl is idempotent on exact replay but rejects a second open interval', async () => {
@@ -493,9 +497,9 @@ describeDb('repositories', () => {
             });
             const rows = await h.db.select().from(crawlRun);
             expect(rows).toHaveLength(1);
-            expect(rows[0].nodesDiscovered).toBe(42);
-            expect(rows[0].result).toBe('success');
-            expect(rows[0].finishedAt).not.toBeNull();
+            expect(firstRow(rows).nodesDiscovered).toBe(42);
+            expect(firstRow(rows).result).toBe('success');
+            expect(firstRow(rows).finishedAt).not.toBeNull();
         });
 
         it('insertObserverStatus appends a heartbeat sample', async () => {
@@ -504,7 +508,7 @@ describeDb('repositories', () => {
             ]);
             const rows = await h.db.select().from(observerStatus);
             expect(rows).toHaveLength(1);
-            expect(rows[0].connectedNodes).toBe(7);
+            expect(firstRow(rows).connectedNodes).toBe(7);
         });
 
         it('insertCollectorEvents appends diagnostic rows', async () => {
@@ -513,7 +517,7 @@ describeDb('repositories', () => {
             ]);
             const rows = await h.db.select().from(collectorEvent);
             expect(rows).toHaveLength(1);
-            expect(rows[0].kind).toBe('ws_reconnect');
+            expect(firstRow(rows).kind).toBe('ws_reconnect');
         });
     });
 });

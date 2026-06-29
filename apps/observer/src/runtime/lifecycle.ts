@@ -1,18 +1,23 @@
 import type { Logger } from './logger.ts';
 
+/** A lifecycle participant the {@link Application} starts and stops in order. */
 export interface Component {
     readonly name: string;
     start(): Promise<void>;
     stop(): Promise<void>;
 }
 
+/**
+ * Orchestrates component lifecycle: starts components in registration order and, on any failure or
+ * shutdown, stops the already-started ones in reverse. `stop` is idempotent.
+ */
 export class Application {
     private readonly logger: Logger;
     private readonly components: Component[];
     private started: Component[] = [];
     private stopped = false;
 
-    constructor(deps: { logger: Logger; components: Component[] }) {
+    constructor(deps: { readonly logger: Logger; readonly components: Component[] }) {
         this.logger = deps.logger;
         this.components = deps.components;
     }
@@ -48,6 +53,10 @@ export class Application {
     }
 }
 
+/**
+ * Wire SIGTERM/SIGINT to a single graceful {@link Application.stop}, forcing exit if shutdown
+ * exceeds `shutdownTimeoutMs` (default 10s) or a second signal arrives.
+ */
 export function installSignalHandlers(app: Application, logger: Logger, opts?: { shutdownTimeoutMs?: number }): void {
     const shutdownTimeoutMs = opts?.shutdownTimeoutMs ?? 10000;
     let shuttingDown = false;

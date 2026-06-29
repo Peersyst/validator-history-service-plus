@@ -1,8 +1,20 @@
+import { ledgerHashToString, ledgerIndexToNumber, type LedgerClose } from '@vhs-plus/domain';
 import { sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { ledger } from '../schema/index.ts';
 
 export type LedgerInsert = typeof ledger.$inferInsert;
+
+/** Persistence projection: a domain ledger close to its `ledger` insert row. */
+export function toLedgerRow(c: LedgerClose): LedgerInsert {
+    return {
+        ledgerIndex: ledgerIndexToNumber(c.ledgerIndex),
+        ledgerHash: ledgerHashToString(c.ledgerHash),
+        closeTime: c.closeTime,
+        txnCount: c.txnCount,
+        forkDetected: c.forkDetected ?? false,
+    };
+}
 
 export async function insertLedgers(db: Db, rows: LedgerInsert[]): Promise<void> {
     const deduped = mergeLedgers(rows);
@@ -10,6 +22,8 @@ export async function insertLedgers(db: Db, rows: LedgerInsert[]): Promise<void>
     await db
         .insert(ledger)
         .values(deduped)
+        // Persisted-row half of the fork rule (mergeLedgers is the in-batch half): re-OR
+        // fork_detected and flag a hash mismatch against the already-stored row.
         .onConflictDoUpdate({
             target: ledger.ledgerIndex,
             set: {
@@ -18,6 +32,12 @@ export async function insertLedgers(db: Db, rows: LedgerInsert[]): Promise<void>
         });
 }
 
+// In-batch half of the fork rule (the onConflictDoUpdate in insertLedgers is the persisted-row half).
+// TS is the source of truth: a fork is the same ledger_index with a different ledger_hash. In-batch
+// fold and persisted-row merge are two scopes of one rule. The rule must remain a commutative,
+// idempotent fold so two-stage application is order-independent. The generated SQL migration is not
+// hand-edited. Pinned by the "in-batch conflicting hash" and "preserves the first canonical hash"
+// repository tests.
 function mergeLedgers(rows: LedgerInsert[]): LedgerInsert[] {
     const merged = new Map<number, LedgerInsert>();
     for (const row of rows) {

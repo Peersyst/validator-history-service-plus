@@ -7,7 +7,9 @@ export interface Config {
     logLevel: LogLevel; // LOG_LEVEL (default 'info'), validated against the union
     healthPort: number; // HEALTH_PORT (default 8080), positive int
     heartbeatIntervalMs: number; // HEARTBEAT_INTERVAL_MS (default 30000), positive int
-    databaseUrl: string; // DATABASE_URL (default local docker-compose), the single product datastore
+    // DATABASE_URL (default local docker-compose), the single product datastore. Credential-bearing
+    // (embeds the DB password), never log this field or interpolate it into errors.
+    databaseUrl: string;
     writerMaxBufferedFacts: number; // WRITER_MAX_BUFFERED_FACTS (default 100000), emergency queue limit before dropping oldest samples
     writerBatchSize: number; // WRITER_BATCH_SIZE (default 1000), queue depth that triggers an immediate flush
     writerFlushIntervalMs: number; // WRITER_FLUSH_INTERVAL_MS (default 1000), flush cadence regardless of size
@@ -41,16 +43,15 @@ function parsePositiveInt(name: string, value: string | undefined, fallback: num
 
 function readVersion(): string {
     const pkgUrl = new URL('../../package.json', import.meta.url);
-    const pkg = JSON.parse(readFileSync(pkgUrl, 'utf8')) as { version?: string };
-    return pkg.version ?? '0.0.0';
+    const raw: unknown = JSON.parse(readFileSync(pkgUrl, 'utf8'));
+    if (typeof raw === 'object' && raw !== null && 'version' in raw && typeof raw.version === 'string') {
+        return raw.version;
+    }
+    return '0.0.0';
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-    const writerMaxBufferedFacts = parsePositiveInt(
-        'WRITER_MAX_BUFFERED_FACTS',
-        env.WRITER_MAX_BUFFERED_FACTS,
-        100000,
-    );
+    const writerMaxBufferedFacts = parsePositiveInt('WRITER_MAX_BUFFERED_FACTS', env.WRITER_MAX_BUFFERED_FACTS, 100000);
     const writerBatchSize = parsePositiveInt('WRITER_BATCH_SIZE', env.WRITER_BATCH_SIZE, 1000);
     if (writerBatchSize > writerMaxBufferedFacts) {
         // Otherwise the size-triggered flush never fires: drops keep the queue pinned below batchSize.

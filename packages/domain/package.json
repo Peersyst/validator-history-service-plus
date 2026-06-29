@@ -17,6 +17,9 @@
         "check-types": "tsc --project tsconfig.json --noEmit",
         "clean": "rimraf dist"
     },
+    "dependencies": {
+        "better-result": "^2.9.2"
+    },
     "devDependencies": {
         "@vhs-plus/tsconfig": "workspace:*"
     },

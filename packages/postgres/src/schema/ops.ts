@@ -34,6 +34,7 @@ export const collectorEvent = pgTable(
         subject: text('subject'),
         ledgerIndex: bigint('ledger_index', { mode: 'number' }),
         reason: text('reason'),
+        count: integer('count'),
     },
     (t) => [index('collector_event_observed_brin').using('brin', t.observedAt)],
 );

@@ -1,5 +1,4 @@
 import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import type { Component } from './lifecycle.ts';
 import type { Logger } from './logger.ts';
 
@@ -17,7 +16,7 @@ export class HealthServer implements Component {
     private readonly info: () => HealthInfo;
     private readonly server: Server;
 
-    constructor(deps: { logger: Logger; port: number; info: () => HealthInfo }) {
+    constructor(deps: { readonly logger: Logger; readonly port: number; readonly info: () => HealthInfo }) {
         this.logger = deps.logger;
         this.configuredPort = deps.port;
         this.info = deps.info;
@@ -53,7 +52,7 @@ export class HealthServer implements Component {
     get port(): number {
         const address = this.server.address();
         if (address && typeof address === 'object') {
-            return (address as AddressInfo).port;
+            return address.port;
         }
         return this.configuredPort;
     }

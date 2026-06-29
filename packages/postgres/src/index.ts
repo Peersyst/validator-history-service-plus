@@ -2,4 +2,4 @@ export {
     createPostgresStore,
     type ObserverStore,
 } from './store.ts';
-export { createFactSink } from './fact-sink.ts';
+export { createPersistFactBatch } from './persist-fact-batch.ts';

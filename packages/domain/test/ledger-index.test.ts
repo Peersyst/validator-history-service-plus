@@ -1,23 +1,23 @@
 import { describe, expect, it } from '@jest/globals';
-import { InvalidLedgerIndexError, ledgerIndexToNumber, parseLedgerIndex, type InvalidLedgerIndexReason } from '../src/index.ts';
+import { InvalidLedgerIndexError, ledgerIndexToNumber, parseLedgerIndex, Result, type InvalidLedgerIndexReason } from '../src/index.ts';
 
 function expectInvalidLedgerIndex(input: unknown, reason: InvalidLedgerIndexReason): void {
-    try {
-        parseLedgerIndex(input);
-    } catch (error: unknown) {
-        expect(error).toBeInstanceOf(InvalidLedgerIndexError);
-        expect(error).toMatchObject({ _tag: 'InvalidLedgerIndex', reason });
-        return;
+    const result = parseLedgerIndex(input);
+    if (!Result.isError(result)) {
+        throw new Error('expected ledger index parse to fail');
     }
-
-    throw new Error('expected ledger index parse to fail');
+    expect(result.error).toBeInstanceOf(InvalidLedgerIndexError);
+    expect(result.error).toMatchObject({ _tag: 'InvalidLedgerIndex', reason });
 }
 
 describe('parseLedgerIndex', () => {
     it('accepts positive safe integers', () => {
-        const parsed = parseLedgerIndex(42);
+        const result = parseLedgerIndex(42);
+        if (Result.isError(result)) {
+            throw result.error;
+        }
 
-        expect(ledgerIndexToNumber(parsed)).toBe(42);
+        expect(ledgerIndexToNumber(result.value)).toBe(42);
     });
 
     it('rejects invalid ledger index inputs with stable reasons', () => {

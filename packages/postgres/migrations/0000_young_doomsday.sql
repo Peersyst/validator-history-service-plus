@@ -141,7 +141,8 @@ CREATE TABLE "collector_event" (
 	"kind" text NOT NULL,
 	"subject" text,
 	"ledger_index" bigint,
-	"reason" text
+	"reason" text,
+	"count" integer
 );
 --> statement-breakpoint
 CREATE TABLE "crawl_run" (

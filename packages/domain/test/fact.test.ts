@@ -1,14 +1,29 @@
 import { describe, it, expect } from '@jest/globals';
-import { parseLedgerHash, parseLedgerIndex, type FactForTable, type FactShape } from '../src/index.ts';
+import {
+    makeBackpressureEvent,
+    parseLedgerHash,
+    parseLedgerIndex,
+    Result,
+    type FactForTable,
+    type FactShape,
+} from '../src/index.ts';
 
 const canonicalLedgerHash = 'A'.repeat(64);
 
 function ledgerIndex(value: number) {
-    return parseLedgerIndex(value);
+    const result = parseLedgerIndex(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
 }
 
 function ledgerHash(value: string) {
-    return parseLedgerHash(value);
+    const result = parseLedgerHash(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
 }
 
 describe('fact', () => {
@@ -45,5 +60,21 @@ describe('fact', () => {
         };
 
         expect(fact.shape).toBe('changelog');
+    });
+
+    it('builds groupable writer backpressure events with a numeric count', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+
+        const fact = makeBackpressureEvent({ observedAt, dropped: 7 });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.shape).toBe('sample');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'writer_backpressure',
+            subject: 'sample',
+            reason: 'buffer_over_capacity',
+            count: 7,
+        });
     });
 });

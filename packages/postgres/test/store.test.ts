@@ -1,16 +1,24 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq } from 'drizzle-orm';
-import { parseLedgerHash, parseLedgerIndex, type LedgerHash } from '@vhs-plus/domain';
+import { parseLedgerHash, parseLedgerIndex, Result, type LedgerHash } from '@vhs-plus/domain';
 import { createPostgresStore, type ObserverStore } from '../src/index.ts';
-import { describeDb, expectRejectsWithCode, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
+import { describeDb, expectRejectsWithCode, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
 import { collectorEvent, ledger, validation, validator } from '../src/schema/index.ts';
 
 function ledgerIndex(value: number) {
-    return parseLedgerIndex(value);
+    const result = parseLedgerIndex(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
 }
 
 function ledgerHash(value: string) {
-    return parseLedgerHash(value);
+    const result = parseLedgerHash(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
 }
 
 describeDb('observer store', () => {
@@ -88,7 +96,7 @@ describeDb('observer store', () => {
             },
         ]);
 
-        const [row] = await h.db.select().from(validator).where(eq(validator.masterKey, 'V1'));
+        const row = firstRow(await h.db.select().from(validator).where(eq(validator.masterKey, 'V1')));
         expect(row.firstSeen.toISOString()).toBe('2026-01-01T00:00:02.000Z');
     });
 
@@ -98,14 +106,16 @@ describeDb('observer store', () => {
                 observedAt: new Date('2026-01-01T00:00:05.000Z'),
                 kind: 'writer_backpressure',
                 subject: 'sample',
-                reason: 'dropped 7 sample facts',
+                reason: 'buffer_over_capacity',
+                count: 7,
             },
         ]);
 
         const rows = await h.db.select().from(collectorEvent);
         expect(rows).toHaveLength(1);
-        expect(rows[0].kind).toBe('writer_backpressure');
-        expect(rows[0].reason).toBe('dropped 7 sample facts');
+        expect(firstRow(rows).kind).toBe('writer_backpressure');
+        expect(firstRow(rows).reason).toBe('buffer_over_capacity');
+        expect(firstRow(rows).count).toBe(7);
     });
 
     it('rolls back validator anchors when a validation cannot be written', async () => {

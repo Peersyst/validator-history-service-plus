@@ -1,7 +1,7 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { parseLedgerHash, parseLedgerIndex, type Fact, type FactBatch, type FactForTable } from '@vhs-plus/domain';
+import { parseLedgerHash, parseLedgerIndex, Result, type Fact, type FactBatch, type FactForTable } from '@vhs-plus/domain';
 import pino from 'pino';
-import { Writer, type FactSink } from '../../src/writer/writer.ts';
+import { Writer, type PersistFactBatch } from '../../src/writer/writer.ts';
 
 const silentLogger = (): pino.Logger => pino({ level: 'silent' });
 
@@ -11,11 +11,19 @@ const fixedClock = (): (() => Date) => () => new Date('2026-06-26T00:00:00.000Z'
 const observedAt = new Date('2026-06-26T00:00:00.000Z');
 
 function ledgerIndex(value: number) {
-    return parseLedgerIndex(value);
+    const result = parseLedgerIndex(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
 }
 
 function ledgerHash(id: number) {
-    return parseLedgerHash(id.toString(16).toUpperCase().padStart(64, '0'));
+    const result = parseLedgerHash(id.toString(16).toUpperCase().padStart(64, '0'));
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
 }
 
 type RecordedCall = {
@@ -45,16 +53,16 @@ function findCall<Table extends Fact['table']>(
     return calls.find((call): call is RecordedCallFor<Table> => call.table === table);
 }
 
-// Records every (table, facts) the writer hands to the sink, optionally failing one table.
-function recordingSink(failTable?: Fact['table']): { sink: FactSink; calls: RecordedCall[] } {
+// Records every (table, facts) the writer hands to persistence, optionally failing one table.
+function recordingPersistFactBatch(failTable?: Fact['table']): { persistFactBatch: PersistFactBatch; calls: RecordedCall[] } {
     const calls: RecordedCall[] = [];
-    const sink: FactSink = async (batch) => {
+    const persistFactBatch: PersistFactBatch = async (batch) => {
         recordBatch(calls, batch);
         if (batch.table === failTable) {
-            throw new Error(`sink failed for ${batch.table}`);
+            throw new Error(`persist failed for ${batch.table}`);
         }
     };
-    return { sink, calls };
+    return { persistFactBatch, calls };
 }
 
 const ledgerFact = (id: number, shape: Fact['shape'] = 'sample'): FactForTable<'ledger'> => ({
@@ -84,8 +92,8 @@ const validationFact = (id: number, shape: Fact['shape'] = 'sample'): FactForTab
 
 describe('writer', () => {
     it('flushes facts grouped by their target table', async () => {
-        const { sink, calls } = recordingSink();
-        const writer = new Writer({ sink, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
+        const { persistFactBatch, calls } = recordingPersistFactBatch();
+        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
 
         writer.enqueue(validationFact(1));
         writer.enqueue(ledgerFact(2));
@@ -100,8 +108,8 @@ describe('writer', () => {
     });
 
     it('does nothing when the queue is empty', async () => {
-        const { sink, calls } = recordingSink();
-        const writer = new Writer({ sink, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
+        const { persistFactBatch, calls } = recordingPersistFactBatch();
+        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
 
         await writer.flush();
 
@@ -109,8 +117,8 @@ describe('writer', () => {
     });
 
     it('flushes automatically once the batch size is reached', async () => {
-        const { sink, calls } = recordingSink();
-        const writer = new Writer({ sink, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 2, flushIntervalMs: 1000 });
+        const { persistFactBatch, calls } = recordingPersistFactBatch();
+        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 2, flushIntervalMs: 1000 });
 
         writer.enqueue(validationFact(1));
         expect(calls).toHaveLength(0);
@@ -118,14 +126,15 @@ describe('writer', () => {
         await flush();
 
         expect(calls).toHaveLength(1);
-        expect(calls[0].facts).toHaveLength(2);
+        const [call] = calls;
+        expect(call?.facts).toHaveLength(2);
     });
 
     it('flushes on the time interval', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
-            const { sink, calls } = recordingSink();
-            const writer = new Writer({ sink, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 100 });
+            const { persistFactBatch, calls } = recordingPersistFactBatch();
+            const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 100 });
             await writer.start();
 
             writer.enqueue(ledgerFact(1));
@@ -140,8 +149,8 @@ describe('writer', () => {
     });
 
     it('drops the oldest sample facts beyond capacity, keeping changelog facts', async () => {
-        const { sink, calls } = recordingSink();
-        const writer = new Writer({ sink, logger: silentLogger(), maxBufferedFacts: 3, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
+        const { persistFactBatch, calls } = recordingPersistFactBatch();
+        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 3, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
 
         writer.enqueue(validationFact(1)); // oldest sample, dropped
         writer.enqueue(validationFact(2, 'changelog')); // never dropped
@@ -159,8 +168,8 @@ describe('writer', () => {
     });
 
     it('records dropped sample facts as a collector_event', async () => {
-        const { sink, calls } = recordingSink();
-        const writer = new Writer({ sink, logger: silentLogger(), maxBufferedFacts: 1, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
+        const { persistFactBatch, calls } = recordingPersistFactBatch();
+        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 1, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
 
         writer.enqueue(validationFact(1));
         writer.enqueue(validationFact(2)); // drops 1 oldest sample
@@ -174,13 +183,14 @@ describe('writer', () => {
         }
         expect(event.payload.kind).toBe('writer_backpressure');
         expect(event.payload.subject).toBe('sample');
-        expect(event.payload.reason).toBe('dropped 2 sample facts');
+        expect(event.payload.reason).toBe('buffer_over_capacity');
+        expect(event.payload.count).toBe(2);
         expect(event.payload.observedAt).toEqual(new Date('2026-06-26T00:00:00.000Z'));
     });
 
     it('does not accumulate failed backpressure events beyond the sample buffer', async () => {
-        const { sink, calls } = recordingSink('collector_event');
-        const writer = new Writer({ sink, logger: silentLogger(), maxBufferedFacts: 1, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
+        const { persistFactBatch, calls } = recordingPersistFactBatch('collector_event');
+        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 1, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
 
         writer.enqueue(validationFact(1));
         writer.enqueue(validationFact(2)); // creates one backpressure event, which fails to write
@@ -198,8 +208,8 @@ describe('writer', () => {
     });
 
     it('never drops changelog facts even when over capacity', async () => {
-        const { sink, calls } = recordingSink();
-        const writer = new Writer({ sink, logger: silentLogger(), maxBufferedFacts: 2, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
+        const { persistFactBatch, calls } = recordingPersistFactBatch();
+        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 2, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
 
         writer.enqueue(validationFact(1, 'changelog'));
         writer.enqueue(validationFact(2, 'changelog'));
@@ -212,23 +222,24 @@ describe('writer', () => {
     });
 
     it('drains remaining facts on stop', async () => {
-        const { sink, calls } = recordingSink();
-        const writer = new Writer({ sink, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 100000 });
+        const { persistFactBatch, calls } = recordingPersistFactBatch();
+        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 100000 });
         await writer.start();
 
         writer.enqueue(ledgerFact(1));
         await writer.stop();
 
         expect(calls).toHaveLength(1);
-        expect(calls[0].facts).toHaveLength(1);
+        const [call] = calls;
+        expect(call?.facts).toHaveLength(1);
     });
 
-    it('isolates sink failures per table', async () => {
+    it('isolates persistence failures per table', async () => {
         let errors = 0;
         const logger = silentLogger();
         logger.error = (() => void errors++) as typeof logger.error;
-        const { sink, calls } = recordingSink('validation');
-        const writer = new Writer({ sink, logger, maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
+        const { persistFactBatch, calls } = recordingPersistFactBatch('validation');
+        const writer = new Writer({ persistFactBatch, logger, maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
 
         writer.enqueue(validationFact(1));
         writer.enqueue(ledgerFact(2));
@@ -244,14 +255,14 @@ describe('writer', () => {
         const logger = silentLogger();
         logger.error = (() => void errors++) as typeof logger.error;
         const calls: RecordedCall[] = [];
-        const sink: FactSink = async (batch) => {
+        const persistFactBatch: PersistFactBatch = async (batch) => {
             recordBatch(calls, batch);
             if (batch.table === 'validation' && failValidation) {
                 failValidation = false;
-                throw new Error('sink failed for validation');
+                throw new Error('persist failed for validation');
             }
         };
-        const writer = new Writer({ sink, logger, maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
+        const writer = new Writer({ persistFactBatch, logger, maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
 
         writer.enqueue(validationFact(1, 'changelog'));
         writer.enqueue(ledgerFact(2));
@@ -274,7 +285,7 @@ describe('writer', () => {
         });
         let failValidation = true;
         const validationBatchSizes: number[] = [];
-        const sink: FactSink = async (batch) => {
+        const persistFactBatch: PersistFactBatch = async (batch) => {
             if (batch.table !== 'validation') {
                 return;
             }
@@ -282,10 +293,10 @@ describe('writer', () => {
             if (failValidation) {
                 failValidation = false;
                 await gate;
-                throw new Error('sink failed for validation');
+                throw new Error('persist failed for validation');
             }
         };
-        const writer = new Writer({ sink, logger: silentLogger(), maxBufferedFacts: 3, batchSize: 3, flushIntervalMs: 1000 });
+        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 3, batchSize: 3, flushIntervalMs: 1000 });
 
         writer.enqueue(validationFact(1));
         writer.enqueue(validationFact(2));

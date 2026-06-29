@@ -1,4 +1,4 @@
-import { createFactSink, createPostgresStore } from '@vhs-plus/postgres';
+import { createPersistFactBatch, createPostgresStore } from '@vhs-plus/postgres';
 import { loadConfig } from './runtime/config.ts';
 import { HealthServer, type HealthInfo } from './runtime/health-server.ts';
 import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
@@ -31,7 +31,7 @@ async function main(): Promise<void> {
     };
 
     const writer = new Writer({
-        sink: createFactSink(store),
+        persistFactBatch: createPersistFactBatch(store),
         logger,
         maxBufferedFacts: config.writerMaxBufferedFacts,
         batchSize: config.writerBatchSize,
@@ -68,4 +68,7 @@ async function main(): Promise<void> {
     installSignalHandlers(app, logger);
 }
 
-void main();
+main().catch((error) => {
+    console.error('fatal: observer failed to start', error);
+    process.exit(1);
+});

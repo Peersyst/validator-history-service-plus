@@ -1,16 +1,15 @@
-import {
-    internFirstSeen,
-    type CollectorEvent,
-    type LedgerClose,
-    type ValidationObservation,
-} from '@vhs-plus/domain';
+import type { CollectorEvent, LedgerClose, ValidationObservation } from '@vhs-plus/domain';
 import { sql } from 'drizzle-orm';
 import { createDb } from './db.ts';
 import { insertValidatorIdentities } from './repositories/identity.ts';
-import { insertLedgers } from './repositories/ledgers.ts';
-import { insertCollectorEvents } from './repositories/ops.ts';
-import { insertValidations } from './repositories/validators.ts';
+import { insertLedgers, toLedgerRow } from './repositories/ledgers.ts';
+import { insertCollectorEvents, toCollectorEventRow } from './repositories/ops.ts';
+import { insertValidations, toValidationRow, toValidatorAnchors } from './repositories/validators.ts';
 
+/**
+ * The app-facing write surface for observer facts. It accepts domain observation types and hides
+ * Drizzle and Postgres entirely, so callers (the writer, tests) depend on this contract, not on SQL.
+ */
 export interface ObserverStore {
     ping(): Promise<void>;
     writeLedgerCloses(ledgers: LedgerClose[]): Promise<void>;
@@ -19,6 +18,7 @@ export interface ObserverStore {
     close(): Promise<void>;
 }
 
+/** Construct an {@link ObserverStore} backed by a lazy Postgres connection pool for the given URL. */
 export function createPostgresStore(connectionString: string): ObserverStore {
     const { db, close } = createDb(connectionString);
 
@@ -29,24 +29,18 @@ export function createPostgresStore(connectionString: string): ObserverStore {
         },
 
         async writeLedgerCloses(ledgers) {
-            await insertLedgers(db, ledgers);
+            await insertLedgers(db, ledgers.map(toLedgerRow));
         },
 
         async writeValidationObservations(validations) {
             await db.transaction(async (tx) => {
-                await insertValidatorIdentities(
-                    tx,
-                    internFirstSeen(
-                        validations.map((v) => ({ masterKey: v.validatorMasterKey, firstSeen: v.arrivalTime })),
-                        (i) => i.masterKey,
-                    ),
-                );
-                await insertValidations(tx, validations);
+                await insertValidatorIdentities(tx, toValidatorAnchors(validations));
+                await insertValidations(tx, validations.map(toValidationRow));
             });
         },
 
         async writeCollectorEvents(events) {
-            await insertCollectorEvents(db, events);
+            await insertCollectorEvents(db, events.map(toCollectorEventRow));
         },
 
         close,
