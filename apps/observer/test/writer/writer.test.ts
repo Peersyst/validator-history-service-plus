@@ -1,7 +1,8 @@
 import { describe, it, expect, jest } from '@jest/globals';
 import { parseLedgerHash, parseLedgerIndex, Result, type Fact, type FactBatch, type FactForTable } from '@vhs-plus/domain';
 import pino from 'pino';
-import { Writer, type PersistFactBatch } from '../../src/writer/writer.ts';
+import type { Logger } from '../../src/runtime/logger.ts';
+import { Writer, WriterQueueFullError, type PersistFactBatch } from '../../src/writer/writer.ts';
 
 const silentLogger = (): pino.Logger => pino({ level: 'silent' });
 
@@ -43,6 +44,16 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
         case 'collector_event':
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
+        case 'node_version':
+            calls.push({ table: batch.table, facts: [...batch.facts] });
+            break;
+        case 'node_state':
+            calls.push({ table: batch.table, facts: [...batch.facts] });
+            break;
+        default: {
+            const unhandledBatch: never = batch;
+            throw new Error(`Unhandled fact batch: ${String(unhandledBatch)}`);
+        }
     }
 }
 
@@ -63,6 +74,21 @@ function recordingPersistFactBatch(failTable?: Fact['table']): { persistFactBatc
         }
     };
     return { persistFactBatch, calls };
+}
+
+function recordingLogger(): { logger: Logger; errorCount: () => number } {
+    let errors = 0;
+    return {
+        logger: {
+            debug() {},
+            info() {},
+            warn() {},
+            error() {
+                errors++;
+            },
+        },
+        errorCount: () => errors,
+    };
 }
 
 const ledgerFact = (id: number, shape: Fact['shape'] = 'sample'): FactForTable<'ledger'> => ({
@@ -207,17 +233,19 @@ describe('writer', () => {
         expect(eventCalls.map((c) => c.facts.length)).toEqual([1, 1]);
     });
 
-    it('never drops changelog facts even when over capacity', async () => {
+    it('rejects changelog facts when no sample can be dropped to stay within capacity', async () => {
+        const { logger, errorCount } = recordingLogger();
         const { persistFactBatch, calls } = recordingPersistFactBatch();
-        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 2, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
+        const writer = new Writer({ persistFactBatch, logger, maxBufferedFacts: 2, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
 
         writer.enqueue(validationFact(1, 'changelog'));
         writer.enqueue(validationFact(2, 'changelog'));
-        writer.enqueue(validationFact(3, 'changelog'));
+        expect(() => writer.enqueue(validationFact(3, 'changelog'))).toThrow(WriterQueueFullError);
         await writer.flush();
 
         const validations = findCall(calls, 'validation')?.facts.map((f) => f.payload.ledgerIndex);
-        expect(validations).toEqual([1, 2, 3]);
+        expect(validations).toEqual([1, 2]);
+        expect(errorCount()).toBe(1);
         expect(calls.some((c) => c.table === 'collector_event')).toBe(false);
     });
 
@@ -235,9 +263,7 @@ describe('writer', () => {
     });
 
     it('isolates persistence failures per table', async () => {
-        let errors = 0;
-        const logger = silentLogger();
-        logger.error = (() => void errors++) as typeof logger.error;
+        const { logger, errorCount } = recordingLogger();
         const { persistFactBatch, calls } = recordingPersistFactBatch('validation');
         const writer = new Writer({ persistFactBatch, logger, maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
 
@@ -245,15 +271,13 @@ describe('writer', () => {
         writer.enqueue(ledgerFact(2));
         await writer.flush();
 
-        expect(errors).toBe(1);
+        expect(errorCount()).toBe(1);
         expect(calls.some((c) => c.table === 'ledger')).toBe(true);
     });
 
     it('retries failed batches on a later flush', async () => {
-        let errors = 0;
         let failValidation = true;
-        const logger = silentLogger();
-        logger.error = (() => void errors++) as typeof logger.error;
+        const { logger, errorCount } = recordingLogger();
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
             recordBatch(calls, batch);
@@ -269,7 +293,7 @@ describe('writer', () => {
         await writer.flush();
         await writer.flush();
 
-        expect(errors).toBe(1);
+        expect(errorCount()).toBe(1);
         expect(calls.map((c) => c.table)).toEqual(['validation', 'ledger', 'validation']);
         const retried = calls[2];
         if (retried?.table !== 'validation') {

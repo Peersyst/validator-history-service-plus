@@ -4,14 +4,12 @@ import type { CrawlSeed } from '@vhs-plus/xrpl';
 import type { LogLevel } from './logger.ts';
 
 export interface Config {
-    network: string; // NETWORK (default 'mainnet'), the single chain this deployment observes
+    network: string; // NETWORK (default 'mainnet')
     nodeEnv: string; // NODE_ENV (default 'development')
-    logLevel: LogLevel; // LOG_LEVEL (default 'info'), validated against the union
-    healthPort: number; // HEALTH_PORT (default 8080), positive int
-    heartbeatIntervalMs: number; // HEARTBEAT_INTERVAL_MS (default 30000), positive int
-    // DATABASE_URL (default local docker-compose), the single product datastore. Credential-bearing
-    // (embeds the DB password), never log this field or interpolate it into errors.
-    databaseUrl: string;
+    logLevel: LogLevel; // LOG_LEVEL (default 'info')
+    healthPort: number; // HEALTH_PORT (default 8080)
+    heartbeatIntervalMs: number; // HEARTBEAT_INTERVAL_MS (default 30000)
+    databaseUrl: string; // DATABASE_URL (default local docker-compose)
     writerMaxBufferedFacts: number; // WRITER_MAX_BUFFERED_FACTS (default 100000), emergency queue limit before dropping oldest samples
     writerBatchSize: number; // WRITER_BATCH_SIZE (default 1000), queue depth that triggers an immediate flush
     writerFlushIntervalMs: number; // WRITER_FLUSH_INTERVAL_MS (default 1000), flush cadence regardless of size

@@ -1,12 +1,35 @@
 import { describe, it, expect } from '@jest/globals';
-import type { Fact, NodeObservation, NodePublicKey } from '@vhs-plus/domain';
+import { parseCrawlRunId, Result, type CrawlRunId, type Fact, type NodeObservation, type NodePublicKey } from '@vhs-plus/domain';
 import type { CrawlFetcher, RawCrawl } from '@vhs-plus/xrpl';
-import { createCrawlerTask } from '../../src/crawler/crawler-task.ts';
-import type { Logger } from '../../src/runtime/logger.ts';
+import { createCrawlTask } from '../../../src/workers/crawl/task.ts';
+import type { CrawlStore } from '../../../src/workers/crawl/store.ts';
+import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
 
 const silentLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const now = (): Date => new Date('2026-05-01T00:00:00.000Z');
 const ctx = { task: 'crawler', signal: new AbortController().signal, logger: silentLogger };
+const crawlId = (): CrawlRunId => {
+    const result = parseCrawlRunId(1);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+};
+
+function recordingLogger(): { readonly logger: Logger; readonly errors: readonly ErrorLogFields[] } {
+    const errors: ErrorLogFields[] = [];
+    return {
+        logger: {
+            debug() {},
+            info() {},
+            warn() {},
+            error(fields) {
+                errors.push(fields);
+            },
+        },
+        errors,
+    };
+}
 
 function server(publicKey: string) {
     return {
@@ -24,22 +47,26 @@ function recorder() {
     const facts: Fact[] = [];
     const calls: string[] = [];
     const observations: Array<readonly NodeObservation[]> = [];
+    const store: CrawlStore = {
+        startCrawl: async () => {
+            calls.push('start');
+            return Result.ok(crawlId());
+        },
+        endCrawl: async (args) => {
+            calls.push(`end:${args.result}`);
+            return Result.ok();
+        },
+        recordNodeObservations: async (obs: readonly NodeObservation[]) => {
+            observations.push(obs);
+        },
+    };
+
     return {
         facts,
         calls,
         observations,
         writer: { enqueue: (fact: Fact) => facts.push(fact) },
-        store: {
-            startCrawl: async () => {
-                calls.push('start');
-            },
-            endCrawl: async (args: { result: string }) => {
-                calls.push(`end:${args.result}`);
-            },
-            recordNodeObservations: async (obs: readonly NodeObservation[]) => {
-                observations.push(obs);
-            },
-        },
+        store,
     };
 }
 
@@ -62,11 +89,11 @@ const seedGraph: CrawlFetcher = async (host) => {
     return node ? { ok: true, node } : { ok: false, reason: 'error' };
 };
 
-describe('createCrawlerTask', () => {
+describe('createCrawlTask', () => {
     it('throws when no seeds are configured', () => {
         const r = recorder();
         expect(() =>
-            createCrawlerTask({
+            createCrawlTask({
                 ...baseDeps(r, async () => ({ ok: false, reason: 'error' })),
                 seeds: [],
             }),
@@ -75,7 +102,7 @@ describe('createCrawlerTask', () => {
 
     it('starts a crawl, records node observations, and ends with success', async () => {
         const r = recorder();
-        const task = createCrawlerTask(baseDeps(r, seedGraph));
+        const task = createCrawlTask(baseDeps(r, seedGraph));
 
         await task.run(ctx);
 
@@ -89,7 +116,7 @@ describe('createCrawlerTask', () => {
 
     it('records observations every crawl without doing node-history change-gating', async () => {
         const r = recorder();
-        const task = createCrawlerTask(baseDeps(r, seedGraph));
+        const task = createCrawlTask(baseDeps(r, seedGraph));
 
         await task.run(ctx);
         await task.run(ctx);
@@ -100,7 +127,7 @@ describe('createCrawlerTask', () => {
 
     it('enqueues a collector_event on a non-success crawl', async () => {
         const r = recorder();
-        const task = createCrawlerTask(baseDeps(r, async () => ({ ok: false, reason: 'timeout' })));
+        const task = createCrawlTask(baseDeps(r, async () => ({ ok: false, reason: 'timeout' })));
 
         await task.run(ctx);
 
@@ -117,7 +144,7 @@ describe('createCrawlerTask', () => {
         const r = recorder();
         const controller = new AbortController();
         controller.abort();
-        const task = createCrawlerTask(
+        const task = createCrawlTask(
             baseDeps(r, async (_host, _port, signal) => {
                 expect(signal.aborted).toBe(true);
                 throw new Error('aborted');
@@ -129,5 +156,46 @@ describe('createCrawlerTask', () => {
         );
 
         expect(r.calls).toEqual(['start', 'end:interrupted']);
+    });
+
+    it('throws a tagged store error when the crawl run cannot be closed', async () => {
+        const r = recorder();
+        class TaggedCloseError extends Error {
+            readonly _tag = 'CrawlRunNotOpen' as const;
+        }
+        const error = new TaggedCloseError('not open');
+        r.store.endCrawl = async () => Result.err(error);
+        const task = createCrawlTask(baseDeps(r, seedGraph));
+
+        await expect(task.run(ctx)).rejects.toMatchObject({ _tag: 'CrawlRunNotOpen' });
+        expect(r.calls).toEqual(['start']);
+    });
+
+    it('logs a failed cleanup close without masking the original crawl failure', async () => {
+        const r = recorder();
+        const logs = recordingLogger();
+        class TaggedCloseError extends Error {
+            readonly _tag = 'PostgresOperationFailed' as const;
+        }
+        r.store.endCrawl = async (args) => {
+            r.calls.push(`end:${args.result}`);
+            return Result.err(new TaggedCloseError('close failed'));
+        };
+        const task = createCrawlTask({
+            ...baseDeps(r, async () => {
+                throw new Error('crawl failed');
+            }),
+            logger: logs.logger,
+        });
+
+        await expect(task.run(ctx)).rejects.toThrow('crawl failed');
+
+        expect(r.calls).toEqual(['start', 'end:error']);
+        expect(logs.errors).toHaveLength(1);
+        expect(logs.errors[0]).toMatchObject({
+            module: 'crawler',
+            data: { originalErrorName: 'Error' },
+        });
+        expect(logs.errors[0]?.err).toBeInstanceOf(TaggedCloseError);
     });
 });

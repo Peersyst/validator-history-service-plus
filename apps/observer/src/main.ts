@@ -1,6 +1,6 @@
 import { createPersistFactBatch, createPostgresStore } from '@vhs-plus/postgres';
-import { createCrawlFetcher } from '@vhs-plus/xrpl';
-import { createCrawlerTask } from './crawler/crawler-task.ts';
+import { createCrawlFetcherHandle } from '@vhs-plus/xrpl';
+import { createCrawlTask } from './workers/crawl/task.ts';
 import { loadConfig } from './runtime/config.ts';
 import { HealthServer, type HealthInfo } from './runtime/health-server.ts';
 import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
@@ -14,9 +14,12 @@ async function main(): Promise<void> {
 
     logger.info(
         {
-            network: config.network,
-            nodeEnv: config.nodeEnv,
-            version: config.version,
+            module: 'observer',
+            data: {
+                network: config.network,
+                nodeEnv: config.nodeEnv,
+                version: config.version,
+            },
         },
         'starting observer',
     );
@@ -24,9 +27,12 @@ async function main(): Promise<void> {
     const startedAt = Date.now();
     const uptimeSeconds = (): number => Math.floor((Date.now() - startedAt) / 1000);
 
-    const store = createPostgresStore(config.databaseUrl);
-    // The pool closes after the writer drains: registered first so it stops last (reverse order).
-    const datastore: Component = {
+    const store = createPostgresStore(config.databaseUrl, {
+        onPoolError: (error) => {
+            logger.error({ module: 'postgres', err: error }, 'postgres pool idle client error');
+        },
+    });
+    const storeComponent: Component = {
         name: 'postgres',
         start: () => store.ping(),
         stop: () => store.close(),
@@ -40,21 +46,29 @@ async function main(): Promise<void> {
         flushIntervalMs: config.writerFlushIntervalMs,
     });
 
+    const crawlFetcher = createCrawlFetcherHandle({ timeoutMs: config.crawlTimeoutMs });
+    const crawlComponent: Component = {
+        name: 'xrpl-crawl-http',
+        start: async () => {},
+        stop: () => crawlFetcher.close(),
+    };
+
     const scheduler = new Scheduler({ logger });
+
     scheduler.register({
         name: 'heartbeat',
         intervalMs: config.heartbeatIntervalMs,
         runOnStart: true,
         run: () => {
-            logger.info({ uptimeSeconds: uptimeSeconds() }, 'heartbeat');
+            logger.info({ module: 'observer', data: { uptimeSeconds: uptimeSeconds() } }, 'heartbeat');
         },
     });
 
     scheduler.register(
-        createCrawlerTask({
+        createCrawlTask({
             writer,
             store,
-            fetchCrawl: createCrawlFetcher({ timeoutMs: config.crawlTimeoutMs }),
+            fetchCrawl: crawlFetcher.fetchCrawl,
             seeds: config.crawlSeeds,
             intervalMs: config.crawlIntervalMs,
             concurrency: config.crawlConcurrency,
@@ -69,14 +83,16 @@ async function main(): Promise<void> {
         version: config.version,
         network: config.network,
     });
+
     const health = new HealthServer({ logger, port: config.healthPort, info });
 
-    const app = new Application({ logger, components: [datastore, writer, scheduler, health] });
+    // Components start in this order and stop in reverse: the store is registered first so it closes last, letting the writer flush everything before Postgres shuts down.
+    const app = new Application({ logger, components: [storeComponent, writer, crawlComponent, scheduler, health] });
 
     try {
         await app.start();
     } catch (error) {
-        logger.error({ err: error }, 'fatal: failed to start');
+        logger.error({ module: 'main', err: error }, 'fatal: failed to start');
         process.exit(1);
     }
 

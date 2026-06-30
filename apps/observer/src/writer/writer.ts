@@ -4,6 +4,33 @@ import type { Logger } from '../runtime/logger.ts';
 
 export type { PersistFactBatch };
 
+export interface FactWriter {
+    enqueue(fact: Fact): void;
+}
+
+/** Thrown when a non-droppable fact cannot enter the bounded writer queue. */
+export class WriterQueueFullError extends Error {
+    readonly _tag = 'WriterQueueFull' as const;
+    readonly table: Fact['table'];
+    readonly shape: Fact['shape'];
+    readonly queuedFacts: number;
+    readonly maxBufferedFacts: number;
+
+    constructor(args: {
+        readonly table: Fact['table'];
+        readonly shape: Fact['shape'];
+        readonly queuedFacts: number;
+        readonly maxBufferedFacts: number;
+    }) {
+        super('Writer queue is full');
+        this.name = 'WriterQueueFullError';
+        this.table = args.table;
+        this.shape = args.shape;
+        this.queuedFacts = args.queuedFacts;
+        this.maxBufferedFacts = args.maxBufferedFacts;
+    }
+}
+
 /** Construction options for {@link Writer}. `now` is an injectable clock for drop-event timestamps. */
 export interface WriterOptions {
     readonly persistFactBatch: PersistFactBatch;
@@ -27,7 +54,7 @@ interface FactGroup {
  * overload it drops the oldest `sample` facts (never `changelog`) and records the loss as a
  * `collector_event` so operators can see ingestion gaps.
  */
-export class Writer implements Component {
+export class Writer implements Component, FactWriter {
     readonly name = 'writer';
     private readonly persistFactBatch: PersistFactBatch;
     private readonly logger: Logger;
@@ -52,9 +79,16 @@ export class Writer implements Component {
     }
 
     enqueue(fact: Fact): void {
+        if (this.queue.length >= this.maxBufferedFacts && fact.shape === 'changelog' && !this.hasDroppableSamples()) {
+            this.rejectFullQueue(fact);
+        }
+
         this.queue.push(fact);
         if (this.queue.length > this.maxBufferedFacts) {
             this.dropOldestSamples();
+        }
+        if (this.queue.length > this.maxBufferedFacts) {
+            this.rejectFullQueue(fact);
         }
         if (this.queue.length >= this.batchSize) {
             // Detached flush: rejection-safe because doFlush handles every persistence failure per-group in
@@ -136,7 +170,10 @@ export class Writer implements Component {
             await this.persistFactBatch(toFactBatch(group));
         } catch (error) {
             failed.push(...group.facts);
-            this.logger.error({ table: group.table, count: group.facts.length, err: error }, 'writer flush failed');
+            this.logger.error(
+                { module: 'writer', err: error, data: { table: group.table, count: group.facts.length } },
+                'writer flush failed',
+            );
         }
     }
 
@@ -157,6 +194,38 @@ export class Writer implements Component {
             }
         }
     }
+
+    private hasDroppableSamples(): boolean {
+        return this.queue.some((fact) => fact.shape === 'sample');
+    }
+
+    private rejectFullQueue(fact: Fact): never {
+        const queuedIndex = this.queue.lastIndexOf(fact);
+        if (queuedIndex !== -1 && this.queue.length > this.maxBufferedFacts) {
+            this.queue.splice(queuedIndex, 1);
+        }
+
+        const error = new WriterQueueFullError({
+            table: fact.table,
+            shape: fact.shape,
+            queuedFacts: this.queue.length,
+            maxBufferedFacts: this.maxBufferedFacts,
+        });
+        this.logger.error(
+            {
+                module: 'writer',
+                err: error,
+                data: {
+                    table: error.table,
+                    shape: error.shape,
+                    queuedFacts: error.queuedFacts,
+                    maxBufferedFacts: error.maxBufferedFacts,
+                },
+            },
+            'writer queue full',
+        );
+        throw error;
+    }
 }
 
 function appendGroupedFact(groups: FactGroup[], fact: Fact): void {
@@ -170,7 +239,8 @@ function appendGroupedFact(groups: FactGroup[], fact: Fact): void {
 
 /**
  * Convert one table group into a batch. Every fact in group.facts must have the same table as
- * group.table.
+ * group.table. appendGroupedFact is the only builder for FactGroup, and it appends a fact only to an
+ * existing group with the same table or to a new group seeded from that fact.
  */
 function toFactBatch(group: FactGroup): FactBatch {
     return { table: group.table, facts: group.facts } as FactBatch;
