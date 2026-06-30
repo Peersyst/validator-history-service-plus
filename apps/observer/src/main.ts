@@ -1,4 +1,6 @@
 import { createPersistFactBatch, createPostgresStore } from '@vhs-plus/postgres';
+import { createCrawlFetcher } from '@vhs-plus/xrpl';
+import { createCrawlerTask } from './crawler/crawler-task.ts';
 import { loadConfig } from './runtime/config.ts';
 import { HealthServer, type HealthInfo } from './runtime/health-server.ts';
 import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
@@ -47,6 +49,19 @@ async function main(): Promise<void> {
             logger.info({ uptimeSeconds: uptimeSeconds() }, 'heartbeat');
         },
     });
+
+    scheduler.register(
+        createCrawlerTask({
+            writer,
+            store,
+            fetchCrawl: createCrawlFetcher({ timeoutMs: config.crawlTimeoutMs }),
+            seeds: config.crawlSeeds,
+            intervalMs: config.crawlIntervalMs,
+            concurrency: config.crawlConcurrency,
+            ledgerRangeThreshold: config.crawlLedgerRangeThreshold,
+            logger,
+        }),
+    );
 
     const info = (): HealthInfo => ({
         status: 'ok',

@@ -1,5 +1,9 @@
+import { crawlRunResults } from '@vhs-plus/domain';
 import { sql } from 'drizzle-orm';
 import { pgTable, text, bigint, bigserial, integer, timestamp, index, check } from 'drizzle-orm/pg-core';
+
+// Domain-owned literals, not runtime input. raw keeps the generated CHECK constraint literal.
+const crawlRunResultSqlList = sql.raw(crawlRunResults.map((result) => `'${result}'`).join(', '));
 
 export const observerStatus = pgTable('observer_status', {
     observedAt: timestamp('observed_at', { withTimezone: true }).primaryKey(),
@@ -17,10 +21,13 @@ export const crawlRun = pgTable(
         startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
         finishedAt: timestamp('finished_at', { withTimezone: true }), // null = running
         nodesDiscovered: integer('nodes_discovered'),
-        result: text('result', { enum: ['success', 'timeout', 'error'] }),
+        result: text('result', { enum: crawlRunResults }),
     },
     (t) => [
-        check('crawl_run_result_check', sql`${t.result} is null or ${t.result} in ('success', 'timeout', 'error')`),
+        check(
+            'crawl_run_result_check',
+            sql`${t.result} is null or ${t.result} in (${crawlRunResultSqlList})`,
+        ),
     ],
 );
 

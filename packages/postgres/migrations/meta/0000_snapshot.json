@@ -1,5 +1,5 @@
 {
-  "id": "e193812d-068a-4afc-b170-77dbde454672",
+  "id": "61f625e6-13e7-42cc-a1d1-7c213a14b3a1",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -495,6 +495,106 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.node_coverage": {
+      "name": "node_coverage",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "epoch_start": {
+          "name": "epoch_start",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "oldest_ledger": {
+          "name": "oldest_ledger",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ledger_ranges": {
+          "name": "ledger_ranges",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "newest_ledger": {
+          "name": "newest_ledger",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ledger_count": {
+          "name": "ledger_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_seen_at": {
+          "name": "last_seen_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "superseded_at": {
+          "name": "superseded_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "node_coverage_one_current": {
+          "name": "node_coverage_one_current",
+          "columns": [
+            {
+              "expression": "node_public_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"node_coverage\".\"superseded_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "node_coverage_node_public_key_node_public_key_fk": {
+          "name": "node_coverage_node_public_key_node_public_key_fk",
+          "tableFrom": "node_coverage",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_coverage_node_public_key_epoch_start_pk": {
+          "name": "node_coverage_node_public_key_epoch_start_pk",
+          "columns": [
+            "node_public_key",
+            "epoch_start"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.node_geo": {
       "name": "node_geo",
       "schema": "",
@@ -653,8 +753,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.node_status": {
-      "name": "node_status",
+    "public.node_state": {
+      "name": "node_state",
       "schema": "",
       "columns": {
         "node_public_key": {
@@ -663,8 +763,8 @@
           "primaryKey": false,
           "notNull": true
         },
-        "observed_at": {
-          "name": "observed_at",
+        "changed_at": {
+          "name": "changed_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
@@ -673,90 +773,14 @@
           "name": "server_state",
           "type": "text",
           "primaryKey": false,
-          "notNull": false
-        },
-        "version": {
-          "name": "version",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "io_latency_ms": {
-          "name": "io_latency_ms",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "load_factor_server": {
-          "name": "load_factor_server",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "uptime_s": {
-          "name": "uptime_s",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "oldest_ledger": {
-          "name": "oldest_ledger",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "newest_ledger": {
-          "name": "newest_ledger",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "ledger_ranges": {
-          "name": "ledger_ranges",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "ledger_count": {
-          "name": "ledger_count",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "inbound_count": {
-          "name": "inbound_count",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "outbound_count": {
-          "name": "outbound_count",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
+          "notNull": true
         }
       },
-      "indexes": {
-        "node_status_observed_brin": {
-          "name": "node_status_observed_brin",
-          "columns": [
-            {
-              "expression": "observed_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "brin",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
-        "node_status_node_public_key_node_public_key_fk": {
-          "name": "node_status_node_public_key_node_public_key_fk",
-          "tableFrom": "node_status",
+        "node_state_node_public_key_node_public_key_fk": {
+          "name": "node_state_node_public_key_node_public_key_fk",
+          "tableFrom": "node_state",
           "tableTo": "node",
           "columnsFrom": [
             "node_public_key"
@@ -769,11 +793,64 @@
         }
       },
       "compositePrimaryKeys": {
-        "node_status_node_public_key_observed_at_pk": {
-          "name": "node_status_node_public_key_observed_at_pk",
+        "node_state_node_public_key_changed_at_pk": {
+          "name": "node_state_node_public_key_changed_at_pk",
           "columns": [
             "node_public_key",
-            "observed_at"
+            "changed_at"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.node_version": {
+      "name": "node_version",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "changed_at": {
+          "name": "changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "node_version_node_public_key_node_public_key_fk": {
+          "name": "node_version_node_public_key_node_public_key_fk",
+          "tableFrom": "node_version",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_version_node_public_key_changed_at_pk": {
+          "name": "node_version_node_public_key_changed_at_pk",
+          "columns": [
+            "node_public_key",
+            "changed_at"
           ]
         }
       },
@@ -1148,7 +1225,7 @@
       "checkConstraints": {
         "crawl_run_result_check": {
           "name": "crawl_run_result_check",
-          "value": "\"crawl_run\".\"result\" is null or \"crawl_run\".\"result\" in ('success', 'timeout', 'error')"
+          "value": "\"crawl_run\".\"result\" is null or \"crawl_run\".\"result\" in ('success', 'timeout', 'error', 'interrupted')"
         }
       },
       "isRLSEnabled": false

@@ -18,7 +18,8 @@
         "clean": "rimraf dist"
     },
     "dependencies": {
-        "better-result": "^2.9.2"
+        "better-result": "^2.9.2",
+        "ripple-address-codec": "^5.0.0"
     },
     "devDependencies": {
         "@vhs-plus/tsconfig": "workspace:*"

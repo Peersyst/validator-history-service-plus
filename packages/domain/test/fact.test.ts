@@ -1,6 +1,8 @@
 import { describe, it, expect } from '@jest/globals';
 import {
+    isCrawlIncompleteResult,
     makeBackpressureEvent,
+    makeCrawlIncompleteEvent,
     parseLedgerHash,
     parseLedgerIndex,
     Result,
@@ -75,6 +77,28 @@ describe('fact', () => {
             subject: 'sample',
             reason: 'buffer_over_capacity',
             count: 7,
+        });
+    });
+
+    it('builds crawl incomplete events only for incomplete crawl results', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const result = 'timeout';
+
+        if (!isCrawlIncompleteResult(result)) {
+            throw new Error('expected timeout to be incomplete');
+        }
+
+        const fact = makeCrawlIncompleteEvent({ observedAt, reason: result, failedFetches: 3 });
+
+        expect(isCrawlIncompleteResult('success')).toBe(false);
+        expect(fact.table).toBe('collector_event');
+        expect(fact.shape).toBe('sample');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'crawl_incomplete',
+            subject: 'crawl',
+            reason: 'timeout',
+            count: 3,
         });
     });
 });

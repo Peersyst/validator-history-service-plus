@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
-import { eq } from 'drizzle-orm';
+import { eq, isNull } from 'drizzle-orm';
 import { startTestDb, describeDb, truncateAll, expectRejectsWithCode, firstRow, type TestDb } from './support/pg.ts';
 import * as identity from '../src/repositories/identity.ts';
 import * as validators from '../src/repositories/validators.ts';
@@ -20,7 +20,9 @@ import {
     manifest,
     nodeGeo,
     node,
-    nodeStatus,
+    nodeVersion,
+    nodeState,
+    nodeCoverage,
     nodeProbe,
     unlList,
     unlListEntry,
@@ -366,25 +368,185 @@ describeDb('repositories', () => {
     });
 
     describe('nodes', () => {
-        it('insertNodeStatus is idempotent on (node_public_key, observed_at) and keeps the first row', async () => {
+        const nodeKey = 'N1' as never;
+        const t = (s: string): Date => new Date(`2026-03-01T00:00:${s}.000Z`);
+
+        function cov(over: Partial<Parameters<typeof nodes.recordNodeCoverage>[1][number]> = {}) {
+            return {
+                nodePublicKey: nodeKey,
+                observedAt: t('01'),
+                direct: true,
+                oldestLedger: 100,
+                newestLedger: 200,
+                ledgerRanges: 1,
+                ledgerCount: 101,
+                ...over,
+            };
+        }
+
+        function obs(over: Partial<Parameters<typeof nodes.recordNodeObservations>[1][number]> = {}) {
+            return {
+                publicKey: nodeKey,
+                observedAt: t('01'),
+                direct: true,
+                serverState: 'full',
+                version: '2.0.0',
+                oldestLedger: 100,
+                newestLedger: 200,
+                ledgerRanges: 1,
+                ledgerCount: 101,
+                ...over,
+            };
+        }
+
+        async function currentCoverage() {
+            return h.db.select().from(nodeCoverage).where(isNull(nodeCoverage.supersededAt));
+        }
+
+        it('appendNodeVersions stores one row per change and is idempotent per changed_at', async () => {
             await identity.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
-            const at = new Date('2026-03-01T00:00:00.000Z');
-            await nodes.insertNodeStatus(h.db, [{ nodePublicKey: 'N1', observedAt: at, serverState: 'full' }]);
-            // Same PK, different state: first write must win.
-            await nodes.insertNodeStatus(h.db, [{ nodePublicKey: 'N1', observedAt: at, serverState: 'proposing' }]);
-            const rows = await h.db.select().from(nodeStatus);
+            await nodes.appendNodeVersions(h.db, [{ nodePublicKey: 'N1', changedAt: t('00'), version: '2.0.0' }]);
+            await nodes.appendNodeVersions(h.db, [{ nodePublicKey: 'N1', changedAt: t('02'), version: '2.1.0' }]);
+            // Same PK, different version: first write must win.
+            await nodes.appendNodeVersions(h.db, [{ nodePublicKey: 'N1', changedAt: t('02'), version: '9.9.9' }]);
+            const rows = await h.db.select().from(nodeVersion).orderBy(nodeVersion.changedAt);
+            expect(rows.map((r) => r.version)).toEqual(['2.0.0', '2.1.0']);
+        });
+
+        it('appendNodeStates stores one row per change and is idempotent per changed_at', async () => {
+            await identity.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
+            await nodes.appendNodeStates(h.db, [{ nodePublicKey: 'N1', changedAt: t('00'), serverState: 'full' }]);
+            await nodes.appendNodeStates(h.db, [{ nodePublicKey: 'N1', changedAt: t('02'), serverState: 'syncing' }]);
+            await nodes.appendNodeStates(h.db, [{ nodePublicKey: 'N1', changedAt: t('02'), serverState: 'proposing' }]);
+            const rows = await h.db.select().from(nodeState).orderBy(nodeState.changedAt);
+            expect(rows.map((r) => r.serverState)).toEqual(['full', 'syncing']);
+        });
+
+        it('recordNodeObservations appends node changelogs only when persisted values change', async () => {
+            await nodes.recordNodeObservations(h.db, [obs()]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 }),
+            ]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({
+                    observedAt: t('03'),
+                    version: '2.1.0',
+                    serverState: 'syncing',
+                    newestLedger: 260,
+                    ledgerCount: 161,
+                }),
+            ]);
+
+            expect(
+                (await h.db.select().from(nodeVersion).orderBy(nodeVersion.changedAt)).map((r) => r.version),
+            ).toEqual(['2.0.0', '2.1.0']);
+            expect(
+                (await h.db.select().from(nodeState).orderBy(nodeState.changedAt)).map((r) => r.serverState),
+            ).toEqual(['full', 'syncing']);
+            const coverageRows = await h.db.select().from(nodeCoverage);
+            expect(coverageRows).toHaveLength(1);
+            expect(firstRow(coverageRows)).toMatchObject({ newestLedger: 260, ledgerCount: 161 });
+        });
+
+        it('recordNodeObservations records listed-only version changes without opening prune epochs', async () => {
+            await nodes.recordNodeObservations(h.db, [obs()]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({
+                    observedAt: t('02'),
+                    direct: false,
+                    version: '9.9.9',
+                    oldestLedger: 150,
+                    newestLedger: 240,
+                    ledgerCount: 91,
+                }),
+            ]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({ observedAt: t('03'), version: '2.1.0', newestLedger: 260, ledgerCount: 161 }),
+            ]);
+
+            expect(
+                (await h.db.select().from(nodeVersion).orderBy(nodeVersion.changedAt)).map((r) => r.version),
+            ).toEqual(['2.0.0', '9.9.9', '2.1.0']);
+            expect(await h.db.select().from(nodeCoverage)).toHaveLength(1);
+        });
+
+        it('recordNodeCoverage inserts the first epoch and creates the node anchor', async () => {
+            await nodes.recordNodeCoverage(h.db, [cov()]);
+            expect(await h.db.select().from(node)).toHaveLength(1);
+            const rows = await currentCoverage();
             expect(rows).toHaveLength(1);
-            expect(firstRow(rows).serverState).toBe('full');
+            expect(firstRow(rows)).toMatchObject({ oldestLedger: 100, newestLedger: 200, ledgerRanges: 1 });
+        });
+
+        it('recordNodeCoverage updates the current row in place on a no-prune crawl (no new row)', async () => {
+            await nodes.recordNodeCoverage(h.db, [cov()]);
+            await nodes.recordNodeCoverage(h.db, [cov({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 })]);
+            const all = await h.db.select().from(nodeCoverage);
+            expect(all).toHaveLength(1); // updated in place, not appended
+            expect(firstRow(all)).toMatchObject({ newestLedger: 240, ledgerCount: 141, oldestLedger: 100 });
+            expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
+        });
+
+        it('recordNodeCoverage supersedes and opens a new epoch on a prune', async () => {
+            await nodes.recordNodeCoverage(h.db, [cov()]);
+            await nodes.recordNodeCoverage(h.db, [
+                cov({ observedAt: t('02'), oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
+            ]);
+            const all = await h.db.select().from(nodeCoverage).orderBy(nodeCoverage.epochStart);
+            expect(all).toHaveLength(2);
+            expect(all[0]?.supersededAt?.toISOString()).toBe(t('02').toISOString());
+            expect(all[1]?.supersededAt).toBeNull();
+            expect(all[1]?.oldestLedger).toBe(150);
+            const current = await currentCoverage();
+            expect(current).toHaveLength(1); // one open row enforced by the partial unique index
+        });
+
+        it('recordNodeCoverage fills a second-hand-established span on the first direct reading (no false prune)', async () => {
+            // First sighting is second-hand: the span is recorded as unknown (null), only liveness.
+            await nodes.recordNodeCoverage(h.db, [cov({ direct: false, oldestLedger: 1000, ledgerRanges: 1 })]);
+            const seeded = firstRow(await currentCoverage());
+            expect(seeded.oldestLedger).toBeNull();
+            expect(seeded.newestLedger).toBe(200);
+            // First direct reading fills the real span in place, not as a new prune epoch.
+            await nodes.recordNodeCoverage(h.db, [
+                cov({ observedAt: t('02'), oldestLedger: 32570, newestLedger: 240, ledgerCount: 141 }),
+            ]);
+            const all = await h.db.select().from(nodeCoverage);
+            expect(all).toHaveLength(1); // filled in place, no epoch boundary
+            expect(firstRow(all)).toMatchObject({ oldestLedger: 32570, ledgerRanges: 1, newestLedger: 240 });
+        });
+
+        it('recordNodeCoverage does not open a false prune epoch from a second-hand listing', async () => {
+            await nodes.recordNodeCoverage(h.db, [cov()]);
+            await nodes.recordNodeCoverage(h.db, [
+                cov({ observedAt: t('02'), direct: false, oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
+            ]);
+            const all = await h.db.select().from(nodeCoverage);
+            expect(all).toHaveLength(1); // no new epoch
+            // oldest_ledger untouched by the listing, newest still refreshed for liveness.
+            expect(firstRow(all)).toMatchObject({ oldestLedger: 100, newestLedger: 240 });
+            expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
         });
 
         it('insertNodeProbe stores one row per probe', async () => {
             await identity.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
             await nodes.insertNodeProbe(h.db, [
-                { nodePublicKey: 'N1', observedAt: new Date('2026-03-01T00:00:01.000Z'), rttMs: 12, result: 'success' },
-                { nodePublicKey: 'N1', observedAt: new Date('2026-03-01T00:00:02.000Z'), rttMs: 15, result: 'success' },
+                { nodePublicKey: 'N1', observedAt: t('01'), rttMs: 12, result: 'success' },
+                { nodePublicKey: 'N1', observedAt: t('02'), rttMs: 15, result: 'success' },
             ]);
             const rows = await h.db.select().from(nodeProbe);
             expect(rows).toHaveLength(2);
+        });
+
+        it('toNodeAnchors keeps the earliest observed_at per node key', () => {
+            const anchors = nodes.toNodeAnchors([
+                { nodePublicKey: 'N1' as never, observedAt: t('03') },
+                { nodePublicKey: 'N1' as never, observedAt: t('01') },
+                { nodePublicKey: 'N2' as never, observedAt: t('02') },
+            ]);
+            const byKey = Object.fromEntries(anchors.map((a) => [a.publicKey, a.firstSeen.toISOString()]));
+            expect(byKey['N1']).toBe(t('01').toISOString());
+            expect(byKey['N2']).toBe(t('02').toISOString());
         });
     });
 
@@ -487,10 +649,25 @@ describeDb('repositories', () => {
     });
 
     describe('ops', () => {
-        it('startCrawl returns an id and finishCrawl closes the run', async () => {
-            const crawlId = await ops.startCrawl(h.db, new Date('2026-04-01T00:00:00.000Z'));
-            expect(typeof crawlId).toBe('number');
-            await ops.finishCrawl(h.db, crawlId, {
+        it('reapInterruptedCrawls + insertCrawlStart leaves exactly one open run', async () => {
+            const t1 = new Date('2026-04-01T00:00:00.000Z');
+            const t2 = new Date('2026-04-01T00:02:00.000Z');
+            await ops.reapInterruptedCrawls(h.db, t1);
+            await ops.insertCrawlStart(h.db, t1);
+            // A second start without a finish reaps the first as interrupted, then opens a new run.
+            await ops.reapInterruptedCrawls(h.db, t2);
+            await ops.insertCrawlStart(h.db, t2);
+            const rows = await h.db.select().from(crawlRun).orderBy(crawlRun.startedAt);
+            expect(rows).toHaveLength(2);
+            expect(rows[0]?.result).toBe('interrupted');
+            expect(rows[0]?.finishedAt?.toISOString()).toBe(t2.toISOString());
+            expect(rows[1]?.finishedAt).toBeNull();
+        });
+
+        it('finishOpenCrawl closes the unique open run', async () => {
+            const startedAt = new Date('2026-04-01T00:00:00.000Z');
+            await ops.insertCrawlStart(h.db, startedAt);
+            await ops.finishOpenCrawl(h.db, {
                 finishedAt: new Date('2026-04-01T00:02:00.000Z'),
                 nodesDiscovered: 42,
                 result: 'success',
@@ -500,6 +677,15 @@ describeDb('repositories', () => {
             expect(firstRow(rows).nodesDiscovered).toBe(42);
             expect(firstRow(rows).result).toBe('success');
             expect(firstRow(rows).finishedAt).not.toBeNull();
+        });
+
+        it('finishOpenCrawl is a no-op when no run is open', async () => {
+            await ops.finishOpenCrawl(h.db, {
+                finishedAt: new Date('2026-04-01T00:02:00.000Z'),
+                nodesDiscovered: 1,
+                result: 'success',
+            });
+            expect(await h.db.select().from(crawlRun)).toHaveLength(0);
         });
 
         it('insertObserverStatus appends a heartbeat sample', async () => {

@@ -1,9 +1,19 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq } from 'drizzle-orm';
-import { parseLedgerHash, parseLedgerIndex, Result, type LedgerHash } from '@vhs-plus/domain';
+import { parseLedgerHash, parseLedgerIndex, parseNodePublicKey, Result, type LedgerHash } from '@vhs-plus/domain';
 import { createPostgresStore, type ObserverStore } from '../src/index.ts';
 import { describeDb, expectRejectsWithCode, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
-import { collectorEvent, ledger, validation, validator } from '../src/schema/index.ts';
+import {
+    collectorEvent,
+    ledger,
+    validation,
+    validator,
+    node,
+    nodeVersion,
+    nodeState,
+    nodeCoverage,
+    crawlRun,
+} from '../src/schema/index.ts';
 
 function ledgerIndex(value: number) {
     const result = parseLedgerIndex(value);
@@ -15,6 +25,14 @@ function ledgerIndex(value: number) {
 
 function ledgerHash(value: string) {
     const result = parseLedgerHash(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function nodeKey(value: string) {
+    const result = parseNodePublicKey(value);
     if (Result.isError(result)) {
         throw result.error;
     }
@@ -134,5 +152,85 @@ describeDb('observer store', () => {
 
         expect(await h.db.select().from(validator)).toHaveLength(0);
         expect(await h.db.select().from(validation)).toHaveLength(0);
+    });
+
+    it('writes node version and state changelogs and coverage, each creating the node anchor', async () => {
+        // Pass the base64 peer-listing form (33 bytes) so the test needs no codec import. The store
+        // persists the canonical base58 that parseNodePublicKey returns.
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+        const observedAt = new Date('2026-03-01T00:00:01.000Z');
+
+        await store.writeNodeVersions([{ nodePublicKey: key, observedAt, version: '2.0.0' }]);
+        await store.writeNodeStates([{ nodePublicKey: key, observedAt, serverState: 'full' }]);
+        await store.recordNodeCoverage([
+            {
+                nodePublicKey: key,
+                observedAt,
+                direct: true,
+                oldestLedger: 100,
+                newestLedger: 200,
+                ledgerRanges: 1,
+                ledgerCount: 101,
+            },
+        ]);
+
+        expect(await h.db.select().from(node)).toHaveLength(1);
+        expect(firstRow(await h.db.select().from(nodeVersion)).version).toBe('2.0.0');
+        expect(firstRow(await h.db.select().from(nodeState)).serverState).toBe('full');
+        expect(firstRow(await h.db.select().from(nodeCoverage))).toMatchObject({
+            oldestLedger: 100,
+            newestLedger: 200,
+        });
+    });
+
+    it('recordNodeObservations writes node history and suppresses unchanged changelog rows', async () => {
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(3)).toString('base64'));
+        await store.recordNodeObservations([
+            {
+                publicKey: key,
+                observedAt: new Date('2026-03-01T00:00:01.000Z'),
+                direct: true,
+                version: '2.0.0',
+                serverState: 'full',
+                oldestLedger: 100,
+                newestLedger: 200,
+                ledgerRanges: 1,
+                ledgerCount: 101,
+            },
+        ]);
+        await store.recordNodeObservations([
+            {
+                publicKey: key,
+                observedAt: new Date('2026-03-01T00:00:02.000Z'),
+                direct: true,
+                version: '2.0.0',
+                serverState: 'full',
+                oldestLedger: 100,
+                newestLedger: 240,
+                ledgerRanges: 1,
+                ledgerCount: 141,
+            },
+        ]);
+
+        expect(await h.db.select().from(node)).toHaveLength(1);
+        expect(await h.db.select().from(nodeVersion)).toHaveLength(1);
+        expect(await h.db.select().from(nodeState)).toHaveLength(1);
+        expect(firstRow(await h.db.select().from(nodeCoverage))).toMatchObject({ newestLedger: 240, ledgerCount: 141 });
+    });
+
+    it('startCrawl reaps an open run as interrupted then opens a new one; endCrawl closes it', async () => {
+        await store.startCrawl({ startedAt: new Date('2026-04-01T00:00:00.000Z') });
+        await store.startCrawl({ startedAt: new Date('2026-04-01T00:02:00.000Z') }); // reaps the first
+        await store.endCrawl({
+            finishedAt: new Date('2026-04-01T00:03:00.000Z'),
+            nodesDiscovered: 5,
+            result: 'success',
+        });
+
+        const rows = await h.db.select().from(crawlRun).orderBy(crawlRun.startedAt);
+        expect(rows).toHaveLength(2);
+        expect(rows[0]?.result).toBe('interrupted');
+        expect(rows[1]?.result).toBe('success');
+        expect(rows[1]?.nodesDiscovered).toBe(5);
     });
 });

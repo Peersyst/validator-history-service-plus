@@ -16,6 +16,10 @@ export function createPersistFactBatch(store: ObserverStore): PersistFactBatch {
                 return store.writeValidationObservations(batch.facts.map((f) => f.payload));
             case 'collector_event':
                 return store.writeCollectorEvents(batch.facts.map((f) => f.payload));
+            case 'node_version':
+                return store.writeNodeVersions(batch.facts.map((f) => f.payload));
+            case 'node_state':
+                return store.writeNodeStates(batch.facts.map((f) => f.payload));
             default: {
                 const unhandledBatch: never = batch;
                 throw new Error(`Unhandled fact batch: ${String(unhandledBatch)}`);

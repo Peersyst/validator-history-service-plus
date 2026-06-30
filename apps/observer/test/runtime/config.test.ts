@@ -14,6 +14,45 @@ describe('config', () => {
         expect(config.writerBatchSize).toBe(1000);
         expect(config.writerFlushIntervalMs).toBe(1000);
         expect(typeof config.version).toBe('string');
+        expect(config.crawlSeeds).toEqual([]);
+        expect(config.crawlIntervalMs).toBe(120000);
+        expect(config.crawlConcurrency).toBe(50);
+        expect(config.crawlLedgerRangeThreshold).toBe(100000);
+        expect(config.crawlTimeoutMs).toBe(6000);
+    });
+
+    it('parses CRAWL_SEEDS into host/port pairs', () => {
+        const config = loadConfig({ CRAWL_SEEDS: 'a.example.com, b.example.com:2459' });
+        expect(config.crawlSeeds).toEqual([
+            { host: 'a.example.com', port: undefined },
+            { host: 'b.example.com', port: 2459 },
+        ]);
+    });
+
+    it('preserves IPv6 CRAWL_SEEDS and supports bracketed IPv6 ports', () => {
+        const config = loadConfig({ CRAWL_SEEDS: '2606:4700:4700::1111, [2001:4860:4860::8888]:51235' });
+        expect(config.crawlSeeds).toEqual([
+            { host: '2606:4700:4700::1111', port: undefined },
+            { host: '2001:4860:4860::8888', port: 51235 },
+        ]);
+    });
+
+    it('rejects ambiguous extra-colon CRAWL_SEEDS entries', () => {
+        expect(() => loadConfig({ CRAWL_SEEDS: 'host:123:456' })).toThrow(/Invalid CRAWL_SEEDS/);
+    });
+
+    it('throws on a CRAWL_SEEDS entry with a non-positive-int port', () => {
+        expect(() => loadConfig({ CRAWL_SEEDS: 'a.example.com:0' })).toThrow(/Invalid CRAWL_SEEDS/);
+        expect(() => loadConfig({ CRAWL_SEEDS: 'a.example.com:nope' })).toThrow(/Invalid CRAWL_SEEDS/);
+    });
+
+    it('throws on a CRAWL_SEEDS port above 65535', () => {
+        expect(() => loadConfig({ CRAWL_SEEDS: 'a.example.com:99999' })).toThrow(/Invalid CRAWL_SEEDS/);
+    });
+
+    it('rejects a CRAWL_SEEDS port written in scientific notation', () => {
+        // Number('1e3') === 1000, which Number.isInteger would accept. The digit-only guard rejects it.
+        expect(() => loadConfig({ CRAWL_SEEDS: 'a.example.com:1e3' })).toThrow(/Invalid CRAWL_SEEDS/);
     });
 
     it('parses valid env', () => {

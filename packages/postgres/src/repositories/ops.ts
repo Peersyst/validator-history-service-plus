@@ -1,5 +1,10 @@
-import { ledgerIndexToNumber, type CollectorEvent } from '@vhs-plus/domain';
-import { eq } from 'drizzle-orm';
+import {
+    interruptedCrawlRunResult,
+    ledgerIndexToNumber,
+    type CollectorEvent,
+    type CrawlRunResult,
+} from '@vhs-plus/domain';
+import { isNull } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { observerStatus, crawlRun, collectorEvent } from '../schema/index.ts';
 
@@ -24,24 +29,35 @@ export async function insertObserverStatus(db: Db, rows: ObserverStatusInsert[])
     await db.insert(observerStatus).values(rows).onConflictDoNothing();
 }
 
-// crawl_run is a deliberate synchronous two-phase write (start mints the id, finish closes it).
-export async function startCrawl(db: Db, startedAt: Date): Promise<number> {
-    const [row] = await db.insert(crawlRun).values({ startedAt }).returning({ crawlId: crawlRun.crawlId });
-    if (row === undefined) {
-        throw new Error('crawl_run insert returned no row');
-    }
-    return row.crawlId;
+/** The terminal results persisted when closing an open crawl_run. */
+export type CrawlFinishResult = CrawlRunResult;
+
+/**
+ * Close any still-open crawl_run as interrupted. Safe because the scheduler never overlaps crawls and
+ * one deployment owns one database, so an open row at start time is always an orphan from a crash or
+ * unguarded throw. `at` is the reap time, an upper bound on the orphan's real end.
+ */
+export async function reapInterruptedCrawls(db: Db, at: Date): Promise<void> {
+    await db
+        .update(crawlRun)
+        .set({ finishedAt: at, result: interruptedCrawlRunResult })
+        .where(isNull(crawlRun.finishedAt));
 }
 
-export async function finishCrawl(
+/** Open a new running crawl_run row. The bigserial id stays internal. Callers never thread it. */
+export async function insertCrawlStart(db: Db, startedAt: Date): Promise<void> {
+    await db.insert(crawlRun).values({ startedAt });
+}
+
+/** Close the unique open crawl_run. Tokenless: reap-on-start guarantees at most one open row. */
+export async function finishOpenCrawl(
     db: Db,
-    crawlId: number,
-    args: { finishedAt: Date; nodesDiscovered: number; result: NonNullable<CrawlRunInsert['result']> },
+    args: { finishedAt: Date; nodesDiscovered: number; result: CrawlFinishResult },
 ): Promise<void> {
     await db
         .update(crawlRun)
         .set({ finishedAt: args.finishedAt, nodesDiscovered: args.nodesDiscovered, result: args.result })
-        .where(eq(crawlRun.crawlId, crawlId));
+        .where(isNull(crawlRun.finishedAt));
 }
 
 export async function insertCollectorEvents(db: Db, rows: CollectorEventInsert[]): Promise<void> {

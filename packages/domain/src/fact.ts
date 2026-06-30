@@ -1,4 +1,10 @@
-import type { CollectorEvent, LedgerClose, ValidationObservation } from './observations.ts';
+import type {
+    CollectorEvent,
+    LedgerClose,
+    NodeStateObservation,
+    NodeVersionObservation,
+    ValidationObservation,
+} from './observations.ts';
 
 /**
  * A fact is one irreducible observation the observer sends to persistence, such as one observed
@@ -8,10 +14,17 @@ import type { CollectorEvent, LedgerClose, ValidationObservation } from './obser
  */
 export type FactShape = 'sample' | 'changelog';
 
-/** Internal table -> payload map. Add a key here when a new fact table lands. */
+/**
+ * Tables accepted by the append-only writer.
+ *
+ * Stateful store-facade writes are intentionally excluded: they need current DB state, lifecycle
+ * transitions, or must-not-drop behavior that the queued writer does not model.
+ */
 type FactPayloadByTable = {
     readonly ledger: LedgerClose;
     readonly validation: ValidationObservation;
+    readonly node_version: NodeVersionObservation;
+    readonly node_state: NodeStateObservation;
     readonly collector_event: CollectorEvent;
 };
 

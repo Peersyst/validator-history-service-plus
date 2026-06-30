@@ -1,0 +1,163 @@
+import type { CrawlIncompleteReason, CrawlResult, NodeObservation, NodePublicKey } from '@vhs-plus/domain';
+import { parseCompleteLedgers } from '@vhs-plus/domain';
+import { isPublicIp, toIPv4Address } from './ip.ts';
+import { ledgerInRange } from './ledger-range.ts';
+import { Semaphore } from './semaphore.ts';
+import type { CrawlData, CrawlDeps, CrawlPeer, CrawlSeed, CrawlServer, RawCrawl } from './types.ts';
+
+type SeedStatus = 'reached' | CrawlIncompleteReason;
+type Endpoint = { readonly host: string; readonly port: number };
+
+/** Project a `complete_ledgers` string onto the four ledger-coverage fields of an observation. */
+function coverageOf(
+    completeLedgers: string | null,
+): Pick<NodeObservation, 'oldestLedger' | 'newestLedger' | 'ledgerRanges' | 'ledgerCount'> {
+    const cov = parseCompleteLedgers(completeLedgers);
+    return {
+        oldestLedger: cov?.oldest ?? null,
+        newestLedger: cov?.newest ?? null,
+        ledgerRanges: cov?.rangeCount ?? null,
+        ledgerCount: cov?.ledgerCount ?? null,
+    };
+}
+
+/**
+ * Resolve a peer's advertised endpoint to a reachable public one, or null when it cannot or must not be
+ * crawled: listed-only peers (no ip/port), non-public addresses, and out-of-range ports are all rejected.
+ * The SSRF guard keeps the crawler on public XRPL surfaces only. A null result must not mark the peer
+ * seen, so a later sighting of the same key with a public endpoint can still be fetched directly.
+ */
+function reachableEndpoint(peer: CrawlPeer): Endpoint | null {
+    if (peer.ip === null || peer.port === null) {
+        return null;
+    }
+    const host = toIPv4Address(peer.ip);
+    if (!isPublicIp(host) || peer.port < 1 || peer.port > 65535) {
+        return null;
+    }
+    return { host, port: peer.port };
+}
+
+/**
+ * Reduce per-seed walk statuses into the run's overall result. Any seed that reached a live node is a
+ * success. With none reached, a timeout outranks an error so a slow or unreachable network is not
+ * reported as a hard failure.
+ */
+function crawlResult(seedStatuses: readonly SeedStatus[]): CrawlResult {
+    if (seedStatuses.includes('reached')) {
+        return 'success';
+    }
+    if (seedStatuses.includes('timeout')) {
+        return 'timeout';
+    }
+    return 'error';
+}
+
+/**
+ * Recursively walk `/crawl` from the seeds. Cycle prevention is by normalized key. Out-of-range and
+ * unknown-coverage peers are excluded entirely. Each node is deduped to one observation
+ * (direct-fetch data beats a peer listing) stamped with its own fetch time and a `direct` flag.
+ * Concurrent fetches are bounded by `concurrency`.
+ */
+export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promise<CrawlData> {
+    const seen = new Set<string>(); // normalized keys whose own /crawl was fetched and verified
+    const scheduledEndpoints = new Set<string>();
+    const observations = new Map<string, NodeObservation>();
+    const semaphore = new Semaphore(deps.concurrency);
+    let failedFetches = 0;
+
+    // Record this node's own server block. A direct fetch always wins, so it overwrites any prior listing.
+    const recordDirect = (key: NodePublicKey, server: CrawlServer, at: Date): void => {
+        observations.set(key, {
+            publicKey: key,
+            observedAt: at,
+            direct: true,
+            serverState: server.serverState,
+            version: server.version,
+            ...coverageOf(server.completeLedgers),
+        });
+    };
+
+    // Record a peer we only saw listed, unless a direct fetch or earlier listing already covered the key.
+    const recordListed = (key: NodePublicKey, peer: CrawlPeer, at: Date): void => {
+        if (observations.has(key)) {
+            return;
+        }
+        observations.set(key, {
+            publicKey: key,
+            observedAt: at,
+            direct: false,
+            serverState: null,
+            version: peer.version,
+            ...coverageOf(peer.completeLedgers),
+        });
+    };
+
+    // Decide whether to recurse into a peer, returning its endpoint once (deduped) or null to skip it.
+    const scheduleVisit = (key: NodePublicKey, peer: CrawlPeer): Endpoint | null => {
+        if (seen.has(key)) {
+            return null; // already fetched directly
+        }
+        const endpoint = reachableEndpoint(peer);
+        if (endpoint === null) {
+            return null; // listed-only or non-public: leave unseen for a later reachable sighting
+        }
+        const endpointKey = `${endpoint.host}:${endpoint.port}`;
+        if (scheduledEndpoints.has(endpointKey)) {
+            return null;
+        }
+        scheduledEndpoints.add(endpointKey);
+        return endpoint;
+    };
+
+    // Scan a node's peers: record each in-range peer as a listing and return the reachable, deduped
+    // endpoints to recurse into. Out-of-range peers are excluded entirely (not recorded, not recursed).
+    const scanPeers = (node: RawCrawl, at: Date): Endpoint[] => {
+        const children: Endpoint[] = [];
+        for (const peer of node.peers) {
+            const peerKey = deps.normalizeKey(peer.publicKey);
+            if (peerKey === null) {
+                continue;
+            }
+            if (!ledgerInRange(node.thisNode.completeLedgers, peer.completeLedgers, deps.ledgerRangeThreshold)) {
+                continue;
+            }
+            recordListed(peerKey, peer, at);
+            const next = scheduleVisit(peerKey, peer);
+            if (next !== null) {
+                children.push(next);
+            }
+        }
+        return children;
+    };
+
+    const visit = async (host: string, port: number | undefined): Promise<SeedStatus> => {
+        const res = await semaphore.run(() => deps.fetchCrawl(host, port, deps.signal));
+        if (!res.ok) {
+            failedFetches++;
+            return res.reason;
+        }
+        const at = deps.now();
+        const selfKey = deps.normalizeKey(res.node.thisNode.publicKey);
+        if (selfKey === null) {
+            failedFetches++;
+            return 'error';
+        }
+        seen.add(selfKey);
+        recordDirect(selfKey, res.node.thisNode, at);
+
+        // The semaphore slot is already released, so awaiting the children cannot deadlock.
+        const children = scanPeers(res.node, at);
+        await Promise.all(children.map((c) => visit(c.host, c.port)));
+        return 'reached';
+    };
+
+    const seedStatuses = await Promise.all(seeds.map((s) => visit(s.host, s.port)));
+
+    return {
+        observations: [...observations.values()],
+        nodesDiscovered: observations.size,
+        result: crawlResult(seedStatuses),
+        failedFetches,
+    };
+}
