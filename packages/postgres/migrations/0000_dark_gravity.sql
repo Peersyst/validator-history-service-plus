@@ -66,6 +66,18 @@ CREATE TABLE "node" (
 	"first_seen" timestamp with time zone NOT NULL
 );
 --> statement-breakpoint
+CREATE TABLE "node_coverage" (
+	"node_public_key" text NOT NULL,
+	"epoch_start" timestamp with time zone NOT NULL,
+	"oldest_ledger" bigint,
+	"ledger_ranges" integer,
+	"newest_ledger" bigint,
+	"ledger_count" bigint,
+	"last_seen_at" timestamp with time zone NOT NULL,
+	"superseded_at" timestamp with time zone,
+	CONSTRAINT "node_coverage_node_public_key_epoch_start_pk" PRIMARY KEY("node_public_key","epoch_start")
+);
+--> statement-breakpoint
 CREATE TABLE "node_geo" (
 	"node_public_key" text NOT NULL,
 	"changed_at" timestamp with time zone NOT NULL,
@@ -86,21 +98,18 @@ CREATE TABLE "node_probe" (
 	CONSTRAINT "node_probe_node_public_key_observed_at_pk" PRIMARY KEY("node_public_key","observed_at")
 );
 --> statement-breakpoint
-CREATE TABLE "node_status" (
+CREATE TABLE "node_state" (
 	"node_public_key" text NOT NULL,
-	"observed_at" timestamp with time zone NOT NULL,
-	"server_state" text,
-	"version" text,
-	"io_latency_ms" integer,
-	"load_factor_server" double precision,
-	"uptime_s" bigint,
-	"oldest_ledger" bigint,
-	"newest_ledger" bigint,
-	"ledger_ranges" integer,
-	"ledger_count" bigint,
-	"inbound_count" integer,
-	"outbound_count" integer,
-	CONSTRAINT "node_status_node_public_key_observed_at_pk" PRIMARY KEY("node_public_key","observed_at")
+	"changed_at" timestamp with time zone NOT NULL,
+	"server_state" text NOT NULL,
+	CONSTRAINT "node_state_node_public_key_changed_at_pk" PRIMARY KEY("node_public_key","changed_at")
+);
+--> statement-breakpoint
+CREATE TABLE "node_version" (
+	"node_public_key" text NOT NULL,
+	"changed_at" timestamp with time zone NOT NULL,
+	"version" text NOT NULL,
+	CONSTRAINT "node_version_node_public_key_changed_at_pk" PRIMARY KEY("node_public_key","changed_at")
 );
 --> statement-breakpoint
 CREATE TABLE "negative_unl" (
@@ -151,7 +160,8 @@ CREATE TABLE "crawl_run" (
 	"finished_at" timestamp with time zone,
 	"nodes_discovered" integer,
 	"result" text,
-	CONSTRAINT "crawl_run_result_check" CHECK ("crawl_run"."result" is null or "crawl_run"."result" in ('success', 'timeout', 'error'))
+	CONSTRAINT "crawl_run_result_check" CHECK ("crawl_run"."result" is null or "crawl_run"."result" in ('success', 'timeout', 'error', 'interrupted')),
+	CONSTRAINT "crawl_run_lifecycle_check" CHECK (("crawl_run"."finished_at" is null and "crawl_run"."result" is null) or ("crawl_run"."finished_at" is not null and "crawl_run"."result" is not null))
 );
 --> statement-breakpoint
 CREATE TABLE "observer_status" (
@@ -169,16 +179,19 @@ ALTER TABLE "amendment_status" ADD CONSTRAINT "amendment_status_amendment_id_ame
 ALTER TABLE "amendment_vote" ADD CONSTRAINT "amendment_vote_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "amendment_vote" ADD CONSTRAINT "amendment_vote_amendment_id_amendment_amendment_id_fk" FOREIGN KEY ("amendment_id") REFERENCES "public"."amendment"("amendment_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "manifest" ADD CONSTRAINT "manifest_master_key_validator_master_key_fk" FOREIGN KEY ("master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_coverage" ADD CONSTRAINT "node_coverage_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_geo" ADD CONSTRAINT "node_geo_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_probe" ADD CONSTRAINT "node_probe_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "node_status" ADD CONSTRAINT "node_status_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_state" ADD CONSTRAINT "node_state_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_version" ADD CONSTRAINT "node_version_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "negative_unl" ADD CONSTRAINT "negative_unl_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "unl_list" ADD CONSTRAINT "unl_list_publisher_id_publisher_publisher_id_fk" FOREIGN KEY ("publisher_id") REFERENCES "public"."publisher"("publisher_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "unl_list_entry" ADD CONSTRAINT "unl_list_entry_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "unl_list_entry" ADD CONSTRAINT "unl_list_entry_publisher_id_list_sequence_unl_list_publisher_id_list_sequence_fk" FOREIGN KEY ("publisher_id","list_sequence") REFERENCES "public"."unl_list"("publisher_id","list_sequence") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "validation_ledger_brin" ON "validation" USING brin ("ledger_index");--> statement-breakpoint
 CREATE INDEX "ledger_close_brin" ON "ledger" USING brin ("close_time");--> statement-breakpoint
+CREATE UNIQUE INDEX "node_coverage_one_current" ON "node_coverage" USING btree ("node_public_key") WHERE "node_coverage"."superseded_at" is null;--> statement-breakpoint
 CREATE INDEX "node_probe_observed_brin" ON "node_probe" USING brin ("observed_at");--> statement-breakpoint
-CREATE INDEX "node_status_observed_brin" ON "node_status" USING brin ("observed_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "negative_unl_one_open" ON "negative_unl" USING btree ("validator_master_key") WHERE "negative_unl"."disabled_to_index" is null;--> statement-breakpoint
-CREATE INDEX "collector_event_observed_brin" ON "collector_event" USING brin ("observed_at");
+CREATE INDEX "collector_event_observed_brin" ON "collector_event" USING brin ("observed_at");--> statement-breakpoint
+CREATE UNIQUE INDEX "crawl_run_one_open" ON "crawl_run" USING btree ((1)) WHERE "crawl_run"."finished_at" is null;

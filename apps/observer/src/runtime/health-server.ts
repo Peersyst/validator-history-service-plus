@@ -37,7 +37,7 @@ export class HealthServer implements Component {
             this.server.once('error', reject);
             this.server.listen(this.configuredPort, () => {
                 this.server.removeListener('error', reject);
-                this.logger.info({ port: this.port }, 'health server listening');
+                this.logger.info({ module: 'health-server', data: { port: this.port } }, 'health server listening');
                 resolve();
             });
         });

@@ -3,8 +3,12 @@ import { sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { ledger } from '../schema/index.ts';
 
+// Row and operation types
+//
 export type LedgerInsert = typeof ledger.$inferInsert;
 
+// Persistence projections
+//
 /** Persistence projection: a domain ledger close to its `ledger` insert row. */
 export function toLedgerRow(c: LedgerClose): LedgerInsert {
     return {
@@ -16,6 +20,8 @@ export function toLedgerRow(c: LedgerClose): LedgerInsert {
     };
 }
 
+// Primitive writes
+//
 export async function insertLedgers(db: Db, rows: LedgerInsert[]): Promise<void> {
     const deduped = mergeLedgers(rows);
     if (deduped.length === 0) return;
@@ -32,6 +38,14 @@ export async function insertLedgers(db: Db, rows: LedgerInsert[]): Promise<void>
         });
 }
 
+// Write workflows and state transitions
+//
+export async function recordLedgerCloses(db: Db, closes: readonly LedgerClose[]): Promise<void> {
+    await insertLedgers(db, closes.map(toLedgerRow));
+}
+
+// Private row builders and merge rules
+//
 // In-batch half of the fork rule (the onConflictDoUpdate in insertLedgers is the persisted-row half).
 // TS is the source of truth: a fork is the same ledger_index with a different ledger_hash. In-batch
 // fold and persisted-row merge are two scopes of one rule. The rule must remain a commutative,

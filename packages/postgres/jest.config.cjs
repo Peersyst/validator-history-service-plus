@@ -12,6 +12,7 @@ module.exports = {
     // Strip them so jest's resolver finds the matching `.ts` source file.
     moduleNameMapper: {
         '^@vhs-plus/domain$': '<rootDir>/../domain/src/index.ts',
+        '^@vhs-plus/facts$': '<rootDir>/../facts/src/index.ts',
         '^(\\.{1,2}/.*)\\.(ts|js)$': '$1',
     },
 };

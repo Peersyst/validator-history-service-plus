@@ -11,6 +11,9 @@ module.exports = {
     // Source uses NodeNext `.ts` (and emitted `.js`) relative import extensions.
     // Strip them so jest's resolver finds the matching `.ts` source file.
     moduleNameMapper: {
+        '^@vhs-plus/domain$': '<rootDir>/../../packages/domain/src/index.ts',
+        '^@vhs-plus/facts$': '<rootDir>/../../packages/facts/src/index.ts',
+        '^@vhs-plus/xrpl$': '<rootDir>/../../packages/xrpl/src/index.ts',
         '^(\\.{1,2}/.*)\\.(ts|js)$': '$1',
     },
 };

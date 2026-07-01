@@ -6,11 +6,17 @@ import {
 } from '@vhs-plus/domain';
 import { sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { validation } from '../schema/index.ts';
-import type { ValidatorInsert } from './identity.ts';
+import { manifest, validation, validator, validatorStatus } from '../schema/index.ts';
 
+// Row and operation types
+//
+export type ValidatorInsert = typeof validator.$inferInsert;
 export type ValidationInsert = typeof validation.$inferInsert;
+export type ValidatorStatusInsert = typeof validatorStatus.$inferInsert;
+export type ManifestInsert = typeof manifest.$inferInsert;
 
+// Persistence projections
+//
 /** Persistence projection: a domain validation observation to its `validation` insert row. */
 export function toValidationRow(v: ValidationObservation): ValidationInsert {
     return {
@@ -37,6 +43,23 @@ export function toValidatorAnchors(vs: readonly ValidationObservation[]): Valida
     ];
 }
 
+// Primitive writes
+//
+export async function insertValidatorIdentities(db: Db, rows: ValidatorInsert[]): Promise<void> {
+    if (rows.length === 0) return;
+    await db.insert(validator).values(rows).onConflictDoNothing();
+}
+
+export async function appendValidatorStatus(db: Db, rows: ValidatorStatusInsert[]): Promise<void> {
+    if (rows.length === 0) return;
+    await db.insert(validatorStatus).values(rows).onConflictDoNothing();
+}
+
+export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<void> {
+    if (rows.length === 0) return;
+    await db.insert(manifest).values(rows).onConflictDoNothing();
+}
+
 export async function insertValidations(db: Db, rows: ValidationInsert[]): Promise<void> {
     const deduped = mergeValidations(rows);
     if (deduped.length === 0) return;
@@ -55,6 +78,21 @@ export async function insertValidations(db: Db, rows: ValidationInsert[]): Promi
         });
 }
 
+// Write workflows and state transitions
+//
+export async function recordValidationObservations(
+    db: Db,
+    observations: readonly ValidationObservation[],
+): Promise<void> {
+    if (observations.length === 0) return;
+    await db.transaction(async (tx) => {
+        await insertValidatorIdentities(tx, toValidatorAnchors(observations));
+        await insertValidations(tx, observations.map(toValidationRow));
+    });
+}
+
+// Private row builders and merge rules
+//
 // In-batch half of the "full beats partial" rule (the onConflictDoUpdate in insertValidations is the
 // persisted-row half). TS is the source of truth. In-batch fold and persisted-row merge are two
 // scopes of one rule. The rule must remain a commutative, idempotent fold so two-stage application

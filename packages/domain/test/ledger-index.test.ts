@@ -1,5 +1,11 @@
 import { describe, expect, it } from '@jest/globals';
-import { InvalidLedgerIndexError, ledgerIndexToNumber, parseLedgerIndex, Result, type InvalidLedgerIndexReason } from '../src/index.ts';
+import {
+    InvalidLedgerIndexError,
+    ledgerIndexToNumber,
+    parseLedgerIndex,
+    Result,
+    type InvalidLedgerIndexReason,
+} from '../src/index.ts';
 
 function expectInvalidLedgerIndex(input: unknown, reason: InvalidLedgerIndexReason): void {
     const result = parseLedgerIndex(input);

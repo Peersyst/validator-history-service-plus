@@ -1,6 +1,5 @@
 import { Result, TaggedError } from 'better-result';
-import { describeType } from './describe-type.ts';
-import type { Parsed } from './parsed.ts';
+import { describeType, type Parsed } from './parse.ts';
 
 /** A positive safe-integer XRPL ledger index that has passed {@link parseLedgerIndex}. */
 export type LedgerIndex = Parsed<number, 'LedgerIndex'>;

@@ -1,13 +1,14 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
-import { eq } from 'drizzle-orm';
+import { parseCrawlRunId, Result, type CrawlRunId } from '@vhs-plus/domain';
+import { eq, isNull } from 'drizzle-orm';
 import { startTestDb, describeDb, truncateAll, expectRejectsWithCode, firstRow, type TestDb } from './support/pg.ts';
-import * as identity from '../src/repositories/identity.ts';
 import * as validators from '../src/repositories/validators.ts';
 import * as ledgers from '../src/repositories/ledgers.ts';
-import * as changelog from '../src/repositories/changelog.ts';
+import * as amendments from '../src/repositories/amendments.ts';
 import * as nodes from '../src/repositories/nodes.ts';
 import * as unl from '../src/repositories/unl.ts';
 import * as ops from '../src/repositories/ops.ts';
+import * as crawlRuns from '../src/repositories/crawl.ts';
 import {
     validator,
     amendment,
@@ -20,7 +21,9 @@ import {
     manifest,
     nodeGeo,
     node,
-    nodeStatus,
+    nodeVersion,
+    nodeState,
+    nodeCoverage,
     nodeProbe,
     unlList,
     unlListEntry,
@@ -29,6 +32,14 @@ import {
     crawlRun,
     collectorEvent,
 } from '../src/schema/index.ts';
+
+function crawlRunId(value: number): CrawlRunId {
+    const result = parseCrawlRunId(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
 
 describeDb('repositories', () => {
     let h: TestDb;
@@ -42,12 +53,12 @@ describeDb('repositories', () => {
         await h?.stop();
     });
 
-    describe('identity', () => {
+    describe('identity anchors and metadata', () => {
         it('insertValidatorIdentities is idempotent and keeps the first first_seen', async () => {
             const t1 = new Date('2026-01-01T00:00:00.000Z');
             const t2 = new Date('2026-02-01T00:00:00.000Z');
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t2 }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t2 }]);
             const rows = await h.db.select().from(validator).where(eq(validator.masterKey, 'V1'));
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).firstSeen.toISOString()).toBe(t1.toISOString());
@@ -55,8 +66,8 @@ describeDb('repositories', () => {
 
         it('insertNodeIdentities is idempotent and keeps the first first_seen', async () => {
             const t1 = new Date('2026-01-01T00:00:00.000Z');
-            await identity.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: t1 }]);
-            await identity.insertNodeIdentities(h.db, [
+            await nodes.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: t1 }]);
+            await nodes.insertNodeIdentities(h.db, [
                 { publicKey: 'N1', firstSeen: new Date('2026-02-01T00:00:00.000Z') },
             ]);
             const rows = await h.db.select().from(node).where(eq(node.publicKey, 'N1'));
@@ -65,15 +76,15 @@ describeDb('repositories', () => {
         });
 
         it('insertAmendmentIds does not clobber existing metadata', async () => {
-            await identity.upsertAmendments(h.db, [{ amendmentId: 'A1', name: 'Foo' }]);
-            await identity.insertAmendmentIds(h.db, ['A1']);
+            await amendments.upsertAmendments(h.db, [{ amendmentId: 'A1', name: 'Foo' }]);
+            await amendments.insertAmendmentIds(h.db, ['A1']);
             const rows = await h.db.select().from(amendment).where(eq(amendment.amendmentId, 'A1'));
             expect(firstRow(rows).name).toBe('Foo');
         });
 
         it('upsertPublishers updates non-null uri and name on conflict', async () => {
-            await identity.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'a', name: 'one' }]);
-            await identity.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'b', name: null }]);
+            await unl.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'a', name: 'one' }]);
+            await unl.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'b', name: null }]);
             const rows = await h.db.select().from(publisher).where(eq(publisher.publisherId, 'P1'));
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).uri).toBe('b');
@@ -81,15 +92,15 @@ describeDb('repositories', () => {
         });
 
         it('upsertAmendments updates non-null name on conflict', async () => {
-            await identity.upsertAmendments(h.db, [{ amendmentId: 'A1', name: 'Old' }]);
-            await identity.upsertAmendments(h.db, [{ amendmentId: 'A1', name: null }]);
+            await amendments.upsertAmendments(h.db, [{ amendmentId: 'A1', name: 'Old' }]);
+            await amendments.upsertAmendments(h.db, [{ amendmentId: 'A1', name: null }]);
             const rows = await h.db.select().from(amendment).where(eq(amendment.amendmentId, 'A1'));
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).name).toBe('Old');
         });
 
         it('upsertPublishers merges in-batch duplicate keys before writing', async () => {
-            await identity.upsertPublishers(h.db, [
+            await unl.upsertPublishers(h.db, [
                 { publisherId: 'P1', uri: 'a', name: null },
                 { publisherId: 'P1', uri: null, name: 'one' },
             ]);
@@ -100,7 +111,7 @@ describeDb('repositories', () => {
         });
 
         it('upsertAmendments merges in-batch duplicate keys before writing', async () => {
-            await identity.upsertAmendments(h.db, [
+            await amendments.upsertAmendments(h.db, [
                 { amendmentId: 'A1', name: null },
                 { amendmentId: 'A1', name: 'Feature' },
             ]);
@@ -112,7 +123,7 @@ describeDb('repositories', () => {
 
     describe('validators and ledgers', () => {
         it('insertValidations is idempotent on the primary key', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             const row = {
                 validatorMasterKey: 'V1',
                 ledgerIndex: 10,
@@ -127,7 +138,7 @@ describeDb('repositories', () => {
         });
 
         it('insertValidations promotes partial to full without downgrading a full row', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await validators.insertValidations(h.db, [
                 {
                     validatorMasterKey: 'V1',
@@ -163,7 +174,7 @@ describeDb('repositories', () => {
         });
 
         it('insertValidations folds in-batch duplicates with full winning over partial', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await validators.insertValidations(h.db, [
                 {
                     validatorMasterKey: 'V1',
@@ -219,23 +230,23 @@ describeDb('repositories', () => {
         });
     });
 
-    describe('changelog', () => {
+    describe('domain changelog appenders', () => {
         it('appendValidatorStatus stores one row per change and is idempotent per changed_at', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             const t1 = new Date('2026-01-01T00:00:00.000Z');
             const t2 = new Date('2026-01-02T00:00:00.000Z');
-            await changelog.appendValidatorStatus(h.db, [{ masterKey: 'V1', changedAt: t1, version: '2.0.0' }]);
-            await changelog.appendValidatorStatus(h.db, [{ masterKey: 'V1', changedAt: t2, version: '2.1.0' }]);
+            await validators.appendValidatorStatus(h.db, [{ masterKey: 'V1', changedAt: t1, version: '2.0.0' }]);
+            await validators.appendValidatorStatus(h.db, [{ masterKey: 'V1', changedAt: t2, version: '2.1.0' }]);
             // Same PK, different version: first write must win (append, not overwrite).
-            await changelog.appendValidatorStatus(h.db, [{ masterKey: 'V1', changedAt: t2, version: '9.9.9' }]);
+            await validators.appendValidatorStatus(h.db, [{ masterKey: 'V1', changedAt: t2, version: '9.9.9' }]);
             const rows = await h.db.select().from(validatorStatus).where(eq(validatorStatus.changedAt, t2));
             expect(await h.db.select().from(validatorStatus)).toHaveLength(2);
             expect(firstRow(rows).version).toBe('2.1.0');
         });
 
         it('appendAmendmentVotes resolves the amendment FK and is idempotent on (validator, amendment, changed_at)', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await identity.insertAmendmentIds(h.db, ['A1']);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await amendments.insertAmendmentIds(h.db, ['A1']);
             const row = {
                 validatorMasterKey: 'V1',
                 amendmentId: 'A1',
@@ -243,16 +254,16 @@ describeDb('repositories', () => {
                 vote: true,
                 flagLedgerIndex: 100,
             };
-            await changelog.appendAmendmentVotes(h.db, [row]);
-            await changelog.appendAmendmentVotes(h.db, [row]);
+            await amendments.appendAmendmentVotes(h.db, [row]);
+            await amendments.appendAmendmentVotes(h.db, [row]);
             const rows = await h.db.select().from(amendmentVote);
             expect(rows).toHaveLength(1);
         });
 
         it('appendAmendmentVotes records a flip as two rows distinguishing an observed no from yes', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await identity.insertAmendmentIds(h.db, ['A1']);
-            await changelog.appendAmendmentVotes(h.db, [
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await amendments.insertAmendmentIds(h.db, ['A1']);
+            await amendments.appendAmendmentVotes(h.db, [
                 {
                     validatorMasterKey: 'V1',
                     amendmentId: 'A1',
@@ -273,8 +284,8 @@ describeDb('repositories', () => {
         });
 
         it('appendAmendmentStatus records enabled and supported as changelog rows', async () => {
-            await identity.insertAmendmentIds(h.db, ['A1']);
-            await changelog.appendAmendmentStatus(h.db, [
+            await amendments.insertAmendmentIds(h.db, ['A1']);
+            await amendments.appendAmendmentStatus(h.db, [
                 {
                     amendmentId: 'A1',
                     changedAt: new Date('2026-01-01T00:00:00.000Z'),
@@ -294,9 +305,9 @@ describeDb('repositories', () => {
         });
 
         it('appendAmendmentVotes rejects a vote for a missing amendment', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await expectRejectsWithCode(
-                changelog.appendAmendmentVotes(h.db, [
+                amendments.appendAmendmentVotes(h.db, [
                     {
                         validatorMasterKey: 'V1',
                         amendmentId: 'GHOST',
@@ -310,8 +321,8 @@ describeDb('repositories', () => {
         });
 
         it('appendManifests stores a revocation manifest with a null signing key', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await changelog.appendManifests(h.db, [
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.appendManifests(h.db, [
                 { masterKey: 'V1', seq: 4294967295, observedAt: new Date(), signingKey: null, revoked: true },
             ]);
             const rows = await h.db.select().from(manifest);
@@ -321,12 +332,12 @@ describeDb('repositories', () => {
         });
 
         it('appendManifests is idempotent on (master_key, seq) and keeps the first row', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await changelog.appendManifests(h.db, [
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.appendManifests(h.db, [
                 { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK', revoked: false },
             ]);
             // Same PK, different signing key: first write must win.
-            await changelog.appendManifests(h.db, [
+            await validators.appendManifests(h.db, [
                 { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK2', revoked: false },
             ]);
             const rows = await h.db.select().from(manifest);
@@ -335,10 +346,10 @@ describeDb('repositories', () => {
         });
 
         it('appendNodeGeo stores one row per placement change and dedupes on (node, changed_at)', async () => {
-            await identity.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
+            await nodes.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
             const t1 = new Date('2026-01-01T00:00:00.000Z');
             const t2 = new Date('2026-02-01T00:00:00.000Z');
-            await changelog.appendNodeGeo(h.db, [
+            await nodes.appendNodeGeo(h.db, [
                 {
                     nodePublicKey: 'N1',
                     changedAt: t1,
@@ -350,10 +361,8 @@ describeDb('repositories', () => {
                     regionCode: 'OR',
                 },
             ]);
-            await changelog.appendNodeGeo(h.db, [{ nodePublicKey: 'N1', changedAt: t1, lat: 1, lon: 2 }]); // dup changed_at
-            await changelog.appendNodeGeo(h.db, [
-                { nodePublicKey: 'N1', changedAt: t2, lat: 9, lon: 9, country: 'DE' },
-            ]);
+            await nodes.appendNodeGeo(h.db, [{ nodePublicKey: 'N1', changedAt: t1, lat: 1, lon: 2 }]); // dup changed_at
+            await nodes.appendNodeGeo(h.db, [{ nodePublicKey: 'N1', changedAt: t2, lat: 9, lon: 9, country: 'DE' }]);
             const rows = await h.db.select().from(nodeGeo).orderBy(nodeGeo.changedAt);
             expect(rows).toHaveLength(2);
             const [first, second] = rows;
@@ -366,35 +375,195 @@ describeDb('repositories', () => {
     });
 
     describe('nodes', () => {
-        it('insertNodeStatus is idempotent on (node_public_key, observed_at) and keeps the first row', async () => {
-            await identity.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
-            const at = new Date('2026-03-01T00:00:00.000Z');
-            await nodes.insertNodeStatus(h.db, [{ nodePublicKey: 'N1', observedAt: at, serverState: 'full' }]);
-            // Same PK, different state: first write must win.
-            await nodes.insertNodeStatus(h.db, [{ nodePublicKey: 'N1', observedAt: at, serverState: 'proposing' }]);
-            const rows = await h.db.select().from(nodeStatus);
+        const nodeKey = 'N1' as never;
+        const t = (s: string): Date => new Date(`2026-03-01T00:00:${s}.000Z`);
+
+        function cov(over: Partial<Parameters<typeof nodes.recordNodeCoverage>[1][number]> = {}) {
+            return {
+                nodePublicKey: nodeKey,
+                observedAt: t('01'),
+                direct: true,
+                oldestLedger: 100,
+                newestLedger: 200,
+                ledgerRanges: 1,
+                ledgerCount: 101,
+                ...over,
+            };
+        }
+
+        function obs(over: Partial<Parameters<typeof nodes.recordNodeObservations>[1][number]> = {}) {
+            return {
+                publicKey: nodeKey,
+                observedAt: t('01'),
+                direct: true,
+                serverState: 'full',
+                version: '2.0.0',
+                oldestLedger: 100,
+                newestLedger: 200,
+                ledgerRanges: 1,
+                ledgerCount: 101,
+                ...over,
+            };
+        }
+
+        async function currentCoverage() {
+            return h.db.select().from(nodeCoverage).where(isNull(nodeCoverage.supersededAt));
+        }
+
+        it('appendNodeVersions stores one row per change and is idempotent per changed_at', async () => {
+            await nodes.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
+            await nodes.appendNodeVersions(h.db, [{ nodePublicKey: 'N1', changedAt: t('00'), version: '2.0.0' }]);
+            await nodes.appendNodeVersions(h.db, [{ nodePublicKey: 'N1', changedAt: t('02'), version: '2.1.0' }]);
+            // Same PK, different version: first write must win.
+            await nodes.appendNodeVersions(h.db, [{ nodePublicKey: 'N1', changedAt: t('02'), version: '9.9.9' }]);
+            const rows = await h.db.select().from(nodeVersion).orderBy(nodeVersion.changedAt);
+            expect(rows.map((r) => r.version)).toEqual(['2.0.0', '2.1.0']);
+        });
+
+        it('appendNodeStates stores one row per change and is idempotent per changed_at', async () => {
+            await nodes.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
+            await nodes.appendNodeStates(h.db, [{ nodePublicKey: 'N1', changedAt: t('00'), serverState: 'full' }]);
+            await nodes.appendNodeStates(h.db, [{ nodePublicKey: 'N1', changedAt: t('02'), serverState: 'syncing' }]);
+            await nodes.appendNodeStates(h.db, [{ nodePublicKey: 'N1', changedAt: t('02'), serverState: 'proposing' }]);
+            const rows = await h.db.select().from(nodeState).orderBy(nodeState.changedAt);
+            expect(rows.map((r) => r.serverState)).toEqual(['full', 'syncing']);
+        });
+
+        it('recordNodeObservations appends node changelogs only when persisted values change', async () => {
+            await nodes.recordNodeObservations(h.db, [obs()]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 }),
+            ]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({
+                    observedAt: t('03'),
+                    version: '2.1.0',
+                    serverState: 'syncing',
+                    newestLedger: 260,
+                    ledgerCount: 161,
+                }),
+            ]);
+
+            expect(
+                (await h.db.select().from(nodeVersion).orderBy(nodeVersion.changedAt)).map((r) => r.version),
+            ).toEqual(['2.0.0', '2.1.0']);
+            expect(
+                (await h.db.select().from(nodeState).orderBy(nodeState.changedAt)).map((r) => r.serverState),
+            ).toEqual(['full', 'syncing']);
+            const coverageRows = await h.db.select().from(nodeCoverage);
+            expect(coverageRows).toHaveLength(1);
+            expect(firstRow(coverageRows)).toMatchObject({ newestLedger: 260, ledgerCount: 161 });
+        });
+
+        it('recordNodeObservations records listed-only version changes without opening prune epochs', async () => {
+            await nodes.recordNodeObservations(h.db, [obs()]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({
+                    observedAt: t('02'),
+                    direct: false,
+                    version: '9.9.9',
+                    oldestLedger: 150,
+                    newestLedger: 240,
+                    ledgerCount: 91,
+                }),
+            ]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({ observedAt: t('03'), version: '2.1.0', newestLedger: 260, ledgerCount: 161 }),
+            ]);
+
+            expect(
+                (await h.db.select().from(nodeVersion).orderBy(nodeVersion.changedAt)).map((r) => r.version),
+            ).toEqual(['2.0.0', '9.9.9', '2.1.0']);
+            expect(await h.db.select().from(nodeCoverage)).toHaveLength(1);
+        });
+
+        it('recordNodeCoverage inserts the first epoch and creates the node anchor', async () => {
+            await nodes.recordNodeCoverage(h.db, [cov()]);
+            expect(await h.db.select().from(node)).toHaveLength(1);
+            const rows = await currentCoverage();
             expect(rows).toHaveLength(1);
-            expect(firstRow(rows).serverState).toBe('full');
+            expect(firstRow(rows)).toMatchObject({ oldestLedger: 100, newestLedger: 200, ledgerRanges: 1 });
+        });
+
+        it('recordNodeCoverage updates the current row in place on a no-prune crawl (no new row)', async () => {
+            await nodes.recordNodeCoverage(h.db, [cov()]);
+            await nodes.recordNodeCoverage(h.db, [cov({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 })]);
+            const all = await h.db.select().from(nodeCoverage);
+            expect(all).toHaveLength(1); // updated in place, not appended
+            expect(firstRow(all)).toMatchObject({ newestLedger: 240, ledgerCount: 141, oldestLedger: 100 });
+            expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
+        });
+
+        it('recordNodeCoverage supersedes and opens a new epoch on a prune', async () => {
+            await nodes.recordNodeCoverage(h.db, [cov()]);
+            await nodes.recordNodeCoverage(h.db, [
+                cov({ observedAt: t('02'), oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
+            ]);
+            const all = await h.db.select().from(nodeCoverage).orderBy(nodeCoverage.epochStart);
+            expect(all).toHaveLength(2);
+            expect(all[0]?.supersededAt?.toISOString()).toBe(t('02').toISOString());
+            expect(all[1]?.supersededAt).toBeNull();
+            expect(all[1]?.oldestLedger).toBe(150);
+            const current = await currentCoverage();
+            expect(current).toHaveLength(1); // one open row enforced by the partial unique index
+        });
+
+        it('recordNodeCoverage fills a second-hand-established span on the first direct reading (no false prune)', async () => {
+            // First sighting is second-hand: the span is recorded as unknown (null), only liveness.
+            await nodes.recordNodeCoverage(h.db, [cov({ direct: false, oldestLedger: 1000, ledgerRanges: 1 })]);
+            const seeded = firstRow(await currentCoverage());
+            expect(seeded.oldestLedger).toBeNull();
+            expect(seeded.newestLedger).toBe(200);
+            // First direct reading fills the real span in place, not as a new prune epoch.
+            await nodes.recordNodeCoverage(h.db, [
+                cov({ observedAt: t('02'), oldestLedger: 32570, newestLedger: 240, ledgerCount: 141 }),
+            ]);
+            const all = await h.db.select().from(nodeCoverage);
+            expect(all).toHaveLength(1); // filled in place, no epoch boundary
+            expect(firstRow(all)).toMatchObject({ oldestLedger: 32570, ledgerRanges: 1, newestLedger: 240 });
+        });
+
+        it('recordNodeCoverage does not open a false prune epoch from a second-hand listing', async () => {
+            await nodes.recordNodeCoverage(h.db, [cov()]);
+            await nodes.recordNodeCoverage(h.db, [
+                cov({ observedAt: t('02'), direct: false, oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
+            ]);
+            const all = await h.db.select().from(nodeCoverage);
+            expect(all).toHaveLength(1); // no new epoch
+            // oldest_ledger untouched by the listing, newest still refreshed for liveness.
+            expect(firstRow(all)).toMatchObject({ oldestLedger: 100, newestLedger: 240 });
+            expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
         });
 
         it('insertNodeProbe stores one row per probe', async () => {
-            await identity.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
+            await nodes.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
             await nodes.insertNodeProbe(h.db, [
-                { nodePublicKey: 'N1', observedAt: new Date('2026-03-01T00:00:01.000Z'), rttMs: 12, result: 'success' },
-                { nodePublicKey: 'N1', observedAt: new Date('2026-03-01T00:00:02.000Z'), rttMs: 15, result: 'success' },
+                { nodePublicKey: 'N1', observedAt: t('01'), rttMs: 12, result: 'success' },
+                { nodePublicKey: 'N1', observedAt: t('02'), rttMs: 15, result: 'success' },
             ]);
             const rows = await h.db.select().from(nodeProbe);
             expect(rows).toHaveLength(2);
+        });
+
+        it('toNodeAnchors keeps the earliest observed_at per node key', () => {
+            const anchors = nodes.toNodeAnchors([
+                { nodePublicKey: 'N1' as never, observedAt: t('03') },
+                { nodePublicKey: 'N1' as never, observedAt: t('01') },
+                { nodePublicKey: 'N2' as never, observedAt: t('02') },
+            ]);
+            const byKey = Object.fromEntries(anchors.map((a) => [a.publicKey, a.firstSeen.toISOString()]));
+            expect(byKey['N1']).toBe(t('01').toISOString());
+            expect(byKey['N2']).toBe(t('02').toISOString());
         });
     });
 
     describe('unl', () => {
         it('insertUnlSnapshot inserts list + entries and is idempotent', async () => {
-            await identity.insertValidatorIdentities(h.db, [
+            await validators.insertValidatorIdentities(h.db, [
                 { masterKey: 'V1', firstSeen: new Date() },
                 { masterKey: 'V2', firstSeen: new Date() },
             ]);
-            await identity.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'u', name: 'n' }]);
+            await unl.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'u', name: 'n' }]);
             const list = { publisherId: 'P1', listSequence: 1, acceptedAt: new Date() };
             const entries = [
                 { publisherId: 'P1', listSequence: 1, validatorMasterKey: 'V1' },
@@ -407,14 +576,14 @@ describeDb('repositories', () => {
         });
 
         it('insertUnlSnapshot writes the list row even with no entries', async () => {
-            await identity.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'u', name: 'n' }]);
+            await unl.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'u', name: 'n' }]);
             await unl.insertUnlSnapshot(h.db, { publisherId: 'P1', listSequence: 7, acceptedAt: new Date() }, []);
             expect(await h.db.select().from(unlList)).toHaveLength(1);
             expect(await h.db.select().from(unlListEntry)).toHaveLength(0);
         });
 
         it('closeNegativeUnl closes the validator open interval', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await unl.openNegativeUnl(h.db, [
                 { validatorMasterKey: 'V1', disabledFromIndex: 100, disabledFromTime: new Date() },
             ]);
@@ -429,7 +598,7 @@ describeDb('repositories', () => {
         });
 
         it('openNegativeUnl is idempotent on exact replay but rejects a second open interval', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             const open = { validatorMasterKey: 'V1', disabledFromIndex: 100, disabledFromTime: new Date() };
             await unl.openNegativeUnl(h.db, [open]);
             await unl.openNegativeUnl(h.db, [open]); // exact replay -> no-op
@@ -441,7 +610,7 @@ describeDb('repositories', () => {
         });
 
         it('closeNegativeUnl touches only the open interval when a closed one already exists', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await unl.openNegativeUnl(h.db, [{ validatorMasterKey: 'V1', disabledFromIndex: 100 }]);
             await unl.closeNegativeUnl(h.db, {
                 validatorMasterKey: 'V1',
@@ -462,7 +631,7 @@ describeDb('repositories', () => {
         });
 
         it('closeNegativeUnl rejects a backwards close (disabled_to < disabled_from)', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await unl.openNegativeUnl(h.db, [{ validatorMasterKey: 'V1', disabledFromIndex: 300 }]);
             await expectRejectsWithCode(
                 unl.closeNegativeUnl(h.db, {
@@ -475,7 +644,7 @@ describeDb('repositories', () => {
         });
 
         it('closeNegativeUnl rejects a close when no interval is open', async () => {
-            await identity.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await expect(
                 unl.closeNegativeUnl(h.db, {
                     validatorMasterKey: 'V1',
@@ -486,15 +655,32 @@ describeDb('repositories', () => {
         });
     });
 
-    describe('ops', () => {
-        it('startCrawl returns an id and finishCrawl closes the run', async () => {
-            const crawlId = await ops.startCrawl(h.db, new Date('2026-04-01T00:00:00.000Z'));
-            expect(typeof crawlId).toBe('number');
-            await ops.finishCrawl(h.db, crawlId, {
+    describe('crawl runs', () => {
+        it('reapInterruptedCrawls + insertCrawlStart leaves exactly one open run', async () => {
+            const t1 = new Date('2026-04-01T00:00:00.000Z');
+            const t2 = new Date('2026-04-01T00:02:00.000Z');
+            await crawlRuns.reapInterruptedCrawls(h.db, t1);
+            await crawlRuns.insertCrawlStart(h.db, t1);
+            // A second start without a finish reaps the first as interrupted, then opens a new run.
+            await crawlRuns.reapInterruptedCrawls(h.db, t2);
+            await crawlRuns.insertCrawlStart(h.db, t2);
+            const rows = await h.db.select().from(crawlRun).orderBy(crawlRun.startedAt);
+            expect(rows).toHaveLength(2);
+            expect(rows[0]?.result).toBe('interrupted');
+            expect(rows[0]?.finishedAt?.toISOString()).toBe(t2.toISOString());
+            expect(rows[1]?.finishedAt).toBeNull();
+        });
+
+        it('finishCrawlRun closes the requested open run', async () => {
+            const startedAt = new Date('2026-04-01T00:00:00.000Z');
+            const crawlId = await crawlRuns.insertCrawlStart(h.db, startedAt);
+            const result = await crawlRuns.finishCrawlRun(h.db, {
+                crawlId,
                 finishedAt: new Date('2026-04-01T00:02:00.000Z'),
                 nodesDiscovered: 42,
                 result: 'success',
             });
+            expect(Result.isOk(result)).toBe(true);
             const rows = await h.db.select().from(crawlRun);
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).nodesDiscovered).toBe(42);
@@ -502,6 +688,23 @@ describeDb('repositories', () => {
             expect(firstRow(rows).finishedAt).not.toBeNull();
         });
 
+        it('finishCrawlRun returns a tagged error when no matching run is open', async () => {
+            const result = await crawlRuns.finishCrawlRun(h.db, {
+                crawlId: crawlRunId(1),
+                finishedAt: new Date('2026-04-01T00:02:00.000Z'),
+                nodesDiscovered: 1,
+                result: 'success',
+            });
+            expect(Result.isError(result)).toBe(true);
+            if (!Result.isError(result)) {
+                throw new Error('expected finishCrawlRun to fail');
+            }
+            expect(result.error).toMatchObject({ _tag: 'CrawlRunNotOpen' });
+            expect(await h.db.select().from(crawlRun)).toHaveLength(0);
+        });
+    });
+
+    describe('ops', () => {
         it('insertObserverStatus appends a heartbeat sample', async () => {
             await ops.insertObserverStatus(h.db, [
                 { observedAt: new Date('2026-04-01T00:00:00.000Z'), connectedNodes: 7, version: '1.0.0' },

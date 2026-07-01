@@ -1,6 +1,5 @@
 import { Result, TaggedError } from 'better-result';
-import { describeType } from './describe-type.ts';
-import type { Parsed } from './parsed.ts';
+import { describeType, type Parsed } from './parse.ts';
 
 const canonicalLedgerHashPattern = /^[A-F0-9]{64}$/;
 

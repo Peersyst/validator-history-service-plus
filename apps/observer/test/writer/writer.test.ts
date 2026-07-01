@@ -1,7 +1,9 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { parseLedgerHash, parseLedgerIndex, Result, type Fact, type FactBatch, type FactForTable } from '@vhs-plus/domain';
+import { parseLedgerHash, parseLedgerIndex, Result } from '@vhs-plus/domain';
+import type { Fact, FactBatch, FactForTable } from '@vhs-plus/facts';
 import pino from 'pino';
-import { Writer, type PersistFactBatch } from '../../src/writer/writer.ts';
+import type { Logger } from '../../src/runtime/logger.ts';
+import { Writer, WriterQueueFullError, type PersistFactBatch } from '../../src/writer/writer.ts';
 
 const silentLogger = (): pino.Logger => pino({ level: 'silent' });
 
@@ -43,6 +45,16 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
         case 'collector_event':
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
+        case 'node_version':
+            calls.push({ table: batch.table, facts: [...batch.facts] });
+            break;
+        case 'node_state':
+            calls.push({ table: batch.table, facts: [...batch.facts] });
+            break;
+        default: {
+            const unhandledBatch: never = batch;
+            throw new Error(`Unhandled fact batch: ${String(unhandledBatch)}`);
+        }
     }
 }
 
@@ -54,7 +66,10 @@ function findCall<Table extends Fact['table']>(
 }
 
 // Records every (table, facts) the writer hands to persistence, optionally failing one table.
-function recordingPersistFactBatch(failTable?: Fact['table']): { persistFactBatch: PersistFactBatch; calls: RecordedCall[] } {
+function recordingPersistFactBatch(failTable?: Fact['table']): {
+    persistFactBatch: PersistFactBatch;
+    calls: RecordedCall[];
+} {
     const calls: RecordedCall[] = [];
     const persistFactBatch: PersistFactBatch = async (batch) => {
         recordBatch(calls, batch);
@@ -63,6 +78,21 @@ function recordingPersistFactBatch(failTable?: Fact['table']): { persistFactBatc
         }
     };
     return { persistFactBatch, calls };
+}
+
+function recordingLogger(): { logger: Logger; errorCount: () => number } {
+    let errors = 0;
+    return {
+        logger: {
+            debug() {},
+            info() {},
+            warn() {},
+            error() {
+                errors++;
+            },
+        },
+        errorCount: () => errors,
+    };
 }
 
 const ledgerFact = (id: number, shape: Fact['shape'] = 'sample'): FactForTable<'ledger'> => ({
@@ -93,7 +123,13 @@ const validationFact = (id: number, shape: Fact['shape'] = 'sample'): FactForTab
 describe('writer', () => {
     it('flushes facts grouped by their target table', async () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
-        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger(),
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+        });
 
         writer.enqueue(validationFact(1));
         writer.enqueue(ledgerFact(2));
@@ -109,7 +145,13 @@ describe('writer', () => {
 
     it('does nothing when the queue is empty', async () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
-        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger(),
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+        });
 
         await writer.flush();
 
@@ -118,7 +160,13 @@ describe('writer', () => {
 
     it('flushes automatically once the batch size is reached', async () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
-        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 2, flushIntervalMs: 1000 });
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger(),
+            maxBufferedFacts: 100,
+            batchSize: 2,
+            flushIntervalMs: 1000,
+        });
 
         writer.enqueue(validationFact(1));
         expect(calls).toHaveLength(0);
@@ -134,7 +182,13 @@ describe('writer', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const { persistFactBatch, calls } = recordingPersistFactBatch();
-            const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 100 });
+            const writer = new Writer({
+                persistFactBatch,
+                logger: silentLogger(),
+                maxBufferedFacts: 100,
+                batchSize: 100,
+                flushIntervalMs: 100,
+            });
             await writer.start();
 
             writer.enqueue(ledgerFact(1));
@@ -150,7 +204,14 @@ describe('writer', () => {
 
     it('drops the oldest sample facts beyond capacity, keeping changelog facts', async () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
-        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 3, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger(),
+            maxBufferedFacts: 3,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            now: fixedClock(),
+        });
 
         writer.enqueue(validationFact(1)); // oldest sample, dropped
         writer.enqueue(validationFact(2, 'changelog')); // never dropped
@@ -169,7 +230,14 @@ describe('writer', () => {
 
     it('records dropped sample facts as a collector_event', async () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
-        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 1, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger(),
+            maxBufferedFacts: 1,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            now: fixedClock(),
+        });
 
         writer.enqueue(validationFact(1));
         writer.enqueue(validationFact(2)); // drops 1 oldest sample
@@ -190,7 +258,14 @@ describe('writer', () => {
 
     it('does not accumulate failed backpressure events beyond the sample buffer', async () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch('collector_event');
-        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 1, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger(),
+            maxBufferedFacts: 1,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            now: fixedClock(),
+        });
 
         writer.enqueue(validationFact(1));
         writer.enqueue(validationFact(2)); // creates one backpressure event, which fails to write
@@ -207,23 +282,38 @@ describe('writer', () => {
         expect(eventCalls.map((c) => c.facts.length)).toEqual([1, 1]);
     });
 
-    it('never drops changelog facts even when over capacity', async () => {
+    it('rejects changelog facts when no sample can be dropped to stay within capacity', async () => {
+        const { logger, errorCount } = recordingLogger();
         const { persistFactBatch, calls } = recordingPersistFactBatch();
-        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 2, batchSize: 100, flushIntervalMs: 1000, now: fixedClock() });
+        const writer = new Writer({
+            persistFactBatch,
+            logger,
+            maxBufferedFacts: 2,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            now: fixedClock(),
+        });
 
         writer.enqueue(validationFact(1, 'changelog'));
         writer.enqueue(validationFact(2, 'changelog'));
-        writer.enqueue(validationFact(3, 'changelog'));
+        expect(() => writer.enqueue(validationFact(3, 'changelog'))).toThrow(WriterQueueFullError);
         await writer.flush();
 
         const validations = findCall(calls, 'validation')?.facts.map((f) => f.payload.ledgerIndex);
-        expect(validations).toEqual([1, 2, 3]);
+        expect(validations).toEqual([1, 2]);
+        expect(errorCount()).toBe(1);
         expect(calls.some((c) => c.table === 'collector_event')).toBe(false);
     });
 
     it('drains remaining facts on stop', async () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
-        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 100000 });
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger(),
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 100000,
+        });
         await writer.start();
 
         writer.enqueue(ledgerFact(1));
@@ -235,25 +325,27 @@ describe('writer', () => {
     });
 
     it('isolates persistence failures per table', async () => {
-        let errors = 0;
-        const logger = silentLogger();
-        logger.error = (() => void errors++) as typeof logger.error;
+        const { logger, errorCount } = recordingLogger();
         const { persistFactBatch, calls } = recordingPersistFactBatch('validation');
-        const writer = new Writer({ persistFactBatch, logger, maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
+        const writer = new Writer({
+            persistFactBatch,
+            logger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+        });
 
         writer.enqueue(validationFact(1));
         writer.enqueue(ledgerFact(2));
         await writer.flush();
 
-        expect(errors).toBe(1);
+        expect(errorCount()).toBe(1);
         expect(calls.some((c) => c.table === 'ledger')).toBe(true);
     });
 
     it('retries failed batches on a later flush', async () => {
-        let errors = 0;
         let failValidation = true;
-        const logger = silentLogger();
-        logger.error = (() => void errors++) as typeof logger.error;
+        const { logger, errorCount } = recordingLogger();
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
             recordBatch(calls, batch);
@@ -262,14 +354,20 @@ describe('writer', () => {
                 throw new Error('persist failed for validation');
             }
         };
-        const writer = new Writer({ persistFactBatch, logger, maxBufferedFacts: 100, batchSize: 100, flushIntervalMs: 1000 });
+        const writer = new Writer({
+            persistFactBatch,
+            logger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+        });
 
         writer.enqueue(validationFact(1, 'changelog'));
         writer.enqueue(ledgerFact(2));
         await writer.flush();
         await writer.flush();
 
-        expect(errors).toBe(1);
+        expect(errorCount()).toBe(1);
         expect(calls.map((c) => c.table)).toEqual(['validation', 'ledger', 'validation']);
         const retried = calls[2];
         if (retried?.table !== 'validation') {
@@ -296,7 +394,13 @@ describe('writer', () => {
                 throw new Error('persist failed for validation');
             }
         };
-        const writer = new Writer({ persistFactBatch, logger: silentLogger(), maxBufferedFacts: 3, batchSize: 3, flushIntervalMs: 1000 });
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger(),
+            maxBufferedFacts: 3,
+            batchSize: 3,
+            flushIntervalMs: 1000,
+        });
 
         writer.enqueue(validationFact(1));
         writer.enqueue(validationFact(2));

@@ -92,6 +92,31 @@ describeDb('schema constraints', () => {
         );
     });
 
+    it('rejects contradictory crawl_run lifecycle states', async () => {
+        await expectRejectsWithCode(
+            h.db.insert(crawlRun).values({
+                startedAt: new Date('2026-04-01T00:00:00.000Z'),
+                result: 'success',
+            }),
+            '23514',
+        );
+        await expectRejectsWithCode(
+            h.db.insert(crawlRun).values({
+                startedAt: new Date('2026-04-01T00:01:00.000Z'),
+                finishedAt: new Date('2026-04-01T00:02:00.000Z'),
+            }),
+            '23514',
+        );
+    });
+
+    it('rejects a second open crawl_run', async () => {
+        await h.db.insert(crawlRun).values({ startedAt: new Date('2026-04-01T00:00:00.000Z') });
+        await expectRejectsWithCode(
+            h.db.insert(crawlRun).values({ startedAt: new Date('2026-04-01T00:01:00.000Z') }),
+            '23505',
+        );
+    });
+
     it('rejects a second open negative_unl interval for the same validator', async () => {
         await h.db.insert(validator).values({ masterKey: 'V2', firstSeen: new Date() }).onConflictDoNothing();
         await h.db.insert(negativeUnl).values({ validatorMasterKey: 'V2', disabledFromIndex: 100 });

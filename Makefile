@@ -2,7 +2,7 @@ OBSERVER := @vhs-plus/observer
 
 .DEFAULT_GOAL := help
 
-.PHONY: help install run dev start build test lint typecheck generate-migrations migrate dev-migrate clean
+.PHONY: help install run dev start build test lint typecheck format generate-migrations migrate dev-migrate skills clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -31,6 +31,9 @@ lint: ## Lint all packages (turbo)
 typecheck: ## Type-check all packages (turbo)
 	pnpm check-types
 
+format: ## Format all supported files with Prettier
+	pnpm exec prettier --write .
+
 generate-migrations: ## Generate Postgres migration files from the Drizzle schema
 	pnpm db:generate
 
@@ -39,6 +42,9 @@ migrate: ## Apply existing Postgres migrations using DATABASE_URL
 
 dev-migrate: ## Apply existing Postgres migrations to the local Docker database
 	pnpm db:migrate:dev
+
+skills: ## Install skills
+	npx skills experimental_install
 
 clean: ## Remove build artifacts (turbo)
 	pnpm clean

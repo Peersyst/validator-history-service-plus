@@ -62,7 +62,10 @@ export class Scheduler implements Component {
 
     private trigger(state: TaskState): void {
         if (state.inFlight) {
-            this.logger.debug({ task: state.task.name }, 'skipping tick, previous run still in flight');
+            this.logger.debug(
+                { module: 'scheduler', data: { task: state.task.name } },
+                'skipping tick, previous run still in flight',
+            );
             return;
         }
         const abortController = new AbortController();
@@ -76,10 +79,16 @@ export class Scheduler implements Component {
                 });
             } catch (error) {
                 if (abortController.signal.aborted) {
-                    this.logger.debug({ task: state.task.name, errorTag: 'TaskCancelled' }, 'scheduled task cancelled');
+                    this.logger.debug(
+                        { module: 'scheduler', data: { task: state.task.name, errorTag: 'TaskCancelled' } },
+                        'scheduled task cancelled',
+                    );
                     return;
                 }
-                this.logger.error({ task: state.task.name, err: error }, 'scheduled task failed');
+                this.logger.error(
+                    { module: 'scheduler', err: error, data: { task: state.task.name } },
+                    'scheduled task failed',
+                );
             } finally {
                 if (state.abortController === abortController) {
                     state.abortController = undefined;

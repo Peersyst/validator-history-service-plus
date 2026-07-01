@@ -4,3 +4,5 @@ dist/
 .direnv/
 coverage/
 .env
+/.idea
+/.agents/skills

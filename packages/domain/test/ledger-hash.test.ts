@@ -1,5 +1,11 @@
 import { describe, expect, it } from '@jest/globals';
-import { InvalidLedgerHashError, ledgerHashToString, parseLedgerHash, Result, type InvalidLedgerHashReason } from '../src/index.ts';
+import {
+    InvalidLedgerHashError,
+    ledgerHashToString,
+    parseLedgerHash,
+    Result,
+    type InvalidLedgerHashReason,
+} from '../src/index.ts';
 
 const canonicalLedgerHash = 'A'.repeat(64);
 
