@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { createCrawlFetcher, type HttpGet } from '../../src/crawl/fetch-crawl.ts';
+import { createCrawlFetcher, readCrawlResponseJson, type HttpGet } from '../../src/crawl/fetch-crawl.ts';
 
 const validBody = {
     server: { pubkey_node: 'nX', complete_ledgers: '1-2' },
@@ -53,5 +53,36 @@ describe('createCrawlFetcher', () => {
         const fetcher = createCrawlFetcher({ httpGet });
         const res = await fetcher('host', undefined, new AbortController().signal);
         expect(res).toEqual({ ok: false, reason: 'error' });
+    });
+});
+
+describe('readCrawlResponseJson', () => {
+    it('parses a response body within the byte limit', async () => {
+        const body = JSON.stringify(validBody);
+        const response = new Response(body, { headers: { 'content-length': String(body.length) } });
+
+        await expect(readCrawlResponseJson(response, 1024)).resolves.toEqual(validBody);
+    });
+
+    it('rejects a response when content-length is above the byte limit', async () => {
+        let cancelled = false;
+        const response = new Response(
+            new ReadableStream({
+                cancel() {
+                    cancelled = true;
+                },
+            }),
+            { headers: { 'content-length': '1025' } },
+        );
+
+        await expect(readCrawlResponseJson(response, 1024)).rejects.toThrow('crawl response body too large');
+        expect(cancelled).toBe(true);
+    });
+
+    it('rejects a streamed response that crosses the byte limit', async () => {
+        const body = JSON.stringify({ value: 'x'.repeat(1024) });
+        const response = new Response(body, { headers: { 'content-length': '1' } });
+
+        await expect(readCrawlResponseJson(response, 64)).rejects.toThrow('crawl response body too large');
     });
 });

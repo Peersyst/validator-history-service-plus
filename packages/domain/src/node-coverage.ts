@@ -3,6 +3,11 @@
 // open a new prune epoch. The store owns coverage state, and IO stays at that boundary.
 import type { NodeCoverageObservation } from './observations.ts';
 
+/** A changelog row is appended on the first observed value or when the value changes. */
+export function firstObservationOrChanged(prev: string | undefined, next: string): boolean {
+    return prev === undefined || prev !== next;
+}
+
 /** The current coverage row fields the prune decision needs. */
 export interface NodeCoverageCurrent {
     readonly oldestLedger: number | null;
@@ -51,7 +56,10 @@ export type NodeCoverageDecision =
  * - both spans known and `oldest`/`ranges` differ -> open a new prune epoch.
  * - otherwise -> update the current row's `newest`/`count`/`last_seen` in place.
  */
-export function decideNodeCoverage(current: NodeCoverageCurrent | undefined, obs: NodeCoverageObservation): NodeCoverageDecision {
+export function decideNodeCoverage(
+    current: NodeCoverageCurrent | undefined,
+    obs: NodeCoverageObservation,
+): NodeCoverageDecision {
     const qualified = obs.direct && obs.oldestLedger !== null && obs.ledgerRanges !== null;
 
     if (current === undefined) {
@@ -76,7 +84,12 @@ export function decideNodeCoverage(current: NodeCoverageCurrent | undefined, obs
     if (obs.oldestLedger !== current.oldestLedger || obs.ledgerRanges !== current.ledgerRanges) {
         return {
             kind: 'open-epoch',
-            epoch: { oldestLedger: obs.oldestLedger, ledgerRanges: obs.ledgerRanges, newestLedger: obs.newestLedger, ledgerCount: obs.ledgerCount },
+            epoch: {
+                oldestLedger: obs.oldestLedger,
+                ledgerRanges: obs.ledgerRanges,
+                newestLedger: obs.newestLedger,
+                ledgerCount: obs.ledgerCount,
+            },
         };
     }
     return { kind: 'update', patch };
@@ -86,7 +99,8 @@ export function decideNodeCoverage(current: NodeCoverageCurrent | undefined, obs
 // newest must not pull the liveness signal backward, so a non-advancing observation keeps the current
 // values.
 function advanceCoverage(current: NodeCoverageCurrent, obs: NodeCoverageObservation): NodeCoveragePatch {
-    const advances = obs.newestLedger !== null && (current.newestLedger === null || obs.newestLedger >= current.newestLedger);
+    const advances =
+        obs.newestLedger !== null && (current.newestLedger === null || obs.newestLedger >= current.newestLedger);
     return advances
         ? { newestLedger: obs.newestLedger, ledgerCount: obs.ledgerCount }
         : { newestLedger: current.newestLedger, ledgerCount: current.ledgerCount };

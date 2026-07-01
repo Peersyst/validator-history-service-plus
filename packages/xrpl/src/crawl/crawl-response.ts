@@ -1,4 +1,4 @@
-import { asRecord, toIntOrNull, toNumberOrNull, toStringOrNull } from '../json.ts';
+import { asRecord, toIntOrNull, toNumberOrNull, toPortOrNull, toStringOrNull } from '../value-parsers.ts';
 import type { CrawlPeer, CrawlServer, RawCrawl } from './types.ts';
 import { normalizeVersion } from './version.ts';
 
@@ -38,7 +38,7 @@ export function parseCrawlPeer(entry: unknown): CrawlPeer | null {
         publicKey,
         type: toStringOrNull(peer.type),
         ip: toStringOrNull(peer.ip),
-        port: toIntOrNull(peer.port),
+        port: toPortOrNull(peer.port),
         completeLedgers: toStringOrNull(peer.complete_ledgers),
         version: normalizeVersion(toStringOrNull(peer.version)),
         uptimeS: toIntOrNull(peer.uptime),

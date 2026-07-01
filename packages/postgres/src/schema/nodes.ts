@@ -1,4 +1,14 @@
-import { pgTable, text, bigint, integer, doublePrecision, timestamp, primaryKey, index, uniqueIndex } from 'drizzle-orm/pg-core';
+import {
+    pgTable,
+    text,
+    bigint,
+    integer,
+    doublePrecision,
+    timestamp,
+    primaryKey,
+    index,
+    uniqueIndex,
+} from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 
 export const node = pgTable('node', {

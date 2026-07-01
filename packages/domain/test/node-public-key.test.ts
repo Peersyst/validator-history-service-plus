@@ -1,10 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import {
-    InvalidNodePublicKeyError,
-    nodePublicKeyToString,
-    parseNodePublicKey,
-    Result,
-} from '../src/index.ts';
+import { InvalidNodePublicKeyError, nodePublicKeyToString, parseNodePublicKey, Result } from '../src/index.ts';
 import { encodeNodePublic } from 'ripple-address-codec';
 
 // Build a guaranteed-valid node public key from raw 33 bytes. Derive its base64 peer-listing form.

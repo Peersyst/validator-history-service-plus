@@ -1,11 +1,11 @@
 import {
     interruptedCrawlRunResult,
     isCrawlIncompleteResult,
-    makeCrawlIncompleteEvent,
     Result,
     type CrawlRunId,
     type CrawlRunResult,
 } from '@vhs-plus/domain';
+import { makeCrawlIncompleteEvent } from '@vhs-plus/facts';
 import { crawl, type CrawlData, type CrawlFetcher, type CrawlSeed, type NormalizeKey } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { TaskContext } from '../../runtime/scheduler.ts';

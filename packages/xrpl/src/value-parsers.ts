@@ -1,5 +1,5 @@
 /**
- * Boundary coercion primitives for raw JSON bodies returned by rippled endpoints.
+ * Primitive value parsers for raw JSON bodies returned by rippled endpoints.
  * rippled emits numeric metrics as strings and omits absent fields, so callers narrow
  * unknown values into typed-or-null here before building domain-facing records.
  */
@@ -26,4 +26,9 @@ export function toNumberOrNull(value: unknown): number | null {
 export function toIntOrNull(value: unknown): number | null {
     const n = toNumberOrNull(value);
     return n === null ? null : Math.trunc(n);
+}
+
+export function toPortOrNull(value: unknown): number | null {
+    const port = typeof value === 'number' && Number.isInteger(value) ? value : null;
+    return port !== null && port >= 1 && port <= 65535 ? port : null;
 }

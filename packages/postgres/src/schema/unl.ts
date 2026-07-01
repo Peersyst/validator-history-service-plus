@@ -60,6 +60,9 @@ export const negativeUnl = pgTable(
             .on(t.validatorMasterKey)
             .where(sql`${t.disabledToIndex} is null`),
         // A close must not run backwards. A stale or duplicate close fails loudly here.
-        check('negative_unl_interval_order', sql`${t.disabledToIndex} is null or ${t.disabledToIndex} >= ${t.disabledFromIndex}`),
+        check(
+            'negative_unl_interval_order',
+            sql`${t.disabledToIndex} is null or ${t.disabledToIndex} >= ${t.disabledFromIndex}`,
+        ),
     ],
 );

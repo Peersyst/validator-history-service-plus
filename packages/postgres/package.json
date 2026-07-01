@@ -28,6 +28,7 @@
     "version": "0.0.0",
     "dependencies": {
         "@vhs-plus/domain": "workspace:*",
+        "@vhs-plus/facts": "workspace:*",
         "drizzle-orm": "^0.45.2",
         "pg": "^8.22.0"
     }

@@ -1,7 +1,6 @@
 import { Result, TaggedError } from 'better-result';
 import { decodeNodePublic, encodeNodePublic } from 'ripple-address-codec';
-import { describeType } from './describe-type.ts';
-import type { Parsed } from './parsed.ts';
+import { describeType, type Parsed } from './parse.ts';
 
 /** A canonical base58 XRPL node public key that has passed {@link parseNodePublicKey}. */
 export type NodePublicKey = Parsed<string, 'NodePublicKey'>;

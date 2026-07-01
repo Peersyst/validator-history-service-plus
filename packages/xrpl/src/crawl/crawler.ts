@@ -1,57 +1,11 @@
 import type { CrawlIncompleteReason, CrawlResult, NodeObservation, NodePublicKey } from '@vhs-plus/domain';
-import { parseCompleteLedgers } from '@vhs-plus/domain';
 import { isPublicIp, toIPv4Address } from './ip.ts';
-import { ledgerInRange } from './ledger-range.ts';
+import { ledgerInRange, parseCompleteLedgers } from './ledger-range.ts';
 import { Semaphore } from './semaphore.ts';
 import type { CrawlData, CrawlDeps, CrawlPeer, CrawlSeed, CrawlServer, RawCrawl } from './types.ts';
 
 type SeedStatus = 'reached' | CrawlIncompleteReason;
 type Endpoint = { readonly host: string; readonly port: number };
-
-/** Project a `complete_ledgers` string onto the four ledger-coverage fields of an observation. */
-function coverageOf(
-    completeLedgers: string | null,
-): Pick<NodeObservation, 'oldestLedger' | 'newestLedger' | 'ledgerRanges' | 'ledgerCount'> {
-    const cov = parseCompleteLedgers(completeLedgers);
-    return {
-        oldestLedger: cov?.oldest ?? null,
-        newestLedger: cov?.newest ?? null,
-        ledgerRanges: cov?.rangeCount ?? null,
-        ledgerCount: cov?.ledgerCount ?? null,
-    };
-}
-
-/**
- * Resolve a peer's advertised endpoint to a reachable public one, or null when it cannot or must not be
- * crawled: listed-only peers (no ip/port), non-public addresses, and out-of-range ports are all rejected.
- * The SSRF guard keeps the crawler on public XRPL surfaces only. A null result must not mark the peer
- * seen, so a later sighting of the same key with a public endpoint can still be fetched directly.
- */
-function reachableEndpoint(peer: CrawlPeer): Endpoint | null {
-    if (peer.ip === null || peer.port === null) {
-        return null;
-    }
-    const host = toIPv4Address(peer.ip);
-    if (!isPublicIp(host) || peer.port < 1 || peer.port > 65535) {
-        return null;
-    }
-    return { host, port: peer.port };
-}
-
-/**
- * Reduce per-seed walk statuses into the run's overall result. Any seed that reached a live node is a
- * success. With none reached, a timeout outranks an error so a slow or unreachable network is not
- * reported as a hard failure.
- */
-function crawlResult(seedStatuses: readonly SeedStatus[]): CrawlResult {
-    if (seedStatuses.includes('reached')) {
-        return 'success';
-    }
-    if (seedStatuses.includes('timeout')) {
-        return 'timeout';
-    }
-    return 'error';
-}
 
 /**
  * Recursively walk `/crawl` from the seeds. Cycle prevention is by normalized key. Out-of-range and
@@ -160,4 +114,49 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
         result: crawlResult(seedStatuses),
         failedFetches,
     };
+}
+
+/** Project a `complete_ledgers` string onto the four ledger-coverage fields of an observation. */
+function coverageOf(
+    completeLedgers: string | null,
+): Pick<NodeObservation, 'oldestLedger' | 'newestLedger' | 'ledgerRanges' | 'ledgerCount'> {
+    const cov = parseCompleteLedgers(completeLedgers);
+    return {
+        oldestLedger: cov?.oldest ?? null,
+        newestLedger: cov?.newest ?? null,
+        ledgerRanges: cov?.rangeCount ?? null,
+        ledgerCount: cov?.ledgerCount ?? null,
+    };
+}
+
+/**
+ * Resolve a peer's advertised endpoint to a reachable public one, or null when it cannot or must not be
+ * crawled: listed-only peers (no ip/port), non-public addresses, and out-of-range ports are all rejected.
+ * The SSRF guard keeps the crawler on public XRPL surfaces only. A null result must not mark the peer
+ * seen, so a later sighting of the same key with a public endpoint can still be fetched directly.
+ */
+function reachableEndpoint(peer: CrawlPeer): Endpoint | null {
+    if (peer.ip === null || peer.port === null) {
+        return null;
+    }
+    const host = toIPv4Address(peer.ip);
+    if (!isPublicIp(host) || peer.port < 1 || peer.port > 65535) {
+        return null;
+    }
+    return { host, port: peer.port };
+}
+
+/**
+ * Reduce per-seed walk statuses into the run's overall result. Any seed that reached a live node is a
+ * success. With none reached, a timeout outranks an error so a slow or unreachable network is not
+ * reported as a hard failure.
+ */
+function crawlResult(seedStatuses: readonly SeedStatus[]): CrawlResult {
+    if (seedStatuses.includes('reached')) {
+        return 'success';
+    }
+    if (seedStatuses.includes('timeout')) {
+        return 'timeout';
+    }
+    return 'error';
 }

@@ -1,4 +1,4 @@
-import { makeBackpressureEvent, type Fact, type FactBatch, type PersistFactBatch } from '@vhs-plus/domain';
+import { makeBackpressureEvent, type Fact, type FactBatch, type PersistFactBatch } from '@vhs-plus/facts';
 import type { Component } from '../runtime/lifecycle.ts';
 import type { Logger } from '../runtime/logger.ts';
 

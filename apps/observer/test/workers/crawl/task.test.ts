@@ -1,5 +1,6 @@
 import { describe, it, expect } from '@jest/globals';
-import { parseCrawlRunId, Result, type CrawlRunId, type Fact, type NodeObservation, type NodePublicKey } from '@vhs-plus/domain';
+import { parseCrawlRunId, Result, type CrawlRunId, type NodeObservation, type NodePublicKey } from '@vhs-plus/domain';
+import type { Fact } from '@vhs-plus/facts';
 import type { CrawlFetcher, RawCrawl } from '@vhs-plus/xrpl';
 import { createCrawlTask } from '../../../src/workers/crawl/task.ts';
 import type { CrawlStore } from '../../../src/workers/crawl/store.ts';
@@ -114,7 +115,7 @@ describe('createCrawlTask', () => {
         ]);
     });
 
-    it('records observations every crawl without doing node-history change-gating', async () => {
+    it('records observations every crawl without doing node-coverage change-gating', async () => {
         const r = recorder();
         const task = createCrawlTask(baseDeps(r, seedGraph));
 

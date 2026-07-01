@@ -15,7 +15,15 @@ describe('parseCrawlResponse', () => {
             },
             overlay: {
                 active: [
-                    { public_key: 'pPeer', type: 'out', ip: '10.0.0.1', port: 51235, complete_ledgers: '150-200', version: '2.0.0', uptime: 10 },
+                    {
+                        public_key: 'pPeer',
+                        type: 'out',
+                        ip: '10.0.0.1',
+                        port: 51235,
+                        complete_ledgers: '150-200',
+                        version: '2.0.0',
+                        uptime: 10,
+                    },
                 ],
             },
         };
@@ -107,7 +115,7 @@ describe('parseCrawlPeer', () => {
                 public_key: 'pPeer',
                 type: 'out',
                 ip: '10.0.0.1',
-                port: '51235',
+                port: 51235,
                 complete_ledgers: '150-200',
                 version: 'xrpld-2.0.0-rc1',
                 uptime: 10,
@@ -121,6 +129,13 @@ describe('parseCrawlPeer', () => {
             version: '2.0.0-rc1',
             uptimeS: 10,
         });
+    });
+
+    it('discards non-integer or non-numeric advertised ports', () => {
+        expect(parseCrawlPeer({ public_key: 'p', port: '51235' })?.port).toBeNull();
+        expect(parseCrawlPeer({ public_key: 'p', port: 51235.5 })?.port).toBeNull();
+        expect(parseCrawlPeer({ public_key: 'p', port: 0 })?.port).toBeNull();
+        expect(parseCrawlPeer({ public_key: 'p', port: 65536 })?.port).toBeNull();
     });
 
     it('defaults absent optional fields to null', () => {

@@ -1,6 +1,6 @@
-import type { LedgerHash } from './ledger-hash.ts';
-import type { LedgerIndex } from './ledger-index.ts';
-import type { NodePublicKey } from './node-public-key.ts';
+import type { LedgerHash } from './values/ledger-hash.ts';
+import type { LedgerIndex } from './values/ledger-index.ts';
+import type { NodePublicKey } from './values/node-public-key.ts';
 
 export type ValidationStatus = 'full' | 'partial';
 
@@ -27,7 +27,7 @@ export interface ValidationObservation {
  * One node discovered in a crawl. `observedAt` is the per-node fetch time and also the anchor's
  * first-seen candidate. `direct` is true when the node was reached by its own `/crawl` (it reports
  * its own server block) and false for a listed-only peer (second-hand, carries only what the lister
- * advertised). The node-history write path derives `node_version`, `node_state`, and `node_coverage`
+ * advertised). The node-coverage write path derives `node_version`, `node_state`, and `node_coverage`
  * writes from this, and `direct` drives the second-hand guard on the coverage path.
  */
 export interface NodeObservation {
@@ -75,16 +75,6 @@ export interface NodeCoverageObservation {
     readonly newestLedger: number | null;
     readonly ledgerRanges: number | null;
     readonly ledgerCount: number | null;
-}
-
-/** Diagnostic event a collector (or the writer itself) records so ingestion health is queryable. */
-export interface CollectorEvent {
-    readonly observedAt: Date;
-    readonly kind: string;
-    readonly subject?: string | null;
-    readonly ledgerIndex?: LedgerIndex | null;
-    readonly reason?: string | null;
-    readonly count?: number | null;
 }
 
 /**

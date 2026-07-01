@@ -1,4 +1,4 @@
-import { createPersistFactBatch, createPostgresStore } from '@vhs-plus/postgres';
+import { createPostgresStore } from '@vhs-plus/postgres';
 import { createCrawlFetcherHandle } from '@vhs-plus/xrpl';
 import { createCrawlTask } from './workers/crawl/task.ts';
 import { loadConfig } from './runtime/config.ts';
@@ -39,7 +39,7 @@ async function main(): Promise<void> {
     };
 
     const writer = new Writer({
-        persistFactBatch: createPersistFactBatch(store),
+        persistFactBatch: store.persistFactBatch,
         logger,
         maxBufferedFacts: config.writerMaxBufferedFacts,
         batchSize: config.writerBatchSize,
@@ -67,7 +67,7 @@ async function main(): Promise<void> {
     scheduler.register(
         createCrawlTask({
             writer,
-            store,
+            store: store.crawl,
             fetchCrawl: crawlFetcher.fetchCrawl,
             seeds: config.crawlSeeds,
             intervalMs: config.crawlIntervalMs,

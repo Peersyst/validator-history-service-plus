@@ -11,14 +11,19 @@ import {
 } from '@vhs-plus/domain';
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { nodeCoverage, nodeProbe, nodeState, nodeVersion } from '../schema/index.ts';
-import { insertNodeIdentities, type NodeInsert } from './identity.ts';
+import { node, nodeCoverage, nodeGeo, nodeProbe, nodeState, nodeVersion } from '../schema/index.ts';
 
+// Row and operation types
+//
+export type NodeInsert = typeof node.$inferInsert;
 export type NodeVersionInsert = typeof nodeVersion.$inferInsert;
 export type NodeStateInsert = typeof nodeState.$inferInsert;
+export type NodeGeoInsert = typeof nodeGeo.$inferInsert;
 export type NodeCoverageInsert = typeof nodeCoverage.$inferInsert;
 export type NodeProbeInsert = typeof nodeProbe.$inferInsert;
 
+// Persistence projections
+//
 /** Persistence projection: a domain version observation to its `node_version` changelog row. */
 export function toNodeVersionRow(o: NodeVersionObservation): NodeVersionInsert {
     return { nodePublicKey: nodePublicKeyToString(o.nodePublicKey), changedAt: o.observedAt, version: o.version };
@@ -52,6 +57,13 @@ export function toNodeAnchors(
     ];
 }
 
+// Primitive writes
+//
+export async function insertNodeIdentities(db: Db, rows: NodeInsert[]): Promise<void> {
+    if (rows.length === 0) return;
+    await db.insert(node).values(rows).onConflictDoNothing();
+}
+
 // Changelog appenders. Callers decide whether a value changed. These only make replay idempotent on
 // the (node, changed_at) primary key.
 export async function appendNodeVersions(db: Db, rows: NodeVersionInsert[]): Promise<void> {
@@ -64,41 +76,42 @@ export async function appendNodeStates(db: Db, rows: NodeStateInsert[]): Promise
     await db.insert(nodeState).values(rows).onConflictDoNothing();
 }
 
+export async function appendNodeGeo(db: Db, rows: NodeGeoInsert[]): Promise<void> {
+    if (rows.length === 0) return;
+    await db.insert(nodeGeo).values(rows).onConflictDoNothing();
+}
+
 export async function insertNodeProbe(db: Db, rows: NodeProbeInsert[]): Promise<void> {
     if (rows.length === 0) return;
     await db.insert(nodeProbe).values(rows).onConflictDoNothing();
 }
 
-interface LatestNodeChangelogValues {
-    readonly versions: ReadonlyMap<string, string>;
-    readonly states: ReadonlyMap<string, string>;
+// Write workflows and state transitions
+//
+export async function recordNodeVersionObservations(
+    db: Db,
+    observations: readonly NodeVersionObservation[],
+): Promise<void> {
+    if (observations.length === 0) return;
+    await db.transaction(async (tx) => {
+        await insertNodeIdentities(tx, toNodeAnchors(observations));
+        await appendNodeVersions(tx, observations.map(toNodeVersionRow));
+    });
 }
 
-async function loadLatestNodeChangelogs(db: Db, keys: readonly string[]): Promise<LatestNodeChangelogValues> {
-    if (keys.length === 0) {
-        return { versions: new Map(), states: new Map() };
-    }
-    const versionRows = await db
-        .selectDistinctOn([nodeVersion.nodePublicKey], { key: nodeVersion.nodePublicKey, version: nodeVersion.version })
-        .from(nodeVersion)
-        .where(inArray(nodeVersion.nodePublicKey, keys))
-        .orderBy(nodeVersion.nodePublicKey, desc(nodeVersion.changedAt));
-    const stateRows = await db
-        .selectDistinctOn([nodeState.nodePublicKey], {
-            key: nodeState.nodePublicKey,
-            serverState: nodeState.serverState,
-        })
-        .from(nodeState)
-        .where(inArray(nodeState.nodePublicKey, keys))
-        .orderBy(nodeState.nodePublicKey, desc(nodeState.changedAt));
-    return {
-        versions: new Map(versionRows.map((r) => [r.key, r.version])),
-        states: new Map(stateRows.map((r) => [r.key, r.serverState])),
-    };
+export async function recordNodeStateObservations(
+    db: Db,
+    observations: readonly NodeStateObservation[],
+): Promise<void> {
+    if (observations.length === 0) return;
+    await db.transaction(async (tx) => {
+        await insertNodeIdentities(tx, toNodeAnchors(observations));
+        await appendNodeStates(tx, observations.map(toNodeStateRow));
+    });
 }
 
 /**
- * Apply one crawl's node observations as one node-history write. Version and state changelog rows
+ * Apply one crawl's node observations as one node-coverage write. Version and state changelog rows
  * are appended only when they differ from the latest persisted value, while ledger coverage is
  * applied against the current open coverage epoch.
  */
@@ -131,6 +144,36 @@ export async function recordNodeCoverage(db: Db, observations: readonly NodeCove
     await db.transaction(async (tx) => {
         await applyNodeCoverage(tx, observations, { insertAnchors: true });
     });
+}
+
+// Private DB helpers
+//
+interface LatestNodeChangelogValues {
+    readonly versions: ReadonlyMap<string, string>;
+    readonly states: ReadonlyMap<string, string>;
+}
+
+async function loadLatestNodeChangelogs(db: Db, keys: readonly string[]): Promise<LatestNodeChangelogValues> {
+    if (keys.length === 0) {
+        return { versions: new Map(), states: new Map() };
+    }
+    const versionRows = await db
+        .selectDistinctOn([nodeVersion.nodePublicKey], { key: nodeVersion.nodePublicKey, version: nodeVersion.version })
+        .from(nodeVersion)
+        .where(inArray(nodeVersion.nodePublicKey, keys))
+        .orderBy(nodeVersion.nodePublicKey, desc(nodeVersion.changedAt));
+    const stateRows = await db
+        .selectDistinctOn([nodeState.nodePublicKey], {
+            key: nodeState.nodePublicKey,
+            serverState: nodeState.serverState,
+        })
+        .from(nodeState)
+        .where(inArray(nodeState.nodePublicKey, keys))
+        .orderBy(nodeState.nodePublicKey, desc(nodeState.changedAt));
+    return {
+        versions: new Map(versionRows.map((r) => [r.key, r.version])),
+        states: new Map(stateRows.map((r) => [r.key, r.serverState])),
+    };
 }
 
 async function applyNodeCoverage(
@@ -204,19 +247,8 @@ async function applyNodeCoverage(
         });
 }
 
-function epochRow(key: string, observedAt: Date, epoch: NodeCoverageEpoch): NodeCoverageInsert {
-    return {
-        nodePublicKey: key,
-        epochStart: observedAt,
-        oldestLedger: epoch.oldestLedger,
-        ledgerRanges: epoch.ledgerRanges,
-        newestLedger: epoch.newestLedger,
-        ledgerCount: epoch.ledgerCount,
-        lastSeenAt: observedAt,
-        supersededAt: null,
-    };
-}
-
+// Private row builders and merge rules
+//
 function changedNodeVersionRows(
     observations: readonly NodeObservation[],
     latestVersions: ReadonlyMap<string, string>,
@@ -264,5 +296,18 @@ function toCoverageObservation(o: NodeObservation): NodeCoverageObservation {
         newestLedger: o.newestLedger ?? null,
         ledgerRanges: o.ledgerRanges ?? null,
         ledgerCount: o.ledgerCount ?? null,
+    };
+}
+
+function epochRow(key: string, observedAt: Date, epoch: NodeCoverageEpoch): NodeCoverageInsert {
+    return {
+        nodePublicKey: key,
+        epochStart: observedAt,
+        oldestLedger: epoch.oldestLedger,
+        ledgerRanges: epoch.ledgerRanges,
+        newestLedger: epoch.newestLedger,
+        ledgerCount: epoch.ledgerCount,
+        lastSeenAt: observedAt,
+        supersededAt: null,
     };
 }

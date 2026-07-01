@@ -160,7 +160,8 @@ CREATE TABLE "crawl_run" (
 	"finished_at" timestamp with time zone,
 	"nodes_discovered" integer,
 	"result" text,
-	CONSTRAINT "crawl_run_result_check" CHECK ("crawl_run"."result" is null or "crawl_run"."result" in ('success', 'timeout', 'error', 'interrupted'))
+	CONSTRAINT "crawl_run_result_check" CHECK ("crawl_run"."result" is null or "crawl_run"."result" in ('success', 'timeout', 'error', 'interrupted')),
+	CONSTRAINT "crawl_run_lifecycle_check" CHECK (("crawl_run"."finished_at" is null and "crawl_run"."result" is null) or ("crawl_run"."finished_at" is not null and "crawl_run"."result" is not null))
 );
 --> statement-breakpoint
 CREATE TABLE "observer_status" (
@@ -192,4 +193,5 @@ CREATE INDEX "ledger_close_brin" ON "ledger" USING brin ("close_time");--> state
 CREATE UNIQUE INDEX "node_coverage_one_current" ON "node_coverage" USING btree ("node_public_key") WHERE "node_coverage"."superseded_at" is null;--> statement-breakpoint
 CREATE INDEX "node_probe_observed_brin" ON "node_probe" USING brin ("observed_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "negative_unl_one_open" ON "negative_unl" USING btree ("validator_master_key") WHERE "negative_unl"."disabled_to_index" is null;--> statement-breakpoint
-CREATE INDEX "collector_event_observed_brin" ON "collector_event" USING brin ("observed_at");
+CREATE INDEX "collector_event_observed_brin" ON "collector_event" USING brin ("observed_at");--> statement-breakpoint
+CREATE UNIQUE INDEX "crawl_run_one_open" ON "crawl_run" USING btree ((1)) WHERE "crawl_run"."finished_at" is null;

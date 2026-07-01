@@ -1,10 +1,10 @@
 import type {
-    CollectorEvent,
     LedgerClose,
     NodeStateObservation,
     NodeVersionObservation,
     ValidationObservation,
-} from './observations.ts';
+} from '@vhs-plus/domain';
+import type { CollectorEvent } from './collector-events.ts';
 
 /**
  * A fact is one irreducible observation the observer sends to persistence, such as one observed
@@ -28,7 +28,7 @@ type FactPayloadByTable = {
     readonly collector_event: CollectorEvent;
 };
 
-/** Allowed fact table names, derived from the table -> payload map. */
+/** Allowed fact table names, derived from the table to payload map. */
 export type FactTable = keyof FactPayloadByTable;
 
 type FactEnvelope<Table extends FactTable, Payload> = {
@@ -61,30 +61,3 @@ export type FactBatch = {
  * maps `table` to its insert path, so the writer stays IO-free and decoupled from SQL.
  */
 export type PersistFactBatch = (batch: FactBatch) => Promise<void>;
-
-/** Diagnostic events the writer itself emits. `kind` stays an open set at the DB. */
-export const WriterEvent = {
-    kind: 'writer_backpressure',
-    reason: 'buffer_over_capacity',
-} as const;
-
-/**
- * Build the diagnostic fact the writer emits after dropping sample facts under backpressure. It
- * stays `sample`-shaped because it is best-effort telemetry, not product history, so it remains
- * eligible for the same memory fuse it reports on. `reason` stays groupable, while `count` carries
- * the dropped fact total for SQL aggregation.
- */
-export function makeBackpressureEvent(args: { observedAt: Date; dropped: number }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        shape: 'sample',
-        observedAt: args.observedAt,
-        payload: {
-            observedAt: args.observedAt,
-            kind: WriterEvent.kind,
-            subject: 'sample',
-            reason: WriterEvent.reason,
-            count: args.dropped,
-        },
-    };
-}

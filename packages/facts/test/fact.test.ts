@@ -1,14 +1,6 @@
 import { describe, it, expect } from '@jest/globals';
-import {
-    isCrawlIncompleteResult,
-    makeBackpressureEvent,
-    makeCrawlIncompleteEvent,
-    parseLedgerHash,
-    parseLedgerIndex,
-    Result,
-    type FactForTable,
-    type FactShape,
-} from '../src/index.ts';
+import { isCrawlIncompleteResult, parseLedgerHash, parseLedgerIndex, Result } from '@vhs-plus/domain';
+import { makeBackpressureEvent, makeCrawlIncompleteEvent, type FactForTable, type FactShape } from '../src/index.ts';
 
 const canonicalLedgerHash = 'A'.repeat(64);
 

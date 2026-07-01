@@ -1,6 +1,7 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
-import { parseLedgerHash, parseLedgerIndex, parseNodePublicKey, Result, type FactForTable } from '@vhs-plus/domain';
-import { createPersistFactBatch, createPostgresStore, type ObserverStore } from '../src/index.ts';
+import { parseLedgerHash, parseLedgerIndex, parseNodePublicKey, Result } from '@vhs-plus/domain';
+import type { FactForTable } from '@vhs-plus/facts';
+import { createPostgresStore, type ObserverStore } from '../src/index.ts';
 import { describeDb, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
 import { collectorEvent, ledger, node, nodeState, nodeVersion, validation, validator } from '../src/schema/index.ts';
 
@@ -87,12 +88,12 @@ const collectorEventFact = (): FactForTable<'collector_event'> => ({
 describeDb('persist fact batch', () => {
     let h: TestDb;
     let store: ObserverStore;
-    let persistFactBatch: ReturnType<typeof createPersistFactBatch>;
+    let persistFactBatch: ObserverStore['persistFactBatch'];
 
     beforeAll(async () => {
         h = await startTestDb();
         store = createPostgresStore(h.connectionString);
-        persistFactBatch = createPersistFactBatch(store);
+        persistFactBatch = store.persistFactBatch;
     }, 120_000);
 
     afterEach(async () => {
