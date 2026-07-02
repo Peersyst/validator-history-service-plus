@@ -65,9 +65,23 @@ function recordingLogger(): { logger: Logger; warns: LogFields[] } {
     };
 }
 
-function convert(json: unknown, deduper = createValidationDeduper()) {
+function convert(
+    json: unknown,
+    deduper = createValidationDeduper(),
+    filters: {
+        readonly expectedNetworkId?: number | null;
+        readonly latestLedgerIndex?: number | null;
+        readonly validationMaxLedgerLag?: number | null;
+    } = {},
+) {
     const logs = recordingLogger();
-    const facts = streamMessageToFacts({ message: parsed(json), arrivalTime, deduper, logger: logs.logger });
+    const facts = streamMessageToFacts({
+        message: parsed(json),
+        arrivalTime,
+        deduper,
+        logger: logs.logger,
+        ...filters,
+    });
     return { facts, warns: logs.warns, deduper };
 }
 
@@ -125,6 +139,39 @@ describe('streamMessageToFacts', () => {
         // A valid copy of the same validation from another node is still recorded.
         const good = convert(capturedValidation, deduper);
         expect(good.facts[0]).toMatchObject({ table: 'validation' });
+    });
+
+    it('rejects stream messages for another network when network_id is present', () => {
+        const validation = convert({ ...capturedValidation, network_id: 1 }, createValidationDeduper(), {
+            expectedNetworkId: 0,
+        });
+        expect(validation.facts[0]).toMatchObject({
+            table: 'collector_event',
+            payload: { kind: 'stream_message_rejected', subject: 'validationReceived', reason: 'network_id_mismatch' },
+        });
+
+        const ledger = convert({ ...capturedLedgerClosed, network_id: 1 }, createValidationDeduper(), {
+            expectedNetworkId: 0,
+        });
+        expect(ledger.facts[0]).toMatchObject({
+            table: 'collector_event',
+            payload: { kind: 'stream_message_rejected', subject: 'ledgerClosed', reason: 'network_id_mismatch' },
+        });
+    });
+
+    it('ignores stale validations behind the latest observed ledger window', () => {
+        const stale = convert({ ...capturedValidation, ledger_index: '105307000' }, createValidationDeduper(), {
+            latestLedgerIndex: 105308231,
+            validationMaxLedgerLag: 256,
+        });
+        expect(stale.facts).toEqual([]);
+        expect(stale.warns).toEqual([]);
+
+        const current = convert(capturedValidation, createValidationDeduper(), {
+            latestLedgerIndex: 105308231,
+            validationMaxLedgerLag: 256,
+        });
+        expect(current.facts[0]).toMatchObject({ table: 'validation' });
     });
 
     it('uppercases a lowercase ledger hash before validation and persistence', () => {

@@ -32,6 +32,9 @@ export function streamMessageToFacts(args: {
     readonly arrivalTime: Date;
     readonly deduper: ValidationDeduper;
     readonly logger: Logger;
+    readonly expectedNetworkId?: number | null;
+    readonly latestLedgerIndex?: number | null;
+    readonly validationMaxLedgerLag?: number | null;
 }): readonly Fact[] {
     switch (args.message.type) {
         case 'validation':
@@ -47,9 +50,34 @@ interface ConvertContext {
     readonly arrivalTime: Date;
     readonly deduper: ValidationDeduper;
     readonly logger: Logger;
+    readonly expectedNetworkId?: number | null;
+    readonly latestLedgerIndex?: number | null;
+    readonly validationMaxLedgerLag?: number | null;
 }
 
 function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): readonly Fact[] {
+    if (networkMismatched(raw.networkId, ctx.expectedNetworkId)) {
+        return [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, 'network_id_mismatch')];
+    }
+    const ledgerIndex = parseLedgerIndex(raw.ledgerIndex);
+    if (Result.isError(ledgerIndex)) {
+        return [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, 'invalid_ledger_index')];
+    }
+    if (isStaleValidationLedger(ledgerIndex.value, ctx.latestLedgerIndex, ctx.validationMaxLedgerLag)) {
+        ctx.logger.debug(
+            {
+                module: 'streams',
+                data: {
+                    streamType: VALIDATION_RECEIVED_STREAM_TYPE,
+                    reason: 'stale_validation_ledger',
+                    ledgerIndex: ledgerIndex.value,
+                    latestLedgerIndex: ctx.latestLedgerIndex,
+                },
+            },
+            'stream validation ignored',
+        );
+        return [];
+    }
     // Durable attribution requires the stream master key. Without a valid one the fact is rejected
     // rather than stored under a signing key.
     if (raw.masterKey === null) {
@@ -58,10 +86,6 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     const masterKey = parseValidatorPublicKey(raw.masterKey);
     if (Result.isError(masterKey)) {
         return [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, 'invalid_master_key')];
-    }
-    const ledgerIndex = parseLedgerIndex(raw.ledgerIndex);
-    if (Result.isError(ledgerIndex)) {
-        return [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, 'invalid_ledger_index')];
     }
     const ledgerHash = parseLedgerHash(raw.ledgerHash.toUpperCase());
     if (Result.isError(ledgerHash)) {
@@ -99,6 +123,9 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
 }
 
 function ledgerToFacts(raw: RawLedgerClosedMessage, ctx: ConvertContext): readonly Fact[] {
+    if (networkMismatched(raw.networkId, ctx.expectedNetworkId)) {
+        return [reject(ctx, LEDGER_CLOSED_STREAM_TYPE, 'network_id_mismatch')];
+    }
     const ledgerIndex = parseLedgerIndex(raw.ledgerIndex);
     if (Result.isError(ledgerIndex)) {
         return [reject(ctx, LEDGER_CLOSED_STREAM_TYPE, 'invalid_ledger_index')];
@@ -123,6 +150,9 @@ function ledgerToFacts(raw: RawLedgerClosedMessage, ctx: ConvertContext): readon
 }
 
 function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly Fact[] {
+    if (networkMismatched(raw.networkId, ctx.expectedNetworkId)) {
+        return [reject(ctx, MANIFEST_RECEIVED_STREAM_TYPE, 'network_id_mismatch')];
+    }
     const normalized = normalizeStreamManifest(raw);
     if (Result.isError(normalized)) {
         return [reject(ctx, MANIFEST_RECEIVED_STREAM_TYPE, 'invalid_manifest')];
@@ -154,6 +184,24 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
             },
         },
     ];
+}
+
+function networkMismatched(actual: number | null, expected: number | null | undefined): boolean {
+    return actual !== null && expected !== null && expected !== undefined && actual !== expected;
+}
+
+function isStaleValidationLedger(
+    ledgerIndex: number,
+    latestLedgerIndex: number | null | undefined,
+    validationMaxLedgerLag: number | null | undefined,
+): boolean {
+    return (
+        latestLedgerIndex !== null &&
+        latestLedgerIndex !== undefined &&
+        validationMaxLedgerLag !== null &&
+        validationMaxLedgerLag !== undefined &&
+        ledgerIndex < latestLedgerIndex - validationMaxLedgerLag
+    );
 }
 
 function reject(ctx: ConvertContext, streamType: string, reason: string): Fact {

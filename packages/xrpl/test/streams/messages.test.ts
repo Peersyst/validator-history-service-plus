@@ -25,6 +25,7 @@ describe('parseStreamMessage', () => {
             full: true,
             signingTime: 836253971,
             cookie: '1300921187252457562',
+            networkId: 0,
         });
     });
 
@@ -36,6 +37,7 @@ describe('parseStreamMessage', () => {
 
         expect(result.message.raw.full).toBe(false);
         expect(result.message.raw.ledgerIndex).toBe(105308231);
+        expect(result.message.raw.networkId).toBe(0);
     });
 
     it('parses a captured validation without master_key, leaving policy to the fact converter', () => {
@@ -80,6 +82,7 @@ describe('parseStreamMessage', () => {
             feeBase: 10,
             reserveBase: 1000000,
             reserveInc: 200000,
+            networkId: 0,
         });
     });
 
@@ -93,6 +96,7 @@ describe('parseStreamMessage', () => {
             seq: 2,
             signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
             domain: 'example.com',
+            networkId: null,
         });
 
         const revocation = parseStreamMessage(documentedShapeRevocationManifest);
@@ -126,6 +130,11 @@ describe('parseStreamMessage', () => {
         expect(parseStreamMessage({ ...ledgerClosed, txn_count: 'many' })).toEqual({
             kind: 'rejected',
             reason: 'invalid_txn_count',
+            streamType: 'ledgerClosed',
+        });
+        expect(parseStreamMessage({ ...ledgerClosed, network_id: 'not-a-number' })).toEqual({
+            kind: 'rejected',
+            reason: 'invalid_network_id',
             streamType: 'ledgerClosed',
         });
         expect(parseStreamMessage({ type: 'manifestReceived', seq: 1 })).toEqual({

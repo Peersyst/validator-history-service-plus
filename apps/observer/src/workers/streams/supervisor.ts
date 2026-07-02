@@ -47,6 +47,8 @@ export interface StreamSupervisorDeps {
     readonly attemptBackoffMaxMs: number;
     readonly reconcileIntervalMs: number;
     readonly connectConcurrency: number;
+    readonly expectedNetworkId: number | null;
+    readonly validationMaxLedgerLag: number;
 }
 
 interface ActiveSession {
@@ -95,6 +97,7 @@ export class StreamSupervisor implements Component {
     private readonly attempts = new Set<Promise<void>>();
     private timer?: NodeJS.Timeout | undefined;
     private running = false;
+    private latestLedgerIndex: number | null = null;
 
     constructor(deps: StreamSupervisorDeps) {
         this.deps = deps;
@@ -429,9 +432,15 @@ export class StreamSupervisor implements Component {
                         arrivalTime,
                         deduper: this.deps.deduper,
                         logger: this.deps.logger,
+                        expectedNetworkId: this.deps.expectedNetworkId,
+                        latestLedgerIndex: this.latestLedgerIndex,
+                        validationMaxLedgerLag: this.deps.validationMaxLedgerLag,
                     });
                     for (const fact of facts) {
                         this.deps.writer.enqueue(fact);
+                    }
+                    if (result.message.type === 'ledger' && facts.some((fact) => fact.table === 'ledger')) {
+                        this.latestLedgerIndex = Math.max(this.latestLedgerIndex ?? 0, result.message.raw.ledgerIndex);
                     }
                     return;
                 }

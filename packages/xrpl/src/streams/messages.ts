@@ -24,6 +24,20 @@ function rejected(reason: string, streamType: string | null): ParseStreamMessage
     return { kind: 'rejected', reason, streamType };
 }
 
+type ParsedNetworkId = { readonly kind: 'ok'; readonly value: number | null } | { readonly kind: 'rejected' };
+
+function parseOptionalNetworkId(record: Record<string, unknown>): ParsedNetworkId {
+    const raw = record.network_id;
+    if (raw === undefined || raw === null) {
+        return { kind: 'ok', value: null };
+    }
+    const networkId = toNumberOrNull(raw);
+    if (networkId === null || !Number.isInteger(networkId) || networkId < 0) {
+        return { kind: 'rejected' };
+    }
+    return { kind: 'ok', value: networkId };
+}
+
 /** Parse unknown stream JSON into a typed message. Wire-type coercions are owned here, not in domain parsers. */
 export function parseStreamMessage(json: unknown): ParseStreamMessageResult {
     const record = asRecord(json);
@@ -48,6 +62,11 @@ export function parseStreamMessage(json: unknown): ParseStreamMessageResult {
 }
 
 function parseValidationMessage(record: Record<string, unknown>): ParseStreamMessageResult {
+    const networkId = parseOptionalNetworkId(record);
+    if (networkId.kind === 'rejected') {
+        return rejected('invalid_network_id', VALIDATION_MESSAGE_TYPE);
+    }
+
     const validationPublicKey = parseValidatorPublicKey(record.validation_public_key);
     if (Result.isError(validationPublicKey)) {
         return rejected('invalid_validation_public_key', VALIDATION_MESSAGE_TYPE);
@@ -81,12 +100,18 @@ function parseValidationMessage(record: Record<string, unknown>): ParseStreamMes
                 reserveBase: toNumberOrNull(record.reserve_base),
                 reserveInc: toNumberOrNull(record.reserve_inc),
                 cookie: toStringOrNull(record.cookie),
+                networkId: networkId.value,
             },
         },
     };
 }
 
 function parseLedgerMessage(record: Record<string, unknown>): ParseStreamMessageResult {
+    const networkId = parseOptionalNetworkId(record);
+    if (networkId.kind === 'rejected') {
+        return rejected('invalid_network_id', LEDGER_MESSAGE_TYPE);
+    }
+
     const ledgerIndex = toNumberOrNull(record.ledger_index);
     if (ledgerIndex === null) {
         return rejected('invalid_ledger_index', LEDGER_MESSAGE_TYPE);
@@ -116,12 +141,18 @@ function parseLedgerMessage(record: Record<string, unknown>): ParseStreamMessage
                 feeBase: toNumberOrNull(record.fee_base),
                 reserveBase: toNumberOrNull(record.reserve_base),
                 reserveInc: toNumberOrNull(record.reserve_inc),
+                networkId: networkId.value,
             },
         },
     };
 }
 
 function parseManifestMessage(record: Record<string, unknown>): ParseStreamMessageResult {
+    const networkId = parseOptionalNetworkId(record);
+    if (networkId.kind === 'rejected') {
+        return rejected('invalid_network_id', MANIFEST_MESSAGE_TYPE);
+    }
+
     const masterKey = toStringOrNull(record.master_key);
     if (masterKey === null) {
         return rejected('missing_master_key', MANIFEST_MESSAGE_TYPE);
@@ -140,6 +171,7 @@ function parseManifestMessage(record: Record<string, unknown>): ParseStreamMessa
                 seq,
                 signingKey: toStringOrNull(record.signing_key),
                 domain: toStringOrNull(record.domain),
+                networkId: networkId.value,
             },
         },
     };

@@ -14,8 +14,9 @@ export interface StreamEndpoint {
  * wire shape here: `validationPublicKey` is codec-parsed because it feeds the dedup key and must be
  * total by construction, and `ledgerIndex` is coerced from the wire's decimal string so domain
  * parsers can stay strict. `masterKey` stays a raw string: the fact converter owns the
- * reject-with-diagnostic policy. `serverVersion`, `amendments`, `baseFee`, `reserveBase`,
- * `reserveInc`, and `cookie` are parsed but ignored by current fact conversion.
+ * reject-with-diagnostic policy. `networkId` is optional chain context for app-level filtering.
+ * `serverVersion`, `amendments`, `baseFee`, `reserveBase`, `reserveInc`, and `cookie` are parsed
+ * but ignored by current fact conversion.
  */
 export interface RawValidationMessage {
     readonly validationPublicKey: ValidatorPublicKey;
@@ -30,6 +31,7 @@ export interface RawValidationMessage {
     readonly reserveBase: number | null;
     readonly reserveInc: number | null;
     readonly cookie: string | null;
+    readonly networkId: number | null;
 }
 
 /** One `ledgerClosed` stream payload. Fee and reserve fields are parsed but ignored here. */
@@ -41,6 +43,7 @@ export interface RawLedgerClosedMessage {
     readonly feeBase: number | null;
     readonly reserveBase: number | null;
     readonly reserveInc: number | null;
+    readonly networkId: number | null;
 }
 
 /** One `manifestReceived` stream payload. `signingKey` is absent on revocation manifests. */
@@ -49,6 +52,7 @@ export interface RawManifestMessage {
     readonly seq: number;
     readonly signingKey: string | null;
     readonly domain: string | null;
+    readonly networkId: number | null;
 }
 
 /** A stream message the fact dispatcher can convert, narrowed by `type`. */

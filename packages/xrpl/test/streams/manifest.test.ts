@@ -9,6 +9,7 @@ describe('normalizeStreamManifest', () => {
             seq: 2,
             signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
             domain: 'example.com',
+            networkId: null,
         });
         if (Result.isError(result)) {
             throw result.error;
@@ -29,6 +30,7 @@ describe('normalizeStreamManifest', () => {
             seq: 4294967295,
             signingKey: null,
             domain: null,
+            networkId: null,
         });
         if (Result.isError(result)) {
             throw result.error;
@@ -44,6 +46,7 @@ describe('normalizeStreamManifest', () => {
             seq: 3,
             signingKey: null,
             domain: null,
+            networkId: null,
         });
 
         expect(Result.isError(result)).toBe(true);

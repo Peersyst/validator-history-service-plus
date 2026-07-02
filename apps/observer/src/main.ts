@@ -74,6 +74,8 @@ async function main(): Promise<void> {
         attemptBackoffMaxMs: config.streamAttemptBackoffMaxMs,
         reconcileIntervalMs: config.streamReconcileIntervalMs,
         connectConcurrency: config.streamConnectConcurrency,
+        expectedNetworkId: config.expectedNetworkId,
+        validationMaxLedgerLag: config.streamValidationMaxLedgerLag,
     });
 
     const scheduler = new Scheduler({ logger });

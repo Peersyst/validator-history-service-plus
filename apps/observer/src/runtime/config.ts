@@ -26,6 +26,8 @@ export interface Config {
     streamReconcileIntervalMs: number; // STREAM_RECONCILE_INTERVAL_MS (default 60000)
     streamConnectConcurrency: number; // STREAM_CONNECT_CONCURRENCY (default 25), max concurrent connect attempts
     streamHealthIntervalMs: number; // STREAM_HEALTH_INTERVAL_MS (default 30000), observer_status sample cadence
+    expectedNetworkId: number | null; // NETWORK_ID (default 0 for mainnet, otherwise unset)
+    streamValidationMaxLedgerLag: number; // STREAM_VALIDATION_MAX_LEDGER_LAG (default 256), stale validation cutoff behind latest ledger stream
     version: string; // read from package.json
 }
 
@@ -52,6 +54,22 @@ function parsePositiveInt(name: string, value: string | undefined, fallback: num
         throw new Error(`Invalid ${name} '${value}', expected a positive integer`);
     }
     return parsed;
+}
+
+function parseOptionalNonNegativeInt(name: string, value: string | undefined, fallback: number | null): number | null {
+    const trimmed = value?.trim();
+    if (trimmed === undefined || trimmed === '') {
+        return fallback;
+    }
+    const parsed = Number(trimmed);
+    if (!/^\d+$/.test(trimmed) || !Number.isInteger(parsed)) {
+        throw new Error(`Invalid ${name} '${value}', expected a non-negative integer`);
+    }
+    return parsed;
+}
+
+function defaultNetworkId(network: string): number | null {
+    return network.toLowerCase() === 'mainnet' ? 0 : null;
 }
 
 function parseCrawlSeedPort(entry: string, portText: string): number {
@@ -158,6 +176,7 @@ function readVersion(): string {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+    const network = env.NETWORK ?? 'mainnet';
     const writerMaxBufferedFacts = parsePositiveInt('WRITER_MAX_BUFFERED_FACTS', env.WRITER_MAX_BUFFERED_FACTS, 100000);
     const writerBatchSize = parsePositiveInt('WRITER_BATCH_SIZE', env.WRITER_BATCH_SIZE, 1000);
     if (writerBatchSize > writerMaxBufferedFacts) {
@@ -183,7 +202,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         );
     }
     return {
-        network: env.NETWORK ?? 'mainnet',
+        network,
         nodeEnv: env.NODE_ENV ?? 'development',
         logLevel: parseLogLevel(env.LOG_LEVEL),
         healthPort: parsePositiveInt('HEALTH_PORT', env.HEALTH_PORT, 8080),
@@ -209,6 +228,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         ),
         streamConnectConcurrency: parsePositiveInt('STREAM_CONNECT_CONCURRENCY', env.STREAM_CONNECT_CONCURRENCY, 25),
         streamHealthIntervalMs: parsePositiveInt('STREAM_HEALTH_INTERVAL_MS', env.STREAM_HEALTH_INTERVAL_MS, 30000),
+        expectedNetworkId: parseOptionalNonNegativeInt('NETWORK_ID', env.NETWORK_ID, defaultNetworkId(network)),
+        streamValidationMaxLedgerLag: parsePositiveInt(
+            'STREAM_VALIDATION_MAX_LEDGER_LAG',
+            env.STREAM_VALIDATION_MAX_LEDGER_LAG,
+            256,
+        ),
         version: readVersion(),
     };
 }

@@ -1,7 +1,12 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { parseNodeConnectionSessionId, Result, type NodePublicKey } from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
-import { StreamSubscribeError, type ConnectedXrplStream, type StreamEndpointCandidate, type XrplStreamClient } from '@vhs-plus/xrpl';
+import {
+    StreamSubscribeError,
+    type ConnectedXrplStream,
+    type StreamEndpointCandidate,
+    type XrplStreamClient,
+} from '@vhs-plus/xrpl';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import { createStreamCandidateRegistry } from '../../../src/workers/streams/registry.ts';
 import { createStreamHealth } from '../../../src/workers/streams/health.ts';
@@ -21,6 +26,19 @@ const capturedLedgerClosed = {
     txn_count: 31,
     type: 'ledgerClosed',
     validated_ledgers: '32570-105308231',
+} as const;
+
+const capturedValidation = {
+    cookie: '0',
+    flags: 2147483648,
+    full: false,
+    ledger_hash: 'D382A045346FC1BA91E0D7DECFA5B0FA5D6B7B024BEAC2F64931C57014E4F01E',
+    ledger_index: '105308231',
+    master_key: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
+    network_id: 0,
+    signing_time: 836253972,
+    type: 'validationReceived',
+    validation_public_key: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
 } as const;
 
 function candidate(
@@ -165,7 +183,15 @@ function makeFakeStore() {
     };
 }
 
-function harness(options: { ports?: readonly number[]; backoffBaseMs?: number; reconcileIntervalMs?: number } = {}) {
+function harness(
+    options: {
+        readonly ports?: readonly number[];
+        readonly backoffBaseMs?: number;
+        readonly reconcileIntervalMs?: number;
+        readonly expectedNetworkId?: number | null;
+        readonly validationMaxLedgerLag?: number;
+    } = {},
+) {
     const clock = { ms: Date.parse('2026-07-01T00:00:00.000Z') };
     const client = new FakeStreamClient();
     const storeFake = makeFakeStore();
@@ -209,6 +235,8 @@ function harness(options: { ports?: readonly number[]; backoffBaseMs?: number; r
         attemptBackoffMaxMs: 4000,
         reconcileIntervalMs,
         connectConcurrency: 25,
+        expectedNetworkId: options.expectedNetworkId ?? 0,
+        validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
     });
 
     const settle = async (): Promise<void> => {
@@ -398,6 +426,34 @@ describe('stream supervisor', () => {
             expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
             // The health tracker saw the dispatched ledger message.
             expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).not.toBeNull();
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('uses accepted ledger stream messages as the stale-validation watermark', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ validationMaxLedgerLag: 256 });
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) {
+                throw new Error('expected a connection');
+            }
+
+            connection.callbacks.onMessage(capturedLedgerClosed);
+            connection.callbacks.onMessage({ ...capturedValidation, ledger_index: '105307000' });
+            connection.callbacks.onMessage(capturedValidation);
+
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+            expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
 
             await h.supervisor.stop();
         } finally {

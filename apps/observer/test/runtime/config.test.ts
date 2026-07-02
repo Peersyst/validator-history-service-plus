@@ -27,6 +27,8 @@ describe('config', () => {
         expect(config.streamReconcileIntervalMs).toBe(60000);
         expect(config.streamConnectConcurrency).toBe(25);
         expect(config.streamHealthIntervalMs).toBe(30000);
+        expect(config.expectedNetworkId).toBe(0);
+        expect(config.streamValidationMaxLedgerLag).toBe(256);
     });
 
     it('parses comma-separated stream ports and protocols', () => {
@@ -48,6 +50,26 @@ describe('config', () => {
         expect(() =>
             loadConfig({ STREAM_ATTEMPT_BACKOFF_BASE_MS: '5000', STREAM_ATTEMPT_BACKOFF_MAX_MS: '4000' }),
         ).toThrow(/Invalid STREAM_ATTEMPT_BACKOFF_MAX_MS/);
+    });
+
+    it('parses network id and validation ledger lag filters', () => {
+        const config = loadConfig({
+            NETWORK: 'sidechain',
+            NETWORK_ID: '21337',
+            STREAM_VALIDATION_MAX_LEDGER_LAG: '64',
+        });
+        expect(config.network).toBe('sidechain');
+        expect(config.expectedNetworkId).toBe(21337);
+        expect(config.streamValidationMaxLedgerLag).toBe(64);
+        expect(loadConfig({ NETWORK: 'testnet' }).expectedNetworkId).toBeNull();
+    });
+
+    it('rejects invalid stream filter numbers', () => {
+        expect(() => loadConfig({ NETWORK_ID: '-1' })).toThrow(/Invalid NETWORK_ID/);
+        expect(() => loadConfig({ NETWORK_ID: '1.5' })).toThrow(/Invalid NETWORK_ID/);
+        expect(() => loadConfig({ STREAM_VALIDATION_MAX_LEDGER_LAG: '0' })).toThrow(
+            /Invalid STREAM_VALIDATION_MAX_LEDGER_LAG/,
+        );
     });
 
     it('parses CRAWL_SEEDS into host/port pairs', () => {
