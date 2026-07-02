@@ -78,7 +78,7 @@ export async function truncateAll(db: Db): Promise<void> {
     await db.execute(sql`TRUNCATE TABLE
         validation, validator_status, validator,
         amendment_vote, amendment_status, manifest, amendment,
-        node_geo, node_version, node_state, node_coverage, node_probe, node,
+        node_geo, node_version, node_state, node_coverage, node_probe, node_connection_session, node,
         unl_list_entry, unl_list, negative_unl, publisher,
         ledger, observer_status, crawl_run, collector_event
         RESTART IDENTITY CASCADE`);

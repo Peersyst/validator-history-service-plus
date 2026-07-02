@@ -1,6 +1,6 @@
 import { describe, it, expect } from '@jest/globals';
 import pino from 'pino';
-import { HealthServer, type HealthInfo } from '../../src/runtime/health-server.ts';
+import { HealthServer, type HealthInfo } from '../../src/runtime/health.ts';
 
 const silentLogger = (): pino.Logger => pino({ level: 'silent' });
 

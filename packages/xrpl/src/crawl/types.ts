@@ -45,6 +45,17 @@ export interface CrawlSeed {
 /** Normalize a raw node key to canonical form, or null if it cannot be parsed. */
 export type NormalizeKey = (raw: string) => NodePublicKey | null;
 
+/**
+ * One stream connection candidate surfaced by a crawl: a node public key plus one preferred public
+ * IP. This is never node identity, and it carries no port: `/crawl` peer ports are recursive crawl
+ * input only.
+ */
+export interface StreamEndpointCandidate {
+    readonly nodePublicKey: NodePublicKey;
+    readonly ip: string;
+    readonly source: 'direct' | 'listed';
+}
+
 /** Inputs for one crawl run. */
 export interface CrawlDeps {
     readonly fetchCrawl: CrawlFetcher;
@@ -61,4 +72,5 @@ export interface CrawlData {
     readonly nodesDiscovered: number;
     readonly result: CrawlResult;
     readonly failedFetches: number;
+    readonly streamCandidates: readonly StreamEndpointCandidate[];
 }

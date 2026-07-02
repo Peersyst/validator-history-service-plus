@@ -2,6 +2,8 @@ import {
     keepEarliestFirstSeenByKey,
     ledgerHashToString,
     ledgerIndexToNumber,
+    validatorPublicKeyToString,
+    type ManifestObservation,
     type ValidationObservation,
 } from '@vhs-plus/domain';
 import { sql } from 'drizzle-orm';
@@ -38,6 +40,28 @@ export function toValidatorAnchors(vs: readonly ValidationObservation[]): Valida
     return [
         ...keepEarliestFirstSeenByKey(
             vs.map((v) => ({ masterKey: v.validatorMasterKey, firstSeen: v.arrivalTime })),
+            (i) => i.masterKey,
+        ),
+    ];
+}
+
+/** Persistence projection: a domain manifest observation to its `manifest` changelog row. */
+export function toManifestRow(o: ManifestObservation): ManifestInsert {
+    return {
+        masterKey: validatorPublicKeyToString(o.masterKey),
+        seq: o.seq,
+        observedAt: o.observedAt,
+        signingKey: o.signingKey === null ? null : validatorPublicKeyToString(o.signingKey),
+        domain: o.domain,
+        revoked: o.revoked,
+    };
+}
+
+/** Persistence projection: the validator identity anchors implied by a batch of manifests. */
+export function toManifestValidatorAnchors(ms: readonly ManifestObservation[]): ValidatorInsert[] {
+    return [
+        ...keepEarliestFirstSeenByKey(
+            ms.map((m) => ({ masterKey: validatorPublicKeyToString(m.masterKey), firstSeen: m.observedAt })),
             (i) => i.masterKey,
         ),
     ];
@@ -88,6 +112,19 @@ export async function recordValidationObservations(
     await db.transaction(async (tx) => {
         await insertValidatorIdentities(tx, toValidatorAnchors(observations));
         await insertValidations(tx, observations.map(toValidationRow));
+    });
+}
+
+/**
+ * Apply one batch of stream manifests: anchor validator identities, then append the manifest
+ * changelog rows. Replay stays idempotent on the `(master_key, seq)` primary key, and revocation
+ * manifests store `signing_key = null` with `revoked = true`.
+ */
+export async function recordManifestObservations(db: Db, observations: readonly ManifestObservation[]): Promise<void> {
+    if (observations.length === 0) return;
+    await db.transaction(async (tx) => {
+        await insertValidatorIdentities(tx, toManifestValidatorAnchors(observations));
+        await appendManifests(tx, observations.map(toManifestRow));
     });
 }
 

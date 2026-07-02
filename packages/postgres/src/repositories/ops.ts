@@ -1,4 +1,4 @@
-import { ledgerIndexToNumber } from '@vhs-plus/domain';
+import { ledgerIndexToNumber, type ObserverStatusObservation } from '@vhs-plus/domain';
 import type { CollectorEvent } from '@vhs-plus/facts';
 import type { Db } from '../db.ts';
 import { observerStatus, collectorEvent } from '../schema/index.ts';
@@ -22,6 +22,18 @@ export function toCollectorEventRow(c: CollectorEvent): CollectorEventInsert {
     };
 }
 
+/** Persistence projection: an observer status observation to its `observer_status` sample row. */
+export function toObserverStatusRow(o: ObserverStatusObservation): ObserverStatusInsert {
+    return {
+        observedAt: o.observedAt,
+        connectedNodes: o.connectedNodes,
+        ledgerStreamLastMsg: o.ledgerStreamLastMsg,
+        validationsStreamLastMsg: o.validationsStreamLastMsg,
+        manifestsStreamLastMsg: o.manifestsStreamLastMsg,
+        version: o.version,
+    };
+}
+
 // Primitive writes
 //
 export async function insertObserverStatus(db: Db, rows: ObserverStatusInsert[]): Promise<void> {
@@ -38,4 +50,12 @@ export async function insertCollectorEvents(db: Db, rows: CollectorEventInsert[]
 //
 export async function recordCollectorEvents(db: Db, events: readonly CollectorEvent[]): Promise<void> {
     await insertCollectorEvents(db, events.map(toCollectorEventRow));
+}
+
+/** Apply one batch of observer heartbeat samples. Duplicate observed times stay first-write-wins. */
+export async function recordObserverStatusObservations(
+    db: Db,
+    observations: readonly ObserverStatusObservation[],
+): Promise<void> {
+    await insertObserverStatus(db, observations.map(toObserverStatusRow));
 }

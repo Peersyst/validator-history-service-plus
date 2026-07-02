@@ -1,4 +1,4 @@
-import type { CrawlIncompleteReason, LedgerIndex } from '@vhs-plus/domain';
+import type { CrawlIncompleteReason, LedgerIndex, NodePublicKey } from '@vhs-plus/domain';
 import type { FactForTable } from './envelope.ts';
 
 /** Diagnostic event a collector (or the writer itself) records so ingestion health is queryable. */
@@ -26,7 +26,6 @@ export const WriterEvent = {
 export function makeBackpressureEvent(args: { observedAt: Date; dropped: number }): FactForTable<'collector_event'> {
     return {
         table: 'collector_event',
-        shape: 'sample',
         observedAt: args.observedAt,
         payload: {
             observedAt: args.observedAt,
@@ -46,7 +45,6 @@ export function makeCrawlIncompleteEvent(args: {
 }): FactForTable<'collector_event'> {
     return {
         table: 'collector_event',
-        shape: 'sample',
         observedAt: args.observedAt,
         payload: {
             observedAt: args.observedAt,
@@ -55,5 +53,103 @@ export function makeCrawlIncompleteEvent(args: {
             reason: args.reason,
             count: args.failedFetches,
         },
+    };
+}
+
+/**
+ * Build the aggregate diagnostic fact for one completed failed connection attempt to one node.
+ * One event per attempt, not per failed URL. `count` carries the attempted URL total.
+ */
+export function makeStreamConnectFailedEvent(args: {
+    readonly observedAt: Date;
+    readonly nodePublicKey: NodePublicKey;
+    readonly reason: string;
+    readonly attemptedUrls: number;
+}): FactForTable<'collector_event'> {
+    return streamEvent('stream_connect_failed', args.observedAt, {
+        subject: args.nodePublicKey,
+        reason: args.reason,
+        count: args.attemptedUrls,
+    });
+}
+
+/** Build the aggregate diagnostic fact for one attempt whose socket opened but whose subscribe failed. */
+export function makeStreamSubscribeFailedEvent(args: {
+    readonly observedAt: Date;
+    readonly nodePublicKey: NodePublicKey;
+    readonly reason: string;
+    readonly attemptedUrls: number;
+}): FactForTable<'collector_event'> {
+    return streamEvent('stream_subscribe_failed', args.observedAt, {
+        subject: args.nodePublicKey,
+        reason: args.reason,
+        count: args.attemptedUrls,
+    });
+}
+
+/** Build the diagnostic fact for a subscribed session that closed or errored. Close codes stay diagnostics. */
+export function makeStreamDisconnectedEvent(args: {
+    readonly observedAt: Date;
+    readonly nodePublicKey: NodePublicKey;
+    readonly reason: string;
+}): FactForTable<'collector_event'> {
+    return streamEvent('stream_disconnected', args.observedAt, {
+        subject: args.nodePublicKey,
+        reason: args.reason,
+    });
+}
+
+/** Build the diagnostic fact for a reconnect scheduled after a subscribed session dropped. */
+export function makeStreamReconnectScheduledEvent(args: {
+    readonly observedAt: Date;
+    readonly nodePublicKey: NodePublicKey;
+    readonly retryCount: number;
+}): FactForTable<'collector_event'> {
+    return streamEvent('stream_reconnect_scheduled', args.observedAt, {
+        subject: args.nodePublicKey,
+        count: args.retryCount,
+    });
+}
+
+/** Build the diagnostic fact for a node whose subscribed session became active. */
+export function makeStreamSubscribedEvent(args: {
+    readonly observedAt: Date;
+    readonly nodePublicKey: NodePublicKey;
+}): FactForTable<'collector_event'> {
+    return streamEvent('stream_subscribed', args.observedAt, { subject: args.nodePublicKey });
+}
+
+/** Build the diagnostic fact for a stale open session row superseded by the node's next successful open. */
+export function makeStreamSessionSupersededEvent(args: {
+    readonly observedAt: Date;
+    readonly nodePublicKey: NodePublicKey;
+}): FactForTable<'collector_event'> {
+    return streamEvent('stream_session_superseded', args.observedAt, {
+        subject: args.nodePublicKey,
+        reason: 'superseded',
+    });
+}
+
+/** Build the diagnostic fact for a stream message the parser or fact converter rejected. */
+export function makeStreamMessageRejectedEvent(args: {
+    readonly observedAt: Date;
+    readonly streamType: string | null;
+    readonly reason: string;
+}): FactForTable<'collector_event'> {
+    return streamEvent('stream_message_rejected', args.observedAt, {
+        subject: args.streamType ?? 'unknown',
+        reason: args.reason,
+    });
+}
+
+function streamEvent(
+    kind: string,
+    observedAt: Date,
+    fields: Pick<CollectorEvent, 'subject' | 'reason' | 'count'>,
+): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        observedAt,
+        payload: { observedAt, kind, ...fields },
     };
 }

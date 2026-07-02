@@ -19,6 +19,35 @@ describe('config', () => {
         expect(config.crawlConcurrency).toBe(50);
         expect(config.crawlLedgerRangeThreshold).toBe(100000);
         expect(config.crawlTimeoutMs).toBe(6000);
+        expect(config.streamWsPorts).toEqual([443, 80, 6005, 6006, 51233, 51234]);
+        expect(config.streamWsProtocols).toEqual(['wss', 'ws']);
+        expect(config.streamConnectTimeoutMs).toBe(10000);
+        expect(config.streamAttemptBackoffBaseMs).toBe(1000);
+        expect(config.streamAttemptBackoffMaxMs).toBe(1800000);
+        expect(config.streamReconcileIntervalMs).toBe(60000);
+        expect(config.streamConnectConcurrency).toBe(25);
+        expect(config.streamHealthIntervalMs).toBe(30000);
+    });
+
+    it('parses comma-separated stream ports and protocols', () => {
+        const config = loadConfig({ STREAM_WS_PORTS: '443, 51233', STREAM_WS_PROTOCOLS: 'wss' });
+        expect(config.streamWsPorts).toEqual([443, 51233]);
+        expect(config.streamWsProtocols).toEqual(['wss']);
+    });
+
+    it('rejects an out-of-range or non-integer stream port', () => {
+        expect(() => loadConfig({ STREAM_WS_PORTS: '443,70000' })).toThrow(/Invalid STREAM_WS_PORTS/);
+        expect(() => loadConfig({ STREAM_WS_PORTS: 'abc' })).toThrow(/Invalid STREAM_WS_PORTS/);
+    });
+
+    it('rejects a stream protocol other than wss or ws', () => {
+        expect(() => loadConfig({ STREAM_WS_PROTOCOLS: 'wss,http' })).toThrow(/Invalid STREAM_WS_PROTOCOLS/);
+    });
+
+    it('rejects a stream backoff cap below the base', () => {
+        expect(() =>
+            loadConfig({ STREAM_ATTEMPT_BACKOFF_BASE_MS: '5000', STREAM_ATTEMPT_BACKOFF_MAX_MS: '4000' }),
+        ).toThrow(/Invalid STREAM_ATTEMPT_BACKOFF_MAX_MS/);
     });
 
     it('parses CRAWL_SEEDS into host/port pairs', () => {

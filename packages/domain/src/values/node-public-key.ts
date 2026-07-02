@@ -26,6 +26,10 @@ export class InvalidNodePublicKeyError extends InvalidNodePublicKeyErrorBase {
  * node's own key as base58 (`pubkey_node`) and its peers' keys as base64 (`overlay.active`). We try
  * base58 first (decode + canonical re-encode), then fall back to base64 bytes. The codec is the
  * source of canonical-key truth. We do not hand-roll base58 rules.
+ *
+ * This intentionally duplicates the codec mechanics of `ValidatorPublicKey`: both keys share the
+ * same base58 token type, but they represent different identities (a peer node vs a validator),
+ * so they are kept as separate values and must never be merged into one key type.
  */
 export function parseNodePublicKey(input: unknown): Result<NodePublicKey, InvalidNodePublicKeyError> {
     if (typeof input !== 'string') {
@@ -38,7 +42,6 @@ export function parseNodePublicKey(input: unknown): Result<NodePublicKey, Invali
         // Not base58 node public. Fall through to the base64 peer-listing form.
     }
     try {
-        // encodeNodePublic throws if the decoded byte length is not a valid node public key.
         return Result.ok(encodeNodePublic(Buffer.from(input, 'base64')) as NodePublicKey);
     } catch {
         return Result.err(new InvalidNodePublicKeyError({ reason: 'undecodable', actualType: describeType(input) }));

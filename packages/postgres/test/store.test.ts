@@ -1,6 +1,13 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq } from 'drizzle-orm';
-import { parseLedgerHash, parseLedgerIndex, parseNodePublicKey, Result, type LedgerHash } from '@vhs-plus/domain';
+import {
+    parseLedgerHash,
+    parseLedgerIndex,
+    parseNodePublicKey,
+    parseValidatorPublicKey,
+    Result,
+    type LedgerHash,
+} from '@vhs-plus/domain';
 import type { FactForTable } from '@vhs-plus/facts';
 import { createPostgresStore, type ObserverStore } from '../src/index.ts';
 import { describeDb, expectRejectsWithCode, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
@@ -9,6 +16,7 @@ import {
     crawlRun,
     ledger,
     node,
+    nodeConnectionSession,
     nodeState,
     nodeVersion,
     validation,
@@ -39,12 +47,23 @@ function nodeKey(value: string) {
     return result.value;
 }
 
+// Captured from the public validations stream of a real node.
+const capturedMasterKey = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
+
+function validatorKey(value: string) {
+    const result = parseValidatorPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
 function ledgerFact(payload: FactForTable<'ledger'>['payload']): FactForTable<'ledger'> {
-    return { table: 'ledger', shape: 'sample', observedAt: payload.closeTime, payload };
+    return { table: 'ledger', observedAt: payload.closeTime, payload };
 }
 
 function validationFact(payload: FactForTable<'validation'>['payload']): FactForTable<'validation'> {
-    return { table: 'validation', shape: 'sample', observedAt: payload.arrivalTime, payload };
+    return { table: 'validation', observedAt: payload.arrivalTime, payload };
 }
 
 describeDb('observer store', () => {
@@ -88,7 +107,7 @@ describeDb('observer store', () => {
             table: 'validation',
             facts: [
                 validationFact({
-                    validatorMasterKey: 'V1',
+                    validatorMasterKey: validatorKey(capturedMasterKey),
                     ledgerIndex: ledgerIndex(10),
                     ledgerHash: ledgerHash('A'.repeat(64)),
                     status: 'full',
@@ -101,7 +120,7 @@ describeDb('observer store', () => {
             table: 'validation',
             facts: [
                 validationFact({
-                    validatorMasterKey: 'V1',
+                    validatorMasterKey: validatorKey(capturedMasterKey),
                     ledgerIndex: ledgerIndex(10),
                     ledgerHash: ledgerHash('A'.repeat(64)),
                     status: 'full',
@@ -120,14 +139,14 @@ describeDb('observer store', () => {
             table: 'validation',
             facts: [
                 validationFact({
-                    validatorMasterKey: 'V1',
+                    validatorMasterKey: validatorKey(capturedMasterKey),
                     ledgerIndex: ledgerIndex(11),
                     ledgerHash: ledgerHash('B'.repeat(64)),
                     status: 'full',
                     arrivalTime: new Date('2026-01-01T00:00:03.000Z'),
                 }),
                 validationFact({
-                    validatorMasterKey: 'V1',
+                    validatorMasterKey: validatorKey(capturedMasterKey),
                     ledgerIndex: ledgerIndex(10),
                     ledgerHash: ledgerHash('A'.repeat(64)),
                     status: 'full',
@@ -136,7 +155,7 @@ describeDb('observer store', () => {
             ],
         });
 
-        const row = firstRow(await h.db.select().from(validator).where(eq(validator.masterKey, 'V1')));
+        const row = firstRow(await h.db.select().from(validator).where(eq(validator.masterKey, capturedMasterKey)));
         expect(row.firstSeen.toISOString()).toBe('2026-01-01T00:00:02.000Z');
     });
 
@@ -147,7 +166,6 @@ describeDb('observer store', () => {
             facts: [
                 {
                     table: 'collector_event',
-                    shape: 'sample',
                     observedAt,
                     payload: {
                         observedAt,
@@ -173,7 +191,7 @@ describeDb('observer store', () => {
                 table: 'validation',
                 facts: [
                     validationFact({
-                        validatorMasterKey: 'V1',
+                        validatorMasterKey: validatorKey(capturedMasterKey),
                         ledgerIndex: ledgerIndex(10),
                         ledgerHash: null as unknown as LedgerHash,
                         status: 'full',
@@ -197,7 +215,6 @@ describeDb('observer store', () => {
             facts: [
                 {
                     table: 'node_version',
-                    shape: 'changelog',
                     observedAt,
                     payload: { nodePublicKey: key, observedAt, version: '2.0.0' },
                 },
@@ -208,7 +225,6 @@ describeDb('observer store', () => {
             facts: [
                 {
                     table: 'node_state',
-                    shape: 'changelog',
                     observedAt,
                     payload: { nodePublicKey: key, observedAt, serverState: 'full' },
                 },
@@ -254,7 +270,32 @@ describeDb('observer store', () => {
         expect(await h.db.select().from(nodeState)).toHaveLength(1);
     });
 
-    it('startCrawl reaps an open run as interrupted then opens a new one; endCrawl closes it by id', async () => {
+    it('crawl store wraps unexpected node-observation failures in a tagged error', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const recorded = await broken.crawl.recordNodeObservations([
+            {
+                publicKey: nodeKey(Buffer.from(new Uint8Array(33).fill(9)).toString('base64')),
+                observedAt: new Date('2026-03-01T00:00:01.000Z'),
+                direct: true,
+                version: '2.0.0',
+                serverState: 'full',
+                oldestLedger: 100,
+                newestLedger: 200,
+                ledgerRanges: 1,
+                ledgerCount: 101,
+            },
+        ]);
+
+        expect(Result.isError(recorded)).toBe(true);
+        if (!Result.isError(recorded)) {
+            throw new Error('expected record to fail');
+        }
+        expect(recorded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'recordNodeObservations' });
+    });
+
+    it('startCrawl closes an orphaned open run as interrupted then opens a new one; endCrawl closes it by id', async () => {
         const first = await store.crawl.startCrawl({ startedAt: new Date('2026-04-01T00:00:00.000Z') });
         if (Result.isError(first)) {
             throw first.error;
@@ -302,5 +343,116 @@ describeDb('observer store', () => {
             throw new Error('expected duplicate close to fail');
         }
         expect(duplicateClose.error).toMatchObject({ _tag: 'CrawlRunNotOpen' });
+    });
+
+    it('stream store opens and closes sessions, wrapping results', async () => {
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(4)).toString('base64'));
+
+        const opened = await store.streams.openConnectionSession({
+            nodePublicKey: key,
+            endpointUrl: 'wss://198.51.100.7:51233',
+            openedAt: new Date('2026-04-01T00:00:00.000Z'),
+        });
+        if (Result.isError(opened)) {
+            throw opened.error;
+        }
+        expect(opened.value.supersededSessionId).toBeNull();
+
+        const closed = await store.streams.closeConnectionSession({
+            sessionId: opened.value.sessionId,
+            closedAt: new Date('2026-04-01T00:01:00.000Z'),
+            reason: 'close',
+            closeCode: 1006,
+        });
+        expect(Result.isOk(closed)).toBe(true);
+
+        const row = firstRow(await h.db.select().from(nodeConnectionSession));
+        expect(row.closeReason).toBe('close');
+        expect(row.closeCode).toBe(1006);
+    });
+
+    it('stream store open supersedes a stale open row and surfaces the superseded id', async () => {
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(5)).toString('base64'));
+        const first = await store.streams.openConnectionSession({
+            nodePublicKey: key,
+            endpointUrl: 'wss://198.51.100.7:51233',
+            openedAt: new Date('2026-04-01T00:00:00.000Z'),
+        });
+        if (Result.isError(first)) {
+            throw first.error;
+        }
+
+        const second = await store.streams.openConnectionSession({
+            nodePublicKey: key,
+            endpointUrl: 'wss://198.51.100.8:443',
+            openedAt: new Date('2026-04-01T00:02:00.000Z'),
+        });
+        if (Result.isError(second)) {
+            throw second.error;
+        }
+
+        expect(second.value.supersededSessionId).toBe(first.value.sessionId);
+    });
+
+    it('stream store wraps unexpected persistence failures in a tagged error', async () => {
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(6)).toString('base64'));
+
+        const opened = await store.streams.openConnectionSession({
+            nodePublicKey: key,
+            endpointUrl: null as unknown as string,
+            openedAt: new Date('2026-04-01T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(opened)).toBe(true);
+        if (!Result.isError(opened)) {
+            throw new Error('expected open to fail');
+        }
+        expect(opened.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'openConnectionSession' });
+        // The anchor insert rolled back with the failed session insert.
+        expect(await h.db.select().from(node)).toHaveLength(0);
+    });
+
+    it('stream store bulk-closes every open session for restart and shutdown cleanup', async () => {
+        const keyA = nodeKey(Buffer.from(new Uint8Array(33).fill(7)).toString('base64'));
+        const keyB = nodeKey(Buffer.from(new Uint8Array(33).fill(8)).toString('base64'));
+        for (const key of [keyA, keyB]) {
+            const opened = await store.streams.openConnectionSession({
+                nodePublicKey: key,
+                endpointUrl: 'wss://198.51.100.7:51233',
+                openedAt: new Date('2026-04-01T00:00:00.000Z'),
+            });
+            if (Result.isError(opened)) {
+                throw opened.error;
+            }
+        }
+
+        const closed = await store.streams.closeOpenConnectionSessions({
+            closedAt: new Date('2026-04-01T00:05:00.000Z'),
+            reason: 'observer_shutdown',
+        });
+        expect(Result.isOk(closed)).toBe(true);
+
+        const rows = await h.db.select().from(nodeConnectionSession);
+        expect(rows).toHaveLength(2);
+        expect(rows.every((r) => r.closeReason === 'observer_shutdown')).toBe(true);
+    });
+
+    it('stream store wraps unexpected bulk-close failures in a tagged error', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const closed = await broken.streams.closeOpenConnectionSessions({
+            closedAt: new Date('2026-04-01T00:05:00.000Z'),
+            reason: 'observer_shutdown',
+        });
+
+        expect(Result.isError(closed)).toBe(true);
+        if (!Result.isError(closed)) {
+            throw new Error('expected bulk close to fail');
+        }
+        expect(closed.error).toMatchObject({
+            _tag: 'PostgresOperationFailed',
+            operation: 'closeOpenConnectionSessions',
+        });
     });
 });

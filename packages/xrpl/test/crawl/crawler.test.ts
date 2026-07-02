@@ -286,3 +286,163 @@ describe('crawl', () => {
         expect(errored.result).toBe('error');
     });
 });
+
+describe('stream candidates', () => {
+    function fetcherFor(nodes: Record<string, RawCrawl>): CrawlFetcher {
+        return async (host) => {
+            const node = nodes[host];
+            return node ? { ok: true, node } : { ok: false, reason: 'error' };
+        };
+    }
+
+    function candidatesByKey(data: Awaited<ReturnType<typeof crawl>>) {
+        return new Map(data.streamCandidates.map((c) => [c.nodePublicKey as string, c]));
+    }
+
+    it('surfaces one candidate per public listed peer and per directly crawled peer', async () => {
+        const data = await crawl([{ host: 'seed', port: 51235 }], deps(graphFetcher));
+
+        const candidates = candidatesByKey(data);
+        // B has no ip, C is out of range: neither becomes a candidate.
+        expect([...candidates.keys()].sort()).toEqual(['A', 'E', 'S']);
+        expect(candidates.get('A')).toEqual({ nodePublicKey: 'A', ip: '203.0.113.1', source: 'direct' });
+        expect(candidates.get('E')).toEqual({ nodePublicKey: 'E', ip: '203.0.113.5', source: 'direct' });
+        // S was reached through the configured seed host, so its only candidate ip is its listing by A.
+        expect(candidates.get('S')).toEqual({ nodePublicKey: 'S', ip: '203.0.113.9', source: 'listed' });
+    });
+
+    it('never turns private, loopback, link-local, or hostname peer ips into candidates', async () => {
+        const peers = [
+            { ip: '192.168.1.50', publicKey: 'X1' },
+            { ip: '127.0.0.1', publicKey: 'X2' },
+            { ip: '169.254.169.254', publicKey: 'X3' },
+            { ip: 'node.example.com', publicKey: 'X4' },
+            { ip: '::ffff:10.0.0.7', publicKey: 'X5' },
+        ].map(({ ip, publicKey }) => ({
+            publicKey,
+            type: 'out',
+            ip,
+            port: null,
+            completeLedgers: '150-200',
+            version: '2.0.0',
+            uptimeS: 5,
+        }));
+        const data = await crawl(
+            [{ host: 'seed', port: 51235 }],
+            deps(fetcherFor({ seed: { thisNode: server('S', '100-200'), peers } })),
+        );
+
+        expect(data.streamCandidates).toEqual([]);
+    });
+
+    it('does not make a configured seed host a candidate, even when the seed is a public ip', async () => {
+        const data = await crawl(
+            [{ host: '203.0.113.50', port: 51235 }],
+            deps(fetcherFor({ '203.0.113.50': { thisNode: server('S', '100-200'), peers: [] } })),
+        );
+
+        expect(data.result).toBe('success');
+        expect(data.streamCandidates).toEqual([]);
+    });
+
+    it('keeps a public listed ip with an unusable crawl port as a portless candidate', async () => {
+        const data = await crawl(
+            [{ host: 'seed', port: 51235 }],
+            deps(
+                fetcherFor({
+                    seed: {
+                        thisNode: server('S', '100-200'),
+                        peers: [
+                            {
+                                publicKey: 'P',
+                                type: 'out',
+                                ip: '::ffff:203.0.113.77',
+                                port: null,
+                                completeLedgers: '150-200',
+                                version: '2.0.0',
+                                uptimeS: 5,
+                            },
+                        ],
+                    },
+                }),
+            ),
+        );
+
+        // The crawl port never leaks into stream candidates: the candidate is the bare public ip,
+        // normalized from its IPv4-mapped form.
+        expect(data.streamCandidates).toEqual([{ nodePublicKey: 'P', ip: '203.0.113.77', source: 'listed' }]);
+    });
+
+    it('prefers a direct crawl ip over listings and the latest sighting within the same strength', async () => {
+        const preferenceGraph: Record<string, RawCrawl> = {
+            seed: {
+                thisNode: server('S', '100-200'),
+                peers: [
+                    {
+                        publicKey: 'A',
+                        type: 'out',
+                        ip: '203.0.113.1',
+                        port: 51235,
+                        completeLedgers: '150-200',
+                        version: '2.0.0',
+                        uptimeS: 5,
+                    },
+                    {
+                        publicKey: 'L',
+                        type: 'in',
+                        ip: '203.0.113.10',
+                        port: null,
+                        completeLedgers: '150-200',
+                        version: '2.0.0',
+                        uptimeS: 5,
+                    },
+                ],
+            },
+            '203.0.113.1': {
+                thisNode: server('A', '150-200'),
+                peers: [
+                    {
+                        publicKey: 'L',
+                        type: 'in',
+                        ip: '203.0.113.11',
+                        port: null,
+                        completeLedgers: '150-200',
+                        version: '2.0.0',
+                        uptimeS: 5,
+                    },
+                    {
+                        publicKey: 'E',
+                        type: 'out',
+                        ip: '203.0.113.5',
+                        port: 51235,
+                        completeLedgers: '150-200',
+                        version: '2.0.0',
+                        uptimeS: 5,
+                    },
+                ],
+            },
+            '203.0.113.5': {
+                thisNode: server('E', '150-200'),
+                peers: [
+                    {
+                        publicKey: 'A',
+                        type: 'in',
+                        ip: '203.0.113.99',
+                        port: null,
+                        completeLedgers: '150-200',
+                        version: '2.0.0',
+                        uptimeS: 5,
+                    },
+                ],
+            },
+        };
+
+        const data = await crawl([{ host: 'seed', port: 51235 }], deps(fetcherFor(preferenceGraph)));
+
+        const candidates = candidatesByKey(data);
+        // A was crawled directly at .1. E's later listing of A at .99 must not downgrade it.
+        expect(candidates.get('A')).toEqual({ nodePublicKey: 'A', ip: '203.0.113.1', source: 'direct' });
+        // L was only ever listed. The later sighting (.11 via A) wins over the earlier one (.10).
+        expect(candidates.get('L')).toEqual({ nodePublicKey: 'L', ip: '203.0.113.11', source: 'listed' });
+    });
+});

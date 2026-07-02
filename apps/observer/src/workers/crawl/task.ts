@@ -1,19 +1,14 @@
-import { defaultNormalizeKey, type CrawlFetcher, type CrawlSeed, type NormalizeKey } from '@vhs-plus/xrpl';
-import type { Logger } from '../../runtime/logger.ts';
+import { defaultNormalizeKey, type NormalizeKey } from '@vhs-plus/xrpl';
 import type { ScheduledTask } from '../../runtime/scheduler.ts';
-import type { FactWriter } from '../../writer/index.ts';
-import { runCrawl } from './run.ts';
-import type { CrawlStore } from './store.ts';
+import { runCrawl, type RunCrawlDeps } from './run.ts';
 
-export interface CrawlTaskDeps {
-    readonly writer: FactWriter;
-    readonly store: CrawlStore;
-    readonly fetchCrawl: CrawlFetcher;
-    readonly seeds: readonly CrawlSeed[];
+/**
+ * `createCrawlTask` is the scheduler adapter around `runCrawl`. Most deps are shared with the
+ * runner, but `normalizeKey` and `now` are omitted and re-declared as optional so this adapter can
+ * supply production defaults while `runCrawl` still receives fully resolved deps.
+ */
+export interface CrawlTaskDeps extends Omit<RunCrawlDeps, 'normalizeKey' | 'now'> {
     readonly intervalMs: number;
-    readonly concurrency: number;
-    readonly ledgerRangeThreshold: number;
-    readonly logger: Logger;
     readonly normalizeKey?: NormalizeKey; // defaults to the codec-validated normalizer
     readonly now?: () => Date;
 }
@@ -25,27 +20,14 @@ export function createCrawlTask(deps: CrawlTaskDeps): ScheduledTask {
     if (deps.seeds.length === 0) {
         throw new Error('CRAWL_SEEDS is required to run the crawler');
     }
-    const now = deps.now ?? (() => new Date());
-    const normalizeKey = deps.normalizeKey ?? defaultNormalizeKey;
+    const { intervalMs, normalizeKey: configuredNormalizeKey, now: configuredNow, ...runDeps } = deps;
+    const now = configuredNow ?? (() => new Date());
+    const normalizeKey = configuredNormalizeKey ?? defaultNormalizeKey;
 
     return {
         name: 'crawler',
-        intervalMs: deps.intervalMs,
+        intervalMs,
         runOnStart: true,
-        run: (ctx) =>
-            runCrawl(
-                {
-                    writer: deps.writer,
-                    store: deps.store,
-                    fetchCrawl: deps.fetchCrawl,
-                    seeds: deps.seeds,
-                    concurrency: deps.concurrency,
-                    ledgerRangeThreshold: deps.ledgerRangeThreshold,
-                    logger: deps.logger,
-                    normalizeKey,
-                    now,
-                },
-                ctx,
-            ),
+        run: (ctx) => runCrawl({ ...runDeps, normalizeKey, now }, ctx),
     };
 }

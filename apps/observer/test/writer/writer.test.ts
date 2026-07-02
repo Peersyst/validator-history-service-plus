@@ -1,5 +1,5 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { parseLedgerHash, parseLedgerIndex, Result } from '@vhs-plus/domain';
+import { parseLedgerHash, parseLedgerIndex, parseValidatorPublicKey, Result } from '@vhs-plus/domain';
 import type { Fact, FactBatch, FactForTable } from '@vhs-plus/facts';
 import pino from 'pino';
 import type { Logger } from '../../src/runtime/logger.ts';
@@ -28,6 +28,15 @@ function ledgerHash(id: number) {
     return result.value;
 }
 
+// Captured from the public validations stream of a real node.
+const validatorMasterKey = (() => {
+    const result = parseValidatorPublicKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+})();
+
 type RecordedCall = {
     readonly [Table in Fact['table']]: { readonly table: Table; readonly facts: FactForTable<Table>[] };
 }[Fact['table']];
@@ -49,6 +58,12 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
         case 'node_state':
+            calls.push({ table: batch.table, facts: [...batch.facts] });
+            break;
+        case 'manifest':
+            calls.push({ table: batch.table, facts: [...batch.facts] });
+            break;
+        case 'observer_status':
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
         default: {
@@ -95,9 +110,8 @@ function recordingLogger(): { logger: Logger; errorCount: () => number } {
     };
 }
 
-const ledgerFact = (id: number, shape: Fact['shape'] = 'sample'): FactForTable<'ledger'> => ({
+const ledgerFact = (id: number): FactForTable<'ledger'> => ({
     table: 'ledger',
-    shape,
     observedAt,
     payload: {
         ledgerIndex: ledgerIndex(id),
@@ -107,16 +121,29 @@ const ledgerFact = (id: number, shape: Fact['shape'] = 'sample'): FactForTable<'
     },
 });
 
-const validationFact = (id: number, shape: Fact['shape'] = 'sample'): FactForTable<'validation'> => ({
+const validationFact = (id: number): FactForTable<'validation'> => ({
     table: 'validation',
-    shape,
     observedAt,
     payload: {
-        validatorMasterKey: `V${id}`,
+        validatorMasterKey,
         ledgerIndex: ledgerIndex(id),
         ledgerHash: ledgerHash(id),
         status: 'full',
         arrivalTime: observedAt,
+    },
+});
+
+// Manifest is a changelog table in shapeByTable, so these facts exercise the never-drop path.
+const manifestFact = (seq: number): FactForTable<'manifest'> => ({
+    table: 'manifest',
+    observedAt,
+    payload: {
+        masterKey: validatorMasterKey,
+        seq,
+        observedAt,
+        signingKey: null,
+        domain: null,
+        revoked: false,
     },
 });
 
@@ -214,18 +241,15 @@ describe('writer', () => {
         });
 
         writer.enqueue(validationFact(1)); // oldest sample, dropped
-        writer.enqueue(validationFact(2, 'changelog')); // never dropped
+        writer.enqueue(manifestFact(2)); // changelog table, never dropped
         writer.enqueue(validationFact(3)); // dropped
         writer.enqueue(validationFact(4));
         writer.enqueue(validationFact(5)); // pushes length to 5 over capacity 3
         await writer.flush();
 
-        const validations = findCall(calls, 'validation')?.facts.map((f) => [f.shape, f.payload.ledgerIndex]);
-        expect(validations).toEqual([
-            ['changelog', 2],
-            ['sample', 4],
-            ['sample', 5],
-        ]);
+        const validations = findCall(calls, 'validation')?.facts.map((f) => f.payload.ledgerIndex);
+        expect(validations).toEqual([4, 5]);
+        expect(findCall(calls, 'manifest')?.facts.map((f) => f.payload.seq)).toEqual([2]);
     });
 
     it('records dropped sample facts as a collector_event', async () => {
@@ -245,7 +269,6 @@ describe('writer', () => {
         await writer.flush();
 
         const event = findCall(calls, 'collector_event')?.facts[0];
-        expect(event?.shape).toBe('sample');
         if (event?.table !== 'collector_event') {
             throw new Error('expected a collector_event fact');
         }
@@ -278,7 +301,6 @@ describe('writer', () => {
             (call): call is RecordedCallFor<'collector_event'> => call.table === 'collector_event',
         );
         expect(eventCalls).toHaveLength(2);
-        expect(eventCalls.map((c) => c.facts.map((f) => f.shape))).toEqual([['sample'], ['sample']]);
         expect(eventCalls.map((c) => c.facts.length)).toEqual([1, 1]);
     });
 
@@ -294,13 +316,13 @@ describe('writer', () => {
             now: fixedClock(),
         });
 
-        writer.enqueue(validationFact(1, 'changelog'));
-        writer.enqueue(validationFact(2, 'changelog'));
-        expect(() => writer.enqueue(validationFact(3, 'changelog'))).toThrow(WriterQueueFullError);
+        writer.enqueue(manifestFact(1));
+        writer.enqueue(manifestFact(2));
+        expect(() => writer.enqueue(manifestFact(3))).toThrow(WriterQueueFullError);
         await writer.flush();
 
-        const validations = findCall(calls, 'validation')?.facts.map((f) => f.payload.ledgerIndex);
-        expect(validations).toEqual([1, 2]);
+        const manifests = findCall(calls, 'manifest')?.facts.map((f) => f.payload.seq);
+        expect(manifests).toEqual([1, 2]);
         expect(errorCount()).toBe(1);
         expect(calls.some((c) => c.table === 'collector_event')).toBe(false);
     });
@@ -362,7 +384,7 @@ describe('writer', () => {
             flushIntervalMs: 1000,
         });
 
-        writer.enqueue(validationFact(1, 'changelog'));
+        writer.enqueue(validationFact(1));
         writer.enqueue(ledgerFact(2));
         await writer.flush();
         await writer.flush();

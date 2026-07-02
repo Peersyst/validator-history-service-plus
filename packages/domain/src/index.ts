@@ -5,4 +5,6 @@ export * from './observations.ts';
 export * from './values/crawl-run-id.ts';
 export * from './values/ledger-hash.ts';
 export * from './values/ledger-index.ts';
+export * from './values/node-connection-session-id.ts';
 export * from './values/node-public-key.ts';
+export * from './values/validator-public-key.ts';

@@ -1,9 +1,25 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
-import { parseLedgerHash, parseLedgerIndex, parseNodePublicKey, Result } from '@vhs-plus/domain';
+import {
+    parseLedgerHash,
+    parseLedgerIndex,
+    parseNodePublicKey,
+    parseValidatorPublicKey,
+    Result,
+} from '@vhs-plus/domain';
 import type { FactForTable } from '@vhs-plus/facts';
 import { createPostgresStore, type ObserverStore } from '../src/index.ts';
 import { describeDb, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
-import { collectorEvent, ledger, node, nodeState, nodeVersion, validation, validator } from '../src/schema/index.ts';
+import {
+    collectorEvent,
+    ledger,
+    manifest,
+    node,
+    nodeState,
+    nodeVersion,
+    observerStatus,
+    validation,
+    validator,
+} from '../src/schema/index.ts';
 
 const observedAt = new Date('2026-06-26T00:00:00.000Z');
 const canonicalLedgerHash = 'A'.repeat(64);
@@ -24,9 +40,17 @@ function ledgerHash(value: string) {
     return result.value;
 }
 
+// Captured from the public validations stream of a real node.
+const validatorKey = (value = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf') => {
+    const result = parseValidatorPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+};
+
 const ledgerFact = (): FactForTable<'ledger'> => ({
     table: 'ledger',
-    shape: 'sample',
     observedAt,
     payload: {
         ledgerIndex: ledgerIndex(10),
@@ -38,14 +62,39 @@ const ledgerFact = (): FactForTable<'ledger'> => ({
 
 const validationFact = (): FactForTable<'validation'> => ({
     table: 'validation',
-    shape: 'sample',
     observedAt,
     payload: {
-        validatorMasterKey: 'V1',
+        validatorMasterKey: validatorKey(),
         ledgerIndex: ledgerIndex(10),
         ledgerHash: ledgerHash(canonicalLedgerHash),
         status: 'full',
         arrivalTime: observedAt,
+    },
+});
+
+const manifestFact = (): FactForTable<'manifest'> => ({
+    table: 'manifest',
+    observedAt,
+    payload: {
+        masterKey: validatorKey(),
+        seq: 4,
+        observedAt,
+        signingKey: validatorKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc'),
+        domain: null,
+        revoked: false,
+    },
+});
+
+const observerStatusFact = (): FactForTable<'observer_status'> => ({
+    table: 'observer_status',
+    observedAt,
+    payload: {
+        observedAt,
+        connectedNodes: 5,
+        ledgerStreamLastMsg: observedAt,
+        validationsStreamLastMsg: null,
+        manifestsStreamLastMsg: null,
+        version: '1.0.0',
     },
 });
 
@@ -60,21 +109,18 @@ const nodeKey = () => {
 
 const nodeVersionFact = (): FactForTable<'node_version'> => ({
     table: 'node_version',
-    shape: 'changelog',
     observedAt,
     payload: { nodePublicKey: nodeKey(), observedAt, version: '2.0.0' },
 });
 
 const nodeStateFact = (): FactForTable<'node_state'> => ({
     table: 'node_state',
-    shape: 'changelog',
     observedAt,
     payload: { nodePublicKey: nodeKey(), observedAt, serverState: 'full' },
 });
 
 const collectorEventFact = (): FactForTable<'collector_event'> => ({
     table: 'collector_event',
-    shape: 'sample',
     observedAt,
     payload: {
         observedAt,
@@ -147,5 +193,22 @@ describeDb('persist fact batch', () => {
         expect(firstRow(rows).kind).toBe('writer_backpressure');
         expect(firstRow(rows).reason).toBe('buffer_over_capacity');
         expect(firstRow(rows).count).toBe(2);
+    });
+
+    it('routes manifest facts to the manifest write path, creating the validator anchor', async () => {
+        await persistFactBatch({ table: 'manifest', facts: [manifestFact()] });
+
+        expect(await h.db.select().from(validator)).toHaveLength(1);
+        const rows = await h.db.select().from(manifest);
+        expect(rows).toHaveLength(1);
+        expect(firstRow(rows).seq).toBe(4);
+    });
+
+    it('routes observer_status facts to the heartbeat write path', async () => {
+        await persistFactBatch({ table: 'observer_status', facts: [observerStatusFact()] });
+
+        const rows = await h.db.select().from(observerStatus);
+        expect(rows).toHaveLength(1);
+        expect(firstRow(rows).connectedNodes).toBe(5);
     });
 });

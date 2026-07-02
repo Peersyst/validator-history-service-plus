@@ -1,14 +1,16 @@
 import type {
     LedgerClose,
+    ManifestObservation,
     NodeStateObservation,
     NodeVersionObservation,
+    ObserverStatusObservation,
     ValidationObservation,
 } from '@vhs-plus/domain';
 import type { CollectorEvent } from './collector-events.ts';
 
 /**
  * A fact is one irreducible observation the observer sends to persistence, such as one observed
- * validation or one ledger close. `shape` describes retention and backpressure behavior: `sample`
+ * validation or one ledger close. The shape describes retention and backpressure behavior: `sample`
  * facts are repeated observations that may be dropped, while `changelog` facts record value changes
  * and must not be dropped.
  */
@@ -25,15 +27,30 @@ type FactPayloadByTable = {
     readonly validation: ValidationObservation;
     readonly node_version: NodeVersionObservation;
     readonly node_state: NodeStateObservation;
+    readonly manifest: ManifestObservation;
+    readonly observer_status: ObserverStatusObservation;
     readonly collector_event: CollectorEvent;
 };
 
 /** Allowed fact table names, derived from the table to payload map. */
 export type FactTable = keyof FactPayloadByTable;
 
+/**
+ * The one retention shape of each fact table. The table decides the shape, so facts do not carry a
+ * shape field a caller could get wrong.
+ */
+export const shapeByTable: Record<FactTable, FactShape> = {
+    ledger: 'sample',
+    validation: 'sample',
+    node_version: 'changelog',
+    node_state: 'changelog',
+    manifest: 'changelog',
+    observer_status: 'sample',
+    collector_event: 'sample',
+};
+
 type FactEnvelope<Table extends FactTable, Payload> = {
     readonly table: Table;
-    readonly shape: FactShape;
     readonly observedAt: Date;
     readonly payload: Payload;
 };

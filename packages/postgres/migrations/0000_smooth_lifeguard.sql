@@ -66,6 +66,18 @@ CREATE TABLE "node" (
 	"first_seen" timestamp with time zone NOT NULL
 );
 --> statement-breakpoint
+CREATE TABLE "node_connection_session" (
+	"session_id" bigserial PRIMARY KEY NOT NULL,
+	"node_public_key" text NOT NULL,
+	"endpoint_url" text NOT NULL,
+	"opened_at" timestamp with time zone NOT NULL,
+	"closed_at" timestamp with time zone,
+	"close_reason" text,
+	"close_code" integer,
+	CONSTRAINT "node_connection_session_interval_order" CHECK ("node_connection_session"."closed_at" is null or "node_connection_session"."closed_at" >= "node_connection_session"."opened_at"),
+	CONSTRAINT "node_connection_session_close_lifecycle" CHECK (("node_connection_session"."closed_at" is null and "node_connection_session"."close_reason" is null and "node_connection_session"."close_code" is null) or ("node_connection_session"."closed_at" is not null and "node_connection_session"."close_reason" is not null))
+);
+--> statement-breakpoint
 CREATE TABLE "node_coverage" (
 	"node_public_key" text NOT NULL,
 	"epoch_start" timestamp with time zone NOT NULL,
@@ -179,6 +191,7 @@ ALTER TABLE "amendment_status" ADD CONSTRAINT "amendment_status_amendment_id_ame
 ALTER TABLE "amendment_vote" ADD CONSTRAINT "amendment_vote_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "amendment_vote" ADD CONSTRAINT "amendment_vote_amendment_id_amendment_amendment_id_fk" FOREIGN KEY ("amendment_id") REFERENCES "public"."amendment"("amendment_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "manifest" ADD CONSTRAINT "manifest_master_key_validator_master_key_fk" FOREIGN KEY ("master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_connection_session" ADD CONSTRAINT "node_connection_session_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_coverage" ADD CONSTRAINT "node_coverage_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_geo" ADD CONSTRAINT "node_geo_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_probe" ADD CONSTRAINT "node_probe_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
@@ -190,6 +203,9 @@ ALTER TABLE "unl_list_entry" ADD CONSTRAINT "unl_list_entry_validator_master_key
 ALTER TABLE "unl_list_entry" ADD CONSTRAINT "unl_list_entry_publisher_id_list_sequence_unl_list_publisher_id_list_sequence_fk" FOREIGN KEY ("publisher_id","list_sequence") REFERENCES "public"."unl_list"("publisher_id","list_sequence") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "validation_ledger_brin" ON "validation" USING brin ("ledger_index");--> statement-breakpoint
 CREATE INDEX "ledger_close_brin" ON "ledger" USING brin ("close_time");--> statement-breakpoint
+CREATE INDEX "node_connection_session_opened_brin" ON "node_connection_session" USING brin ("opened_at");--> statement-breakpoint
+CREATE INDEX "node_connection_session_closed" ON "node_connection_session" USING btree ("closed_at");--> statement-breakpoint
+CREATE UNIQUE INDEX "node_connection_session_one_open" ON "node_connection_session" USING btree ("node_public_key") WHERE "node_connection_session"."closed_at" is null;--> statement-breakpoint
 CREATE UNIQUE INDEX "node_coverage_one_current" ON "node_coverage" USING btree ("node_public_key") WHERE "node_coverage"."superseded_at" is null;--> statement-breakpoint
 CREATE INDEX "node_probe_observed_brin" ON "node_probe" USING brin ("observed_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "negative_unl_one_open" ON "negative_unl" USING btree ("validator_master_key") WHERE "negative_unl"."disabled_to_index" is null;--> statement-breakpoint
