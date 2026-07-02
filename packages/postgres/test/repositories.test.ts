@@ -1,5 +1,11 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
-import { parseCrawlRunId, Result, type CrawlRunId } from '@vhs-plus/domain';
+import {
+    parseCrawlRunId,
+    parseValidatorPublicKey,
+    Result,
+    type CrawlRunId,
+    type ValidatorPublicKey,
+} from '@vhs-plus/domain';
 import { eq, isNull } from 'drizzle-orm';
 import { startTestDb, describeDb, truncateAll, expectRejectsWithCode, firstRow, type TestDb } from './support/pg.ts';
 import * as validators from '../src/repositories/validators.ts';
@@ -25,6 +31,7 @@ import {
     nodeState,
     nodeCoverage,
     nodeProbe,
+    nodeConnectionSession,
     unlList,
     unlListEntry,
     negativeUnl,
@@ -35,6 +42,14 @@ import {
 
 function crawlRunId(value: number): CrawlRunId {
     const result = parseCrawlRunId(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function validatorKey(value: string): ValidatorPublicKey {
+    const result = parseValidatorPublicKey(value);
     if (Result.isError(result)) {
         throw result.error;
     }
@@ -535,6 +550,44 @@ describeDb('repositories', () => {
             expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
         });
 
+        it('recordNodeCoverage folds duplicate in-place updates for one node in one batch', async () => {
+            await nodes.recordNodeCoverage(h.db, [cov()]);
+            await nodes.recordNodeCoverage(h.db, [
+                cov({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 }),
+                cov({ observedAt: t('03'), newestLedger: 260, ledgerCount: 161 }),
+            ]);
+            const all = await h.db.select().from(nodeCoverage);
+            expect(all).toHaveLength(1); // both folded into the same open row
+            expect(firstRow(all)).toMatchObject({ oldestLedger: 100, newestLedger: 260, ledgerCount: 161 });
+            expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('03').toISOString());
+        });
+
+        it('recordNodeCoverage folds duplicate first sightings of a brand-new node into one epoch', async () => {
+            await nodes.recordNodeCoverage(h.db, [
+                cov(),
+                cov({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 }),
+            ]);
+            const all = await h.db.select().from(nodeCoverage);
+            expect(all).toHaveLength(1); // the second sighting updates the epoch opened by the first
+            expect(firstRow(all)).toMatchObject({ oldestLedger: 100, newestLedger: 240, ledgerCount: 141 });
+            expect(firstRow(all).epochStart.toISOString()).toBe(t('01').toISOString());
+            expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
+        });
+
+        it('recordNodeCoverage keeps one open row when one batch prunes the same node twice', async () => {
+            await nodes.recordNodeCoverage(h.db, [cov()]);
+            await nodes.recordNodeCoverage(h.db, [
+                cov({ observedAt: t('02'), oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
+                cov({ observedAt: t('03'), oldestLedger: 180, newestLedger: 260, ledgerCount: 81 }),
+            ]);
+            const all = await h.db.select().from(nodeCoverage).orderBy(nodeCoverage.epochStart);
+            expect(all).toHaveLength(3);
+            expect(all[0]?.supersededAt?.toISOString()).toBe(t('02').toISOString());
+            expect(all[1]?.supersededAt?.toISOString()).toBe(t('03').toISOString());
+            expect(all[2]?.supersededAt).toBeNull();
+            expect(all[2]?.oldestLedger).toBe(180);
+        });
+
         it('insertNodeProbe stores one row per probe', async () => {
             await nodes.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
             await nodes.insertNodeProbe(h.db, [
@@ -554,6 +607,134 @@ describeDb('repositories', () => {
             const byKey = Object.fromEntries(anchors.map((a) => [a.publicKey, a.firstSeen.toISOString()]));
             expect(byKey['N1']).toBe(t('01').toISOString());
             expect(byKey['N2']).toBe(t('02').toISOString());
+        });
+    });
+
+    describe('node connection sessions', () => {
+        const sessionNodeKey = 'NS1' as never;
+        const t = (s: string): Date => new Date(`2026-05-01T00:00:${s}.000Z`);
+
+        function start(over: Partial<Parameters<typeof nodes.openNodeConnectionSession>[1]> = {}) {
+            return {
+                nodePublicKey: sessionNodeKey,
+                endpointUrl: 'wss://198.51.100.7:51233',
+                openedAt: t('01'),
+                ...over,
+            };
+        }
+
+        it('openNodeConnectionSession inserts the node anchor and one open session', async () => {
+            const opened = await nodes.openNodeConnectionSession(h.db, start());
+
+            expect(opened.supersededSessionId).toBeNull();
+            expect(await h.db.select().from(node)).toHaveLength(1);
+            const rows = await h.db.select().from(nodeConnectionSession);
+            expect(rows).toHaveLength(1);
+            const row = firstRow(rows);
+            expect(row.sessionId).toBe(opened.sessionId);
+            expect(row.endpointUrl).toBe('wss://198.51.100.7:51233');
+            expect(row.closedAt).toBeNull();
+            expect(row.closeReason).toBeNull();
+            expect(row.closeCode).toBeNull();
+        });
+
+        it('a second open session for the same node violates the one-open partial unique index', async () => {
+            await nodes.openNodeConnectionSession(h.db, start());
+            await expectRejectsWithCode(
+                nodes.insertNodeConnectionSession(h.db, {
+                    nodePublicKey: 'NS1',
+                    endpointUrl: 'wss://198.51.100.8:51233',
+                    openedAt: t('02'),
+                }),
+                '23505',
+            );
+        });
+
+        it('closeNodeConnectionSession sets closed_at, reason, and code, and a repeat close is a no-op', async () => {
+            const opened = await nodes.openNodeConnectionSession(h.db, start());
+            await nodes.closeNodeConnectionSession(h.db, {
+                sessionId: opened.sessionId,
+                closedAt: t('05'),
+                reason: 'close',
+                closeCode: 1006,
+            });
+            await nodes.closeNodeConnectionSession(h.db, {
+                sessionId: opened.sessionId,
+                closedAt: t('09'),
+                reason: 'error',
+                closeCode: null,
+            });
+
+            const row = firstRow(await h.db.select().from(nodeConnectionSession));
+            expect(row.closedAt?.toISOString()).toBe('2026-05-01T00:00:05.000Z');
+            expect(row.closeReason).toBe('close');
+            expect(row.closeCode).toBe(1006);
+        });
+
+        it('closeOpenNodeConnectionSessions closes every open session and returns the count', async () => {
+            await nodes.openNodeConnectionSession(h.db, start());
+            await nodes.openNodeConnectionSession(h.db, start({ nodePublicKey: 'NS2' as never }));
+
+            const closed = await nodes.closeOpenNodeConnectionSessions(h.db, {
+                closedAt: t('30'),
+                reason: 'observer_restart',
+            });
+
+            expect(closed).toBe(2);
+            const rows = await h.db.select().from(nodeConnectionSession);
+            expect(rows.every((r) => r.closeReason === 'observer_restart')).toBe(true);
+            expect(
+                await nodes.closeOpenNodeConnectionSessions(h.db, { closedAt: t('31'), reason: 'observer_restart' }),
+            ).toBe(0);
+        });
+
+        it('the interval-order check rejects closed_at before opened_at', async () => {
+            const opened = await nodes.openNodeConnectionSession(h.db, start({ openedAt: t('10') }));
+            await expectRejectsWithCode(
+                nodes.closeNodeConnectionSession(h.db, {
+                    sessionId: opened.sessionId,
+                    closedAt: t('05'),
+                    reason: 'close',
+                }),
+                '23514',
+            );
+        });
+
+        it('the close-lifecycle check rejects half-closed and half-open rows', async () => {
+            await nodes.insertNodeIdentities(h.db, [{ publicKey: 'NS1', firstSeen: t('00') }]);
+            const base = { nodePublicKey: 'NS1', endpointUrl: 'wss://198.51.100.7:51233', openedAt: t('01') };
+
+            // Closed without a reason.
+            await expectRejectsWithCode(
+                h.db.insert(nodeConnectionSession).values({ ...base, closedAt: t('02') }),
+                '23514',
+            );
+            // Open with a reason.
+            await expectRejectsWithCode(
+                h.db.insert(nodeConnectionSession).values({ ...base, closeReason: 'close' }),
+                '23514',
+            );
+            // Open with a close code.
+            await expectRejectsWithCode(
+                h.db.insert(nodeConnectionSession).values({ ...base, closeCode: 1000 }),
+                '23514',
+            );
+        });
+
+        it('openNodeConnectionSession supersedes a stale open row and returns its id', async () => {
+            const stale = await nodes.openNodeConnectionSession(h.db, start({ openedAt: t('01') }));
+            const reopened = await nodes.openNodeConnectionSession(
+                h.db,
+                start({ openedAt: t('20'), endpointUrl: 'wss://198.51.100.9:443' }),
+            );
+
+            expect(reopened.supersededSessionId).toBe(stale.sessionId);
+            const rows = await h.db.select().from(nodeConnectionSession).orderBy(nodeConnectionSession.openedAt);
+            expect(rows).toHaveLength(2);
+            expect(rows[0]?.closeReason).toBe('superseded');
+            expect(rows[0]?.closedAt?.toISOString()).toBe('2026-05-01T00:00:20.000Z');
+            expect(rows[1]?.closedAt).toBeNull();
+            expect(rows[1]?.endpointUrl).toBe('wss://198.51.100.9:443');
         });
     });
 
@@ -656,13 +837,13 @@ describeDb('repositories', () => {
     });
 
     describe('crawl runs', () => {
-        it('reapInterruptedCrawls + insertCrawlStart leaves exactly one open run', async () => {
+        it('closeOrphanedCrawlsAsInterrupted + insertCrawlStart leaves exactly one open run', async () => {
             const t1 = new Date('2026-04-01T00:00:00.000Z');
             const t2 = new Date('2026-04-01T00:02:00.000Z');
-            await crawlRuns.reapInterruptedCrawls(h.db, t1);
+            await crawlRuns.closeOrphanedCrawlsAsInterrupted(h.db, t1);
             await crawlRuns.insertCrawlStart(h.db, t1);
-            // A second start without a finish reaps the first as interrupted, then opens a new run.
-            await crawlRuns.reapInterruptedCrawls(h.db, t2);
+            // A second start without a finish closes the first as interrupted, then opens a new run.
+            await crawlRuns.closeOrphanedCrawlsAsInterrupted(h.db, t2);
             await crawlRuns.insertCrawlStart(h.db, t2);
             const rows = await h.db.select().from(crawlRun).orderBy(crawlRun.startedAt);
             expect(rows).toHaveLength(2);
@@ -721,6 +902,68 @@ describeDb('repositories', () => {
             const rows = await h.db.select().from(collectorEvent);
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).kind).toBe('ws_reconnect');
+        });
+    });
+
+    describe('stream fact workflows', () => {
+        const masterKey = validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
+        const signingKey = validatorKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
+
+        it('recordManifestObservations anchors the validator and replays idempotently', async () => {
+            const observation = {
+                masterKey,
+                seq: 4,
+                observedAt: new Date('2026-05-01T00:00:01.000Z'),
+                signingKey,
+                domain: 'example.com',
+                revoked: false,
+            };
+            await validators.recordManifestObservations(h.db, [observation]);
+            await validators.recordManifestObservations(h.db, [observation]);
+
+            expect(await h.db.select().from(validator)).toHaveLength(1);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).signingKey).toBe('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
+            expect(firstRow(rows).domain).toBe('example.com');
+            expect(firstRow(rows).revoked).toBe(false);
+        });
+
+        it('recordManifestObservations stores a revocation with a null signing key', async () => {
+            await validators.recordManifestObservations(h.db, [
+                {
+                    masterKey,
+                    seq: 0xffffffff,
+                    observedAt: new Date('2026-05-01T00:00:02.000Z'),
+                    signingKey: null,
+                    domain: null,
+                    revoked: true,
+                },
+            ]);
+
+            const row = firstRow(await h.db.select().from(manifest));
+            expect(row.seq).toBe(0xffffffff);
+            expect(row.signingKey).toBeNull();
+            expect(row.revoked).toBe(true);
+        });
+
+        it('recordObserverStatusObservations appends heartbeat samples first-write-wins', async () => {
+            const observedAt = new Date('2026-05-01T00:00:03.000Z');
+            const sample = {
+                observedAt,
+                connectedNodes: 3,
+                ledgerStreamLastMsg: observedAt,
+                validationsStreamLastMsg: null,
+                manifestsStreamLastMsg: null,
+                version: '1.0.0',
+            };
+            await ops.recordObserverStatusObservations(h.db, [sample]);
+            await ops.recordObserverStatusObservations(h.db, [{ ...sample, connectedNodes: 9 }]);
+
+            const rows = await h.db.select().from(observerStatus);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).connectedNodes).toBe(3);
+            expect(firstRow(rows).ledgerStreamLastMsg?.toISOString()).toBe('2026-05-01T00:00:03.000Z');
         });
     });
 });

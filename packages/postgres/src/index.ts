@@ -1,3 +1,5 @@
-export { createPostgresStore, type CreatePostgresStoreOptions, type ObserverStore } from './store.ts';
-export { type PostgresCrawlStore } from './crawl-store.ts';
+export { createPostgresStore, type CreatePostgresStoreOptions, type ObserverStore } from './store/store.ts';
+export { type PostgresCrawlStore } from './store/crawl.ts';
+export { type PostgresStreamStore } from './store/stream.ts';
+export { type OpenedNodeConnectionSession } from './repositories/nodes.ts';
 export { CrawlRunNotOpenError, PostgresOperationFailedError, type ObserverStoreError } from './errors.ts';

@@ -1,9 +1,9 @@
 import { describe, expect, it } from '@jest/globals';
-import { Semaphore } from '../../src/crawl/semaphore.ts';
+import { createSemaphore } from '../../src/crawl/semaphore.ts';
 
 describe('Semaphore', () => {
     it('never runs more than max tasks concurrently', async () => {
-        const sem = new Semaphore(2);
+        const sem = createSemaphore(2);
         let active = 0;
         let peak = 0;
         const task = async (): Promise<void> => {
@@ -18,7 +18,7 @@ describe('Semaphore', () => {
     });
 
     it('returns the task result and releases on throw', async () => {
-        const sem = new Semaphore(1);
+        const sem = createSemaphore(1);
         await expect(sem.run(async () => 42)).resolves.toBe(42);
         await expect(sem.run(async () => Promise.reject(new Error('boom')))).rejects.toThrow('boom');
         // Slot was released despite the throw, so this resolves.

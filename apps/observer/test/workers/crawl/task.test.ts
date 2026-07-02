@@ -59,6 +59,7 @@ function recorder() {
         },
         recordNodeObservations: async (obs: readonly NodeObservation[]) => {
             observations.push(obs);
+            return Result.ok();
         },
     };
 
@@ -126,6 +127,61 @@ describe('createCrawlTask', () => {
         expect(r.facts).toHaveLength(0);
     });
 
+    it('calls the successful-crawl handler with crawl data after a successful crawl', async () => {
+        const r = recorder();
+        const snapshots: Array<ReturnType<typeof snapshotOf>> = [];
+        function snapshotOf(candidates: readonly unknown[]) {
+            return [...candidates];
+        }
+        const onSuccessfulCrawl = (data: { readonly streamCandidates: readonly unknown[] }) => {
+            snapshots.push(snapshotOf(data.streamCandidates));
+        };
+        const withPeerGraph: CrawlFetcher = async (host) => {
+            const graph: Record<string, RawCrawl> = {
+                seed: {
+                    thisNode: server('S'),
+                    peers: [
+                        {
+                            publicKey: 'P',
+                            type: 'out',
+                            ip: '203.0.113.7',
+                            port: null,
+                            completeLedgers: '100-200',
+                            version: '2.0.0',
+                            uptimeS: 5,
+                        },
+                    ],
+                },
+            };
+            const node = graph[host];
+            return node ? { ok: true, node } : { ok: false, reason: 'error' };
+        };
+        const task = createCrawlTask({ ...baseDeps(r, withPeerGraph), onSuccessfulCrawl });
+
+        await task.run(ctx);
+
+        // Node observations were persisted and the successful crawl data was handed over.
+        expect(r.observations).toHaveLength(1);
+        expect(snapshots).toHaveLength(1);
+        expect(snapshots[0]).toEqual([{ nodePublicKey: 'P', ip: '203.0.113.7', source: 'listed' }]);
+    });
+
+    it('does not call the successful-crawl handler after a failed or timed-out crawl', async () => {
+        const r = recorder();
+        const successfulCrawls: unknown[] = [];
+        const task = createCrawlTask({
+            ...baseDeps(r, async () => ({ ok: false, reason: 'timeout' })),
+            onSuccessfulCrawl: (data) => {
+                successfulCrawls.push(data);
+            },
+        });
+
+        await task.run(ctx);
+
+        expect(r.calls).toEqual(['start', 'end:timeout']);
+        expect(successfulCrawls).toHaveLength(0);
+    });
+
     it('enqueues a collector_event on a non-success crawl', async () => {
         const r = recorder();
         const task = createCrawlTask(baseDeps(r, async () => ({ ok: false, reason: 'timeout' })));
@@ -170,6 +226,18 @@ describe('createCrawlTask', () => {
 
         await expect(task.run(ctx)).rejects.toMatchObject({ _tag: 'CrawlRunNotOpen' });
         expect(r.calls).toEqual(['start']);
+    });
+
+    it('throws a tagged store error and closes the crawl as error when observations cannot be recorded', async () => {
+        const r = recorder();
+        class TaggedRecordError extends Error {
+            readonly _tag = 'PostgresOperationFailed' as const;
+        }
+        r.store.recordNodeObservations = async () => Result.err(new TaggedRecordError('record failed'));
+        const task = createCrawlTask(baseDeps(r, seedGraph));
+
+        await expect(task.run(ctx)).rejects.toMatchObject({ _tag: 'PostgresOperationFailed' });
+        expect(r.calls).toEqual(['start', 'end:error']);
     });
 
     it('logs a failed cleanup close without masking the original crawl failure', async () => {

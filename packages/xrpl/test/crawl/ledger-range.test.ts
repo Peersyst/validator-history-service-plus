@@ -21,6 +21,24 @@ describe('parseCompleteLedgers', () => {
         });
     });
 
+    it('parses a bare number as a single-ledger range (rippled RangeSet singleton form)', () => {
+        expect(parseCompleteLedgers('100')).toEqual({
+            oldest: 100,
+            newest: 100,
+            rangeCount: 1,
+            ledgerCount: 1,
+        });
+    });
+
+    it('parses a mix of singleton and dashed parts', () => {
+        expect(parseCompleteLedgers('32569,32571-105323658')).toEqual({
+            oldest: 32569,
+            newest: 105323658,
+            rangeCount: 2,
+            ledgerCount: 1 + (105323658 - 32571 + 1),
+        });
+    });
+
     it('returns null for empty, "empty", null and undefined', () => {
         expect(parseCompleteLedgers('')).toBeNull();
         expect(parseCompleteLedgers('empty')).toBeNull();
@@ -31,7 +49,6 @@ describe('parseCompleteLedgers', () => {
 
     it('returns null for malformed input rather than throwing', () => {
         expect(parseCompleteLedgers('abc')).toBeNull();
-        expect(parseCompleteLedgers('100')).toBeNull();
         expect(parseCompleteLedgers('200-100')).toBeNull(); // end < start
         expect(parseCompleteLedgers('1-2-3')).toBeNull();
         expect(parseCompleteLedgers('-5')).toBeNull();
@@ -41,7 +58,7 @@ describe('parseCompleteLedgers', () => {
     });
 
     it('parses many ranges without spreading them into a function call', () => {
-        const input = Array.from({ length: 200000 }, (_, index) => `${index}-${index}`).join(',');
+        const input = Array.from({ length: 200000 }, (_, index) => `${index}`).join(',');
 
         expect(parseCompleteLedgers(input)).toEqual({
             oldest: 0,

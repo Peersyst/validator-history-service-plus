@@ -133,7 +133,13 @@ importers:
             undici:
                 specifier: ^7.0.0
                 version: 7.28.0
+            ws:
+                specifier: ^8.21.0
+                version: 8.21.0
         devDependencies:
+            '@types/ws':
+                specifier: ^8.18.1
+                version: 8.18.1
             '@vhs-plus/tsconfig':
                 specifier: workspace:*
                 version: link:../tsconfig
@@ -1732,6 +1738,12 @@ packages:
         resolution:
             {
                 integrity: sha512-9aEbYZ3TbYMznPdcdr3SmIrLXwC/AKZXQeCf9Pgao5CKb8CyHuEX5jzWPTkvregvhRJHcpRO6BFoGW9ycaOkYw==,
+            }
+
+    '@types/ws@8.18.1':
+        resolution:
+            {
+                integrity: sha512-ThVF6DCVhA8kUGy+aazFQ4kXQ7E1Ty7A3ypFOe0IcJV8O/M511G99AW24irKrW56Wt44yG9+ij8FaqoBGkuBXg==,
             }
 
     '@types/yargs-parser@21.0.3':
@@ -5766,6 +5778,10 @@ snapshots:
             '@types/node': 18.19.130
 
     '@types/stack-utils@2.0.3': {}
+
+    '@types/ws@8.18.1':
+        dependencies:
+            '@types/node': 24.13.2
 
     '@types/yargs-parser@21.0.3': {}
 

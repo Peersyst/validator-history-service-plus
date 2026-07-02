@@ -1,6 +1,8 @@
 import type { LedgerHash } from './values/ledger-hash.ts';
 import type { LedgerIndex } from './values/ledger-index.ts';
+import type { NodeConnectionSessionId } from './values/node-connection-session-id.ts';
 import type { NodePublicKey } from './values/node-public-key.ts';
+import type { ValidatorPublicKey } from './values/validator-public-key.ts';
 
 export type ValidationStatus = 'full' | 'partial';
 
@@ -15,7 +17,7 @@ export interface LedgerClose {
 
 /** One validation the observer saw a validator publish for a ledger. `full` carries a signing time. `partial` may not. */
 export interface ValidationObservation {
-    readonly validatorMasterKey: string;
+    readonly validatorMasterKey: ValidatorPublicKey;
     readonly ledgerIndex: LedgerIndex;
     readonly ledgerHash: LedgerHash;
     readonly status: ValidationStatus;
@@ -75,6 +77,60 @@ export interface NodeCoverageObservation {
     readonly newestLedger: number | null;
     readonly ledgerRanges: number | null;
     readonly ledgerCount: number | null;
+}
+
+/**
+ * One manifest the observer saw on the `manifests` stream, queued as a `manifest` changelog fact.
+ * A revocation manifest (`seq = 0xFFFFFFFF` on the wire) carries no signing key and sets `revoked`.
+ */
+export interface ManifestObservation {
+    readonly masterKey: ValidatorPublicKey;
+    readonly seq: number;
+    readonly observedAt: Date;
+    readonly signingKey: ValidatorPublicKey | null;
+    readonly domain: string | null;
+    readonly revoked: boolean;
+}
+
+/**
+ * One observer heartbeat sample: connected node count from the stream supervisor's active map and
+ * per-stream last-message freshness. Zero connected nodes with null stream timestamps distinguishes
+ * observer-up-no-streams from observer-down.
+ */
+export interface ObserverStatusObservation {
+    readonly observedAt: Date;
+    readonly connectedNodes: number | null;
+    readonly ledgerStreamLastMsg: Date | null;
+    readonly validationsStreamLastMsg: Date | null;
+    readonly manifestsStreamLastMsg: Date | null;
+    readonly version: string | null;
+}
+
+/**
+ * Fixed observer-owned close reasons for a node connection session. The raw WebSocket close code
+ * stays a separate nullable diagnostic and never gates behavior.
+ */
+export type NodeConnectionCloseReason =
+    | 'close'
+    | 'error'
+    | 'observer_shutdown'
+    | 'observer_restart'
+    | 'subscribe_failed'
+    | 'superseded';
+
+/** The open side of one node connection session interval. `endpointUrl` is connection context, not identity. */
+export interface NodeConnectionSessionStart {
+    readonly nodePublicKey: NodePublicKey;
+    readonly endpointUrl: string;
+    readonly openedAt: Date;
+}
+
+/** The close side of one node connection session interval, addressed by the id the open returned. */
+export interface NodeConnectionSessionClose {
+    readonly sessionId: NodeConnectionSessionId;
+    readonly closedAt: Date;
+    readonly reason: NodeConnectionCloseReason;
+    readonly closeCode?: number | null;
 }
 
 /**

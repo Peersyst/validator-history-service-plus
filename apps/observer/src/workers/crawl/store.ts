@@ -12,5 +12,5 @@ export interface CrawlStore {
         readonly nodesDiscovered: number;
         readonly result: CrawlRunResult;
     }): Promise<Result<void, CrawlStoreError>>;
-    recordNodeObservations(observations: readonly NodeObservation[]): Promise<void>;
+    recordNodeObservations(observations: readonly NodeObservation[]): Promise<Result<void, CrawlStoreError>>;
 }

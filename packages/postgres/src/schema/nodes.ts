@@ -2,12 +2,14 @@ import {
     pgTable,
     text,
     bigint,
+    bigserial,
     integer,
     doublePrecision,
     timestamp,
     primaryKey,
     index,
     uniqueIndex,
+    check,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 
@@ -82,6 +84,38 @@ export const nodeCoverage = pgTable(
         uniqueIndex('node_coverage_one_current')
             .on(t.nodePublicKey)
             .where(sql`${t.supersededAt} is null`),
+    ],
+);
+
+// One interval row per usable WebSocket connection to a node. The open-session invariant is keyed
+// by canonical node public key. `endpoint_url` is connection context only, never identity. Open
+// rows have `closed_at`, `close_reason`, and `close_code` all null. Closed rows always carry a
+// reason from the fixed vocabulary: 'close', 'error', 'observer_shutdown', 'observer_restart',
+// 'subscribe_failed', 'superseded'. The raw WebSocket close code stays a nullable diagnostic.
+export const nodeConnectionSession = pgTable(
+    'node_connection_session',
+    {
+        sessionId: bigserial('session_id', { mode: 'number' }).primaryKey(),
+        nodePublicKey: text('node_public_key')
+            .notNull()
+            .references(() => node.publicKey),
+        endpointUrl: text('endpoint_url').notNull(),
+        openedAt: timestamp('opened_at', { withTimezone: true }).notNull(),
+        closedAt: timestamp('closed_at', { withTimezone: true }),
+        closeReason: text('close_reason'),
+        closeCode: integer('close_code'),
+    },
+    (t) => [
+        index('node_connection_session_opened_brin').using('brin', t.openedAt),
+        index('node_connection_session_closed').on(t.closedAt),
+        uniqueIndex('node_connection_session_one_open')
+            .on(t.nodePublicKey)
+            .where(sql`${t.closedAt} is null`),
+        check('node_connection_session_interval_order', sql`${t.closedAt} is null or ${t.closedAt} >= ${t.openedAt}`),
+        check(
+            'node_connection_session_close_lifecycle',
+            sql`(${t.closedAt} is null and ${t.closeReason} is null and ${t.closeCode} is null) or (${t.closedAt} is not null and ${t.closeReason} is not null)`,
+        ),
     ],
 );
 

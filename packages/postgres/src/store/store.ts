@@ -1,20 +1,22 @@
 import type { PersistFactBatch } from '@vhs-plus/facts';
 import { sql } from 'drizzle-orm';
-import { createPostgresCrawlStore, type PostgresCrawlStore } from './crawl-store.ts';
-import { createDb, type CreateDbOptions } from './db.ts';
-import { createPersistFactBatch } from './fact-persistence.ts';
+import { createPostgresCrawlStore, type PostgresCrawlStore } from './crawl.ts';
+import { createPostgresStreamStore, type PostgresStreamStore } from './stream.ts';
+import { createDb, type CreateDbOptions } from '../db.ts';
+import { createPersistFactBatch } from '../fact-persistence.ts';
 
 /** Options for constructing the app-facing Postgres store. */
 export type CreatePostgresStoreOptions = CreateDbOptions;
 
 /**
- * The app-facing Postgres module. It exposes lifecycle methods plus the two narrow persistence
- * seams used by the observer: queued facts and crawl writes.
+ * The app-facing Postgres module. It exposes lifecycle methods plus the narrow persistence
+ * seams used by the observer: queued facts, crawl writes, and stream session writes.
  */
 export interface ObserverStore {
     ping(): Promise<void>;
     readonly persistFactBatch: PersistFactBatch;
     readonly crawl: PostgresCrawlStore;
+    readonly streams: PostgresStreamStore;
     close(): Promise<void>;
 }
 
@@ -29,6 +31,7 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
         },
         persistFactBatch: createPersistFactBatch(db),
         crawl: createPostgresCrawlStore(db),
+        streams: createPostgresStreamStore(db),
         close,
     };
 }

@@ -18,6 +18,14 @@ export interface Config {
     crawlConcurrency: number; // CRAWL_CONCURRENCY (default 50), max concurrent /crawl fetches
     crawlLedgerRangeThreshold: number; // CRAWL_LEDGER_RANGE (default 100000)
     crawlTimeoutMs: number; // CRAWL_TIMEOUT_MS (default 6000), per-request fetch timeout
+    streamWsPorts: readonly number[]; // STREAM_WS_PORTS (default 443,80,6005,6006,51233,51234)
+    streamWsProtocols: readonly ('wss' | 'ws')[]; // STREAM_WS_PROTOCOLS (default wss,ws)
+    streamConnectTimeoutMs: number; // STREAM_CONNECT_TIMEOUT_MS (default 10000), handshake and subscribe timeout
+    streamAttemptBackoffBaseMs: number; // STREAM_ATTEMPT_BACKOFF_BASE_MS (default 1000)
+    streamAttemptBackoffMaxMs: number; // STREAM_ATTEMPT_BACKOFF_MAX_MS (default 1800000), cap for candidates that keep failing
+    streamReconcileIntervalMs: number; // STREAM_RECONCILE_INTERVAL_MS (default 60000)
+    streamConnectConcurrency: number; // STREAM_CONNECT_CONCURRENCY (default 25), max concurrent connect attempts
+    streamHealthIntervalMs: number; // STREAM_HEALTH_INTERVAL_MS (default 30000), observer_status sample cadence
     version: string; // read from package.json
 }
 
@@ -104,6 +112,42 @@ function parseCrawlSeeds(value: string | undefined): CrawlSeed[] {
         .map(parseCrawlSeed);
 }
 
+const DEFAULT_STREAM_WS_PORTS: readonly number[] = [443, 80, 6005, 6006, 51233, 51234];
+const DEFAULT_STREAM_WS_PROTOCOLS: readonly ('wss' | 'ws')[] = ['wss', 'ws'];
+
+function parseStreamWsPorts(value: string | undefined): readonly number[] {
+    if (value === undefined || value.trim() === '') {
+        return DEFAULT_STREAM_WS_PORTS;
+    }
+    return value
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== '')
+        .map((entry) => {
+            const port = Number(entry);
+            if (!/^\d+$/.test(entry) || port < 1 || port > 65535) {
+                throw new Error(`Invalid STREAM_WS_PORTS entry '${entry}', expected an integer between 1 and 65535`);
+            }
+            return port;
+        });
+}
+
+function parseStreamWsProtocols(value: string | undefined): readonly ('wss' | 'ws')[] {
+    if (value === undefined || value.trim() === '') {
+        return DEFAULT_STREAM_WS_PROTOCOLS;
+    }
+    return value
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== '')
+        .map((entry) => {
+            if (entry !== 'wss' && entry !== 'ws') {
+                throw new Error(`Invalid STREAM_WS_PROTOCOLS entry '${entry}', expected 'wss' or 'ws'`);
+            }
+            return entry;
+        });
+}
+
 function readVersion(): string {
     const pkgUrl = new URL('../../package.json', import.meta.url);
     const raw: unknown = JSON.parse(readFileSync(pkgUrl, 'utf8'));
@@ -122,6 +166,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             `Invalid WRITER_BATCH_SIZE '${writerBatchSize}', must not exceed WRITER_MAX_BUFFERED_FACTS '${writerMaxBufferedFacts}'`,
         );
     }
+    const streamAttemptBackoffBaseMs = parsePositiveInt(
+        'STREAM_ATTEMPT_BACKOFF_BASE_MS',
+        env.STREAM_ATTEMPT_BACKOFF_BASE_MS,
+        1000,
+    );
+    const streamAttemptBackoffMaxMs = parsePositiveInt(
+        'STREAM_ATTEMPT_BACKOFF_MAX_MS',
+        env.STREAM_ATTEMPT_BACKOFF_MAX_MS,
+        1800000,
+    );
+    if (streamAttemptBackoffMaxMs < streamAttemptBackoffBaseMs) {
+        // A cap below the base would make the backoff schedule meaningless.
+        throw new Error(
+            `Invalid STREAM_ATTEMPT_BACKOFF_MAX_MS '${streamAttemptBackoffMaxMs}', must be at least STREAM_ATTEMPT_BACKOFF_BASE_MS '${streamAttemptBackoffBaseMs}'`,
+        );
+    }
     return {
         network: env.NETWORK ?? 'mainnet',
         nodeEnv: env.NODE_ENV ?? 'development',
@@ -137,6 +197,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         crawlConcurrency: parsePositiveInt('CRAWL_CONCURRENCY', env.CRAWL_CONCURRENCY, 50),
         crawlLedgerRangeThreshold: parsePositiveInt('CRAWL_LEDGER_RANGE', env.CRAWL_LEDGER_RANGE, 100000),
         crawlTimeoutMs: parsePositiveInt('CRAWL_TIMEOUT_MS', env.CRAWL_TIMEOUT_MS, 6000),
+        streamWsPorts: parseStreamWsPorts(env.STREAM_WS_PORTS),
+        streamWsProtocols: parseStreamWsProtocols(env.STREAM_WS_PROTOCOLS),
+        streamConnectTimeoutMs: parsePositiveInt('STREAM_CONNECT_TIMEOUT_MS', env.STREAM_CONNECT_TIMEOUT_MS, 10000),
+        streamAttemptBackoffBaseMs,
+        streamAttemptBackoffMaxMs,
+        streamReconcileIntervalMs: parsePositiveInt(
+            'STREAM_RECONCILE_INTERVAL_MS',
+            env.STREAM_RECONCILE_INTERVAL_MS,
+            60000,
+        ),
+        streamConnectConcurrency: parsePositiveInt('STREAM_CONNECT_CONCURRENCY', env.STREAM_CONNECT_CONCURRENCY, 25),
+        streamHealthIntervalMs: parsePositiveInt('STREAM_HEALTH_INTERVAL_MS', env.STREAM_HEALTH_INTERVAL_MS, 30000),
         version: readVersion(),
     };
 }

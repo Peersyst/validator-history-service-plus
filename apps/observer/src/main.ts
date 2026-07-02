@@ -1,8 +1,12 @@
 import { createPostgresStore } from '@vhs-plus/postgres';
-import { createCrawlFetcherHandle } from '@vhs-plus/xrpl';
+import { createCrawlFetcherHandle, createXrplStreamClient } from '@vhs-plus/xrpl';
 import { createCrawlTask } from './workers/crawl/task.ts';
+import { createStreamCandidateRegistry } from './workers/streams/registry.ts';
+import { createStreamHealth, createStreamHealthTask } from './workers/streams/health.ts';
+import { StreamSupervisor } from './workers/streams/supervisor.ts';
+import { createValidationDeduper } from './workers/streams/deduper.ts';
 import { loadConfig } from './runtime/config.ts';
-import { HealthServer, type HealthInfo } from './runtime/health-server.ts';
+import { HealthServer, type HealthInfo } from './runtime/health.ts';
 import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
 import { createLogger } from './runtime/logger.ts';
 import { Scheduler } from './runtime/scheduler.ts';
@@ -53,6 +57,25 @@ async function main(): Promise<void> {
         stop: () => crawlFetcher.close(),
     };
 
+    const streamCandidates = createStreamCandidateRegistry();
+    const streamHealth = createStreamHealth();
+    const streamClient = createXrplStreamClient({ connectTimeoutMs: config.streamConnectTimeoutMs });
+    const streamSupervisor = new StreamSupervisor({
+        writer,
+        store: store.streams,
+        candidates: streamCandidates,
+        client: streamClient,
+        health: streamHealth,
+        deduper: createValidationDeduper(),
+        logger,
+        now: () => new Date(),
+        endpointDefaults: { protocols: config.streamWsProtocols, ports: config.streamWsPorts },
+        attemptBackoffBaseMs: config.streamAttemptBackoffBaseMs,
+        attemptBackoffMaxMs: config.streamAttemptBackoffMaxMs,
+        reconcileIntervalMs: config.streamReconcileIntervalMs,
+        connectConcurrency: config.streamConnectConcurrency,
+    });
+
     const scheduler = new Scheduler({ logger });
 
     scheduler.register({
@@ -74,6 +97,18 @@ async function main(): Promise<void> {
             concurrency: config.crawlConcurrency,
             ledgerRangeThreshold: config.crawlLedgerRangeThreshold,
             logger,
+            onSuccessfulCrawl: (data) => {
+                streamCandidates.applyCrawlSnapshot(data.streamCandidates);
+            },
+        }),
+    );
+
+    scheduler.register(
+        createStreamHealthTask({
+            writer,
+            health: streamHealth,
+            version: config.version,
+            intervalMs: config.streamHealthIntervalMs,
         }),
     );
 
@@ -86,8 +121,11 @@ async function main(): Promise<void> {
 
     const health = new HealthServer({ logger, port: config.healthPort, info });
 
-    // Components start in this order and stop in reverse: the store is registered first so it closes last, letting the writer flush everything before Postgres shuts down.
-    const app = new Application({ logger, components: [storeComponent, writer, crawlComponent, scheduler, health] });
+    // Components start in this order and stop in reverse: the store is registered first so it closes last, letting the writer flush everything before Postgres shuts down. The stream supervisor stops after the scheduler (no new ticks) and before the writer drains its final stream facts.
+    const app = new Application({
+        logger,
+        components: [storeComponent, writer, crawlComponent, streamSupervisor, scheduler, health],
+    });
 
     try {
         await app.start();

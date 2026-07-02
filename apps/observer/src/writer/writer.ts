@@ -1,4 +1,11 @@
-import { makeBackpressureEvent, type Fact, type FactBatch, type PersistFactBatch } from '@vhs-plus/facts';
+import {
+    makeBackpressureEvent,
+    shapeByTable,
+    type Fact,
+    type FactBatch,
+    type FactShape,
+    type PersistFactBatch,
+} from '@vhs-plus/facts';
 import type { Component } from '../runtime/lifecycle.ts';
 import type { Logger } from '../runtime/logger.ts';
 
@@ -12,13 +19,13 @@ export interface FactWriter {
 export class WriterQueueFullError extends Error {
     readonly _tag = 'WriterQueueFull' as const;
     readonly table: Fact['table'];
-    readonly shape: Fact['shape'];
+    readonly shape: FactShape;
     readonly queuedFacts: number;
     readonly maxBufferedFacts: number;
 
     constructor(args: {
         readonly table: Fact['table'];
-        readonly shape: Fact['shape'];
+        readonly shape: FactShape;
         readonly queuedFacts: number;
         readonly maxBufferedFacts: number;
     }) {
@@ -79,7 +86,11 @@ export class Writer implements Component, FactWriter {
     }
 
     enqueue(fact: Fact): void {
-        if (this.queue.length >= this.maxBufferedFacts && fact.shape === 'changelog' && !this.hasDroppableSamples()) {
+        if (
+            this.queue.length >= this.maxBufferedFacts &&
+            shapeByTable[fact.table] === 'changelog' &&
+            !this.hasDroppableSamples()
+        ) {
             this.rejectFullQueue(fact);
         }
 
@@ -185,7 +196,7 @@ export class Writer implements Component, FactWriter {
         let i = 0;
         while (toRemove > 0 && i < this.queue.length) {
             const fact = this.queue[i];
-            if (fact !== undefined && fact.shape === 'sample') {
+            if (fact !== undefined && shapeByTable[fact.table] === 'sample') {
                 this.queue.splice(i, 1);
                 this.droppedSinceFlush++;
                 toRemove--;
@@ -196,7 +207,7 @@ export class Writer implements Component, FactWriter {
     }
 
     private hasDroppableSamples(): boolean {
-        return this.queue.some((fact) => fact.shape === 'sample');
+        return this.queue.some((fact) => shapeByTable[fact.table] === 'sample');
     }
 
     private rejectFullQueue(fact: Fact): never {
@@ -207,7 +218,7 @@ export class Writer implements Component, FactWriter {
 
         const error = new WriterQueueFullError({
             table: fact.table,
-            shape: fact.shape,
+            shape: shapeByTable[fact.table],
             queuedFacts: this.queue.length,
             maxBufferedFacts: this.maxBufferedFacts,
         });

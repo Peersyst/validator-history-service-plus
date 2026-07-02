@@ -30,9 +30,10 @@ export function ledgerInRange(
 
 /**
  * Parse a rippled `complete_ledgers` string (e.g. "32570-12345678" or gapped
- * "100-108,200-210") into coverage. Tolerant by design: returns null for "empty", missing, or any
- * malformed value, because this is best-effort sample data from untrusted peers and one bad string
- * must not abort a crawl.
+ * "100-108,200-210") into coverage. rippled's RangeSet serialization emits a single-ledger interval
+ * as a bare number (e.g. "32569,32571-105323658"), so a bare integer part is a [n, n] range.
+ * Tolerant by design: returns null for "empty", missing, or any malformed value, because this is
+ * best-effort sample data from untrusted peers and one bad string must not abort a crawl.
  */
 export function parseCompleteLedgers(input: string | null | undefined): LedgerCoverage | null {
     if (input == null) {
@@ -46,11 +47,11 @@ export function parseCompleteLedgers(input: string | null | undefined): LedgerCo
     const ranges: Array<readonly [number, number]> = [];
     for (const part of trimmed.split(',')) {
         const bounds = part.split('-');
-        if (bounds.length !== 2) {
+        if (bounds.length !== 1 && bounds.length !== 2) {
             return null;
         }
         const startText = bounds[0];
-        const endText = bounds[1];
+        const endText = bounds.length === 1 ? startText : bounds[1];
         if (startText === undefined || endText === undefined) {
             return null;
         }

@@ -1,5 +1,10 @@
 import { describe, expect, it } from '@jest/globals';
-import { createCrawlFetcher, readCrawlResponseJson, type HttpGet } from '../../src/crawl/fetch-crawl.ts';
+import {
+    createCrawlFetcher,
+    createCrawlFetcherHandle,
+    readCrawlResponseJson,
+    type HttpGet,
+} from '../../src/crawl/fetch-crawl.ts';
 
 const validBody = {
     server: { pubkey_node: 'nX', complete_ledgers: '1-2' },
@@ -53,6 +58,28 @@ describe('createCrawlFetcher', () => {
         const fetcher = createCrawlFetcher({ httpGet });
         const res = await fetcher('host', undefined, new AbortController().signal);
         expect(res).toEqual({ ok: false, reason: 'error' });
+    });
+});
+
+describe('createCrawlFetcherHandle', () => {
+    it('fails the attempt instead of following a redirect response', async () => {
+        const realFetch = globalThis.fetch;
+        globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+            if (init?.redirect === 'error') {
+                // undici throws when the server answers a redirect and redirects are disallowed.
+                throw new TypeError('fetch failed');
+            }
+            // Default redirect-following would land on the redirect target and read its body.
+            return new Response(JSON.stringify(validBody));
+        }) as typeof fetch;
+        const handle = createCrawlFetcherHandle();
+        try {
+            const res = await handle.fetchCrawl('host', 51235, new AbortController().signal);
+            expect(res).toEqual({ ok: false, reason: 'error' });
+        } finally {
+            globalThis.fetch = realFetch;
+            await handle.close();
+        }
     });
 });
 

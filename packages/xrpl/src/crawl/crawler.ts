@@ -1,11 +1,20 @@
 import type { CrawlIncompleteReason, CrawlResult, NodeObservation, NodePublicKey } from '@vhs-plus/domain';
 import { isPublicIp, toIPv4Address } from './ip.ts';
 import { ledgerInRange, parseCompleteLedgers } from './ledger-range.ts';
-import { Semaphore } from './semaphore.ts';
-import type { CrawlData, CrawlDeps, CrawlPeer, CrawlSeed, CrawlServer, RawCrawl } from './types.ts';
+import { createSemaphore } from './semaphore.ts';
+import type {
+    CrawlData,
+    CrawlDeps,
+    CrawlPeer,
+    CrawlSeed,
+    CrawlServer,
+    RawCrawl,
+    StreamEndpointCandidate,
+} from './types.ts';
 
 type SeedStatus = 'reached' | CrawlIncompleteReason;
 type Endpoint = { readonly host: string; readonly port: number };
+type VisitOrigin = 'seed' | 'peer';
 
 /**
  * Recursively walk `/crawl` from the seeds. Cycle prevention is by normalized key. Out-of-range and
@@ -17,8 +26,20 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
     const seen = new Set<string>(); // normalized keys whose own /crawl was fetched and verified
     const scheduledEndpoints = new Set<string>();
     const observations = new Map<string, NodeObservation>();
-    const semaphore = new Semaphore(deps.concurrency);
+    const streamCandidates = new Map<string, StreamEndpointCandidate>();
+    const semaphore = createSemaphore(deps.concurrency);
     let failedFetches = 0;
+
+    // Keep one preferred public IP per node key: a direct crawl IP wins over a listed IP, and the
+    // latest sighting wins within the same source strength. Configured seed hosts never become
+    // candidates by themselves. Only crawl-discovered public IPs do.
+    const recordCandidate = (key: NodePublicKey, ip: string, source: StreamEndpointCandidate['source']): void => {
+        const existing = streamCandidates.get(key);
+        if (existing !== undefined && existing.source === 'direct' && source === 'listed') {
+            return;
+        }
+        streamCandidates.set(key, { nodePublicKey: key, ip, source });
+    };
 
     // Record this node's own server block. A direct fetch always wins, so it overwrites any prior listing.
     const recordDirect = (key: NodePublicKey, server: CrawlServer, at: Date): void => {
@@ -77,6 +98,11 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
                 continue;
             }
             recordListed(peerKey, peer, at);
+            if (peer.ip !== null && isPublicIp(toIPv4Address(peer.ip))) {
+                // A listed public IP is a stream candidate even without a usable crawl port: peer
+                // ports are recursive crawl input only, never WebSocket ports.
+                recordCandidate(peerKey, toIPv4Address(peer.ip), 'listed');
+            }
             const next = scheduleVisit(peerKey, peer);
             if (next !== null) {
                 children.push(next);
@@ -85,7 +111,7 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
         return children;
     };
 
-    const visit = async (host: string, port: number | undefined): Promise<SeedStatus> => {
+    const visit = async (host: string, port: number | undefined, origin: VisitOrigin): Promise<SeedStatus> => {
         const res = await semaphore.run(() => deps.fetchCrawl(host, port, deps.signal));
         if (!res.ok) {
             failedFetches++;
@@ -99,20 +125,26 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
         }
         seen.add(selfKey);
         recordDirect(selfKey, res.node.thisNode, at);
+        if (origin === 'peer') {
+            // Peer-origin hosts came through reachableEndpoint, so they are public IPs discovered
+            // by this crawl. Seed hosts are configuration, not discovery, and are never candidates.
+            recordCandidate(selfKey, host, 'direct');
+        }
 
         // The semaphore slot is already released, so awaiting the children cannot deadlock.
         const children = scanPeers(res.node, at);
-        await Promise.all(children.map((c) => visit(c.host, c.port)));
+        await Promise.all(children.map((c) => visit(c.host, c.port, 'peer')));
         return 'reached';
     };
 
-    const seedStatuses = await Promise.all(seeds.map((s) => visit(s.host, s.port)));
+    const seedStatuses = await Promise.all(seeds.map((s) => visit(s.host, s.port, 'seed')));
 
     return {
         observations: [...observations.values()],
         nodesDiscovered: observations.size,
         result: crawlResult(seedStatuses),
         failedFetches,
+        streamCandidates: [...streamCandidates.values()],
     };
 }
 

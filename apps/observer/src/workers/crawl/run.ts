@@ -12,6 +12,8 @@ import type { TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/index.ts';
 import type { CrawlStore } from './store.ts';
 
+export type SuccessfulCrawlHandler = (data: CrawlData) => void | Promise<void>;
+
 export interface RunCrawlDeps {
     readonly writer: FactWriter;
     readonly store: CrawlStore;
@@ -22,6 +24,7 @@ export interface RunCrawlDeps {
     readonly logger: Logger;
     readonly normalizeKey: NormalizeKey;
     readonly now: () => Date;
+    readonly onSuccessfulCrawl?: SuccessfulCrawlHandler | undefined;
 }
 
 /**
@@ -61,7 +64,12 @@ export async function runCrawl(deps: RunCrawlDeps, ctx: TaskContext): Promise<vo
     deps.logger.info(
         {
             module: 'crawler',
-            data: { crawlId, result: data.result, nodes: data.nodesDiscovered, failed: data.failedFetches },
+            data: {
+                crawlId,
+                result: data.result,
+                nodes: data.nodesDiscovered,
+                failed: data.failedFetches,
+            },
         },
         'crawl finished',
     );
@@ -78,7 +86,14 @@ async function runCrawlWork(deps: RunCrawlDeps, ctx: TaskContext, crawlId: Crawl
             ledgerRangeThreshold: deps.ledgerRangeThreshold,
         });
 
-        await deps.store.recordNodeObservations(data.observations);
+        const recorded = await deps.store.recordNodeObservations(data.observations);
+        if (Result.isError(recorded)) {
+            throw recorded.error;
+        }
+
+        if (data.result === 'success') {
+            await deps.onSuccessfulCrawl?.(data);
+        }
 
         if (isCrawlIncompleteResult(data.result)) {
             deps.logger.warn(

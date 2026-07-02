@@ -41,19 +41,19 @@ export async function insertCrawlStart(db: Db, startedAt: Date): Promise<CrawlRu
 /**
  * Close any still-open crawl_run as interrupted. Safe because the scheduler never overlaps crawls and
  * one deployment owns one database, so an open row at start time is always an orphan from a crash or
- * unguarded throw. `at` is the reap time, an upper bound on the orphan's real end.
+ * unguarded throw. `at` is the cleanup time, an upper bound on the orphan's real end.
  */
-export async function reapInterruptedCrawls(db: Db, at: Date): Promise<void> {
+export async function closeOrphanedCrawlsAsInterrupted(db: Db, at: Date): Promise<void> {
     await db
         .update(crawlRun)
         .set({ finishedAt: at, result: interruptedCrawlRunResult })
         .where(isNull(crawlRun.finishedAt));
 }
 
-/** Reap any interrupted crawl and open a new run in one transaction. */
+/** Close any orphaned crawl as interrupted and open a new run in one transaction. */
 export async function startCrawlRun(db: Db, startedAt: Date): Promise<CrawlRunId> {
     return db.transaction(async (tx) => {
-        await reapInterruptedCrawls(tx, startedAt);
+        await closeOrphanedCrawlsAsInterrupted(tx, startedAt);
         return insertCrawlStart(tx, startedAt);
     });
 }

@@ -113,7 +113,9 @@ function createDefaultHttpGet(): { readonly httpGet: HttpGet; close(): Promise<v
             // Node's global fetch accepts an undici `dispatcher` at runtime, but the global RequestInit
             // type carries it via the @types/node-bundled undici-types, which version-skews against the
             // installed undici Agent. Cast through unknown to bridge the two Dispatcher declarations.
-            const response = await fetch(url, { dispatcher, signal } as unknown as RequestInit);
+            // `redirect: 'error'` keeps a malicious peer from 302-redirecting the crawl to a private
+            // address the IP blocklist never saw.
+            const response = await fetch(url, { dispatcher, signal, redirect: 'error' } as unknown as RequestInit);
             if (!response.ok) {
                 throw new Error(`crawl http ${response.status}`);
             }

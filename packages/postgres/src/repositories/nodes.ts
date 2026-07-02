@@ -2,7 +2,14 @@ import {
     decideNodeCoverage,
     firstObservationOrChanged,
     keepEarliestFirstSeenByKey,
+    nodeConnectionSessionIdToNumber,
     nodePublicKeyToString,
+    parseNodeConnectionSessionId,
+    Result,
+    type NodeConnectionCloseReason,
+    type NodeConnectionSessionClose,
+    type NodeConnectionSessionId,
+    type NodeConnectionSessionStart,
     type NodeCoverageEpoch,
     type NodeCoverageObservation,
     type NodeObservation,
@@ -11,7 +18,15 @@ import {
 } from '@vhs-plus/domain';
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { node, nodeCoverage, nodeGeo, nodeProbe, nodeState, nodeVersion } from '../schema/index.ts';
+import {
+    node,
+    nodeConnectionSession,
+    nodeCoverage,
+    nodeGeo,
+    nodeProbe,
+    nodeState,
+    nodeVersion,
+} from '../schema/index.ts';
 
 // Row and operation types
 //
@@ -20,7 +35,15 @@ export type NodeVersionInsert = typeof nodeVersion.$inferInsert;
 export type NodeStateInsert = typeof nodeState.$inferInsert;
 export type NodeGeoInsert = typeof nodeGeo.$inferInsert;
 export type NodeCoverageInsert = typeof nodeCoverage.$inferInsert;
+type NodeCoverageRow = typeof nodeCoverage.$inferSelect;
 export type NodeProbeInsert = typeof nodeProbe.$inferInsert;
+export type NodeConnectionSessionInsert = typeof nodeConnectionSession.$inferInsert;
+
+/** Result of opening one node connection session, carrying the id of any superseded stale open row. */
+export interface OpenedNodeConnectionSession {
+    readonly sessionId: NodeConnectionSessionId;
+    readonly supersededSessionId: NodeConnectionSessionId | null;
+}
 
 // Persistence projections
 //
@@ -57,6 +80,15 @@ export function toNodeAnchors(
     ];
 }
 
+/** Persistence projection: a domain session start to its `node_connection_session` insert row. */
+export function toNodeConnectionSessionStartRow(start: NodeConnectionSessionStart): NodeConnectionSessionInsert {
+    return {
+        nodePublicKey: nodePublicKeyToString(start.nodePublicKey),
+        endpointUrl: start.endpointUrl,
+        openedAt: start.openedAt,
+    };
+}
+
 // Primitive writes
 //
 export async function insertNodeIdentities(db: Db, rows: NodeInsert[]): Promise<void> {
@@ -84,6 +116,54 @@ export async function appendNodeGeo(db: Db, rows: NodeGeoInsert[]): Promise<void
 export async function insertNodeProbe(db: Db, rows: NodeProbeInsert[]): Promise<void> {
     if (rows.length === 0) return;
     await db.insert(nodeProbe).values(rows).onConflictDoNothing();
+}
+
+/** Insert one open session row and return its parsed id so the caller can close that exact session. */
+export async function insertNodeConnectionSession(
+    db: Db,
+    row: NodeConnectionSessionInsert,
+): Promise<NodeConnectionSessionId> {
+    const rows = await db
+        .insert(nodeConnectionSession)
+        .values(row)
+        .returning({ sessionId: nodeConnectionSession.sessionId });
+    const inserted = rows[0];
+    if (inserted === undefined) {
+        throw new Error('insertNodeConnectionSession did not return a session id');
+    }
+
+    return toNodeConnectionSessionId(inserted.sessionId);
+}
+
+/** Close one session by id, only if it is still open, so a repeated close stays a no-op. */
+export async function closeNodeConnectionSession(db: Db, close: NodeConnectionSessionClose): Promise<void> {
+    await db
+        .update(nodeConnectionSession)
+        .set({ closedAt: close.closedAt, closeReason: close.reason, closeCode: close.closeCode ?? null })
+        .where(
+            and(
+                eq(nodeConnectionSession.sessionId, nodeConnectionSessionIdToNumber(close.sessionId)),
+                isNull(nodeConnectionSession.closedAt),
+            ),
+        );
+}
+
+/**
+ * Close every open session in one write, returning the closed count. Startup cleanup uses reason
+ * `observer_restart`. Shutdown uses `observer_shutdown` so it fits the signal-handler budget
+ * regardless of session count.
+ */
+export async function closeOpenNodeConnectionSessions(
+    db: Db,
+    args: { readonly closedAt: Date; readonly reason: NodeConnectionCloseReason },
+): Promise<number> {
+    const closed = await db
+        .update(nodeConnectionSession)
+        .set({ closedAt: args.closedAt, closeReason: args.reason })
+        .where(isNull(nodeConnectionSession.closedAt))
+        .returning({ sessionId: nodeConnectionSession.sessionId });
+
+    return closed.length;
 }
 
 // Write workflows and state transitions
@@ -146,6 +226,47 @@ export async function recordNodeCoverage(db: Db, observations: readonly NodeCove
     });
 }
 
+/**
+ * Open one node connection session in a single transaction: anchor the node identity (a stream can
+ * connect before a crawl persistence retry finishes), close any stale open row as superseded, then
+ * insert the new open session. A still-open row here can only be a lost close write, because one
+ * deployment owns the database and the supervisor never opens a node already in its active map.
+ * Without closing the stale row, a lost close would block that node's reconnection until observer
+ * restart. The superseded id is returned so the caller can log and emit a diagnostic event. The
+ * partial unique index stays the invariant backstop inside the transaction.
+ */
+export async function openNodeConnectionSession(
+    db: Db,
+    start: NodeConnectionSessionStart,
+): Promise<OpenedNodeConnectionSession> {
+    return db.transaction(async (tx) => {
+        await insertNodeIdentities(
+            tx,
+            toNodeAnchors([{ nodePublicKey: start.nodePublicKey, observedAt: start.openedAt }]),
+        );
+
+        const superseded = await tx
+            .update(nodeConnectionSession)
+            .set({ closedAt: start.openedAt, closeReason: 'superseded' })
+            .where(
+                and(
+                    eq(nodeConnectionSession.nodePublicKey, nodePublicKeyToString(start.nodePublicKey)),
+                    isNull(nodeConnectionSession.closedAt),
+                ),
+            )
+            .returning({ sessionId: nodeConnectionSession.sessionId });
+
+        const sessionId = await insertNodeConnectionSession(tx, toNodeConnectionSessionStartRow(start));
+        const supersededRow = superseded[0];
+
+        return {
+            sessionId,
+            supersededSessionId:
+                supersededRow === undefined ? null : toNodeConnectionSessionId(supersededRow.sessionId),
+        };
+    });
+}
+
 // Private DB helpers
 //
 interface LatestNodeChangelogValues {
@@ -191,25 +312,38 @@ async function applyNodeCoverage(
         .select()
         .from(nodeCoverage)
         .where(and(inArray(nodeCoverage.nodePublicKey, keys), isNull(nodeCoverage.supersededAt)));
-    const currentByKey = new Map(currentRows.map((r) => [r.nodePublicKey, r]));
+    const currentByKey = new Map<string, NodeCoverageRow>(currentRows.map((r) => [r.nodePublicKey, r]));
 
+    // Fold sequentially: each decision becomes the node's in-memory current row, so a batch that
+    // carries several observations for one node behaves like the same observations applied one
+    // crawl at a time. Pending rows are keyed by the (node, epoch_start) primary key with
+    // last-wins, so the single upsert below never touches one row twice.
+    const rowKey = (key: string, epochStart: Date): string => `${key}|${epochStart.getTime()}`;
     const supersedes: Array<{ key: string; at: Date }> = [];
-    const rows: NodeCoverageInsert[] = [];
+    const rowsByPk = new Map<string, NodeCoverageRow>();
     for (const obs of observations) {
         const key = nodePublicKeyToString(obs.nodePublicKey);
         const current = currentByKey.get(key);
         const decision = decideNodeCoverage(current, obs);
+        let next: NodeCoverageRow;
         switch (decision.kind) {
             case 'insert':
-                rows.push(epochRow(key, obs.observedAt, decision.epoch));
+                next = epochRow(key, obs.observedAt, decision.epoch);
                 break;
-            case 'open-epoch':
+            case 'open-epoch': {
                 supersedes.push({ key, at: obs.observedAt });
-                rows.push(epochRow(key, obs.observedAt, decision.epoch));
+                // A current row synthesized earlier in this batch is not in the database yet, so
+                // the supersede UPDATE below cannot close it. Close the pending row directly.
+                const pending = current === undefined ? undefined : rowsByPk.get(rowKey(key, current.epochStart));
+                if (pending !== undefined) {
+                    rowsByPk.set(rowKey(key, pending.epochStart), { ...pending, supersededAt: obs.observedAt });
+                }
+                next = epochRow(key, obs.observedAt, decision.epoch);
                 break;
+            }
             case 'update':
-                if (current === undefined) break; // unreachable: 'update' implies a current row
-                rows.push({
+                if (current === undefined) continue; // unreachable: 'update' implies a current row
+                next = {
                     nodePublicKey: key,
                     epochStart: current.epochStart,
                     oldestLedger: decision.patch.oldestLedger ?? current.oldestLedger,
@@ -218,10 +352,13 @@ async function applyNodeCoverage(
                     ledgerCount: decision.patch.ledgerCount,
                     lastSeenAt: obs.observedAt,
                     supersededAt: null,
-                });
+                };
                 break;
         }
+        currentByKey.set(key, next);
+        rowsByPk.set(rowKey(key, next.epochStart), next);
     }
+    const rows = [...rowsByPk.values()];
 
     // Close pruned epochs before inserting their replacements, so the one-open-row index never
     // sees two open rows for the same node.
@@ -299,7 +436,7 @@ function toCoverageObservation(o: NodeObservation): NodeCoverageObservation {
     };
 }
 
-function epochRow(key: string, observedAt: Date, epoch: NodeCoverageEpoch): NodeCoverageInsert {
+function epochRow(key: string, observedAt: Date, epoch: NodeCoverageEpoch): NodeCoverageRow {
     return {
         nodePublicKey: key,
         epochStart: observedAt,
@@ -310,4 +447,12 @@ function epochRow(key: string, observedAt: Date, epoch: NodeCoverageEpoch): Node
         lastSeenAt: observedAt,
         supersededAt: null,
     };
+}
+
+function toNodeConnectionSessionId(raw: number): NodeConnectionSessionId {
+    const parsed = parseNodeConnectionSessionId(raw);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
 }
