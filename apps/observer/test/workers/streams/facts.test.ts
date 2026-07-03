@@ -1,8 +1,11 @@
 import { describe, expect, it } from '@jest/globals';
+import { IdentityIngestionEventReason, identityIngestionRejection } from '@vhs-plus/facts';
 import { parseStreamMessage, type XrplStreamMessage } from '@vhs-plus/xrpl';
-import type { Logger, LogFields } from '../../../src/runtime/logger.ts';
+import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
 import { streamMessageToFacts } from '../../../src/workers/streams/facts.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
+import type { ManifestBackfill, SigningKeyResolver } from '../../../src/workers/streams/facts.ts';
+import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
 
 // Captured payloads from a real public XRPL node (wss://xrplcluster.com, 2026-07-01). The manifest
 // is a documented-shape fixture (none arrived during capture) reusing captured validator keys.
@@ -40,6 +43,16 @@ const documentedShapeManifest = {
     domain: 'example.com',
 } as const;
 
+const signedManifestFixture = {
+    masterKey: 'nHBWa56Vr7csoFcCnEPzCCKVvnDQw3L28mATgHYQMGtbEfUjuYyB',
+    signingKey: 'n94a894ARPe5RdcaRgdMBB9gG9ukS5mqsd7q2oNmC1NKqtZqEJnb',
+    manifest:
+        'JAAAAAFxIe0Tqvy2qHvLXQk8LvN/BEMcKREm1nQpMwUVLZd2xquk1nMhA9RioHJW8Kz6IjnHOOktbvbaHsZqwJb8otgoIu+4' +
+        '6QbWdkYwRAIgE0pz8HpSKrUsJ8E390K8KCwmvExB00jLvqPv9LZr6roCIAl9zLWeIRSsBRIaOl5alblYMYMXrpbxJZ7t+jtb' +
+        'iT9Ldwd4cnAudmV0cBJADEZOQPQJcWj0zPjulcvH1o8WhQ9jrKzWV/mkXSHGjmzIiekkOzUcEnzmJXwJYWZZnA0jTLE30OYm' +
+        'xCRXfCm9Bg==',
+} as const;
+
 const arrivalTime = new Date('2026-07-01T21:00:00.000Z');
 
 function parsed(json: unknown): XrplStreamMessage {
@@ -50,19 +63,43 @@ function parsed(json: unknown): XrplStreamMessage {
     return result.message;
 }
 
-function recordingLogger(): { logger: Logger; warns: LogFields[] } {
-    const warns: LogFields[] = [];
+interface RecordedWarn {
+    readonly fields: ErrorLogFields;
+    readonly message: string;
+}
+
+function recordingLogger(): { logger: Logger; warns: RecordedWarn[] } {
+    const warns: RecordedWarn[] = [];
     return {
         logger: {
             debug() {},
             info() {},
-            warn(fields) {
-                warns.push(fields);
+            warn(fields, message) {
+                warns.push({ fields, message });
             },
             error() {},
         },
         warns,
     };
+}
+
+function tamperManifestSignature(serializedManifest: string): string {
+    const manifestHex = Buffer.from(serializedManifest, 'base64').toString('hex').toUpperCase();
+    const tampered = manifestHex.replace('630440220134A', '630440220124A');
+    if (tampered === manifestHex) {
+        throw new Error('manifest signature fixture was not tampered');
+    }
+    return tampered;
+}
+
+function identityRejectionPayload(args: Parameters<typeof identityIngestionRejection>[0]) {
+    const payload = identityIngestionRejection(args);
+    return expect.objectContaining({
+        observedAt: payload.observedAt,
+        kind: payload.kind,
+        subject: payload.subject,
+        reason: payload.reason,
+    });
 }
 
 function convert(
@@ -72,6 +109,8 @@ function convert(
         readonly expectedNetworkId?: number | null;
         readonly latestLedgerIndex?: number | null;
         readonly validationMaxLedgerLag?: number | null;
+        readonly signingKeys?: SigningKeyResolver;
+        readonly manifestBackfill?: ManifestBackfill;
     } = {},
 ) {
     const logs = recordingLogger();
@@ -114,18 +153,307 @@ describe('streamMessageToFacts', () => {
         expect(second.facts).toHaveLength(0);
     });
 
-    it('rejects a validation without a master key as a log plus collector event', () => {
+    it('emits a verified validation-carried manifest from a duplicate without a second validation fact', () => {
+        const deduper = createValidationDeduper();
+        const validationWithoutManifest = {
+            ...capturedValidation,
+            master_key: signedManifestFixture.masterKey,
+            validation_public_key: signedManifestFixture.signingKey,
+        };
+        const validationWithManifest = { ...validationWithoutManifest, manifest: signedManifestFixture.manifest };
+
+        const first = convert(validationWithoutManifest, deduper);
+        const second = convert(validationWithManifest, deduper);
+
+        expect(first.facts.map((f) => f.table)).toEqual(['validation']);
+        expect(second.facts.map((f) => f.table)).toEqual(['manifest']);
+        expect(second.facts[0]).toMatchObject({
+            table: 'manifest',
+            payload: {
+                masterKey: signedManifestFixture.masterKey,
+                seq: 1,
+                signingKey: signedManifestFixture.signingKey,
+                domain: 'xrp.vet',
+                revoked: false,
+                manifestHex: expect.any(String),
+            },
+        });
+        expect(second.warns).toEqual([]);
+    });
+
+    it('rejects an unresolved validation once per backoff window when enqueue opens a new window', () => {
+        const withoutMasterKey: Record<string, unknown> = { ...capturedValidation };
+        delete withoutMasterKey.master_key;
+        const manifestBackfill: ManifestBackfill = { enqueue: () => true };
+
+        const { facts, warns } = convert(withoutMasterKey, createValidationDeduper(), { manifestBackfill });
+
+        expect(facts).toHaveLength(1);
+        expect(facts[0]).toMatchObject({
+            table: 'collector_event',
+            payload: {
+                kind: 'stream_message_rejected',
+                subject: 'validationReceived',
+                reason: 'unresolved_signing_key',
+            },
+        });
+        expect(warns).toHaveLength(1);
+    });
+
+    it('drops an unresolved validation silently when enqueue reports no new window', () => {
+        const withoutMasterKey: Record<string, unknown> = { ...capturedValidation };
+        delete withoutMasterKey.master_key;
+        const deduper = createValidationDeduper();
+        const manifestBackfill: ManifestBackfill = { enqueue: () => false };
+
+        const { facts, warns } = convert(withoutMasterKey, deduper, { manifestBackfill });
+
+        expect(facts).toEqual([]);
+        expect(warns).toEqual([]);
+
+        // The silent drop did not burn the dedup key: a later resolvable copy still stores the fact.
+        const resolvable = convert(capturedValidation, deduper);
+        expect(resolvable.facts[0]).toMatchObject({ table: 'validation' });
+    });
+
+    it('drops an unresolved validation silently when no manifest backfill is wired', () => {
         const withoutMasterKey: Record<string, unknown> = { ...capturedValidation };
         delete withoutMasterKey.master_key;
 
         const { facts, warns } = convert(withoutMasterKey);
 
+        expect(facts).toEqual([]);
+        expect(warns).toEqual([]);
+    });
+
+    it('enqueues manifest backfill for an unresolved signing key', () => {
+        const withoutMasterKey: Record<string, unknown> = { ...capturedValidation };
+        delete withoutMasterKey.master_key;
+        const enqueued: string[] = [];
+        const manifestBackfill: ManifestBackfill = {
+            enqueue: (key) => {
+                enqueued.push(key);
+                return true;
+            },
+        };
+
+        convert(withoutMasterKey, createValidationDeduper(), { manifestBackfill });
+
+        expect(enqueued).toEqual([capturedValidation.validation_public_key]);
+    });
+
+    it('warms the verified mapping when a cache miss falls back to a valid wire claim', () => {
+        const enqueued: string[] = [];
+        const manifestBackfill: ManifestBackfill = {
+            enqueue: (key) => {
+                enqueued.push(key);
+                return true;
+            },
+        };
+
+        const { facts, warns } = convert(capturedValidation, createValidationDeduper(), { manifestBackfill });
+
         expect(facts).toHaveLength(1);
         expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: capturedValidation.master_key },
+        });
+        // The fallback to the claim warms the backfill but emits no diagnostic event or warn log.
+        expect(enqueued).toEqual([capturedValidation.validation_public_key]);
+        expect(warns).toEqual([]);
+    });
+
+    it('uses a verified validation-carried manifest for attribution without backfill', () => {
+        const withoutMasterKey: Record<string, unknown> = {
+            ...capturedValidation,
+            validation_public_key: signedManifestFixture.signingKey,
+            manifest: signedManifestFixture.manifest,
+        };
+        delete withoutMasterKey.master_key;
+        const enqueued: string[] = [];
+        const manifestBackfill: ManifestBackfill = {
+            enqueue: (key) => {
+                enqueued.push(key);
+                return true;
+            },
+        };
+
+        const { facts, warns } = convert(withoutMasterKey, createValidationDeduper(), { manifestBackfill });
+
+        expect(facts.map((f) => f.table)).toEqual(['validation', 'manifest']);
+        expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: signedManifestFixture.masterKey },
+        });
+        expect(facts[1]).toMatchObject({
+            table: 'manifest',
+            payload: {
+                masterKey: signedManifestFixture.masterKey,
+                seq: 1,
+                signingKey: signedManifestFixture.signingKey,
+                domain: 'xrp.vet',
+                revoked: false,
+                manifestHex: expect.any(String),
+            },
+        });
+        expect(enqueued).toEqual([]);
+        expect(warns).toEqual([]);
+    });
+
+    it('attributes to the verified manifest master and flags a conflicting wire master_key', () => {
+        const conflictingMasterKey = documentedShapeManifest.master_key;
+        const withConflictingClaim = {
+            ...capturedValidation,
+            validation_public_key: signedManifestFixture.signingKey,
+            master_key: conflictingMasterKey,
+            manifest: signedManifestFixture.manifest,
+        };
+        const enqueued: string[] = [];
+        const manifestBackfill: ManifestBackfill = {
+            enqueue: (key) => {
+                enqueued.push(key);
+                return true;
+            },
+        };
+
+        const { facts, warns } = convert(withConflictingClaim, createValidationDeduper(), { manifestBackfill });
+
+        // The verified manifest outranks the wire claim: attribution uses the blob's master (M1),
+        // while the conflicting claim (M2) only feeds the mismatch diagnostic.
+        expect(facts.map((f) => f.table)).toEqual(['validation', 'manifest', 'collector_event']);
+        expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: signedManifestFixture.masterKey },
+        });
+        expect(facts[1]).toMatchObject({
+            table: 'manifest',
+            payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
+        });
+        expect(facts[2]).toMatchObject({
             table: 'collector_event',
-            payload: { kind: 'stream_message_rejected', subject: 'validationReceived', reason: 'missing_master_key' },
+            payload: identityRejectionPayload({
+                observedAt: arrivalTime,
+                subject: conflictingMasterKey,
+                reason: IdentityIngestionEventReason.signingKeyMasterMismatch,
+            }),
+        });
+        // Verified manifest evidence resolves attribution, so no backfill window is opened.
+        expect(enqueued).toEqual([]);
+        expect(warns).toHaveLength(1);
+        expect(warns[0]?.message).toBe('stream validation attribution mismatch');
+    });
+
+    it('records a diagnostic for a bad validation-carried manifest without dropping the validation', () => {
+        const withBadManifest = { ...capturedValidation, manifest: 'not-a-manifest' };
+
+        const { facts, warns } = convert(withBadManifest);
+
+        expect(facts.map((f) => f.table)).toEqual(['validation', 'collector_event']);
+        expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: capturedValidation.master_key },
+        });
+        expect(facts[1]).toMatchObject({
+            table: 'collector_event',
+            payload: {
+                kind: 'stream_message_rejected',
+                subject: 'validationReceived',
+                reason: 'invalid_manifest_binary',
+            },
         });
         expect(warns).toHaveLength(1);
+    });
+
+    it('resolves a validation without master_key through the signing-key cache', () => {
+        const withoutMasterKey: Record<string, unknown> = { ...capturedValidation };
+        delete withoutMasterKey.master_key;
+        const signingKeys = new SigningKeyResolverCache();
+        signingKeys.seed([
+            {
+                signingKey: capturedValidation.validation_public_key,
+                masterKey: capturedValidation.master_key,
+                seq: 2,
+            },
+        ]);
+
+        const { facts } = convert(withoutMasterKey, createValidationDeduper(), { signingKeys });
+
+        expect(facts).toHaveLength(1);
+        expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: capturedValidation.master_key },
+        });
+    });
+
+    it('records a first-seen validation when signing-key attribution disagrees with the claimed master', () => {
+        const claimedMasterKey = signedManifestFixture.masterKey;
+        const mismatchedValidation = { ...capturedValidation, master_key: claimedMasterKey };
+        const deduper = createValidationDeduper();
+        const signingKeys = new SigningKeyResolverCache();
+        signingKeys.seed([
+            {
+                signingKey: capturedValidation.validation_public_key,
+                masterKey: capturedValidation.master_key,
+                seq: 2,
+            },
+        ]);
+
+        const first = convert(mismatchedValidation, deduper, { signingKeys });
+        const second = convert(mismatchedValidation, deduper, { signingKeys });
+
+        // Verified cache wins attribution (M1); the claimed master (M2) only feeds the diagnostic.
+        expect(first.facts).toEqual([
+            expect.objectContaining({
+                table: 'validation',
+                payload: expect.objectContaining({ validatorMasterKey: capturedValidation.master_key }),
+            }),
+            expect.objectContaining({
+                table: 'collector_event',
+                payload: identityRejectionPayload({
+                    observedAt: arrivalTime,
+                    subject: claimedMasterKey,
+                    reason: IdentityIngestionEventReason.signingKeyMasterMismatch,
+                }),
+            }),
+        ]);
+        expect(first.warns).toHaveLength(1);
+        expect(first.warns[0]?.message).toBe('stream validation attribution mismatch');
+        expect(first.warns[0]?.fields).toMatchObject({
+            module: 'streams',
+            data: {
+                streamType: 'validationReceived',
+                reason: IdentityIngestionEventReason.signingKeyMasterMismatch,
+            },
+        });
+        expect(second.facts).toHaveLength(0);
+        expect(second.warns).toHaveLength(0);
+    });
+
+    it('does not mutate the signing-key cache from a blobless manifest', () => {
+        const withoutMasterKey: Record<string, unknown> = { ...capturedValidation };
+        delete withoutMasterKey.master_key;
+        const signingKeys = new SigningKeyResolverCache();
+        signingKeys.seed([
+            {
+                signingKey: capturedValidation.validation_public_key,
+                masterKey: capturedValidation.master_key,
+                seq: 2,
+            },
+        ]);
+        const { facts: manifestFacts } = convert(
+            { ...documentedShapeManifest, seq: 3, signing_key: 'n94a894ARPe5RdcaRgdMBB9gG9ukS5mqsd7q2oNmC1NKqtZqEJnb' },
+            createValidationDeduper(),
+            { signingKeys },
+        );
+        expect(manifestFacts[0]).toMatchObject({ table: 'manifest' });
+
+        const { facts } = convert(withoutMasterKey, createValidationDeduper(), { signingKeys });
+
+        expect(facts).toHaveLength(1);
+        expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: capturedValidation.master_key },
+        });
     });
 
     it('rejects a validation with an invalid master key without burning the dedup key', () => {
@@ -213,8 +541,119 @@ describe('streamMessageToFacts', () => {
         expect(second.facts).toHaveLength(0);
     });
 
-    it('converts a manifest into a changelog fact even though domain verification is skipped', () => {
-        const { facts } = convert(documentedShapeManifest);
+    it('converts a verified signed manifest blob into a changelog fact and leaves attribution to the supervisor', () => {
+        const applied: unknown[] = [];
+        const signingKeys: SigningKeyResolver = {
+            resolve: () => null,
+            applyManifest: (manifest) => applied.push(manifest),
+        };
+
+        const { facts } = convert(
+            {
+                type: 'manifestReceived',
+                master_key: signedManifestFixture.masterKey,
+                signing_key: signedManifestFixture.signingKey,
+                seq: 1,
+                manifest: signedManifestFixture.manifest,
+            },
+            createValidationDeduper(),
+            { signingKeys },
+        );
+
+        expect(facts).toHaveLength(1);
+        expect(facts[0]).toMatchObject({
+            table: 'manifest',
+            payload: {
+                masterKey: signedManifestFixture.masterKey,
+                seq: 1,
+                observedAt: arrivalTime,
+                signingKey: signedManifestFixture.signingKey,
+                domain: 'xrp.vet',
+                revoked: false,
+                manifestHex: expect.any(String),
+            },
+        });
+        // Post-enqueue application is the supervisor's job; the converter only marks verified
+        // evidence with a non-null manifestHex.
+        expect(applied).toHaveLength(0);
+    });
+
+    it('rejects a tampered signed manifest blob without applying attribution', () => {
+        const applied: unknown[] = [];
+        const signingKeys: SigningKeyResolver = {
+            resolve: () => null,
+            applyManifest: (manifest) => applied.push(manifest),
+        };
+
+        const { facts, warns } = convert(
+            {
+                type: 'manifestReceived',
+                master_key: signedManifestFixture.masterKey,
+                signing_key: signedManifestFixture.signingKey,
+                seq: 1,
+                manifest: tamperManifestSignature(signedManifestFixture.manifest),
+            },
+            createValidationDeduper(),
+            { signingKeys },
+        );
+
+        expect(facts).toEqual([
+            expect.objectContaining({
+                table: 'collector_event',
+                payload: expect.objectContaining({
+                    kind: 'stream_message_rejected',
+                    subject: 'manifestReceived',
+                    reason: 'signature_verification_failed',
+                }),
+            }),
+        ]);
+        expect(warns).toHaveLength(1);
+        expect(applied).toHaveLength(0);
+    });
+
+    it('rejects a verified manifest blob whose wire master_key names a different valid master', () => {
+        const applied: unknown[] = [];
+        const signingKeys: SigningKeyResolver = {
+            resolve: () => null,
+            applyManifest: (manifest) => applied.push(manifest),
+        };
+
+        const { facts, warns } = convert(
+            {
+                type: 'manifestReceived',
+                // A valid master key that is not the one the signature-verified blob decodes to.
+                master_key: documentedShapeManifest.master_key,
+                signing_key: signedManifestFixture.signingKey,
+                seq: 1,
+                manifest: signedManifestFixture.manifest,
+            },
+            createValidationDeduper(),
+            { signingKeys },
+        );
+
+        expect(facts).toEqual([
+            expect.objectContaining({
+                table: 'collector_event',
+                payload: expect.objectContaining({
+                    kind: 'stream_message_rejected',
+                    subject: 'manifestReceived',
+                    reason: IdentityIngestionEventReason.manifestMasterMismatch,
+                }),
+            }),
+        ]);
+        expect(facts.some((f) => f.table === 'manifest')).toBe(false);
+        expect(warns).toHaveLength(1);
+        expect(applied).toHaveLength(0);
+    });
+
+    it('converts a blobless normalized manifest into a changelog fact without applying attribution', () => {
+        const applied: unknown[] = [];
+        const signingKeys: SigningKeyResolver = {
+            resolve: () => null,
+            applyManifest: (manifest) => applied.push(manifest),
+        };
+
+        const { facts } = convert(documentedShapeManifest, createValidationDeduper(), { signingKeys });
 
         expect(facts).toHaveLength(1);
         expect(facts[0]).toMatchObject({
@@ -228,6 +667,7 @@ describe('streamMessageToFacts', () => {
                 revoked: false,
             },
         });
+        expect(applied).toHaveLength(0);
     });
 
     it('stores a revocation manifest with a null signing key', () => {
@@ -257,9 +697,27 @@ describe('streamMessageToFacts', () => {
         expect(warns).toHaveLength(1);
     });
 
-    it('never emits validator_status or amendment_vote facts', () => {
+    it('rejects a blobless manifest with an out-of-range sequence', () => {
+        const { facts, warns } = convert({ ...documentedShapeManifest, seq: 0x100000000 });
+
+        expect(facts).toEqual([
+            expect.objectContaining({
+                table: 'collector_event',
+                payload: expect.objectContaining({
+                    kind: 'stream_message_rejected',
+                    subject: 'manifestReceived',
+                    reason: 'invalid_seq',
+                }),
+            }),
+        ]);
+        expect(warns).toHaveLength(1);
+    });
+
+    it('emits validator status and amendment yes-vote facts from full pre-flag validations', () => {
         const withBallot = {
             ...capturedValidation,
+            full: true,
+            ledger_index: '255',
             amendments: ['0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF'],
             base_fee: 10,
             reserve_base: 1000000,
@@ -269,6 +727,82 @@ describe('streamMessageToFacts', () => {
 
         const { facts } = convert(withBallot);
 
-        expect(facts.map((f) => f.table)).toEqual(['validation']);
+        expect(facts.map((f) => f.table)).toEqual(['validation', 'validator_status', 'amendment_vote']);
+        expect(facts[1]).toMatchObject({
+            table: 'validator_status',
+            payload: { version: '1745990418282389504', flagLedgerIndex: 256 },
+        });
+        expect(facts[2]).toMatchObject({
+            table: 'amendment_vote',
+            payload: {
+                amendmentIds: ['0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF'],
+                flagLedgerIndex: 256,
+            },
+        });
+    });
+
+    it('reports invalid server versions without dropping the base validation', () => {
+        const withInvalidVersion = {
+            ...capturedValidation,
+            full: true,
+            ledger_index: '255',
+            server_version: 'not-a-decimal',
+        };
+
+        const { facts } = convert(withInvalidVersion);
+
+        expect(facts.map((f) => f.table)).toEqual(['validation', 'collector_event']);
+        expect(facts.some((f) => f.table === 'validator_status')).toBe(false);
+        // The base validation is stored, so this is an identity diagnostic keyed on the master, not
+        // a stream_message_rejected.
+        expect(facts[1]).toMatchObject({
+            payload: {
+                kind: 'identity_ingestion_rejected',
+                subject: capturedValidation.master_key,
+                reason: IdentityIngestionEventReason.invalidServerVersion,
+            },
+        });
+    });
+
+    it('reports invalid amendment ids and returns facts built before the bad amendment', () => {
+        const withInvalidAmendment = {
+            ...capturedValidation,
+            full: true,
+            ledger_index: '255',
+            amendments: ['not-an-amendment'],
+            server_version: '1745990418282389504',
+        };
+
+        const { facts } = convert(withInvalidAmendment);
+
+        expect(facts.map((f) => f.table)).toEqual(['validation', 'validator_status', 'collector_event']);
+        expect(facts.some((f) => f.table === 'amendment_vote')).toBe(false);
+        expect(facts[2]).toMatchObject({
+            payload: {
+                kind: 'identity_ingestion_rejected',
+                subject: capturedValidation.master_key,
+                reason: IdentityIngestionEventReason.invalidAmendmentId,
+            },
+        });
+    });
+
+    it('reports off-cadence flag signals without dropping the base validation', () => {
+        const withBallot = {
+            ...capturedValidation,
+            full: true,
+            amendments: ['0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF'],
+            server_version: '1745990418282389504',
+        };
+
+        const { facts } = convert(withBallot);
+
+        expect(facts.map((f) => f.table)).toEqual(['validation', 'collector_event']);
+        expect(facts[1]).toMatchObject({
+            payload: {
+                kind: 'identity_ingestion_rejected',
+                subject: capturedValidation.master_key,
+                reason: 'off_cadence_flag_signal',
+            },
+        });
     });
 });

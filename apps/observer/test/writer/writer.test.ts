@@ -1,5 +1,11 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { parseLedgerHash, parseLedgerIndex, parseValidatorPublicKey, Result } from '@vhs-plus/domain';
+import {
+    parseLedgerHash,
+    parseLedgerIndex,
+    parseManifestSequence,
+    parseValidatorMasterPublicKey,
+    Result,
+} from '@vhs-plus/domain';
 import type { Fact, FactBatch, FactForTable } from '@vhs-plus/facts';
 import pino from 'pino';
 import type { Logger } from '../../src/runtime/logger.ts';
@@ -28,9 +34,17 @@ function ledgerHash(id: number) {
     return result.value;
 }
 
+function manifestSeq(value: number) {
+    const result = parseManifestSequence(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
 // Captured from the public validations stream of a real node.
 const validatorMasterKey = (() => {
-    const result = parseValidatorPublicKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
+    const result = parseValidatorMasterPublicKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
     if (Result.isError(result)) {
         throw result.error;
     }
@@ -61,6 +75,12 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
         case 'manifest':
+            calls.push({ table: batch.table, facts: [...batch.facts] });
+            break;
+        case 'validator_status':
+            calls.push({ table: batch.table, facts: [...batch.facts] });
+            break;
+        case 'amendment_vote':
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
         case 'observer_status':
@@ -139,7 +159,7 @@ const manifestFact = (seq: number): FactForTable<'manifest'> => ({
     observedAt,
     payload: {
         masterKey: validatorMasterKey,
-        seq,
+        seq: manifestSeq(seq),
         observedAt,
         signingKey: null,
         domain: null,

@@ -1,9 +1,14 @@
 import type { PersistFactBatch } from '@vhs-plus/facts';
 import type { Db } from './db.ts';
 import { recordLedgerCloses } from './repositories/ledgers.ts';
+import { recordAmendmentVoteObservations } from './repositories/amendments.ts';
 import { recordNodeStateObservations, recordNodeVersionObservations } from './repositories/nodes.ts';
 import { recordCollectorEvents, recordObserverStatusObservations } from './repositories/ops.ts';
-import { recordManifestObservations, recordValidationObservations } from './repositories/validators.ts';
+import {
+    recordManifestObservations,
+    recordValidationObservations,
+    recordValidatorStatusObservations,
+} from './repositories/validators.ts';
 
 /**
  * The writer-to-Postgres adapter: route one same-table batch to the repository workflow that owns
@@ -39,6 +44,16 @@ export function createPersistFactBatch(db: Db): PersistFactBatch {
                 );
             case 'manifest':
                 return recordManifestObservations(
+                    db,
+                    batch.facts.map((f) => f.payload),
+                );
+            case 'validator_status':
+                return recordValidatorStatusObservations(
+                    db,
+                    batch.facts.map((f) => f.payload),
+                );
+            case 'amendment_vote':
+                return recordAmendmentVoteObservations(
                     db,
                     batch.facts.map((f) => f.payload),
                 );

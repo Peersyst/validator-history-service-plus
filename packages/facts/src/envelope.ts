@@ -1,10 +1,12 @@
 import type {
+    AmendmentVoteSetObservation,
     LedgerClose,
     ManifestObservation,
     NodeStateObservation,
     NodeVersionObservation,
     ObserverStatusObservation,
     ValidationObservation,
+    ValidatorStatusObservation,
 } from '@vhs-plus/domain';
 import type { CollectorEvent } from './collector-events.ts';
 
@@ -28,6 +30,8 @@ type FactPayloadByTable = {
     readonly node_version: NodeVersionObservation;
     readonly node_state: NodeStateObservation;
     readonly manifest: ManifestObservation;
+    readonly validator_status: ValidatorStatusObservation;
+    readonly amendment_vote: AmendmentVoteSetObservation;
     readonly observer_status: ObserverStatusObservation;
     readonly collector_event: CollectorEvent;
 };
@@ -45,6 +49,8 @@ export const shapeByTable: Record<FactTable, FactShape> = {
     node_version: 'changelog',
     node_state: 'changelog',
     manifest: 'changelog',
+    validator_status: 'changelog',
+    amendment_vote: 'changelog',
     observer_status: 'sample',
     collector_event: 'sample',
 };

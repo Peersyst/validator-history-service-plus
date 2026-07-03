@@ -17,6 +17,28 @@ export const WriterEvent = {
     reason: 'buffer_over_capacity',
 } as const;
 
+/** Stable collector-event reasons emitted by identity ingestion paths. */
+export const IdentityIngestionEventReason = {
+    invalidManifestBlob: 'invalid_manifest_blob',
+    manifestMasterMismatch: 'manifest_master_mismatch',
+    manifestRevocationShapeInvalid: 'manifest_revocation_shape_invalid',
+    unlFetchFailed: 'unl_fetch_failed',
+    unlJsonInvalid: 'unl_json_invalid',
+    unlSignatureInvalid: 'unl_signature_invalid',
+    unlPublisherKeyMismatch: 'unl_publisher_key_mismatch',
+    unlSequenceConflict: 'unl_sequence_conflict',
+    unlExpiredWhenFetched: 'unl_expired_when_fetched',
+    invalidAmendmentId: 'invalid_amendment_id',
+    invalidServerVersion: 'invalid_server_version',
+    offCadenceFlagSignal: 'off_cadence_flag_signal',
+    unresolvedSigningKey: 'unresolved_signing_key',
+    signingKeyMasterMismatch: 'signing_key_master_mismatch',
+    manifestConflict: 'manifest_conflict',
+    validatorStatusConflict: 'validator_status_conflict',
+    amendmentVoteConflict: 'amendment_vote_conflict',
+    unlStoreFailed: 'unl_store_failed',
+} as const;
+
 /**
  * Build the diagnostic fact the writer emits after dropping sample facts under backpressure. It
  * stays `sample`-shaped because it is best-effort telemetry, not product history, so it remains
@@ -34,6 +56,33 @@ export function makeBackpressureEvent(args: { observedAt: Date; dropped: number 
             reason: WriterEvent.reason,
             count: args.dropped,
         },
+    };
+}
+
+/** Build the diagnostic payload emitted when identity ingestion rejects or quarantines evidence. */
+export function identityIngestionRejection(args: {
+    readonly observedAt: Date;
+    readonly subject: string;
+    readonly reason: string;
+}): CollectorEvent {
+    return {
+        observedAt: args.observedAt,
+        kind: 'identity_ingestion_rejected',
+        subject: args.subject,
+        reason: args.reason,
+    };
+}
+
+/** Build the diagnostic fact emitted when identity ingestion rejects or quarantines evidence. */
+export function makeIdentityIngestionRejectedEvent(args: {
+    readonly observedAt: Date;
+    readonly subject: string;
+    readonly reason: string;
+}): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        observedAt: args.observedAt,
+        payload: identityIngestionRejection(args),
     };
 }
 

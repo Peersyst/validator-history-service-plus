@@ -1,65 +1,92 @@
 import { describe, expect, it } from '@jest/globals';
+import { encodeNodePublic } from 'ripple-address-codec';
 import {
     InvalidValidatorPublicKeyError,
-    parseValidatorPublicKey,
+    parseValidatorMasterPublicKey,
+    parseValidatorSigningPublicKey,
     Result,
-    validatorPublicKeyToString,
+    validatorMasterPublicKeyToString,
+    validatorSigningPublicKeyToString,
+    type InvalidValidatorPublicKeyReason,
     type NodePublicKey,
+    type ValidatorMasterPublicKey,
+    type ValidatorSigningPublicKey,
 } from '../src/index.ts';
+
+function expectInvalidValidatorPublicKey<Value>(
+    parse: (input: unknown) => Result<Value, InvalidValidatorPublicKeyError>,
+    input: unknown,
+    reason: InvalidValidatorPublicKeyReason,
+): void {
+    const result = parse(input);
+    if (!Result.isError(result)) {
+        throw new Error('expected validator public key parse to fail');
+    }
+    expect(result.error).toBeInstanceOf(InvalidValidatorPublicKeyError);
+    expect(result.error).toMatchObject({ _tag: 'InvalidValidatorPublicKey', reason });
+}
 
 // Captured from the public validations stream of a real node: a validator master key and the
 // ephemeral signing key it validated with (both use the base58 node-public token type).
 const capturedMasterKey = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
 const capturedSigningKey = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc';
+const invalidPrefixKey = encodeNodePublic(Buffer.alloc(33));
 
-describe('parseValidatorPublicKey', () => {
-    it('keeps a canonical base58 validator master key (idempotent re-encode)', () => {
-        const result = parseValidatorPublicKey(capturedMasterKey);
+describe('validator public key parsers', () => {
+    it('keeps a canonical validator master key with an idempotent re-encode', () => {
+        const result = parseValidatorMasterPublicKey(capturedMasterKey);
         if (Result.isError(result)) {
             throw result.error;
         }
-        expect(validatorPublicKeyToString(result.value)).toBe(capturedMasterKey);
+        expect(validatorMasterPublicKeyToString(result.value)).toBe(capturedMasterKey);
     });
 
-    it('accepts an ephemeral signing key carried in the same token format', () => {
-        const result = parseValidatorPublicKey(capturedSigningKey);
+    it('accepts a canonical validator signing key carried in the same token format', () => {
+        const result = parseValidatorSigningPublicKey(capturedSigningKey);
         if (Result.isError(result)) {
             throw result.error;
         }
-        expect(validatorPublicKeyToString(result.value)).toBe(capturedSigningKey);
+        expect(validatorSigningPublicKeyToString(result.value)).toBe(capturedSigningKey);
     });
 
-    it('rejects a non-string with reason not_string', () => {
-        const result = parseValidatorPublicKey(123);
-        if (!Result.isError(result)) {
-            throw new Error('expected parse to fail');
+    it('keeps validator master and signing key brands apart at compile time', () => {
+        const master = parseValidatorMasterPublicKey(capturedMasterKey);
+        if (Result.isError(master)) {
+            throw master.error;
         }
-        expect(result.error).toBeInstanceOf(InvalidValidatorPublicKeyError);
-        expect(result.error).toMatchObject({ _tag: 'InvalidValidatorPublicKey', reason: 'not_string' });
-    });
-
-    it('rejects an XRPL account address with reason undecodable', () => {
-        const result = parseValidatorPublicKey('rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh');
-        if (!Result.isError(result)) {
-            throw new Error('expected parse to fail');
+        const signing = parseValidatorSigningPublicKey(capturedSigningKey);
+        if (Result.isError(signing)) {
+            throw signing.error;
         }
-        expect(result.error).toMatchObject({ _tag: 'InvalidValidatorPublicKey', reason: 'undecodable' });
+
+        // @ts-expect-error a validator master key must not be assignable to a validator signing key
+        const signingFromMaster: ValidatorSigningPublicKey = master.value;
+        expect(signingFromMaster).toBe(capturedMasterKey);
+        // @ts-expect-error a validator signing key must not be assignable to a validator master key
+        const masterFromSigning: ValidatorMasterPublicKey = signing.value;
+        expect(masterFromSigning).toBe(capturedSigningKey);
     });
 
-    it('rejects an undecodable string with reason undecodable', () => {
-        const result = parseValidatorPublicKey('not-a-key');
-        if (!Result.isError(result)) {
-            throw new Error('expected parse to fail');
-        }
-        expect(result.error).toMatchObject({ _tag: 'InvalidValidatorPublicKey', reason: 'undecodable' });
+    it('rejects invalid validator master keys with stable reasons', () => {
+        expectInvalidValidatorPublicKey(parseValidatorMasterPublicKey, 123, 'not_string');
+        expectInvalidValidatorPublicKey(parseValidatorMasterPublicKey, 'not-a-key', 'undecodable');
+        expectInvalidValidatorPublicKey(parseValidatorMasterPublicKey, invalidPrefixKey, 'invalid_key_prefix');
+        expectInvalidValidatorPublicKey(parseValidatorMasterPublicKey, 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh', 'undecodable');
     });
 
-    it('keeps the validator and node key brands apart at compile time', () => {
-        const result = parseValidatorPublicKey(capturedMasterKey);
+    it('rejects invalid validator signing keys with stable reasons', () => {
+        expectInvalidValidatorPublicKey(parseValidatorSigningPublicKey, 123, 'not_string');
+        expectInvalidValidatorPublicKey(parseValidatorSigningPublicKey, 'not-a-key', 'undecodable');
+        expectInvalidValidatorPublicKey(parseValidatorSigningPublicKey, invalidPrefixKey, 'invalid_key_prefix');
+        expectInvalidValidatorPublicKey(parseValidatorSigningPublicKey, 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh', 'undecodable');
+    });
+
+    it('keeps validator and node key brands apart at compile time', () => {
+        const result = parseValidatorMasterPublicKey(capturedMasterKey);
         if (Result.isError(result)) {
             throw result.error;
         }
-        // @ts-expect-error a validator public key must not be assignable to a node public key
+        // @ts-expect-error a validator master key must not be assignable to a node public key
         const nodeKey: NodePublicKey = result.value;
         expect(nodeKey).toBe(capturedMasterKey);
     });

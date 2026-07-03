@@ -1,5 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import { parseNodeConnectionSessionId, Result, type NodePublicKey } from '@vhs-plus/domain';
+import { parseNodeConnectionSessionId, Result, type ManifestObservation, type NodePublicKey } from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
 import {
     StreamSubscribeError,
@@ -10,8 +10,10 @@ import {
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import { createStreamCandidateRegistry } from '../../../src/workers/streams/registry.ts';
 import { createStreamHealth } from '../../../src/workers/streams/health.ts';
+import { WriterQueueFullError } from '../../../src/writer/writer.ts';
 import { StreamSupervisor } from '../../../src/workers/streams/supervisor.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
+import type { ManifestBackfill, SigningKeyResolver } from '../../../src/workers/streams/facts.ts';
 import type { StreamStore } from '../../../src/workers/streams/store.ts';
 
 // Captured from a real public XRPL node (wss://xrplcluster.com, 2026-07-01).
@@ -39,6 +41,32 @@ const capturedValidation = {
     signing_time: 836253972,
     type: 'validationReceived',
     validation_public_key: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
+} as const;
+
+const bloblessManifest = {
+    domain: 'example.com',
+    master_key: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
+    seq: 2,
+    signing_key: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
+    type: 'manifestReceived',
+} as const;
+
+const signedManifestFixture = {
+    masterKey: 'nHBWa56Vr7csoFcCnEPzCCKVvnDQw3L28mATgHYQMGtbEfUjuYyB',
+    signingKey: 'n94a894ARPe5RdcaRgdMBB9gG9ukS5mqsd7q2oNmC1NKqtZqEJnb',
+    manifest:
+        'JAAAAAFxIe0Tqvy2qHvLXQk8LvN/BEMcKREm1nQpMwUVLZd2xquk1nMhA9RioHJW8Kz6IjnHOOktbvbaHsZqwJb8otgoIu+4' +
+        '6QbWdkYwRAIgE0pz8HpSKrUsJ8E390K8KCwmvExB00jLvqPv9LZr6roCIAl9zLWeIRSsBRIaOl5alblYMYMXrpbxJZ7t+jtb' +
+        'iT9Ldwd4cnAudmV0cBJADEZOQPQJcWj0zPjulcvH1o8WhQ9jrKzWV/mkXSHGjmzIiekkOzUcEnzmJXwJYWZZnA0jTLE30OYm' +
+        'xCRXfCm9Bg==',
+} as const;
+
+const signedManifest = {
+    manifest: signedManifestFixture.manifest,
+    master_key: signedManifestFixture.masterKey,
+    network_id: 0,
+    seq: 1,
+    type: 'manifestReceived',
 } as const;
 
 function candidate(
@@ -190,6 +218,10 @@ function harness(
         readonly reconcileIntervalMs?: number;
         readonly expectedNetworkId?: number | null;
         readonly validationMaxLedgerLag?: number;
+        readonly signingKeys?: SigningKeyResolver;
+        readonly manifestBackfill?: ManifestBackfill;
+        readonly onAcceptedFact?: (fact: Fact) => void;
+        readonly onRejectedFact?: (fact: Fact) => void;
     } = {},
 ) {
     const clock = { ms: Date.parse('2026-07-01T00:00:00.000Z') };
@@ -201,6 +233,7 @@ function harness(
     const warns: LogFields[] = [];
     const errors: ErrorLogFields[] = [];
     let enqueueError: Error | null = null;
+    let enqueueErrorForTable: { readonly table: Fact['table']; readonly error: Error } | null = null;
     const logger: Logger = {
         debug() {},
         info() {},
@@ -215,12 +248,19 @@ function harness(
     const supervisor = new StreamSupervisor({
         writer: {
             enqueue: (fact) => {
+                if (enqueueErrorForTable !== null && enqueueErrorForTable.table === fact.table) {
+                    const error = enqueueErrorForTable.error;
+                    enqueueErrorForTable = null;
+                    options.onRejectedFact?.(fact);
+                    throw error;
+                }
                 if (enqueueError !== null) {
                     const error = enqueueError;
                     enqueueError = null;
                     throw error;
                 }
                 facts.push(fact);
+                options.onAcceptedFact?.(fact);
             },
         },
         store: storeFake.store,
@@ -237,6 +277,8 @@ function harness(
         connectConcurrency: 25,
         expectedNetworkId: options.expectedNetworkId ?? 0,
         validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
+        signingKeys: options.signingKeys ?? { resolve: () => null, applyManifest: () => {} },
+        manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
     });
 
     const settle = async (): Promise<void> => {
@@ -274,7 +316,14 @@ function harness(
         throwOnNextEnqueue: (error: Error) => {
             enqueueError = error;
         },
+        throwOnTableEnqueue: (table: Fact['table'], error: Error) => {
+            enqueueErrorForTable = { table, error };
+        },
     };
+}
+
+function manifestQueueFullError(): WriterQueueFullError {
+    return new WriterQueueFullError({ table: 'manifest', shape: 'changelog', queuedFacts: 1, maxBufferedFacts: 1 });
 }
 
 describe('stream supervisor', () => {
@@ -484,6 +533,248 @@ describe('stream supervisor', () => {
             // The first ledger fact was dropped with its message. The ledger dedup lives in
             // Postgres, so the retry enqueues normally.
             expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('does not apply a verified manifest after writer backpressure rejects its fact', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            let rejectedManifestEnqueue = false;
+            const appliedAfterRejected: ManifestObservation[] = [];
+            const signingKeys: SigningKeyResolver = {
+                resolve: () => null,
+                applyManifest: (manifest) => {
+                    if (rejectedManifestEnqueue) {
+                        appliedAfterRejected.push(manifest);
+                    }
+                },
+            };
+            const h = harness({
+                signingKeys,
+                onRejectedFact: (fact) => {
+                    if (fact.table === 'manifest') {
+                        rejectedManifestEnqueue = true;
+                    }
+                },
+            });
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) {
+                throw new Error('expected a connection');
+            }
+
+            h.throwOnTableEnqueue('manifest', manifestQueueFullError());
+            expect(() => connection.callbacks.onMessage(signedManifest)).not.toThrow();
+            expect(rejectedManifestEnqueue).toBe(true);
+            expect(appliedAfterRejected).toEqual([]);
+            expect(h.errors.length).toBeGreaterThan(0);
+            expect(h.health.connectedNodes()).toBe(1);
+
+            connection.callbacks.onMessage(capturedLedgerClosed);
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('applies a verified manifest only after its fact is accepted by the writer', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            let acceptedManifestPayload: ManifestObservation | null = null;
+            const appliedAfterAccepted: ManifestObservation[] = [];
+            const signingKeys: SigningKeyResolver = {
+                resolve: () => null,
+                applyManifest: (manifest) => {
+                    if (acceptedManifestPayload !== null) {
+                        appliedAfterAccepted.push(manifest);
+                    }
+                },
+            };
+            const h = harness({
+                signingKeys,
+                onAcceptedFact: (fact) => {
+                    if (fact.table === 'manifest') {
+                        acceptedManifestPayload = fact.payload;
+                    }
+                },
+            });
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) {
+                throw new Error('expected a connection');
+            }
+
+            connection.callbacks.onMessage(signedManifest);
+
+            expect(acceptedManifestPayload).not.toBeNull();
+            expect(appliedAfterAccepted).toContain(acceptedManifestPayload);
+            expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('applies an accepted verified manifest even when a later fact in the message hits backpressure', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const applied: ManifestObservation[] = [];
+            const signingKeys: SigningKeyResolver = {
+                resolve: () => null,
+                applyManifest: (manifest) => {
+                    applied.push(manifest);
+                },
+            };
+            const h = harness({ signingKeys });
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) {
+                throw new Error('expected a connection');
+            }
+
+            // A full pre-flag validation carrying the verified manifest blob plus a server_version
+            // yields [validation, manifest, validator_status]. The last fact hits a full queue.
+            const preFlagValidationWithManifest = {
+                ...capturedValidation,
+                full: true,
+                ledger_index: '255',
+                master_key: signedManifestFixture.masterKey,
+                validation_public_key: signedManifestFixture.signingKey,
+                manifest: signedManifestFixture.manifest,
+                server_version: '1745990418282389504',
+            };
+            h.throwOnTableEnqueue(
+                'validator_status',
+                new WriterQueueFullError({
+                    table: 'validator_status',
+                    shape: 'changelog',
+                    queuedFacts: 1,
+                    maxBufferedFacts: 1,
+                }),
+            );
+            expect(() => connection.callbacks.onMessage(preFlagValidationWithManifest)).not.toThrow();
+
+            // The writer accepted the manifest fact before the later throw, so the cache is warmed.
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.table === 'validator_status')).toHaveLength(0);
+            expect(applied).toHaveLength(1);
+            expect(applied[0]).toMatchObject({
+                masterKey: signedManifestFixture.masterKey,
+                signingKey: signedManifestFixture.signingKey,
+            });
+            expect(h.errors.length).toBeGreaterThan(0);
+            expect(h.health.connectedNodes()).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('applies a duplicate-carried verified manifest only after its fact is accepted by the writer', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            let acceptedManifestPayload: ManifestObservation | null = null;
+            const appliedAfterAccepted: ManifestObservation[] = [];
+            const signingKeys: SigningKeyResolver = {
+                resolve: () => null,
+                applyManifest: (manifest) => {
+                    if (acceptedManifestPayload !== null) {
+                        appliedAfterAccepted.push(manifest);
+                    }
+                },
+            };
+            const h = harness({
+                signingKeys,
+                onAcceptedFact: (fact) => {
+                    if (fact.table === 'manifest') {
+                        acceptedManifestPayload = fact.payload;
+                    }
+                },
+            });
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) {
+                throw new Error('expected a connection');
+            }
+
+            const validationWithoutManifest = {
+                ...capturedValidation,
+                master_key: signedManifestFixture.masterKey,
+                validation_public_key: signedManifestFixture.signingKey,
+            };
+            const validationWithManifest = { ...validationWithoutManifest, manifest: signedManifestFixture.manifest };
+            connection.callbacks.onMessage(validationWithoutManifest);
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(0);
+            expect(acceptedManifestPayload).toBeNull();
+
+            connection.callbacks.onMessage(validationWithManifest);
+
+            expect(acceptedManifestPayload).not.toBeNull();
+            expect(appliedAfterAccepted).toContain(acceptedManifestPayload);
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('does not apply a blobless manifest claim after enqueue', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const applied: ManifestObservation[] = [];
+            const signingKeys: SigningKeyResolver = {
+                resolve: () => null,
+                applyManifest: (manifest) => {
+                    applied.push(manifest);
+                },
+            };
+            const h = harness({ signingKeys });
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) {
+                throw new Error('expected a connection');
+            }
+
+            connection.callbacks.onMessage(bloblessManifest);
+
+            const manifestFacts = h.facts.filter(
+                (fact): fact is Extract<Fact, { readonly table: 'manifest' }> => fact.table === 'manifest',
+            );
+            expect(manifestFacts).toHaveLength(1);
+            expect(manifestFacts[0]?.payload.manifestHex).toBeNull();
+            expect(applied).toEqual([]);
 
             await h.supervisor.stop();
         } finally {

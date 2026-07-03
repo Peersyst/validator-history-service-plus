@@ -1,4 +1,4 @@
-import { Result } from '@vhs-plus/domain';
+import { MANIFEST_REVOCATION_SEQUENCE, Result } from '@vhs-plus/domain';
 import type { RawManifestMessage } from './types.ts';
 
 /** A stream manifest reduced to the fields needed by stream fact conversion. */
@@ -8,17 +8,15 @@ export interface NormalizedStreamManifest {
     readonly sequence: number;
     readonly domain: string | null;
     readonly revoked: boolean;
+    readonly manifest: string | null;
 }
-
-// rippled encodes a key revocation as the maximum manifest sequence.
-const REVOCATION_SEQ = 0xffffffff;
 
 /**
  * Normalize a `manifestReceived` payload by plain field mapping: the stream already carries decoded
- * keys, so no blob decoding is needed. A revocation carries no usable signing key and stores null.
+ * keys. If a raw manifest blob is also present, downstream code may decode it for stronger evidence.
  */
 export function normalizeStreamManifest(raw: RawManifestMessage): Result<NormalizedStreamManifest, Error> {
-    const revoked = raw.seq === REVOCATION_SEQ;
+    const revoked = raw.seq === MANIFEST_REVOCATION_SEQUENCE;
     if (!revoked && raw.signingKey === null) {
         return Result.err(new Error('manifest is missing its signing key'));
     }
@@ -29,5 +27,6 @@ export function normalizeStreamManifest(raw: RawManifestMessage): Result<Normali
         sequence: raw.seq,
         domain: raw.domain,
         revoked,
+        manifest: raw.manifest,
     });
 }

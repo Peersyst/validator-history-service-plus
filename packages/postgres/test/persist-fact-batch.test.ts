@@ -2,14 +2,19 @@ import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import {
     parseLedgerHash,
     parseLedgerIndex,
+    parseAmendmentId,
+    parseManifestSequence,
     parseNodePublicKey,
-    parseValidatorPublicKey,
+    parseValidatorMasterPublicKey,
+    parseValidatorSigningPublicKey,
+    parseXrplServerVersion,
     Result,
 } from '@vhs-plus/domain';
 import type { FactForTable } from '@vhs-plus/facts';
 import { createPostgresStore, type ObserverStore } from '../src/index.ts';
 import { describeDb, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
 import {
+    amendmentVote,
     collectorEvent,
     ledger,
     manifest,
@@ -19,6 +24,7 @@ import {
     observerStatus,
     validation,
     validator,
+    validatorStatus,
 } from '../src/schema/index.ts';
 
 const observedAt = new Date('2026-06-26T00:00:00.000Z');
@@ -42,7 +48,7 @@ function ledgerHash(value: string) {
 
 // Captured from the public validations stream of a real node.
 const validatorKey = (value = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf') => {
-    const result = parseValidatorPublicKey(value);
+    const result = parseValidatorMasterPublicKey(value);
     if (Result.isError(result)) {
         throw result.error;
     }
@@ -72,14 +78,30 @@ const validationFact = (): FactForTable<'validation'> => ({
     },
 });
 
+const signingKey = (value = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc') => {
+    const result = parseValidatorSigningPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+};
+
+const manifestSeq = (value: number) => {
+    const result = parseManifestSequence(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+};
+
 const manifestFact = (): FactForTable<'manifest'> => ({
     table: 'manifest',
     observedAt,
     payload: {
         masterKey: validatorKey(),
-        seq: 4,
+        seq: manifestSeq(4),
         observedAt,
-        signingKey: validatorKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc'),
+        signingKey: signingKey(),
         domain: null,
         revoked: false,
     },
@@ -117,6 +139,44 @@ const nodeStateFact = (): FactForTable<'node_state'> => ({
     table: 'node_state',
     observedAt,
     payload: { nodePublicKey: nodeKey(), observedAt, serverState: 'full' },
+});
+
+const serverVersion = (value: string) => {
+    const result = parseXrplServerVersion(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+};
+
+const amendmentId = (value: string) => {
+    const result = parseAmendmentId(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+};
+
+const validatorStatusFact = (): FactForTable<'validator_status'> => ({
+    table: 'validator_status',
+    observedAt,
+    payload: {
+        validatorMasterKey: validatorKey(),
+        changedAt: observedAt,
+        version: serverVersion('1745990418282389504'),
+        flagLedgerIndex: ledgerIndex(256),
+    },
+});
+
+const amendmentVoteFact = (): FactForTable<'amendment_vote'> => ({
+    table: 'amendment_vote',
+    observedAt,
+    payload: {
+        validatorMasterKey: validatorKey(),
+        flagLedgerIndex: ledgerIndex(256),
+        changedAt: observedAt,
+        amendmentIds: [amendmentId('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')],
+    },
 });
 
 const collectorEventFact = (): FactForTable<'collector_event'> => ({
@@ -202,6 +262,24 @@ describeDb('persist fact batch', () => {
         const rows = await h.db.select().from(manifest);
         expect(rows).toHaveLength(1);
         expect(firstRow(rows).seq).toBe(4);
+    });
+
+    it('routes validator_status facts to the validator status write path', async () => {
+        await persistFactBatch({ table: 'validator_status', facts: [validatorStatusFact()] });
+
+        expect(await h.db.select().from(validator)).toHaveLength(1);
+        const rows = await h.db.select().from(validatorStatus);
+        expect(rows).toHaveLength(1);
+        expect(firstRow(rows).flagLedgerIndex).toBe(256);
+    });
+
+    it('routes amendment_vote facts to the amendment vote write path', async () => {
+        await persistFactBatch({ table: 'amendment_vote', facts: [amendmentVoteFact()] });
+
+        expect(await h.db.select().from(validator)).toHaveLength(1);
+        const rows = await h.db.select().from(amendmentVote);
+        expect(rows).toHaveLength(1);
+        expect(firstRow(rows).vote).toBe(true);
     });
 
     it('routes observer_status facts to the heartbeat write path', async () => {

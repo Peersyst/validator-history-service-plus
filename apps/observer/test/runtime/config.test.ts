@@ -29,6 +29,12 @@ describe('config', () => {
         expect(config.streamHealthIntervalMs).toBe(30000);
         expect(config.expectedNetworkId).toBe(0);
         expect(config.streamValidationMaxLedgerLag).toBe(256);
+        expect(config.unlPublishers.map((publisher) => publisher.name)).toEqual(['Ripple', 'XRPLF']);
+        expect(config.unlRefreshIntervalMs).toBe(3600000);
+        expect(config.unlFetchTimeoutMs).toBe(10000);
+        expect(config.unlFetchConcurrency).toBe(4);
+        expect(config.manifestRpcUrls).toEqual(['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234']);
+        expect(config.manifestRpcMinIntervalMs).toBe(1000);
     });
 
     it('parses comma-separated stream ports and protocols', () => {
@@ -104,6 +110,45 @@ describe('config', () => {
     it('rejects a CRAWL_SEEDS port written in scientific notation', () => {
         // Number('1e3') === 1000, which Number.isInteger would accept. The digit-only guard rejects it.
         expect(() => loadConfig({ CRAWL_SEEDS: 'a.example.com:1e3' })).toThrow(/Invalid CRAWL_SEEDS/);
+    });
+
+    it('parses UNL publishers and manifest RPC config', () => {
+        const config = loadConfig({
+            UNL_PUBLISHERS: JSON.stringify([
+                {
+                    name: 'Custom',
+                    uri: 'https://example.test/unl',
+                    publisherPublicKey: 'ed' + '1'.repeat(64),
+                },
+            ]),
+            UNL_REFRESH_INTERVAL_MS: '10',
+            UNL_FETCH_TIMEOUT_MS: '11',
+            UNL_FETCH_CONCURRENCY: '2',
+            MANIFEST_RPC_URLS: 'https://rpc1.example, https://rpc2.example',
+            MANIFEST_RPC_MIN_INTERVAL_MS: '12',
+        });
+
+        expect(config.unlPublishers).toEqual([
+            { name: 'Custom', uri: 'https://example.test/unl', publisherPublicKey: 'ED' + '1'.repeat(64) },
+        ]);
+        expect(config.unlRefreshIntervalMs).toBe(10);
+        expect(config.unlFetchTimeoutMs).toBe(11);
+        expect(config.unlFetchConcurrency).toBe(2);
+        expect(config.manifestRpcUrls).toEqual(['https://rpc1.example', 'https://rpc2.example']);
+        expect(config.manifestRpcMinIntervalMs).toBe(12);
+    });
+
+    it('defaults non-mainnet UNL and manifest RPC config to empty lists', () => {
+        const config = loadConfig({ NETWORK: 'testnet' });
+        expect(config.unlPublishers).toEqual([]);
+        expect(config.manifestRpcUrls).toEqual([]);
+    });
+
+    it('rejects invalid UNL publisher JSON', () => {
+        expect(() => loadConfig({ UNL_PUBLISHERS: 'not-json' })).toThrow(/Invalid UNL_PUBLISHERS/);
+        expect(() =>
+            loadConfig({ UNL_PUBLISHERS: JSON.stringify([{ name: 'Bad', uri: 'u', publisherPublicKey: 'x' }]) }),
+        ).toThrow(/publisherPublicKey/);
     });
 
     it('parses valid env', () => {

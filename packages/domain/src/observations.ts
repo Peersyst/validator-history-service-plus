@@ -1,8 +1,12 @@
+import type { AmendmentId } from './values/amendment-id.ts';
 import type { LedgerHash } from './values/ledger-hash.ts';
 import type { LedgerIndex } from './values/ledger-index.ts';
+import type { ManifestSequence, UnlListSequence } from './values/manifest-sequence.ts';
 import type { NodeConnectionSessionId } from './values/node-connection-session-id.ts';
 import type { NodePublicKey } from './values/node-public-key.ts';
-import type { ValidatorPublicKey } from './values/validator-public-key.ts';
+import type { PublisherMasterPublicKey, PublisherSigningPublicKey } from './values/publisher-public-key.ts';
+import type { ValidatorMasterPublicKey, ValidatorSigningPublicKey } from './values/validator-public-key.ts';
+import type { XrplServerVersion } from './values/xrpl-server-version.ts';
 
 export type ValidationStatus = 'full' | 'partial';
 
@@ -17,7 +21,7 @@ export interface LedgerClose {
 
 /** One validation the observer saw a validator publish for a ledger. `full` carries a signing time. `partial` may not. */
 export interface ValidationObservation {
-    readonly validatorMasterKey: ValidatorPublicKey;
+    readonly validatorMasterKey: ValidatorMasterPublicKey;
     readonly ledgerIndex: LedgerIndex;
     readonly ledgerHash: LedgerHash;
     readonly status: ValidationStatus;
@@ -80,16 +84,88 @@ export interface NodeCoverageObservation {
 }
 
 /**
- * One manifest the observer saw on the `manifests` stream, queued as a `manifest` changelog fact.
- * A revocation manifest (`seq = 0xFFFFFFFF` on the wire) carries no signing key and sets `revoked`.
+ * One manifest the observer saw on the `manifests` stream, from a public manifest RPC backfill, or
+ * from publisher-vouched UNL evidence. A revocation manifest (`seq = 0xFFFFFFFF` on the wire)
+ * carries no signing key and sets `revoked`.
  */
 export interface ManifestObservation {
-    readonly masterKey: ValidatorPublicKey;
-    readonly seq: number;
+    readonly masterKey: ValidatorMasterPublicKey;
+    readonly seq: ManifestSequence;
     readonly observedAt: Date;
-    readonly signingKey: ValidatorPublicKey | null;
+    readonly signingKey: ValidatorSigningPublicKey | null;
     readonly domain: string | null;
     readonly revoked: boolean;
+    readonly manifestHex?: string | null;
+}
+
+/** One decoded manifest shape before a persistence boundary stamps source time. */
+export interface DecodedManifestObservation {
+    readonly masterKey: ValidatorMasterPublicKey;
+    readonly seq: ManifestSequence;
+    readonly signingKey: ValidatorSigningPublicKey | null;
+    readonly domain: string | null;
+    readonly revoked: boolean;
+    readonly manifestHex: string;
+}
+
+/** One validator server version signal observed at a flag ledger cadence. */
+export interface ValidatorStatusObservation {
+    readonly validatorMasterKey: ValidatorMasterPublicKey;
+    readonly changedAt: Date;
+    readonly version: XrplServerVersion;
+    readonly flagLedgerIndex: LedgerIndex;
+}
+
+/**
+ * The complete amendment vote set one validator published in one observed pre-flag full validation.
+ * Presence in `amendmentIds` is a yes vote; absence is a no. An empty set is itself an observation
+ * (the validator voted for nothing), which is why the whole set is one fact: the persistence layer
+ * can only derive yes-to-no transitions when it knows the list was observed and complete.
+ */
+export interface AmendmentVoteSetObservation {
+    readonly validatorMasterKey: ValidatorMasterPublicKey;
+    readonly flagLedgerIndex: LedgerIndex;
+    readonly changedAt: Date;
+    readonly amendmentIds: readonly AmendmentId[];
+}
+
+/** Publisher manifest evidence bundled with an accepted validator-list response. */
+export interface PublisherManifestObservation {
+    readonly publisherPublicKey: PublisherMasterPublicKey;
+    readonly seq: ManifestSequence;
+    readonly observedAt: Date;
+    readonly signingKey: PublisherSigningPublicKey | null;
+    readonly domain: string | null;
+    readonly revoked: boolean;
+    readonly manifestHex: string;
+}
+
+/**
+ * One validator entry in an accepted publisher UNL snapshot. The embedded manifest is optional on
+ * the wire (rippled only requires `validation_public_key`), so membership can be recorded without
+ * manifest evidence.
+ */
+export interface UnlSnapshotEntryObservation {
+    readonly validatorMasterKey: ValidatorMasterPublicKey;
+    readonly validatorManifestSeq: ManifestSequence | null;
+    readonly manifest: DecodedManifestObservation | null;
+}
+
+/** One signed publisher UNL list blob and its decoded membership evidence. */
+export interface UnlSnapshotObservation {
+    readonly publisherPublicKey: PublisherMasterPublicKey;
+    readonly publisherName: string | null;
+    readonly sourceUri: string;
+    readonly listSequence: UnlListSequence;
+    readonly version: 1 | 2;
+    readonly effectiveTime: Date | null;
+    readonly expirationTime: Date;
+    readonly acceptedAt: Date;
+    readonly blob: string;
+    readonly blobSha256: string;
+    readonly signature: string;
+    readonly publisherManifest: PublisherManifestObservation;
+    readonly entries: readonly UnlSnapshotEntryObservation[];
 }
 
 /**

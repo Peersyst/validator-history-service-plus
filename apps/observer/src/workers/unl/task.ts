@@ -1,0 +1,145 @@
+import { Result, type ManifestObservation, type UnlSnapshotObservation } from '@vhs-plus/domain';
+import { IdentityIngestionEventReason, makeIdentityIngestionRejectedEvent } from '@vhs-plus/facts';
+import { fetchAndParseValidatorList, type ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
+import type { Logger } from '../../runtime/logger.ts';
+import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
+import type { FactWriter } from '../../writer/index.ts';
+import type { UnlStore, UnlStoreError } from './store.ts';
+
+export type UnlFetchError = Error & { readonly reason: string };
+
+export interface FetchUnlSnapshotsOptions extends ValidatorListPublisherConfig {
+    readonly timeoutMs: number;
+    readonly acceptedAt: Date;
+}
+
+export type FetchUnlSnapshots = (
+    opts: FetchUnlSnapshotsOptions,
+) => Promise<Result<readonly UnlSnapshotObservation[], UnlFetchError>>;
+
+export interface ManifestSink {
+    applyManifest(manifest: ManifestObservation): void;
+}
+
+export interface UnlTaskDeps {
+    readonly publishers: readonly ValidatorListPublisherConfig[];
+    readonly intervalMs: number;
+    readonly timeoutMs: number;
+    readonly concurrency: number;
+    readonly writer: FactWriter;
+    readonly store: UnlStore;
+    readonly signingKeys: ManifestSink;
+    readonly logger: Logger;
+    readonly now: () => Date;
+    readonly fetchUnlSnapshots?: FetchUnlSnapshots;
+}
+
+export function createUnlTask(opts: UnlTaskDeps): ScheduledTask {
+    return {
+        name: 'unl-refresh',
+        intervalMs: opts.intervalMs,
+        runOnStart: opts.publishers.length > 0,
+        run: (ctx) => runUnlRefresh(opts, ctx),
+    };
+}
+
+async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void> {
+    if (opts.publishers.length === 0) {
+        return;
+    }
+    const fetchUnlSnapshots = opts.fetchUnlSnapshots ?? fetchAndParseValidatorList;
+    const workers = opts.publishers.map((publisher) => async () => {
+        if (ctx.signal.aborted) {
+            return;
+        }
+        const acceptedAt = opts.now();
+        const parsed = await fetchUnlSnapshots({ ...publisher, timeoutMs: opts.timeoutMs, acceptedAt });
+        if (Result.isError(parsed)) {
+            opts.logger.warn(
+                {
+                    module: 'unl',
+                    err: parsed.error,
+                    data: { publisher: publisher.uri, reason: parsed.error.reason },
+                },
+                'unl fetch failed',
+            );
+            opts.writer.enqueue(
+                makeIdentityIngestionRejectedEvent({
+                    observedAt: acceptedAt,
+                    subject: publisher.uri,
+                    reason: parsed.error.reason,
+                }),
+            );
+            return;
+        }
+        for (const snapshot of parsed.value) {
+            if (snapshot.expirationTime <= acceptedAt) {
+                const reason = IdentityIngestionEventReason.unlExpiredWhenFetched;
+                opts.logger.warn(
+                    { module: 'unl', data: { publisher: publisher.uri, reason } },
+                    'unl snapshot expired when fetched',
+                );
+                opts.writer.enqueue(
+                    makeIdentityIngestionRejectedEvent({ observedAt: acceptedAt, subject: publisher.uri, reason }),
+                );
+            }
+            await writeSnapshot(opts, snapshot, publisher.uri, acceptedAt);
+        }
+    });
+    await runLimited(workers, opts.concurrency);
+}
+
+async function writeSnapshot(
+    opts: UnlTaskDeps,
+    snapshot: UnlSnapshotObservation,
+    subject: string,
+    observedAt: Date,
+): Promise<void> {
+    const written = await opts.store.recordPublisherUnlSnapshot(snapshot);
+    if (Result.isError(written)) {
+        const reason = storeFailureReason(written.error);
+        opts.logger.error(
+            { module: 'unl', err: written.error, data: { publisher: subject, reason } },
+            'unl snapshot store failed',
+        );
+        opts.writer.enqueue(makeIdentityIngestionRejectedEvent({ observedAt, subject, reason }));
+        return;
+    }
+    opts.logger.info(
+        {
+            module: 'unl',
+            data: { publisher: subject, snapshotSequence: snapshot.listSequence, entryCount: snapshot.entries.length },
+        },
+        'unl snapshot recorded',
+    );
+    for (const entry of snapshot.entries) {
+        if (entry.manifest === null) {
+            continue;
+        }
+        opts.signingKeys.applyManifest({ ...entry.manifest, observedAt: snapshot.acceptedAt });
+    }
+}
+
+async function runLimited(tasks: readonly (() => Promise<void>)[], concurrency: number): Promise<void> {
+    let next = 0;
+    async function worker(): Promise<void> {
+        while (next < tasks.length) {
+            const task = tasks[next];
+            next++;
+            if (task !== undefined) {
+                await task();
+            }
+        }
+    }
+    await Promise.all(Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker()));
+}
+
+function storeFailureReason(error: UnlStoreError): string {
+    // Both tags are permanent divergent-evidence conflicts for one publisher sequence; they must
+    // not be reported as the transient unlStoreFailed, which reads as a retryable DB failure.
+    if (error._tag === 'UnlSequenceConflict' || error._tag === 'PublisherManifestConflict') {
+        return IdentityIngestionEventReason.unlSequenceConflict;
+    }
+    return IdentityIngestionEventReason.unlStoreFailed;
+}
+

@@ -1,15 +1,21 @@
 import { describe, it, expect } from '@jest/globals';
 import {
     isCrawlIncompleteResult,
+    parseAmendmentId,
     parseLedgerHash,
     parseLedgerIndex,
+    parseManifestSequence,
     parseNodePublicKey,
-    parseValidatorPublicKey,
+    parseValidatorMasterPublicKey,
+    parseValidatorSigningPublicKey,
+    parseXrplServerVersion,
     Result,
 } from '@vhs-plus/domain';
 import {
+    identityIngestionRejection,
     makeBackpressureEvent,
     makeCrawlIncompleteEvent,
+    makeIdentityIngestionRejectedEvent,
     makeStreamConnectFailedEvent,
     makeStreamMessageRejectedEvent,
     shapeByTable,
@@ -35,7 +41,7 @@ function ledgerHash(value: string) {
 }
 
 function validatorKey(value: string) {
-    const result = parseValidatorPublicKey(value);
+    const result = parseValidatorMasterPublicKey(value);
     if (Result.isError(result)) {
         throw result.error;
     }
@@ -50,8 +56,41 @@ function nodeKey(value: string) {
     return result.value;
 }
 
+function signingKey(value: string) {
+    const result = parseValidatorSigningPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function manifestSeq(value: number) {
+    const result = parseManifestSequence(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function amendmentId(value: string) {
+    const result = parseAmendmentId(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function serverVersion(value: string) {
+    const result = parseXrplServerVersion(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
 // Captured from the public validations stream of a real node.
 const capturedMasterKey = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
+const capturedSigningKey = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc';
 
 describe('fact', () => {
     it('fact envelope is constructible and carries its fields', () => {
@@ -80,6 +119,8 @@ describe('fact', () => {
             node_version: 'changelog',
             node_state: 'changelog',
             manifest: 'changelog',
+            validator_status: 'changelog',
+            amendment_vote: 'changelog',
             observer_status: 'sample',
             collector_event: 'sample',
         });
@@ -122,15 +163,29 @@ describe('fact', () => {
         });
     });
 
+    it('builds identity ingestion rejection payloads and facts', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const payload = identityIngestionRejection({ observedAt, subject: capturedMasterKey, reason: 'test_reason' });
+        const fact = makeIdentityIngestionRejectedEvent({
+            observedAt,
+            subject: capturedMasterKey,
+            reason: 'test_reason',
+        });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.observedAt).toBe(observedAt);
+        expect(fact.payload).toEqual(payload);
+    });
+
     it('manifest facts are changelog-shaped envelopes narrowed by their table', () => {
         const fact: FactForTable<'manifest'> = {
             table: 'manifest',
             observedAt: new Date('2026-06-25T00:00:00.000Z'),
             payload: {
                 masterKey: validatorKey(capturedMasterKey),
-                seq: 4,
+                seq: manifestSeq(4),
                 observedAt: new Date('2026-06-25T00:00:00.000Z'),
-                signingKey: null,
+                signingKey: signingKey(capturedSigningKey),
                 domain: 'example.com',
                 revoked: false,
             },
@@ -139,6 +194,34 @@ describe('fact', () => {
         expect(fact.table).toBe('manifest');
         expect(shapeByTable[fact.table]).toBe('changelog');
         expect(fact.payload.seq).toBe(4);
+    });
+
+    it('validator status and amendment vote facts are changelog-shaped', () => {
+        const observedAt = new Date('2026-06-25T00:00:00.000Z');
+        const flagLedgerIndex = ledgerIndex(256);
+        const statusFact: FactForTable<'validator_status'> = {
+            table: 'validator_status',
+            observedAt,
+            payload: {
+                validatorMasterKey: validatorKey(capturedMasterKey),
+                changedAt: observedAt,
+                version: serverVersion('1745990418282389504'),
+                flagLedgerIndex,
+            },
+        };
+        const voteFact: FactForTable<'amendment_vote'> = {
+            table: 'amendment_vote',
+            observedAt,
+            payload: {
+                validatorMasterKey: validatorKey(capturedMasterKey),
+                amendmentIds: [amendmentId('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')],
+                changedAt: observedAt,
+                flagLedgerIndex,
+            },
+        };
+
+        expect(shapeByTable[statusFact.table]).toBe('changelog');
+        expect(shapeByTable[voteFact.table]).toBe('changelog');
     });
 
     it('observer status facts are sample-shaped envelopes narrowed by their table', () => {

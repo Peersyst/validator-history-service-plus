@@ -9,6 +9,7 @@ describe('normalizeStreamManifest', () => {
             seq: 2,
             signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
             domain: 'example.com',
+            manifest: null,
             networkId: null,
         });
         if (Result.isError(result)) {
@@ -21,6 +22,7 @@ describe('normalizeStreamManifest', () => {
             sequence: 2,
             domain: 'example.com',
             revoked: false,
+            manifest: null,
         });
     });
 
@@ -30,6 +32,7 @@ describe('normalizeStreamManifest', () => {
             seq: 4294967295,
             signingKey: null,
             domain: null,
+            manifest: null,
             networkId: null,
         });
         if (Result.isError(result)) {
@@ -46,6 +49,7 @@ describe('normalizeStreamManifest', () => {
             seq: 3,
             signingKey: null,
             domain: null,
+            manifest: null,
             networkId: null,
         });
 

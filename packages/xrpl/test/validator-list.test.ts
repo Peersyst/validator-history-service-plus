@@ -1,0 +1,391 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { describe, expect, it } from '@jest/globals';
+import { parsePublisherMasterPublicKey, Result } from '@vhs-plus/domain';
+import { encodeNodePublic } from 'ripple-address-codec';
+import { encode } from 'ripple-binary-codec';
+import { deriveKeypair, generateSeed, sign } from 'ripple-keypairs';
+import { parseValidatorListResponse } from '../src/validator-list.ts';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const rippleList = readFileSync(join(here, 'fixtures/ripple-vl.json'), 'utf8');
+const xrplfList = readFileSync(join(here, 'fixtures/xrplf-vl.json'), 'utf8');
+
+function publisherKey(value: string) {
+    const result = parsePublisherMasterPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+// Synthetic signed-list harness: the real fixtures cannot exercise blob-content variations because
+// any change breaks the publisher signature, so these tests sign their own lists.
+const MANIFEST_SIGNING_PREFIX_HEX = '4D414E00';
+
+function keypair() {
+    return deriveKeypair(generateSeed({ algorithm: 'ed25519' }));
+}
+
+function makeManifestHex(master: ReturnType<typeof keypair>, signing: ReturnType<typeof keypair>, seq: number): string {
+    const unsigned = { Sequence: seq, PublicKey: master.publicKey, SigningPubKey: signing.publicKey };
+    const signingData = `${MANIFEST_SIGNING_PREFIX_HEX}${encode(unsigned)}`;
+    return encode({
+        ...unsigned,
+        Signature: sign(signingData, signing.privateKey),
+        MasterSignature: sign(signingData, master.privateKey),
+    });
+}
+
+function makeRevocationManifestHex(master: ReturnType<typeof keypair>): string {
+    const unsigned = { Sequence: 0xffffffff, PublicKey: master.publicKey };
+    const signingData = `${MANIFEST_SIGNING_PREFIX_HEX}${encode(unsigned)}`;
+    return encode({ ...unsigned, MasterSignature: sign(signingData, master.privateKey) });
+}
+
+function signBlob(
+    publisherSigning: ReturnType<typeof keypair>,
+    content: Record<string, unknown>,
+): { blob: string; signature: string } {
+    const blob = Buffer.from(JSON.stringify(content), 'utf8');
+    return {
+        blob: blob.toString('base64'),
+        signature: sign(blob.toString('hex').toUpperCase(), publisherSigning.privateKey),
+    };
+}
+
+function makeSignedList(args: {
+    readonly validators: readonly Record<string, unknown>[];
+    readonly expiration?: number;
+    readonly effective?: number;
+}): {
+    json: string;
+    publisherPublicKey: string;
+} {
+    const publisherMaster = keypair();
+    const publisherSigning = keypair();
+    const content: Record<string, unknown> = {
+        sequence: 7,
+        expiration: args.expiration ?? 900000000,
+        validators: args.validators,
+    };
+    if (args.effective !== undefined) {
+        content.effective = args.effective;
+    }
+    const signed = signBlob(publisherSigning, content);
+    return {
+        publisherPublicKey: publisherMaster.publicKey,
+        json: JSON.stringify({
+            public_key: publisherMaster.publicKey,
+            manifest: makeManifestHex(publisherMaster, publisherSigning, 1),
+            blob: signed.blob,
+            signature: signed.signature,
+            version: 1,
+        }),
+    };
+}
+
+// Version-2 lists carry one to five signed blobs under `blobs_v2` instead of a single top-level blob.
+function makeSignedListV2(blobCount: number): { json: string; publisherPublicKey: string } {
+    const publisherMaster = keypair();
+    const publisherSigning = keypair();
+    const blobsV2 = [];
+    for (let i = 0; i < blobCount; i++) {
+        const validatorMaster = keypair();
+        blobsV2.push(
+            signBlob(publisherSigning, {
+                sequence: 7 + i,
+                expiration: 900000000,
+                validators: [{ validation_public_key: validatorMaster.publicKey }],
+            }),
+        );
+    }
+    return {
+        publisherPublicKey: publisherMaster.publicKey,
+        json: JSON.stringify({
+            public_key: publisherMaster.publicKey,
+            manifest: makeManifestHex(publisherMaster, publisherSigning, 1),
+            blobs_v2: blobsV2,
+            version: 2,
+        }),
+    };
+}
+
+describe('validator-list parsing', () => {
+    it('parses and verifies the Ripple v1 validator-list fixture', () => {
+        const snapshots = parseValidatorListResponse({
+            json: rippleList,
+            publisherName: 'Ripple',
+            sourceUri: 'https://vl.ripple.com',
+            publisherPublicKey: publisherKey('ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734'),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+        if (Result.isError(snapshots)) {
+            throw snapshots.error;
+        }
+
+        expect(snapshots.value).toHaveLength(1);
+        expect(snapshots.value[0]).toMatchObject({
+            publisherName: 'Ripple',
+            sourceUri: 'https://vl.ripple.com',
+            listSequence: 85,
+            version: 1,
+            expirationTime: new Date('2027-04-06T17:51:34.000Z'),
+        });
+        expect(snapshots.value[0]?.entries).toHaveLength(35);
+        expect(snapshots.value[0]?.entries[0]).toMatchObject({
+            validatorMasterKey: 'nHBWa56Vr7csoFcCnEPzCCKVvnDQw3L28mATgHYQMGtbEfUjuYyB',
+            validatorManifestSeq: 1,
+        });
+    });
+
+    it('parses and verifies the XRPLF fixture with publisher-specific evidence', () => {
+        const snapshots = parseValidatorListResponse({
+            json: xrplfList,
+            publisherName: 'XRPLF',
+            sourceUri: 'https://unl.xrplf.org',
+            publisherPublicKey: publisherKey('ED42AEC58B701EEBB77356FFFEC26F83C1F0407263530F068C7C73D392C7E06FD1'),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+        if (Result.isError(snapshots)) {
+            throw snapshots.error;
+        }
+
+        expect(snapshots.value).toHaveLength(1);
+        expect(snapshots.value[0]?.publisherManifest.seq).toBe(2026032442);
+        expect(snapshots.value[0]?.entries).toHaveLength(35);
+    });
+
+    it('returns a signature error for a malformed list signature instead of throwing', () => {
+        const payload = JSON.parse(rippleList) as Record<string, unknown>;
+        payload.signature = '00';
+        const snapshots = parseValidatorListResponse({
+            json: JSON.stringify(payload),
+            publisherName: 'Ripple',
+            sourceUri: 'https://vl.ripple.com',
+            publisherPublicKey: publisherKey('ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734'),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(snapshots)).toBe(true);
+        if (Result.isError(snapshots)) {
+            expect(snapshots.error.reason).toBe('unl_signature_invalid');
+        }
+    });
+
+    it('reports the XLS-0045 hyphen spelling blobs-v2 with a self-explanatory error', () => {
+        const payload = JSON.parse(rippleList) as Record<string, unknown>;
+        payload.version = 2;
+        delete payload.blob;
+        delete payload.signature;
+        payload['blobs-v2'] = [];
+        const snapshots = parseValidatorListResponse({
+            json: JSON.stringify(payload),
+            publisherName: 'Ripple',
+            sourceUri: 'https://vl.ripple.com',
+            publisherPublicKey: publisherKey('ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734'),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(snapshots)).toBe(true);
+        if (Result.isError(snapshots)) {
+            expect(snapshots.error.message).toContain('blobs-v2');
+            expect(snapshots.error.message).toContain('blobs_v2');
+        }
+    });
+
+    it('accepts a validator entry without a manifest and records membership only', () => {
+        const validatorMaster = keypair();
+        const list = makeSignedList({
+            validators: [{ validation_public_key: validatorMaster.publicKey }],
+        });
+        const snapshots = parseValidatorListResponse({
+            json: list.json,
+            publisherName: null,
+            sourceUri: 'https://example.test',
+            publisherPublicKey: publisherKey(list.publisherPublicKey),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+        if (Result.isError(snapshots)) {
+            throw snapshots.error;
+        }
+
+        expect(snapshots.value[0]?.entries).toEqual([
+            {
+                validatorMasterKey: encodeNodePublic(Buffer.from(validatorMaster.publicKey, 'hex')),
+                validatorManifestSeq: null,
+                manifest: null,
+            },
+        ]);
+    });
+
+    it('rejects a list whose embedded validator manifest has a tampered signature', () => {
+        const validatorMaster = keypair();
+        const validatorSigning = keypair();
+        const unsigned = {
+            Sequence: 1,
+            PublicKey: validatorMaster.publicKey,
+            SigningPubKey: validatorSigning.publicKey,
+        };
+        const signingData = `${MANIFEST_SIGNING_PREFIX_HEX}${encode(unsigned)}`;
+        const wrongSignature = sign(
+            `${MANIFEST_SIGNING_PREFIX_HEX}${encode({ ...unsigned, Sequence: 2 })}`,
+            validatorSigning.privateKey,
+        );
+        const tampered = encode({
+            ...unsigned,
+            Signature: wrongSignature,
+            MasterSignature: sign(signingData, validatorMaster.privateKey),
+        });
+        const list = makeSignedList({
+            validators: [{ validation_public_key: validatorMaster.publicKey, manifest: tampered }],
+        });
+        const snapshots = parseValidatorListResponse({
+            json: list.json,
+            publisherName: null,
+            sourceUri: 'https://example.test',
+            publisherPublicKey: publisherKey(list.publisherPublicKey),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(snapshots)).toBe(true);
+        if (Result.isError(snapshots)) {
+            expect(snapshots.error.reason).toBe('signature_verification_failed');
+        }
+    });
+
+    it('rejects a list whose embedded validator manifest belongs to a different master key', () => {
+        const entryMaster = keypair();
+        const otherMaster = keypair();
+        const otherSigning = keypair();
+        // A well-formed, self-consistent manifest, but for `otherMaster`, attached to an entry keyed by
+        // `entryMaster`. It decodes and verifies, then fails the master-key match.
+        const manifest = makeManifestHex(otherMaster, otherSigning, 1);
+        const list = makeSignedList({
+            validators: [{ validation_public_key: entryMaster.publicKey, manifest }],
+        });
+        const snapshots = parseValidatorListResponse({
+            json: list.json,
+            publisherName: null,
+            sourceUri: 'https://example.test',
+            publisherPublicKey: publisherKey(list.publisherPublicKey),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(snapshots)).toBe(true);
+        if (Result.isError(snapshots)) {
+            expect(snapshots.error.reason).toBe('manifest_master_mismatch');
+        }
+    });
+
+    it('rejects a list whose public_key does not match the configured publisher key', () => {
+        const list = makeSignedList({ validators: [] });
+        const other = keypair();
+        const snapshots = parseValidatorListResponse({
+            json: list.json,
+            publisherName: null,
+            sourceUri: 'https://example.test',
+            publisherPublicKey: publisherKey(other.publicKey),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(snapshots)).toBe(true);
+        if (Result.isError(snapshots)) {
+            expect(snapshots.error.reason).toBe('unl_publisher_key_mismatch');
+        }
+    });
+
+    it('rejects a list whose publisher manifest is a revocation', () => {
+        const publisherMaster = keypair();
+        const blob = Buffer.from(JSON.stringify({ sequence: 7, expiration: 900000000, validators: [] }), 'utf8');
+        // A revoked publisher can no longer sign lists, so the list is rejected before the blob
+        // signature is even checked.
+        const json = JSON.stringify({
+            public_key: publisherMaster.publicKey,
+            manifest: makeRevocationManifestHex(publisherMaster),
+            blob: blob.toString('base64'),
+            signature: '00',
+            version: 1,
+        });
+        const snapshots = parseValidatorListResponse({
+            json,
+            publisherName: null,
+            sourceUri: 'https://example.test',
+            publisherPublicKey: publisherKey(publisherMaster.publicKey),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(snapshots)).toBe(true);
+        if (Result.isError(snapshots)) {
+            expect(snapshots.error.reason).toBe('unl_signature_invalid');
+            expect(snapshots.error.message).toContain('revoked');
+        }
+    });
+
+    it('parses a version 2 list with a single blobs_v2 entry', () => {
+        const list = makeSignedListV2(1);
+        const snapshots = parseValidatorListResponse({
+            json: list.json,
+            publisherName: null,
+            sourceUri: 'https://example.test',
+            publisherPublicKey: publisherKey(list.publisherPublicKey),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+        if (Result.isError(snapshots)) {
+            throw snapshots.error;
+        }
+
+        expect(snapshots.value).toHaveLength(1);
+        expect(snapshots.value[0]).toMatchObject({ version: 2, listSequence: 7 });
+        expect(snapshots.value[0]?.entries).toHaveLength(1);
+    });
+
+    it('rejects a version 2 list with more than five blobs_v2 entries', () => {
+        const list = makeSignedListV2(6);
+        const snapshots = parseValidatorListResponse({
+            json: list.json,
+            publisherName: null,
+            sourceUri: 'https://example.test',
+            publisherPublicKey: publisherKey(list.publisherPublicKey),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(snapshots)).toBe(true);
+        if (Result.isError(snapshots)) {
+            expect(snapshots.error.reason).toBe('unl_json_invalid');
+            expect(snapshots.error.message).toContain('one to five blobs_v2');
+        }
+    });
+
+    it('rejects a list whose expiration is not after its effective time', () => {
+        const list = makeSignedList({ validators: [], effective: 900000000, expiration: 900000000 });
+        const snapshots = parseValidatorListResponse({
+            json: list.json,
+            publisherName: null,
+            sourceUri: 'https://example.test',
+            publisherPublicKey: publisherKey(list.publisherPublicKey),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(snapshots)).toBe(true);
+        if (Result.isError(snapshots)) {
+            expect(snapshots.error.reason).toBe('unl_json_invalid');
+            expect(snapshots.error.message).toContain('after effective');
+        }
+    });
+
+    it('rejects unknown top-level versions instead of treating them as latest', () => {
+        const payload = JSON.parse(rippleList) as Record<string, unknown>;
+        payload.version = 3;
+        const snapshots = parseValidatorListResponse({
+            json: JSON.stringify(payload),
+            publisherName: 'Ripple',
+            sourceUri: 'https://vl.ripple.com',
+            publisherPublicKey: publisherKey('ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734'),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(snapshots)).toBe(true);
+    });
+});

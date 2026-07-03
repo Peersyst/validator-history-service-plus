@@ -1,0 +1,100 @@
+import {
+    manifestSequenceToNumber,
+    parseValidatorMasterPublicKey,
+    parseValidatorSigningPublicKey,
+    Result,
+    validatorMasterPublicKeyToString,
+    validatorSigningPublicKeyToString,
+    type ManifestObservation,
+    type ValidatorMasterPublicKey,
+    type ValidatorSigningPublicKey,
+} from '@vhs-plus/domain';
+
+export interface SigningKeyResolverSnapshotRow {
+    readonly signingKey: string | null;
+    readonly masterKey: string;
+    readonly seq: number;
+}
+
+export interface SigningKeyResolution {
+    readonly masterKey: ValidatorMasterPublicKey;
+    readonly seq: number;
+}
+
+interface LatestManifestState {
+    readonly signingKey: string | null;
+    readonly seq: number;
+}
+
+/** In-memory signing-key to master-key resolver warmed from persisted manifests and UNL snapshots. */
+export class SigningKeyResolverCache {
+    private readonly bySigningKey = new Map<string, SigningKeyResolution>();
+    private readonly latestByMasterKey = new Map<string, LatestManifestState>();
+
+    seed(rows: readonly SigningKeyResolverSnapshotRow[]): void {
+        for (const row of rows) {
+            const masterKey = parseValidatorMasterPublicKey(row.masterKey);
+            if (Result.isError(masterKey)) {
+                continue;
+            }
+            if (row.signingKey === null) {
+                // Revoked or signing-key-less masters still need a seq fence: without one, a
+                // replayed older manifest for this master would see no existing entry and re-poison
+                // attribution after a restart.
+                this.applyLatest(masterKey.value, null, row.seq);
+                continue;
+            }
+            const signingKey = parseValidatorSigningPublicKey(row.signingKey);
+            if (Result.isError(signingKey)) {
+                continue;
+            }
+            this.applyLatest(masterKey.value, signingKey.value, row.seq);
+        }
+    }
+
+    applyManifest(manifest: ManifestObservation): void {
+        this.applyLatest(
+            manifest.masterKey,
+            manifest.revoked ? null : manifest.signingKey,
+            manifestSequenceToNumber(manifest.seq),
+        );
+    }
+
+    resolve(signingKey: ValidatorSigningPublicKey): SigningKeyResolution | null {
+        return this.bySigningKey.get(validatorSigningPublicKeyToString(signingKey)) ?? null;
+    }
+
+    private applyLatest(
+        masterKey: ValidatorMasterPublicKey,
+        signingKey: ValidatorSigningPublicKey | null,
+        seq: number,
+    ): void {
+        const masterKeyString = validatorMasterPublicKeyToString(masterKey);
+        const nextSigningKeyString = signingKey === null ? null : validatorSigningPublicKeyToString(signingKey);
+        const existing = this.latestByMasterKey.get(masterKeyString);
+        if (existing !== undefined && existing.seq > seq) {
+            return;
+        }
+        if (existing !== undefined && existing.seq === seq) {
+            // Same seq, either a same-seq conflict (different signing key, keep the first-installed
+            // mapping) or a pure replay (identical signing key, already installed). Either way the
+            // installed state must not change: re-running the set below on a pure replay would let a
+            // replayed manifest for a signing key's previous master re-map that key back after it has
+            // legitimately rotated to a new master.
+            return;
+        }
+
+        if (existing !== undefined && existing.signingKey !== null) {
+            const current = this.bySigningKey.get(existing.signingKey);
+            if (current !== undefined && validatorMasterPublicKeyToString(current.masterKey) === masterKeyString) {
+                this.bySigningKey.delete(existing.signingKey);
+            }
+        }
+
+        this.latestByMasterKey.set(masterKeyString, { signingKey: nextSigningKeyString, seq });
+        if (nextSigningKeyString === null || nextSigningKeyString === masterKeyString) {
+            return;
+        }
+        this.bySigningKey.set(nextSigningKeyString, { masterKey, seq });
+    }
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import type { LedgerHash, LedgerIndex, ValidatorPublicKey } from '@vhs-plus/domain';
+import type { LedgerHash, LedgerIndex, ValidatorSigningPublicKey } from '@vhs-plus/domain';
 import { createValidationDeduper, type ValidationDedupKey } from '../../../src/workers/streams/deduper.ts';
 
 function ledgerIndex(value: number): LedgerIndex {
@@ -8,7 +8,7 @@ function ledgerIndex(value: number): LedgerIndex {
 
 function key(over: Partial<ValidationDedupKey> = {}): ValidationDedupKey {
     return {
-        validationPublicKey: 'n9K1' as ValidatorPublicKey,
+        validationPublicKey: 'n9K1' as ValidatorSigningPublicKey,
         ledgerIndex: ledgerIndex(100),
         ledgerHash: 'A'.repeat(64) as LedgerHash,
         status: 'full',
@@ -37,7 +37,7 @@ describe('validation deduper', () => {
         const deduper = createValidationDeduper();
 
         expect(deduper.firstSeen(key())).toBe(true);
-        expect(deduper.firstSeen(key({ validationPublicKey: 'n9K2' as ValidatorPublicKey }))).toBe(true);
+        expect(deduper.firstSeen(key({ validationPublicKey: 'n9K2' as ValidatorSigningPublicKey }))).toBe(true);
         expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(101) }))).toBe(true);
         expect(deduper.firstSeen(key({ ledgerHash: 'B'.repeat(64) as LedgerHash }))).toBe(true);
     });

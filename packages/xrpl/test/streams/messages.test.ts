@@ -24,7 +24,9 @@ describe('parseStreamMessage', () => {
             ledgerHash: '2FCCC91FB2D10501CD2571EBE745F8F5756E09F69CDB0B0DB00A65AA8445AD0F',
             full: true,
             signingTime: 836253971,
+            flags: 2147483649,
             cookie: '1300921187252457562',
+            manifest: null,
             networkId: 0,
         });
     });
@@ -96,6 +98,7 @@ describe('parseStreamMessage', () => {
             seq: 2,
             signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
             domain: 'example.com',
+            manifest: null,
             networkId: null,
         });
 

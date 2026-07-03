@@ -1,11 +1,11 @@
-import type { LedgerHash, LedgerIndex, ValidationStatus, ValidatorPublicKey } from '@vhs-plus/domain';
+import type { LedgerHash, LedgerIndex, ValidationStatus, ValidatorSigningPublicKey } from '@vhs-plus/domain';
 
 /**
  * The first-arrival dedup key: `status` is part of the key so a later `full` is still recorded
  * after an earlier `partial`, composing with the repository's full-beats-partial merge rule.
  */
 export interface ValidationDedupKey {
-    readonly validationPublicKey: ValidatorPublicKey;
+    readonly validationPublicKey: ValidatorSigningPublicKey;
     readonly ledgerIndex: LedgerIndex;
     readonly ledgerHash: LedgerHash;
     readonly status: ValidationStatus;

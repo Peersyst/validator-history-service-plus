@@ -1,10 +1,19 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import {
+    parseAmendmentId,
     parseCrawlRunId,
-    parseValidatorPublicKey,
+    parseLedgerIndex,
+    parseManifestSequence,
+    parsePublisherMasterPublicKey,
+    parseUnlListSequence,
+    parseValidatorMasterPublicKey,
+    parseValidatorSigningPublicKey,
+    parseXrplServerVersion,
     Result,
     type CrawlRunId,
-    type ValidatorPublicKey,
+    type PublisherMasterPublicKey,
+    type UnlSnapshotObservation,
+    type ValidatorMasterPublicKey,
 } from '@vhs-plus/domain';
 import { eq, isNull } from 'drizzle-orm';
 import { startTestDb, describeDb, truncateAll, expectRejectsWithCode, firstRow, type TestDb } from './support/pg.ts';
@@ -13,6 +22,7 @@ import * as ledgers from '../src/repositories/ledgers.ts';
 import * as amendments from '../src/repositories/amendments.ts';
 import * as nodes from '../src/repositories/nodes.ts';
 import * as unl from '../src/repositories/unl.ts';
+import { PublisherManifestConflictError } from '../src/errors.ts';
 import * as ops from '../src/repositories/ops.ts';
 import * as crawlRuns from '../src/repositories/crawl.ts';
 import {
@@ -48,12 +58,126 @@ function crawlRunId(value: number): CrawlRunId {
     return result.value;
 }
 
-function validatorKey(value: string): ValidatorPublicKey {
-    const result = parseValidatorPublicKey(value);
+function validatorKey(value: string): ValidatorMasterPublicKey {
+    const result = parseValidatorMasterPublicKey(value);
     if (Result.isError(result)) {
         throw result.error;
     }
     return result.value;
+}
+
+function publisherKey(value: string): PublisherMasterPublicKey {
+    const result = parsePublisherMasterPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function signingKey(value: string) {
+    const result = parseValidatorSigningPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function manifestSeq(value: number) {
+    const result = parseManifestSequence(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function unlListSeq(value: number) {
+    const result = parseUnlListSequence(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function ledgerIndex(value: number) {
+    const result = parseLedgerIndex(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function serverVersion(value: string) {
+    const result = parseXrplServerVersion(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function amendmentId(value: string) {
+    const result = parseAmendmentId(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+const amendmentIdA = 'A'.repeat(64);
+const publisherIdA = `ED${'1'.repeat(64)}`;
+
+function unlListRow(listSequence: number) {
+    return {
+        publisherId: publisherIdA,
+        listSequence,
+        version: 1,
+        sourceUri: 'https://example.test/unl',
+        effectiveTime: null,
+        expirationTime: new Date('2027-01-01T00:00:00.000Z'),
+        acceptedAt: new Date('2026-01-01T00:00:00.000Z'),
+        blob: Buffer.from(`{"sequence":${listSequence},"validators":[]}`).toString('base64'),
+        blobSha256: `${listSequence}`.padStart(64, 'A').slice(0, 64),
+        signature: 'ABCD',
+        publisherManifestSeq: 1,
+    };
+}
+
+function publisherManifestRow(seq = 1) {
+    return {
+        publisherId: publisherIdA,
+        seq,
+        observedAt: new Date('2026-01-01T00:00:00.000Z'),
+        signingKey: null,
+        domain: null,
+        revoked: false,
+        manifestHex: `publisher-manifest-${seq}`,
+    };
+}
+
+function unlSnapshot(sourceUri: string): UnlSnapshotObservation {
+    const acceptedAt = new Date('2026-01-01T00:00:00.000Z');
+    return {
+        publisherPublicKey: publisherKey(publisherIdA),
+        publisherName: 'Example Publisher',
+        sourceUri,
+        listSequence: unlListSeq(1),
+        version: 1,
+        effectiveTime: null,
+        expirationTime: new Date('2027-01-01T00:00:00.000Z'),
+        acceptedAt,
+        blob: Buffer.from('{"sequence":1,"validators":[]}').toString('base64'),
+        blobSha256: '1'.padStart(64, 'A').slice(0, 64),
+        signature: 'ABCD',
+        publisherManifest: {
+            publisherPublicKey: publisherKey(publisherIdA),
+            seq: manifestSeq(1),
+            observedAt: acceptedAt,
+            signingKey: null,
+            domain: null,
+            revoked: false,
+            manifestHex: 'publisher-manifest-1',
+        },
+        entries: [],
+    };
 }
 
 describeDb('repositories', () => {
@@ -91,35 +215,35 @@ describeDb('repositories', () => {
         });
 
         it('insertAmendmentIds does not clobber existing metadata', async () => {
-            await amendments.upsertAmendments(h.db, [{ amendmentId: 'A1', name: 'Foo' }]);
-            await amendments.insertAmendmentIds(h.db, ['A1']);
-            const rows = await h.db.select().from(amendment).where(eq(amendment.amendmentId, 'A1'));
+            await amendments.upsertAmendments(h.db, [{ amendmentId: amendmentIdA, name: 'Foo' }]);
+            await amendments.insertAmendmentIds(h.db, [amendmentIdA]);
+            const rows = await h.db.select().from(amendment).where(eq(amendment.amendmentId, amendmentIdA));
             expect(firstRow(rows).name).toBe('Foo');
         });
 
         it('upsertPublishers updates non-null uri and name on conflict', async () => {
-            await unl.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'a', name: 'one' }]);
-            await unl.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'b', name: null }]);
-            const rows = await h.db.select().from(publisher).where(eq(publisher.publisherId, 'P1'));
+            await unl.upsertPublishers(h.db, [{ publisherId: publisherIdA, uri: 'a', name: 'one' }]);
+            await unl.upsertPublishers(h.db, [{ publisherId: publisherIdA, uri: 'b', name: null }]);
+            const rows = await h.db.select().from(publisher).where(eq(publisher.publisherId, publisherIdA));
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).uri).toBe('b');
             expect(firstRow(rows).name).toBe('one');
         });
 
         it('upsertAmendments updates non-null name on conflict', async () => {
-            await amendments.upsertAmendments(h.db, [{ amendmentId: 'A1', name: 'Old' }]);
-            await amendments.upsertAmendments(h.db, [{ amendmentId: 'A1', name: null }]);
-            const rows = await h.db.select().from(amendment).where(eq(amendment.amendmentId, 'A1'));
+            await amendments.upsertAmendments(h.db, [{ amendmentId: amendmentIdA, name: 'Old' }]);
+            await amendments.upsertAmendments(h.db, [{ amendmentId: amendmentIdA, name: null }]);
+            const rows = await h.db.select().from(amendment).where(eq(amendment.amendmentId, amendmentIdA));
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).name).toBe('Old');
         });
 
         it('upsertPublishers merges in-batch duplicate keys before writing', async () => {
             await unl.upsertPublishers(h.db, [
-                { publisherId: 'P1', uri: 'a', name: null },
-                { publisherId: 'P1', uri: null, name: 'one' },
+                { publisherId: publisherIdA, uri: 'a', name: null },
+                { publisherId: publisherIdA, uri: null, name: 'one' },
             ]);
-            const rows = await h.db.select().from(publisher).where(eq(publisher.publisherId, 'P1'));
+            const rows = await h.db.select().from(publisher).where(eq(publisher.publisherId, publisherIdA));
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).uri).toBe('a');
             expect(firstRow(rows).name).toBe('one');
@@ -127,10 +251,10 @@ describeDb('repositories', () => {
 
         it('upsertAmendments merges in-batch duplicate keys before writing', async () => {
             await amendments.upsertAmendments(h.db, [
-                { amendmentId: 'A1', name: null },
-                { amendmentId: 'A1', name: 'Feature' },
+                { amendmentId: amendmentIdA, name: null },
+                { amendmentId: amendmentIdA, name: 'Feature' },
             ]);
-            const rows = await h.db.select().from(amendment).where(eq(amendment.amendmentId, 'A1'));
+            const rows = await h.db.select().from(amendment).where(eq(amendment.amendmentId, amendmentIdA));
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).name).toBe('Feature');
         });
@@ -246,69 +370,204 @@ describeDb('repositories', () => {
     });
 
     describe('domain changelog appenders', () => {
-        it('appendValidatorStatus stores one row per change and is idempotent per changed_at', async () => {
+        it('appendValidatorStatus stores one row per change and is idempotent on exact replay', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             const t1 = new Date('2026-01-01T00:00:00.000Z');
             const t2 = new Date('2026-01-02T00:00:00.000Z');
-            await validators.appendValidatorStatus(h.db, [{ masterKey: 'V1', changedAt: t1, version: '2.0.0' }]);
-            await validators.appendValidatorStatus(h.db, [{ masterKey: 'V1', changedAt: t2, version: '2.1.0' }]);
-            // Same PK, different version: first write must win (append, not overwrite).
-            await validators.appendValidatorStatus(h.db, [{ masterKey: 'V1', changedAt: t2, version: '9.9.9' }]);
+            const second = { masterKey: 'V1', changedAt: t2, version: '2.1.0', flagLedgerIndex: 512 };
+            await validators.appendValidatorStatus(h.db, [
+                { masterKey: 'V1', changedAt: t1, version: '2.0.0', flagLedgerIndex: 256 },
+            ]);
+            await validators.appendValidatorStatus(h.db, [second]);
+            await validators.appendValidatorStatus(h.db, [second]);
             const rows = await h.db.select().from(validatorStatus).where(eq(validatorStatus.changedAt, t2));
             expect(await h.db.select().from(validatorStatus)).toHaveLength(2);
             expect(firstRow(rows).version).toBe('2.1.0');
         });
 
-        it('appendAmendmentVotes resolves the amendment FK and is idempotent on (validator, amendment, changed_at)', async () => {
+        it('appendValidatorStatus quarantines conflicting versions for the same flag ledger', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await amendments.insertAmendmentIds(h.db, ['A1']);
-            const row = {
-                validatorMasterKey: 'V1',
-                amendmentId: 'A1',
-                changedAt: new Date('2026-01-01T00:00:00.000Z'),
-                vote: true,
-                flagLedgerIndex: 100,
-            };
-            await amendments.appendAmendmentVotes(h.db, [row]);
-            await amendments.appendAmendmentVotes(h.db, [row]);
-            const rows = await h.db.select().from(amendmentVote);
-            expect(rows).toHaveLength(1);
-        });
-
-        it('appendAmendmentVotes records a flip as two rows distinguishing an observed no from yes', async () => {
-            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await amendments.insertAmendmentIds(h.db, ['A1']);
-            await amendments.appendAmendmentVotes(h.db, [
+            await validators.appendValidatorStatus(h.db, [
                 {
-                    validatorMasterKey: 'V1',
-                    amendmentId: 'A1',
+                    masterKey: 'V1',
                     changedAt: new Date('2026-01-01T00:00:00.000Z'),
-                    vote: false,
-                    flagLedgerIndex: 1,
-                },
-                {
-                    validatorMasterKey: 'V1',
-                    amendmentId: 'A1',
-                    changedAt: new Date('2026-01-02T00:00:00.000Z'),
-                    vote: true,
-                    flagLedgerIndex: 2,
+                    version: '2.1.0',
+                    flagLedgerIndex: 512,
                 },
             ]);
-            const rows = await h.db.select().from(amendmentVote).orderBy(amendmentVote.changedAt);
-            expect(rows.map((r) => r.vote)).toEqual([false, true]);
+
+            await validators.appendValidatorStatus(h.db, [
+                {
+                    masterKey: 'V1',
+                    changedAt: new Date('2026-01-01T00:00:01.000Z'),
+                    version: '9.9.9',
+                    flagLedgerIndex: 512,
+                },
+            ]);
+            const rows = await h.db.select().from(validatorStatus);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).version).toBe('2.1.0');
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('validator_status_conflict');
+        });
+
+        it('appendValidatorStatus quarantines in-batch conflicting versions for the same flag ledger', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+
+            await validators.appendValidatorStatus(h.db, [
+                {
+                    masterKey: 'V1',
+                    changedAt: new Date('2026-01-01T00:00:00.000Z'),
+                    version: '2.1.0',
+                    flagLedgerIndex: 512,
+                },
+                {
+                    masterKey: 'V1',
+                    changedAt: new Date('2026-01-01T00:00:01.000Z'),
+                    version: '9.9.9',
+                    flagLedgerIndex: 512,
+                },
+            ]);
+            const rows = await h.db.select().from(validatorStatus);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).version).toBe('2.1.0');
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('validator_status_conflict');
+        });
+
+        it('recordAmendmentVoteObservations is idempotent on exact set replay', async () => {
+            const set = {
+                validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
+                flagLedgerIndex: ledgerIndex(256),
+                changedAt: new Date('2026-01-01T00:00:00.000Z'),
+                amendmentIds: [amendmentId(amendmentIdA)],
+            };
+            await amendments.recordAmendmentVoteObservations(h.db, [set]);
+            await amendments.recordAmendmentVoteObservations(h.db, [set]);
+            const rows = await h.db.select().from(amendmentVote);
+            expect(rows).toHaveLength(1);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('recordAmendmentVoteObservations quarantines a same-flag contradiction, first evidence wins', async () => {
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                {
+                    validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
+                    flagLedgerIndex: ledgerIndex(256),
+                    changedAt: new Date('2026-01-01T00:00:00.000Z'),
+                    amendmentIds: [amendmentId(amendmentIdA)],
+                },
+            ]);
+
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                {
+                    validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
+                    flagLedgerIndex: ledgerIndex(256),
+                    changedAt: new Date('2026-01-01T00:00:01.000Z'),
+                    amendmentIds: [],
+                },
+            ]);
+            const rows = await h.db.select().from(amendmentVote);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).vote).toBe(true);
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('amendment_vote_conflict');
+        });
+
+        it('recordAmendmentVoteObservations quarantines an in-batch same-flag contradiction', async () => {
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                {
+                    validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
+                    flagLedgerIndex: ledgerIndex(256),
+                    changedAt: new Date('2026-01-01T00:00:00.000Z'),
+                    amendmentIds: [amendmentId(amendmentIdA)],
+                },
+                {
+                    validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
+                    flagLedgerIndex: ledgerIndex(256),
+                    changedAt: new Date('2026-01-01T00:00:01.000Z'),
+                    amendmentIds: [],
+                },
+            ]);
+            const rows = await h.db.select().from(amendmentVote);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).vote).toBe(true);
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('amendment_vote_conflict');
+        });
+
+        it('recordAmendmentVoteObservations records yes, observed no, yes as three transition rows', async () => {
+            const base = {
+                validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
+                amendmentIds: [amendmentId(amendmentIdA)],
+            };
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                { ...base, flagLedgerIndex: ledgerIndex(256), changedAt: new Date('2026-01-01T00:00:00.000Z') },
+                {
+                    validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
+                    flagLedgerIndex: ledgerIndex(512),
+                    changedAt: new Date('2026-01-02T00:00:00.000Z'),
+                    amendmentIds: [],
+                },
+                { ...base, flagLedgerIndex: ledgerIndex(768), changedAt: new Date('2026-01-03T00:00:00.000Z') },
+            ]);
+            const rows = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
+            expect(rows.map((r) => r.vote)).toEqual([true, false, true]);
+            expect(rows.map((r) => r.flagLedgerIndex)).toEqual([256, 512, 768]);
+        });
+
+        it('recordAmendmentVoteObservations suppresses unchanged yes votes across flag ledgers', async () => {
+            const base = {
+                validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
+                amendmentIds: [amendmentId(amendmentIdA)],
+            };
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                { ...base, flagLedgerIndex: ledgerIndex(256), changedAt: new Date('2026-01-01T00:00:00.000Z') },
+            ]);
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                { ...base, flagLedgerIndex: ledgerIndex(512), changedAt: new Date('2026-01-02T00:00:00.000Z') },
+            ]);
+            const rows = await h.db.select().from(amendmentVote);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).flagLedgerIndex).toBe(256);
+        });
+
+        it('recordAmendmentVoteObservations ignores stale sets behind the latest evidence', async () => {
+            const base = {
+                validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
+                amendmentIds: [amendmentId(amendmentIdA)],
+            };
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                { ...base, flagLedgerIndex: ledgerIndex(512), changedAt: new Date('2026-01-02T00:00:00.000Z') },
+            ]);
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                {
+                    validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
+                    flagLedgerIndex: ledgerIndex(256),
+                    changedAt: new Date('2026-01-01T00:00:00.000Z'),
+                    amendmentIds: [],
+                },
+            ]);
+            const rows = await h.db.select().from(amendmentVote);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).vote).toBe(true);
         });
 
         it('appendAmendmentStatus records enabled and supported as changelog rows', async () => {
-            await amendments.insertAmendmentIds(h.db, ['A1']);
+            await amendments.insertAmendmentIds(h.db, [amendmentIdA]);
             await amendments.appendAmendmentStatus(h.db, [
                 {
-                    amendmentId: 'A1',
+                    amendmentId: amendmentIdA,
                     changedAt: new Date('2026-01-01T00:00:00.000Z'),
                     enabled: false,
                     supported: true,
                 },
                 {
-                    amendmentId: 'A1',
+                    amendmentId: amendmentIdA,
                     changedAt: new Date('2026-01-02T00:00:00.000Z'),
                     enabled: true,
                     supported: true,
@@ -317,22 +576,6 @@ describeDb('repositories', () => {
             const rows = await h.db.select().from(amendmentStatus).orderBy(amendmentStatus.changedAt);
             expect(rows.map((row) => row.enabled)).toEqual([false, true]);
             expect(rows.map((row) => row.supported)).toEqual([true, true]);
-        });
-
-        it('appendAmendmentVotes rejects a vote for a missing amendment', async () => {
-            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await expectRejectsWithCode(
-                amendments.appendAmendmentVotes(h.db, [
-                    {
-                        validatorMasterKey: 'V1',
-                        amendmentId: 'GHOST',
-                        changedAt: new Date(),
-                        vote: false,
-                        flagLedgerIndex: 1,
-                    },
-                ]),
-                '23503', // foreign_key_violation
-            );
         });
 
         it('appendManifests stores a revocation manifest with a null signing key', async () => {
@@ -346,18 +589,129 @@ describeDb('repositories', () => {
             expect(firstRow(rows).revoked).toBe(true);
         });
 
-        it('appendManifests is idempotent on (master_key, seq) and keeps the first row', async () => {
+        it('appendManifests replays exact rows and quarantines conflicting sequence evidence', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await validators.appendManifests(h.db, [
-                { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK', revoked: false },
-            ]);
-            // Same PK, different signing key: first write must win.
+            const row = { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK', revoked: false };
+            await validators.appendManifests(h.db, [row]);
+            await validators.appendManifests(h.db, [row]);
+
             await validators.appendManifests(h.db, [
                 { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK2', revoked: false },
             ]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).signingKey).toBe('SK');
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('manifest_conflict');
+        });
+
+        it('appendManifests folds same-batch duplicates instead of failing the multi-row upsert', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            const streamCopy = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt: new Date(),
+                signingKey: 'SK',
+                revoked: false,
+                manifestHex: null,
+            };
+            const backfillCopy = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt: new Date(),
+                signingKey: 'SK',
+                revoked: false,
+                manifestHex: 'AB',
+            };
+
+            await validators.appendManifests(h.db, [streamCopy, backfillCopy]);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).manifestHex).toBe('AB');
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('appendManifests lets verified evidence supersede a persisted unverified claim', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'FORGED', revoked: false, manifestHex: null },
+            ]);
+
+            await validators.appendManifests(h.db, [
+                {
+                    masterKey: 'V1',
+                    seq: 1,
+                    observedAt: new Date(),
+                    signingKey: 'SK',
+                    domain: 'example.com',
+                    revoked: false,
+                    manifestHex: 'AB',
+                },
+            ]);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).signingKey).toBe('SK');
+            expect(firstRow(rows).domain).toBe('example.com');
+            expect(firstRow(rows).manifestHex).toBe('AB');
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('appendManifests keeps verified evidence when a conflicting unverified claim arrives later', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK', revoked: false, manifestHex: 'AB' },
+            ]);
+
+            await validators.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'FORGED', revoked: false, manifestHex: null },
+            ]);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).signingKey).toBe('SK');
+            expect(firstRow(rows).manifestHex).toBe('AB');
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('manifest_conflict');
+        });
+
+        it('appendManifests quarantines in-batch unverified claims superseded by verified evidence', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            const claim = { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'FORGED', revoked: false };
+            const claimReplay = { ...claim };
+            const verified = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt: new Date(),
+                signingKey: 'SK',
+                revoked: false,
+                manifestHex: 'AB',
+            };
+
+            const result = await validators.appendManifests(h.db, [claim, claimReplay, verified]);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).signingKey).toBe('SK');
+            expect(firstRow(rows).manifestHex).toBe('AB');
+            expect(result.accepted).toEqual([verified]);
+            expect(result.conflicted).toEqual([claim, claimReplay]);
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(2);
+            expect(events.every((event) => event.reason === 'manifest_conflict')).toBe(true);
+        });
+
+        it('appendManifests quarantines an in-batch conflicting duplicate and keeps the first row', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK', revoked: false },
+                { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK2', revoked: false },
+            ]);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).signingKey).toBe('SK');
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('manifest_conflict');
         });
 
         it('appendNodeGeo stores one row per placement change and dedupes on (node, changed_at)', async () => {
@@ -744,11 +1098,12 @@ describeDb('repositories', () => {
                 { masterKey: 'V1', firstSeen: new Date() },
                 { masterKey: 'V2', firstSeen: new Date() },
             ]);
-            await unl.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'u', name: 'n' }]);
-            const list = { publisherId: 'P1', listSequence: 1, acceptedAt: new Date() };
+            await unl.upsertPublishers(h.db, [{ publisherId: publisherIdA, uri: 'u', name: 'n' }]);
+            await unl.appendPublisherManifests(h.db, [publisherManifestRow()]);
+            const list = unlListRow(1);
             const entries = [
-                { publisherId: 'P1', listSequence: 1, validatorMasterKey: 'V1' },
-                { publisherId: 'P1', listSequence: 1, validatorMasterKey: 'V2' },
+                { publisherId: publisherIdA, listSequence: 1, validatorMasterKey: 'V1', validatorManifestSeq: null },
+                { publisherId: publisherIdA, listSequence: 1, validatorMasterKey: 'V2', validatorManifestSeq: null },
             ];
             await unl.insertUnlSnapshot(h.db, list, entries);
             await unl.insertUnlSnapshot(h.db, list, entries);
@@ -757,10 +1112,138 @@ describeDb('repositories', () => {
         });
 
         it('insertUnlSnapshot writes the list row even with no entries', async () => {
-            await unl.upsertPublishers(h.db, [{ publisherId: 'P1', uri: 'u', name: 'n' }]);
-            await unl.insertUnlSnapshot(h.db, { publisherId: 'P1', listSequence: 7, acceptedAt: new Date() }, []);
+            await unl.upsertPublishers(h.db, [{ publisherId: publisherIdA, uri: 'u', name: 'n' }]);
+            await unl.appendPublisherManifests(h.db, [publisherManifestRow()]);
+            await unl.insertUnlSnapshot(h.db, unlListRow(7), []);
             expect(await h.db.select().from(unlList)).toHaveLength(1);
             expect(await h.db.select().from(unlListEntry)).toHaveLength(0);
+        });
+
+        it('recordPublisherUnlSnapshot treats the same list from a different source URI as replay', async () => {
+            await unl.recordPublisherUnlSnapshot(h.db, unlSnapshot('https://example.test/unl'));
+            await unl.recordPublisherUnlSnapshot(h.db, unlSnapshot('https://mirror.example.test/unl'));
+
+            const rows = await h.db.select().from(unlList);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).sourceUri).toBe('https://example.test/unl');
+        });
+
+        it('recordPublisherUnlSnapshot throws the tagged conflict when publisher manifest evidence diverges', async () => {
+            await unl.recordPublisherUnlSnapshot(h.db, unlSnapshot('https://example.test/unl'));
+
+            const diverged = unlSnapshot('https://example.test/unl');
+            await expect(
+                unl.recordPublisherUnlSnapshot(h.db, {
+                    ...diverged,
+                    listSequence: unlListSeq(2),
+                    publisherManifest: { ...diverged.publisherManifest, manifestHex: 'publisher-manifest-1-forked' },
+                }),
+            ).rejects.toThrow(PublisherManifestConflictError);
+        });
+
+        it('recordPublisherUnlSnapshot links accepted and replayed embedded validator manifests', async () => {
+            const acceptedMasterValue = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
+            const replayMasterValue = 'nHBWa56Vr7csoFcCnEPzCCKVvnDQw3L28mATgHYQMGtbEfUjuYyB';
+            const acceptedMaster = validatorKey(acceptedMasterValue);
+            const replayMaster = validatorKey(replayMasterValue);
+            const acceptedSeq = manifestSeq(3);
+            const replaySeq = manifestSeq(4);
+            const signingKeyValue = signingKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
+            const replayManifest = {
+                masterKey: replayMaster,
+                seq: replaySeq,
+                signingKey: signingKeyValue,
+                domain: 'replay.example',
+                revoked: false,
+                manifestHex: 'REPLAY',
+            };
+            await validators.recordManifestObservations(h.db, [
+                { ...replayManifest, observedAt: new Date('2026-01-01T00:00:00.000Z') },
+            ]);
+
+            await unl.recordPublisherUnlSnapshot(h.db, {
+                ...unlSnapshot('https://example.test/unl'),
+                entries: [
+                    {
+                        validatorMasterKey: acceptedMaster,
+                        validatorManifestSeq: acceptedSeq,
+                        manifest: {
+                            masterKey: acceptedMaster,
+                            seq: acceptedSeq,
+                            signingKey: signingKeyValue,
+                            domain: 'accepted.example',
+                            revoked: false,
+                            manifestHex: 'ACCEPTED',
+                        },
+                    },
+                    {
+                        validatorMasterKey: replayMaster,
+                        validatorManifestSeq: replaySeq,
+                        manifest: replayManifest,
+                    },
+                ],
+            });
+
+            const entries = await h.db.select().from(unlListEntry).orderBy(unlListEntry.validatorMasterKey);
+            expect(entries).toHaveLength(2);
+            expect(
+                Object.fromEntries(entries.map((entry) => [entry.validatorMasterKey, entry.validatorManifestSeq])),
+            ).toEqual({
+                [acceptedMasterValue]: 3,
+                [replayMasterValue]: 4,
+            });
+            expect(await h.db.select().from(manifest)).toHaveLength(2);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('recordPublisherUnlSnapshot nulls only the manifest link when embedded manifest evidence conflicts', async () => {
+            const masterValue = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
+            const masterKey = validatorKey(masterValue);
+            const seq = manifestSeq(8);
+            const existingSigningKey = signingKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
+            const conflictingSigningKey = signingKey('n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT');
+            await validators.recordManifestObservations(h.db, [
+                {
+                    masterKey,
+                    seq,
+                    observedAt: new Date('2026-01-01T00:00:00.000Z'),
+                    signingKey: existingSigningKey,
+                    domain: 'example.com',
+                    revoked: false,
+                    manifestHex: 'EXISTING',
+                },
+            ]);
+
+            await unl.recordPublisherUnlSnapshot(h.db, {
+                ...unlSnapshot('https://example.test/unl'),
+                entries: [
+                    {
+                        validatorMasterKey: masterKey,
+                        validatorManifestSeq: seq,
+                        manifest: {
+                            masterKey,
+                            seq,
+                            signingKey: conflictingSigningKey,
+                            domain: 'example.com',
+                            revoked: false,
+                            manifestHex: 'CONFLICTING',
+                        },
+                    },
+                ],
+            });
+
+            expect(await h.db.select().from(unlList)).toHaveLength(1);
+            const entry = firstRow(await h.db.select().from(unlListEntry));
+            expect(entry.validatorMasterKey).toBe(masterValue);
+            expect(entry.validatorManifestSeq).toBeNull();
+            const manifestRow = firstRow(await h.db.select().from(manifest));
+            expect(manifestRow.signingKey).toBe('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
+            expect(manifestRow.manifestHex).toBe('EXISTING');
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).kind).toBe('identity_ingestion_rejected');
+            expect(firstRow(events).subject).toBe(`${masterValue}#8`);
+            expect(firstRow(events).reason).toBe('manifest_conflict');
         });
 
         it('closeNegativeUnl closes the validator open interval', async () => {
@@ -907,14 +1390,14 @@ describeDb('repositories', () => {
 
     describe('stream fact workflows', () => {
         const masterKey = validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
-        const signingKey = validatorKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
+        const signingKeyValue = signingKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
 
         it('recordManifestObservations anchors the validator and replays idempotently', async () => {
             const observation = {
                 masterKey,
-                seq: 4,
+                seq: manifestSeq(4),
                 observedAt: new Date('2026-05-01T00:00:01.000Z'),
-                signingKey,
+                signingKey: signingKeyValue,
                 domain: 'example.com',
                 revoked: false,
             };
@@ -933,7 +1416,7 @@ describeDb('repositories', () => {
             await validators.recordManifestObservations(h.db, [
                 {
                     masterKey,
-                    seq: 0xffffffff,
+                    seq: manifestSeq(0xffffffff),
                     observedAt: new Date('2026-05-01T00:00:02.000Z'),
                     signingKey: null,
                     domain: null,
@@ -945,6 +1428,92 @@ describeDb('repositories', () => {
             expect(row.seq).toBe(0xffffffff);
             expect(row.signingKey).toBeNull();
             expect(row.revoked).toBe(true);
+        });
+
+        it('recordValidatorStatusObservations anchors validators and appends only changed versions', async () => {
+            const first = {
+                validatorMasterKey: masterKey,
+                changedAt: new Date('2026-05-01T00:00:03.000Z'),
+                version: serverVersion('1'),
+                flagLedgerIndex: ledgerIndex(256),
+            };
+            await validators.recordValidatorStatusObservations(h.db, [
+                first,
+                { ...first, changedAt: new Date('2026-05-01T00:00:04.000Z'), flagLedgerIndex: ledgerIndex(512) },
+                {
+                    ...first,
+                    changedAt: new Date('2026-05-01T00:00:05.000Z'),
+                    version: serverVersion('2'),
+                    flagLedgerIndex: ledgerIndex(768),
+                },
+            ]);
+
+            const rows = await h.db.select().from(validatorStatus).orderBy(validatorStatus.flagLedgerIndex);
+            expect(rows).toHaveLength(2);
+            expect(rows.map((row) => row.version)).toEqual(['1', '2']);
+        });
+
+        it('recordValidatorStatusObservations folds a batch in flag-ledger order, not arrival order', async () => {
+            const later = {
+                validatorMasterKey: masterKey,
+                changedAt: new Date('2026-05-01T00:00:04.000Z'),
+                version: serverVersion('2'),
+                flagLedgerIndex: ledgerIndex(512),
+            };
+            await validators.recordValidatorStatusObservations(h.db, [
+                later,
+                {
+                    ...later,
+                    changedAt: new Date('2026-05-01T00:00:03.000Z'),
+                    version: serverVersion('1'),
+                    flagLedgerIndex: ledgerIndex(256),
+                },
+            ]);
+
+            const rows = await h.db.select().from(validatorStatus).orderBy(validatorStatus.flagLedgerIndex);
+            expect(rows.map((row) => row.version)).toEqual(['1', '2']);
+        });
+
+        it('recordValidatorStatusObservations rejects conflicting versions for the same flag ledger', async () => {
+            const first = {
+                validatorMasterKey: masterKey,
+                changedAt: new Date('2026-05-01T00:00:03.000Z'),
+                version: serverVersion('1'),
+                flagLedgerIndex: ledgerIndex(256),
+            };
+            await validators.recordValidatorStatusObservations(h.db, [first]);
+
+            await validators.recordValidatorStatusObservations(h.db, [
+                {
+                    ...first,
+                    changedAt: new Date('2026-05-01T00:00:04.000Z'),
+                    version: serverVersion('2'),
+                },
+            ]);
+            const rows = await h.db.select().from(validatorStatus);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).version).toBe('1');
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('validator_status_conflict');
+        });
+
+        it('recordAmendmentVoteObservations interns amendments and anchors the validator', async () => {
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                {
+                    validatorMasterKey: masterKey,
+                    flagLedgerIndex: ledgerIndex(256),
+                    changedAt: new Date('2026-05-01T00:00:03.000Z'),
+                    amendmentIds: [amendmentId(amendmentIdA)],
+                },
+            ]);
+
+            expect(await h.db.select().from(amendment)).toHaveLength(1);
+            expect(await h.db.select().from(validator)).toHaveLength(1);
+            const rows = await h.db.select().from(amendmentVote);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).vote).toBe(true);
+            expect(firstRow(rows).flagLedgerIndex).toBe(256);
         });
 
         it('recordObserverStatusObservations appends heartbeat samples first-write-wins', async () => {

@@ -1,3 +1,4 @@
+import { Result } from '@vhs-plus/domain';
 import { createPostgresStore } from '@vhs-plus/postgres';
 import { createCrawlFetcherHandle, createXrplStreamClient } from '@vhs-plus/xrpl';
 import { createCrawlTask } from './workers/crawl/task.ts';
@@ -5,6 +6,9 @@ import { createStreamCandidateRegistry } from './workers/streams/registry.ts';
 import { createStreamHealth, createStreamHealthTask } from './workers/streams/health.ts';
 import { StreamSupervisor } from './workers/streams/supervisor.ts';
 import { createValidationDeduper } from './workers/streams/deduper.ts';
+import { ManifestBackfillQueue } from './workers/identity/manifest.ts';
+import { SigningKeyResolverCache } from './workers/identity/signing-key.ts';
+import { createUnlTask } from './workers/unl/task.ts';
 import { loadConfig } from './runtime/config.ts';
 import { HealthServer, type HealthInfo } from './runtime/health.ts';
 import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
@@ -50,6 +54,29 @@ async function main(): Promise<void> {
         flushIntervalMs: config.writerFlushIntervalMs,
     });
 
+    const signingKeys = new SigningKeyResolverCache();
+    const signingKeySeed: Component = {
+        name: 'signing-key-cache-seed',
+        start: async () => {
+            const snapshot = await store.unl.loadSigningKeyResolverSnapshot();
+            if (Result.isError(snapshot)) {
+                throw snapshot.error;
+            }
+            signingKeys.seed(snapshot.value);
+        },
+        stop: async () => {},
+    };
+
+    const manifestBackfill = new ManifestBackfillQueue({
+        rpcUrls: config.manifestRpcUrls,
+        minIntervalMs: config.manifestRpcMinIntervalMs,
+        timeoutMs: config.unlFetchTimeoutMs,
+        writer,
+        cache: signingKeys,
+        logger,
+        now: () => new Date(),
+    });
+
     const crawlFetcher = createCrawlFetcherHandle({ timeoutMs: config.crawlTimeoutMs });
     const crawlComponent: Component = {
         name: 'xrpl-crawl-http',
@@ -76,6 +103,8 @@ async function main(): Promise<void> {
         connectConcurrency: config.streamConnectConcurrency,
         expectedNetworkId: config.expectedNetworkId,
         validationMaxLedgerLag: config.streamValidationMaxLedgerLag,
+        signingKeys,
+        manifestBackfill,
     });
 
     const scheduler = new Scheduler({ logger });
@@ -106,6 +135,20 @@ async function main(): Promise<void> {
     );
 
     scheduler.register(
+        createUnlTask({
+            publishers: config.unlPublishers,
+            intervalMs: config.unlRefreshIntervalMs,
+            timeoutMs: config.unlFetchTimeoutMs,
+            concurrency: config.unlFetchConcurrency,
+            writer,
+            store: store.unl,
+            signingKeys,
+            logger,
+            now: () => new Date(),
+        }),
+    );
+
+    scheduler.register(
         createStreamHealthTask({
             writer,
             health: streamHealth,
@@ -123,10 +166,19 @@ async function main(): Promise<void> {
 
     const health = new HealthServer({ logger, port: config.healthPort, info });
 
-    // Components start in this order and stop in reverse: the store is registered first so it closes last, letting the writer flush everything before Postgres shuts down. The stream supervisor stops after the scheduler (no new ticks) and before the writer drains its final stream facts.
+    // Components start in this order and stop in reverse: the store is registered first so it closes last, letting the writer flush everything before Postgres shuts down. The signing-key cache is seeded before stream subscription, and scheduler stops before direct UNL writes can race shutdown.
     const app = new Application({
         logger,
-        components: [storeComponent, writer, crawlComponent, streamSupervisor, scheduler, health],
+        components: [
+            storeComponent,
+            writer,
+            crawlComponent,
+            manifestBackfill,
+            signingKeySeed,
+            streamSupervisor,
+            scheduler,
+            health,
+        ],
     });
 
     try {

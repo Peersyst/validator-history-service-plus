@@ -3,7 +3,8 @@ import {
     keepEarliestFirstSeenByKey,
     parseNodeConnectionSessionId,
     parseNodePublicKey,
-    parseValidatorPublicKey,
+    parseManifestSequence,
+    parseValidatorMasterPublicKey,
     Result,
     type ManifestObservation,
     type NodeConnectionSessionClose,
@@ -37,13 +38,13 @@ describe('keepEarliestFirstSeenByKey', () => {
 });
 
 describe('stream observation types', () => {
-    const masterKey = unwrap(parseValidatorPublicKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'));
+    const masterKey = unwrap(parseValidatorMasterPublicKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'));
     const nodeKey = unwrap(parseNodePublicKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64')));
 
     it('constructs a manifest observation, storing a revocation with a null signing key', () => {
         const manifest: ManifestObservation = {
             masterKey,
-            seq: 0xffffffff,
+            seq: unwrap(parseManifestSequence(0xffffffff)),
             observedAt: new Date('2026-01-01T00:00:00.000Z'),
             signingKey: null,
             domain: null,

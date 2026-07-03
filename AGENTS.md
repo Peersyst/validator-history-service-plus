@@ -391,4 +391,3 @@ Avoid these unless the user explicitly approves an architecture change:
 - Run the smallest relevant validation command.
 - If validation is skipped, explain why.
 - Summarize the changed files and the architectural seam used.
-

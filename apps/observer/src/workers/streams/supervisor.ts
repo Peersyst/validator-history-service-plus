@@ -12,6 +12,7 @@ import {
     makeStreamSessionSupersededEvent,
     makeStreamSubscribedEvent,
     makeStreamSubscribeFailedEvent,
+    type Fact,
     type FactForTable,
 } from '@vhs-plus/facts';
 import {
@@ -28,7 +29,7 @@ import type { Component } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/index.ts';
 import type { StreamCandidateRegistry } from './registry.ts';
-import { streamMessageToFacts } from './facts.ts';
+import { streamMessageToFacts, type ManifestBackfill, type SigningKeyResolver } from './facts.ts';
 import type { StreamHealth } from './health.ts';
 import type { StreamStore } from './store.ts';
 import type { ValidationDeduper } from './deduper.ts';
@@ -49,6 +50,8 @@ export interface StreamSupervisorDeps {
     readonly connectConcurrency: number;
     readonly expectedNetworkId: number | null;
     readonly validationMaxLedgerLag: number;
+    readonly signingKeys: SigningKeyResolver;
+    readonly manifestBackfill: ManifestBackfill;
 }
 
 interface ActiveSession {
@@ -435,9 +438,12 @@ export class StreamSupervisor implements Component {
                         expectedNetworkId: this.deps.expectedNetworkId,
                         latestLedgerIndex: this.latestLedgerIndex,
                         validationMaxLedgerLag: this.deps.validationMaxLedgerLag,
+                        signingKeys: this.deps.signingKeys,
+                        manifestBackfill: this.deps.manifestBackfill,
                     });
                     for (const fact of facts) {
                         this.deps.writer.enqueue(fact);
+                        applyVerifiedManifestFact(fact, this.deps.signingKeys);
                     }
                     if (result.message.type === 'ledger' && facts.some((fact) => fact.table === 'ledger')) {
                         this.latestLedgerIndex = Math.max(this.latestLedgerIndex ?? 0, result.message.raw.ledgerIndex);
@@ -595,4 +601,15 @@ function streamNameOf(type: 'validation' | 'ledger' | 'manifest'): StreamName {
         case 'manifest':
             return 'manifests';
     }
+}
+
+function applyVerifiedManifestFact(fact: Fact, signingKeys: SigningKeyResolver): void {
+    if (fact.table !== 'manifest' || fact.payload.manifestHex === null) {
+        return;
+    }
+    // Mutate only right after the writer accepts this manifest fact: applying before its enqueue
+    // would let the cache attribute validations to a mapping with no queued evidence, and deferring
+    // past the loop would skip the warm when a later fact in the same message throws
+    // WriterQueueFullError even though this fact was already accepted.
+    signingKeys.applyManifest(fact.payload);
 }

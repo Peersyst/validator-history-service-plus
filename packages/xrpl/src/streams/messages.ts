@@ -1,4 +1,4 @@
-import { parseValidatorPublicKey, Result } from '@vhs-plus/domain';
+import { parseValidatorSigningPublicKey, Result } from '@vhs-plus/domain';
 import { asRecord, toNumberOrNull, toStringOrNull } from '../value-parsers.ts';
 import type { XrplStreamMessage } from './types.ts';
 
@@ -67,7 +67,7 @@ function parseValidationMessage(record: Record<string, unknown>): ParseStreamMes
         return rejected('invalid_network_id', VALIDATION_MESSAGE_TYPE);
     }
 
-    const validationPublicKey = parseValidatorPublicKey(record.validation_public_key);
+    const validationPublicKey = parseValidatorSigningPublicKey(record.validation_public_key);
     if (Result.isError(validationPublicKey)) {
         return rejected('invalid_validation_public_key', VALIDATION_MESSAGE_TYPE);
     }
@@ -96,10 +96,12 @@ function parseValidationMessage(record: Record<string, unknown>): ParseStreamMes
                 signingTime: toNumberOrNull(record.signing_time),
                 serverVersion: toStringOrNull(record.server_version),
                 amendments: toStringArrayOrNull(record.amendments),
+                flags: toNumberOrNull(record.flags),
                 baseFee: toNumberOrNull(record.base_fee),
                 reserveBase: toNumberOrNull(record.reserve_base),
                 reserveInc: toNumberOrNull(record.reserve_inc),
                 cookie: toStringOrNull(record.cookie),
+                manifest: toStringOrNull(record.manifest),
                 networkId: networkId.value,
             },
         },
@@ -171,6 +173,7 @@ function parseManifestMessage(record: Record<string, unknown>): ParseStreamMessa
                 seq,
                 signingKey: toStringOrNull(record.signing_key),
                 domain: toStringOrNull(record.domain),
+                manifest: toStringOrNull(record.manifest),
                 networkId: networkId.value,
             },
         },

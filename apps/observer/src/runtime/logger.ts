@@ -18,7 +18,7 @@ export interface ErrorLogFields extends LogFields {
 export interface Logger {
     debug(fields: LogFields, message: string): void;
     info(fields: LogFields, message: string): void;
-    warn(fields: LogFields, message: string): void;
+    warn(fields: ErrorLogFields, message: string): void;
     error(fields: ErrorLogFields, message: string): void;
 }
 

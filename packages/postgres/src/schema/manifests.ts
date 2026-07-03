@@ -1,4 +1,5 @@
-import { pgTable, text, bigint, boolean, timestamp, primaryKey } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+import { pgTable, text, bigint, boolean, timestamp, primaryKey, index, check } from 'drizzle-orm/pg-core';
 import { validator } from './validators.ts';
 
 // Identity-rotation changelog. A revocation manifest carries no signing key, so signing_key
@@ -14,6 +15,13 @@ export const manifest = pgTable(
         signingKey: text('signing_key'),
         domain: text('domain'),
         revoked: boolean('revoked').notNull().default(false),
+        manifestHex: text('manifest_hex'),
     },
-    (t) => [primaryKey({ columns: [t.masterKey, t.seq] })],
+    (t) => [
+        primaryKey({ columns: [t.masterKey, t.seq] }),
+        index('manifest_signing_key_idx')
+            .on(t.signingKey)
+            .where(sql`${t.signingKey} is not null`),
+        check('manifest_revoked_shape', sql`${t.revoked} = false or ${t.signingKey} is null`),
+    ],
 );

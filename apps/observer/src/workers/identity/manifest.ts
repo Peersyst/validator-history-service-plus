@@ -1,0 +1,190 @@
+import { Result, type DecodedManifestObservation, type ValidatorSigningPublicKey } from '@vhs-plus/domain';
+import { fetchManifestRpc } from '@vhs-plus/xrpl';
+import type { Component } from '../../runtime/lifecycle.ts';
+import type { Logger } from '../../runtime/logger.ts';
+import type { FactWriter } from '../../writer/index.ts';
+import type { SigningKeyResolverCache } from './signing-key.ts';
+
+export type ManifestFetcher = typeof fetchManifestRpc;
+
+export interface ManifestBackfillQueueOptions {
+    readonly rpcUrls: readonly string[];
+    readonly minIntervalMs: number;
+    readonly timeoutMs: number;
+    readonly writer: FactWriter;
+    readonly cache: SigningKeyResolverCache;
+    readonly logger: Logger;
+    readonly now: () => Date;
+    readonly fetchManifest?: ManifestFetcher;
+}
+
+// Per-key backoff state: the next timestamp a fresh attempt is allowed, and the interval that
+// produced it (doubled on the next consecutive failure, capped below).
+interface KeyBackoffState {
+    readonly nextAllowedAtMs: number;
+    readonly intervalMs: number;
+}
+
+// Unresolvable signing keys are low-value: back off hard rather than retrying an unresolvable key
+// at a flat rate forever.
+const MAX_BACKOFF_MS = 10 * 60_000;
+
+/** Deduplicated, rate-limited public manifest RPC backfill for unresolved signing keys. */
+export class ManifestBackfillQueue implements Component {
+    readonly name = 'manifest-backfill';
+    private readonly opts: ManifestBackfillQueueOptions;
+    private readonly fetchManifest: ManifestFetcher;
+    private readonly pending: ValidatorSigningPublicKey[] = [];
+    private readonly pendingKeys = new Set<string>();
+    private readonly inFlightKeys = new Set<string>();
+    private readonly backoffByKey = new Map<string, KeyBackoffState>();
+    private timer?: NodeJS.Timeout | undefined;
+    private current?: Promise<void> | undefined;
+    private running = false;
+    private inFlight = false;
+
+    constructor(opts: ManifestBackfillQueueOptions) {
+        this.opts = opts;
+        this.fetchManifest = opts.fetchManifest ?? fetchManifestRpc;
+    }
+
+    /**
+     * Accept a key into a new attempt window. Returns false when the key is already pending or in
+     * flight, or its per-key backoff window has not yet expired. With no configured RPC urls there
+     * is nowhere to fetch from, so the window bookkeeping still runs (counted as a failed attempt)
+     * but no queue item is created.
+     */
+    enqueue(signingKey: ValidatorSigningPublicKey): boolean {
+        const key = signingKey as string;
+        if (this.pendingKeys.has(key) || this.inFlightKeys.has(key) || !this.windowOpen(key)) {
+            return false;
+        }
+        if (this.opts.rpcUrls.length === 0) {
+            this.recordFailure(key);
+            return true;
+        }
+        this.pendingKeys.add(key);
+        this.pending.push(signingKey);
+        this.schedule(0);
+        return true;
+    }
+
+    async start(): Promise<void> {
+        this.running = true;
+        if (this.pending.length > 0) {
+            this.schedule(0);
+        }
+    }
+
+    async stop(): Promise<void> {
+        this.running = false;
+        if (this.timer) {
+            clearTimeout(this.timer);
+            this.timer = undefined;
+        }
+        // An in-flight fetch may still enqueue a changelog manifest fact. This component stops
+        // before the writer drains, so wait for it here or the fact would land in a drained writer
+        // and be lost silently (mirrors StreamSupervisor awaiting its in-flight attempts).
+        await this.current;
+    }
+
+    private schedule(delayMs: number): void {
+        if (!this.running || this.timer !== undefined || this.inFlight) {
+            return;
+        }
+        this.timer = setTimeout(() => {
+            this.timer = undefined;
+            this.current = this.runOnce();
+        }, delayMs);
+    }
+
+    private async runOnce(): Promise<void> {
+        if (!this.running || this.inFlight) {
+            return;
+        }
+        const signingKey = this.pending.shift();
+        if (signingKey === undefined) {
+            return;
+        }
+        const key = signingKey as string;
+        this.pendingKeys.delete(key);
+        this.inFlightKeys.add(key);
+        this.inFlight = true;
+        try {
+            const manifest = await this.fetchFromAny(signingKey);
+            if (manifest === null) {
+                this.recordFailure(key);
+            } else {
+                this.persistDecodedManifest(key, manifest);
+            }
+        } finally {
+            this.inFlightKeys.delete(key);
+            this.inFlight = false;
+            if (this.pending.length > 0) {
+                this.schedule(this.opts.minIntervalMs);
+            }
+        }
+    }
+
+    private async fetchFromAny(signingKey: ValidatorSigningPublicKey): Promise<DecodedManifestObservation | null> {
+        for (const url of this.opts.rpcUrls) {
+            const result = await this.fetchManifest({
+                url,
+                publicKey: signingKey as string,
+                timeoutMs: this.opts.timeoutMs,
+            });
+            if (!Result.isError(result)) {
+                return result.value;
+            }
+            this.opts.logger.warn(
+                { module: 'manifest-backfill', data: { url, signingKey, reason: result.error.reason } },
+                'manifest RPC backfill failed',
+            );
+        }
+        return null;
+    }
+
+    private windowOpen(key: string): boolean {
+        const state = this.backoffByKey.get(key);
+        return state === undefined || this.opts.now().getTime() >= state.nextAllowedAtMs;
+    }
+
+    // First window is minIntervalMs, doubling on each consecutive failure and capped at
+    // MAX_BACKOFF_MS. An unresolvable key is low-value, so it must not be retried at a flat rate.
+    private recordFailure(key: string): void {
+        const state = this.backoffByKey.get(key);
+        const intervalMs =
+            state === undefined ? this.opts.minIntervalMs : Math.min(state.intervalMs * 2, MAX_BACKOFF_MS);
+        this.backoffByKey.set(key, { intervalMs, nextAllowedAtMs: this.opts.now().getTime() + intervalMs });
+    }
+
+    private recordSuccess(key: string): void {
+        this.backoffByKey.delete(key);
+    }
+
+    private persistDecodedManifest(key: string, decoded: DecodedManifestObservation): void {
+        const observedAt = this.opts.now();
+        const manifest = {
+            masterKey: decoded.masterKey,
+            seq: decoded.seq,
+            observedAt,
+            signingKey: decoded.signingKey,
+            domain: decoded.domain,
+            revoked: decoded.revoked,
+            manifestHex: decoded.manifestHex,
+        };
+        try {
+            // Enqueue before the cache mutation: a WriterQueueFullError must skip applyManifest, or the
+            // cache would attribute validations to a mapping the writer never accepted (mirrors the
+            // stream supervisor's applyVerifiedManifestFacts ordering rule).
+            this.opts.writer.enqueue({ table: 'manifest', observedAt, payload: manifest });
+            this.opts.cache.applyManifest(manifest);
+            this.recordSuccess(key);
+        } catch (error: unknown) {
+            this.opts.logger.error(
+                { module: 'manifest-backfill', err: error, data: { signingKey: key } },
+                'manifest backfill persist failed',
+            );
+        }
+    }
+}

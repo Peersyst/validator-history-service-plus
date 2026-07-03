@@ -1,4 +1,4 @@
-import type { NodePublicKey, ValidatorPublicKey } from '@vhs-plus/domain';
+import type { NodePublicKey, ValidatorSigningPublicKey } from '@vhs-plus/domain';
 
 /** The public XRPL streams this observer subscribes to. */
 export type StreamName = 'ledger' | 'validations' | 'manifests';
@@ -15,11 +15,9 @@ export interface StreamEndpoint {
  * total by construction, and `ledgerIndex` is coerced from the wire's decimal string so domain
  * parsers can stay strict. `masterKey` stays a raw string: the fact converter owns the
  * reject-with-diagnostic policy. `networkId` is optional chain context for app-level filtering.
- * `serverVersion`, `amendments`, `baseFee`, `reserveBase`, `reserveInc`, and `cookie` are parsed
- * but ignored by current fact conversion.
  */
 export interface RawValidationMessage {
-    readonly validationPublicKey: ValidatorPublicKey;
+    readonly validationPublicKey: ValidatorSigningPublicKey;
     readonly masterKey: string | null;
     readonly ledgerIndex: number;
     readonly ledgerHash: string;
@@ -27,10 +25,12 @@ export interface RawValidationMessage {
     readonly signingTime: number | null;
     readonly serverVersion: string | null;
     readonly amendments: readonly string[] | null;
+    readonly flags: number | null;
     readonly baseFee: number | null;
     readonly reserveBase: number | null;
     readonly reserveInc: number | null;
     readonly cookie: string | null;
+    readonly manifest: string | null;
     readonly networkId: number | null;
 }
 
@@ -52,6 +52,7 @@ export interface RawManifestMessage {
     readonly seq: number;
     readonly signingKey: string | null;
     readonly domain: string | null;
+    readonly manifest: string | null;
     readonly networkId: number | null;
 }
 

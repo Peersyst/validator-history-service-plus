@@ -1,12 +1,48 @@
-import { pgTable, text, bigint, timestamp, primaryKey, foreignKey, uniqueIndex, check } from 'drizzle-orm/pg-core';
+import {
+    pgTable,
+    text,
+    bigint,
+    integer,
+    boolean,
+    timestamp,
+    primaryKey,
+    foreignKey,
+    uniqueIndex,
+    index,
+    check,
+} from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
+import { manifest } from './manifests.ts';
 import { validator } from './validators.ts';
 
-export const publisher = pgTable('publisher', {
-    publisherId: text('publisher_id').primaryKey(),
-    uri: text('uri'),
-    name: text('name'),
-});
+export const publisher = pgTable(
+    'publisher',
+    {
+        publisherId: text('publisher_id').primaryKey(),
+        uri: text('uri'),
+        name: text('name'),
+    },
+    (t) => [check('publisher_id_upper_hex', sql`${t.publisherId} ~ '^[0-9A-F]{66}$'`)],
+);
+
+export const publisherManifest = pgTable(
+    'publisher_manifest',
+    {
+        publisherId: text('publisher_id')
+            .notNull()
+            .references(() => publisher.publisherId),
+        seq: bigint('seq', { mode: 'number' }).notNull(),
+        observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
+        signingKey: text('signing_key'),
+        domain: text('domain'),
+        revoked: boolean('revoked').notNull().default(false),
+        manifestHex: text('manifest_hex').notNull(),
+    },
+    (t) => [
+        primaryKey({ columns: [t.publisherId, t.seq] }),
+        check('publisher_manifest_revoked_shape', sql`${t.revoked} = false or ${t.signingKey} is null`),
+    ],
+);
 
 export const unlList = pgTable(
     'unl_list',
@@ -15,11 +51,30 @@ export const unlList = pgTable(
             .notNull()
             .references(() => publisher.publisherId),
         listSequence: bigint('list_sequence', { mode: 'number' }).notNull(),
+        version: integer('version').notNull(),
+        sourceUri: text('source_uri').notNull(),
         effectiveTime: timestamp('effective_time', { withTimezone: true }),
-        expirationTime: timestamp('expiration_time', { withTimezone: true }),
+        expirationTime: timestamp('expiration_time', { withTimezone: true }).notNull(),
         acceptedAt: timestamp('accepted_at', { withTimezone: true }).notNull(),
+        blob: text('blob').notNull(),
+        blobSha256: text('blob_sha256').notNull(),
+        signature: text('signature').notNull(),
+        publisherManifestSeq: bigint('publisher_manifest_seq', { mode: 'number' }).notNull(),
     },
-    (t) => [primaryKey({ columns: [t.publisherId, t.listSequence] })],
+    (t) => [
+        primaryKey({ columns: [t.publisherId, t.listSequence] }),
+        foreignKey({
+            columns: [t.publisherId, t.publisherManifestSeq],
+            foreignColumns: [publisherManifest.publisherId, publisherManifest.seq],
+        }),
+        uniqueIndex('unl_list_blob_unique').on(t.publisherId, t.blobSha256),
+        index('unl_list_window_idx').on(t.publisherId, t.effectiveTime, t.expirationTime),
+        check('unl_list_version_check', sql`${t.version} in (1, 2)`),
+        check(
+            'unl_list_expiration_after_effective',
+            sql`${t.effectiveTime} is null or ${t.expirationTime} > ${t.effectiveTime}`,
+        ),
+    ],
 );
 
 export const unlListEntry = pgTable(
@@ -30,6 +85,9 @@ export const unlListEntry = pgTable(
         validatorMasterKey: text('validator_master_key')
             .notNull()
             .references(() => validator.masterKey),
+        // Null when the list entry carried no embedded manifest (optional on the wire). When
+        // present, the composite FK guarantees the claimed manifest evidence actually exists.
+        validatorManifestSeq: bigint('validator_manifest_seq', { mode: 'number' }),
     },
     (t) => [
         primaryKey({ columns: [t.publisherId, t.listSequence, t.validatorMasterKey] }),
@@ -37,6 +95,11 @@ export const unlListEntry = pgTable(
             columns: [t.publisherId, t.listSequence],
             foreignColumns: [unlList.publisherId, unlList.listSequence],
         }),
+        foreignKey({
+            columns: [t.validatorMasterKey, t.validatorManifestSeq],
+            foreignColumns: [manifest.masterKey, manifest.seq],
+        }),
+        index('unl_list_entry_validator_idx').on(t.validatorMasterKey),
     ],
 );
 

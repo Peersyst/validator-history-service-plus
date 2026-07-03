@@ -18,6 +18,7 @@ CREATE TABLE "validator_status" (
 	"master_key" text NOT NULL,
 	"changed_at" timestamp with time zone NOT NULL,
 	"version" text NOT NULL,
+	"flag_ledger_index" bigint NOT NULL,
 	CONSTRAINT "validator_status_master_key_changed_at_pk" PRIMARY KEY("master_key","changed_at")
 );
 --> statement-breakpoint
@@ -31,7 +32,8 @@ CREATE TABLE "ledger" (
 --> statement-breakpoint
 CREATE TABLE "amendment" (
 	"amendment_id" text PRIMARY KEY NOT NULL,
-	"name" text
+	"name" text,
+	CONSTRAINT "amendment_id_upper_hex" CHECK ("amendment"."amendment_id" ~ '^[0-9A-F]{64}$')
 );
 --> statement-breakpoint
 CREATE TABLE "amendment_status" (
@@ -58,7 +60,9 @@ CREATE TABLE "manifest" (
 	"signing_key" text,
 	"domain" text,
 	"revoked" boolean DEFAULT false NOT NULL,
-	CONSTRAINT "manifest_master_key_seq_pk" PRIMARY KEY("master_key","seq")
+	"manifest_hex" text,
+	CONSTRAINT "manifest_master_key_seq_pk" PRIMARY KEY("master_key","seq"),
+	CONSTRAINT "manifest_revoked_shape" CHECK ("manifest"."revoked" = false or "manifest"."signing_key" is null)
 );
 --> statement-breakpoint
 CREATE TABLE "node" (
@@ -137,22 +141,44 @@ CREATE TABLE "negative_unl" (
 CREATE TABLE "publisher" (
 	"publisher_id" text PRIMARY KEY NOT NULL,
 	"uri" text,
-	"name" text
+	"name" text,
+	CONSTRAINT "publisher_id_upper_hex" CHECK ("publisher"."publisher_id" ~ '^[0-9A-F]{66}$')
+);
+--> statement-breakpoint
+CREATE TABLE "publisher_manifest" (
+	"publisher_id" text NOT NULL,
+	"seq" bigint NOT NULL,
+	"observed_at" timestamp with time zone NOT NULL,
+	"signing_key" text,
+	"domain" text,
+	"revoked" boolean DEFAULT false NOT NULL,
+	"manifest_hex" text NOT NULL,
+	CONSTRAINT "publisher_manifest_publisher_id_seq_pk" PRIMARY KEY("publisher_id","seq"),
+	CONSTRAINT "publisher_manifest_revoked_shape" CHECK ("publisher_manifest"."revoked" = false or "publisher_manifest"."signing_key" is null)
 );
 --> statement-breakpoint
 CREATE TABLE "unl_list" (
 	"publisher_id" text NOT NULL,
 	"list_sequence" bigint NOT NULL,
+	"version" integer NOT NULL,
+	"source_uri" text NOT NULL,
 	"effective_time" timestamp with time zone,
-	"expiration_time" timestamp with time zone,
+	"expiration_time" timestamp with time zone NOT NULL,
 	"accepted_at" timestamp with time zone NOT NULL,
-	CONSTRAINT "unl_list_publisher_id_list_sequence_pk" PRIMARY KEY("publisher_id","list_sequence")
+	"blob" text NOT NULL,
+	"blob_sha256" text NOT NULL,
+	"signature" text NOT NULL,
+	"publisher_manifest_seq" bigint,
+	CONSTRAINT "unl_list_publisher_id_list_sequence_pk" PRIMARY KEY("publisher_id","list_sequence"),
+	CONSTRAINT "unl_list_version_check" CHECK ("unl_list"."version" in (1, 2)),
+	CONSTRAINT "unl_list_expiration_after_effective" CHECK ("unl_list"."effective_time" is null or "unl_list"."expiration_time" > "unl_list"."effective_time")
 );
 --> statement-breakpoint
 CREATE TABLE "unl_list_entry" (
 	"publisher_id" text NOT NULL,
 	"list_sequence" bigint NOT NULL,
 	"validator_master_key" text NOT NULL,
+	"validator_manifest_seq" bigint NOT NULL,
 	CONSTRAINT "unl_list_entry_publisher_id_list_sequence_validator_master_key_pk" PRIMARY KEY("publisher_id","list_sequence","validator_master_key")
 );
 --> statement-breakpoint
@@ -198,16 +224,26 @@ ALTER TABLE "node_probe" ADD CONSTRAINT "node_probe_node_public_key_node_public_
 ALTER TABLE "node_state" ADD CONSTRAINT "node_state_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_version" ADD CONSTRAINT "node_version_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "negative_unl" ADD CONSTRAINT "negative_unl_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "publisher_manifest" ADD CONSTRAINT "publisher_manifest_publisher_id_publisher_publisher_id_fk" FOREIGN KEY ("publisher_id") REFERENCES "public"."publisher"("publisher_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "unl_list" ADD CONSTRAINT "unl_list_publisher_id_publisher_publisher_id_fk" FOREIGN KEY ("publisher_id") REFERENCES "public"."publisher"("publisher_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "unl_list" ADD CONSTRAINT "unl_list_publisher_id_publisher_manifest_seq_publisher_manifest_publisher_id_seq_fk" FOREIGN KEY ("publisher_id","publisher_manifest_seq") REFERENCES "public"."publisher_manifest"("publisher_id","seq") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "unl_list_entry" ADD CONSTRAINT "unl_list_entry_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "unl_list_entry" ADD CONSTRAINT "unl_list_entry_publisher_id_list_sequence_unl_list_publisher_id_list_sequence_fk" FOREIGN KEY ("publisher_id","list_sequence") REFERENCES "public"."unl_list"("publisher_id","list_sequence") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "validation_ledger_brin" ON "validation" USING brin ("ledger_index");--> statement-breakpoint
+CREATE UNIQUE INDEX "validator_status_one_per_flag" ON "validator_status" USING btree ("master_key","flag_ledger_index");--> statement-breakpoint
+CREATE INDEX "validator_status_flag_idx" ON "validator_status" USING btree ("flag_ledger_index");--> statement-breakpoint
 CREATE INDEX "ledger_close_brin" ON "ledger" USING brin ("close_time");--> statement-breakpoint
+CREATE UNIQUE INDEX "amendment_vote_one_per_flag" ON "amendment_vote" USING btree ("validator_master_key","amendment_id","flag_ledger_index");--> statement-breakpoint
+CREATE INDEX "amendment_vote_flag_idx" ON "amendment_vote" USING btree ("flag_ledger_index","amendment_id");--> statement-breakpoint
+CREATE INDEX "manifest_signing_key_idx" ON "manifest" USING btree ("signing_key") WHERE "manifest"."signing_key" is not null;--> statement-breakpoint
 CREATE INDEX "node_connection_session_opened_brin" ON "node_connection_session" USING brin ("opened_at");--> statement-breakpoint
 CREATE INDEX "node_connection_session_closed" ON "node_connection_session" USING btree ("closed_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "node_connection_session_one_open" ON "node_connection_session" USING btree ("node_public_key") WHERE "node_connection_session"."closed_at" is null;--> statement-breakpoint
 CREATE UNIQUE INDEX "node_coverage_one_current" ON "node_coverage" USING btree ("node_public_key") WHERE "node_coverage"."superseded_at" is null;--> statement-breakpoint
 CREATE INDEX "node_probe_observed_brin" ON "node_probe" USING brin ("observed_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "negative_unl_one_open" ON "negative_unl" USING btree ("validator_master_key") WHERE "negative_unl"."disabled_to_index" is null;--> statement-breakpoint
+CREATE UNIQUE INDEX "unl_list_blob_unique" ON "unl_list" USING btree ("publisher_id","blob_sha256");--> statement-breakpoint
+CREATE INDEX "unl_list_window_idx" ON "unl_list" USING btree ("publisher_id","effective_time","expiration_time");--> statement-breakpoint
+CREATE INDEX "unl_list_entry_validator_idx" ON "unl_list_entry" USING btree ("validator_master_key");--> statement-breakpoint
 CREATE INDEX "collector_event_observed_brin" ON "collector_event" USING brin ("observed_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "crawl_run_one_open" ON "crawl_run" USING btree ((1)) WHERE "crawl_run"."finished_at" is null;

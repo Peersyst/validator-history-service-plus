@@ -1,7 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
+import { parsePublisherMasterPublicKey, Result, type PublisherMasterPublicKey } from '@vhs-plus/domain';
 import type { CrawlSeed } from '@vhs-plus/xrpl';
 import type { LogLevel } from './logger.ts';
+
+export interface UnlPublisherConfig {
+    readonly name: string;
+    readonly uri: string;
+    readonly publisherPublicKey: PublisherMasterPublicKey;
+}
 
 export interface Config {
     network: string; // NETWORK (default 'mainnet')
@@ -28,6 +35,12 @@ export interface Config {
     streamHealthIntervalMs: number; // STREAM_HEALTH_INTERVAL_MS (default 30000), observer_status sample cadence
     expectedNetworkId: number | null; // NETWORK_ID (default 0 for mainnet, otherwise unset)
     streamValidationMaxLedgerLag: number; // STREAM_VALIDATION_MAX_LEDGER_LAG (default 256), stale validation cutoff behind latest ledger stream
+    unlPublishers: readonly UnlPublisherConfig[]; // UNL_PUBLISHERS JSON, defaults to mainnet Ripple and XRPLF
+    unlRefreshIntervalMs: number; // UNL_REFRESH_INTERVAL_MS (default 3600000)
+    unlFetchTimeoutMs: number; // UNL_FETCH_TIMEOUT_MS (default 10000)
+    unlFetchConcurrency: number; // UNL_FETCH_CONCURRENCY (default 4)
+    manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mainnet defaults to s1/s2
+    manifestRpcMinIntervalMs: number; // MANIFEST_RPC_MIN_INTERVAL_MS (default 1000)
     version: string; // read from package.json
 }
 
@@ -166,6 +179,69 @@ function parseStreamWsProtocols(value: string | undefined): readonly ('wss' | 'w
         });
 }
 
+const MAINNET_UNL_PUBLISHERS = [
+    {
+        name: 'Ripple',
+        uri: 'https://vl.ripple.com',
+        publisherPublicKey: 'ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734',
+    },
+    {
+        name: 'XRPLF',
+        uri: 'https://unl.xrplf.org',
+        publisherPublicKey: 'ED42AEC58B701EEBB77356FFFEC26F83C1F0407263530F068C7C73D392C7E06FD1',
+    },
+] as const;
+
+const MAINNET_MANIFEST_RPC_URLS = ['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234'] as const;
+
+function parseUnlPublishers(value: string | undefined, network: string): readonly UnlPublisherConfig[] {
+    if (value === undefined || value.trim() === '') {
+        return network.toLowerCase() === 'mainnet' ? MAINNET_UNL_PUBLISHERS.map(parseUnlPublisherConfig) : [];
+    }
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(value);
+    } catch {
+        throw new Error(`Invalid UNL_PUBLISHERS '${value}', expected a JSON array`);
+    }
+    if (!Array.isArray(parsed)) {
+        throw new Error(`Invalid UNL_PUBLISHERS '${value}', expected a JSON array`);
+    }
+    return parsed.map(parseUnlPublisherConfig);
+}
+
+function parseUnlPublisherConfig(value: unknown): UnlPublisherConfig {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        throw new Error('Invalid UNL_PUBLISHERS entry, expected an object');
+    }
+    const record = value as Record<string, unknown>;
+    if (typeof record.name !== 'string' || record.name.trim() === '') {
+        throw new Error('Invalid UNL_PUBLISHERS entry, name must be a non-empty string');
+    }
+    if (typeof record.uri !== 'string' || record.uri.trim() === '') {
+        throw new Error('Invalid UNL_PUBLISHERS entry, uri must be a non-empty string');
+    }
+    const publisherPublicKey = parsePublisherMasterPublicKey(record.publisherPublicKey);
+    if (Result.isError(publisherPublicKey)) {
+        throw new Error(`Invalid UNL_PUBLISHERS entry, publisherPublicKey ${publisherPublicKey.error.reason}`);
+    }
+    return { name: record.name, uri: record.uri, publisherPublicKey: publisherPublicKey.value };
+}
+
+function parseCsvUrls(value: string | undefined, fallback: readonly string[]): readonly string[] {
+    if (value === undefined || value.trim() === '') {
+        return fallback;
+    }
+    return value
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== '');
+}
+
+function defaultManifestRpcUrls(network: string): readonly string[] {
+    return network.toLowerCase() === 'mainnet' ? MAINNET_MANIFEST_RPC_URLS : [];
+}
+
 function readVersion(): string {
     const pkgUrl = new URL('../../package.json', import.meta.url);
     const raw: unknown = JSON.parse(readFileSync(pkgUrl, 'utf8'));
@@ -201,6 +277,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             `Invalid STREAM_ATTEMPT_BACKOFF_MAX_MS '${streamAttemptBackoffMaxMs}', must be at least STREAM_ATTEMPT_BACKOFF_BASE_MS '${streamAttemptBackoffBaseMs}'`,
         );
     }
+    const unlPublishers = parseUnlPublishers(env.UNL_PUBLISHERS, network);
+
     return {
         network,
         nodeEnv: env.NODE_ENV ?? 'development',
@@ -233,6 +311,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             'STREAM_VALIDATION_MAX_LEDGER_LAG',
             env.STREAM_VALIDATION_MAX_LEDGER_LAG,
             256,
+        ),
+        unlPublishers,
+        unlRefreshIntervalMs: parsePositiveInt('UNL_REFRESH_INTERVAL_MS', env.UNL_REFRESH_INTERVAL_MS, 3600000),
+        unlFetchTimeoutMs: parsePositiveInt('UNL_FETCH_TIMEOUT_MS', env.UNL_FETCH_TIMEOUT_MS, 10000),
+        unlFetchConcurrency: parsePositiveInt('UNL_FETCH_CONCURRENCY', env.UNL_FETCH_CONCURRENCY, 4),
+        manifestRpcUrls: parseCsvUrls(env.MANIFEST_RPC_URLS, defaultManifestRpcUrls(network)),
+        manifestRpcMinIntervalMs: parsePositiveInt(
+            'MANIFEST_RPC_MIN_INTERVAL_MS',
+            env.MANIFEST_RPC_MIN_INTERVAL_MS,
+            1000,
         ),
         version: readVersion(),
     };

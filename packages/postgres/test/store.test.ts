@@ -3,8 +3,10 @@ import { eq } from 'drizzle-orm';
 import {
     parseLedgerHash,
     parseLedgerIndex,
+    parseManifestSequence,
     parseNodePublicKey,
-    parseValidatorPublicKey,
+    parseValidatorMasterPublicKey,
+    parseValidatorSigningPublicKey,
     Result,
     type LedgerHash,
 } from '@vhs-plus/domain';
@@ -47,11 +49,25 @@ function nodeKey(value: string) {
     return result.value;
 }
 
+function nodeKeyBytes(fillByte: number) {
+    const bytes = new Uint8Array(33).fill(fillByte);
+    bytes[0] = 0x02;
+    return nodeKey(Buffer.from(bytes).toString('base64'));
+}
+
 // Captured from the public validations stream of a real node.
 const capturedMasterKey = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
 
 function validatorKey(value: string) {
-    const result = parseValidatorPublicKey(value);
+    const result = parseValidatorMasterPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function validatorSigningKey(value: string) {
+    const result = parseValidatorSigningPublicKey(value);
     if (Result.isError(result)) {
         throw result.error;
     }
@@ -64,6 +80,18 @@ function ledgerFact(payload: FactForTable<'ledger'>['payload']): FactForTable<'l
 
 function validationFact(payload: FactForTable<'validation'>['payload']): FactForTable<'validation'> {
     return { table: 'validation', observedAt: payload.arrivalTime, payload };
+}
+
+function manifestFact(payload: FactForTable<'manifest'>['payload']): FactForTable<'manifest'> {
+    return { table: 'manifest', observedAt: payload.observedAt, payload };
+}
+
+function manifestSeq(value: number) {
+    const result = parseManifestSequence(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
 }
 
 describeDb('observer store', () => {
@@ -185,6 +213,95 @@ describeDb('observer store', () => {
         expect(firstRow(rows).count).toBe(7);
     });
 
+    it('loadSigningKeyResolverSnapshot includes the latest revoked row as a signing-key-less fence', async () => {
+        const master = validatorKey(capturedMasterKey);
+        await store.persistFactBatch({
+            table: 'manifest',
+            facts: [
+                manifestFact({
+                    masterKey: master,
+                    seq: manifestSeq(0xffffffff),
+                    observedAt: new Date('2026-05-01T00:01:00.000Z'),
+                    signingKey: null,
+                    domain: null,
+                    revoked: true,
+                    manifestHex: 'revocation-manifest-hex',
+                }),
+            ],
+        });
+
+        const snapshot = await store.unl.loadSigningKeyResolverSnapshot();
+        if (Result.isError(snapshot)) {
+            throw snapshot.error;
+        }
+        const row = snapshot.value.find((r) => r.masterKey === capturedMasterKey);
+        expect(row).toMatchObject({ masterKey: capturedMasterKey, signingKey: null, seq: 0xffffffff });
+    });
+
+    it('loadSigningKeyResolverSnapshot ignores blobless stream manifest rows', async () => {
+        const master = validatorKey(capturedMasterKey);
+        await store.persistFactBatch({
+            table: 'manifest',
+            facts: [
+                manifestFact({
+                    masterKey: master,
+                    seq: manifestSeq(5),
+                    observedAt: new Date('2026-05-01T00:02:00.000Z'),
+                    signingKey: validatorSigningKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc'),
+                    domain: null,
+                    revoked: false,
+                    manifestHex: null,
+                }),
+            ],
+        });
+
+        const snapshot = await store.unl.loadSigningKeyResolverSnapshot();
+        if (Result.isError(snapshot)) {
+            throw snapshot.error;
+        }
+        const row = snapshot.value.find((r) => r.masterKey === capturedMasterKey);
+        expect(row).toBeUndefined();
+    });
+
+    it('loadSigningKeyResolverSnapshot keeps an older verified row over a newer blobless row', async () => {
+        const master = validatorKey(capturedMasterKey);
+        const signing = validatorSigningKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
+        await store.persistFactBatch({
+            table: 'manifest',
+            facts: [
+                manifestFact({
+                    masterKey: master,
+                    seq: manifestSeq(4),
+                    observedAt: new Date('2026-05-01T00:03:00.000Z'),
+                    signingKey: signing,
+                    domain: null,
+                    revoked: false,
+                    manifestHex: 'verified-manifest-hex',
+                }),
+                manifestFact({
+                    masterKey: master,
+                    seq: manifestSeq(5),
+                    observedAt: new Date('2026-05-01T00:04:00.000Z'),
+                    signingKey: signing,
+                    domain: null,
+                    revoked: false,
+                    manifestHex: null,
+                }),
+            ],
+        });
+
+        const snapshot = await store.unl.loadSigningKeyResolverSnapshot();
+        if (Result.isError(snapshot)) {
+            throw snapshot.error;
+        }
+        const row = snapshot.value.find((r) => r.masterKey === capturedMasterKey);
+        expect(row).toMatchObject({
+            masterKey: capturedMasterKey,
+            signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
+            seq: 4,
+        });
+    });
+
     it('rolls back validator anchors when a validation cannot be written', async () => {
         await expectRejectsWithCode(
             store.persistFactBatch({
@@ -207,7 +324,7 @@ describeDb('observer store', () => {
     });
 
     it('persists node version and state facts, each creating the node anchor', async () => {
-        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+        const key = nodeKeyBytes(2);
         const observedAt = new Date('2026-03-01T00:00:01.000Z');
 
         await store.persistFactBatch({
@@ -237,7 +354,7 @@ describeDb('observer store', () => {
     });
 
     it('crawl store writes node history and suppresses unchanged changelog rows', async () => {
-        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(3)).toString('base64'));
+        const key = nodeKeyBytes(3);
         await store.crawl.recordNodeObservations([
             {
                 publicKey: key,
@@ -276,7 +393,7 @@ describeDb('observer store', () => {
 
         const recorded = await broken.crawl.recordNodeObservations([
             {
-                publicKey: nodeKey(Buffer.from(new Uint8Array(33).fill(9)).toString('base64')),
+                publicKey: nodeKeyBytes(9),
                 observedAt: new Date('2026-03-01T00:00:01.000Z'),
                 direct: true,
                 version: '2.0.0',
@@ -346,7 +463,7 @@ describeDb('observer store', () => {
     });
 
     it('stream store opens and closes sessions, wrapping results', async () => {
-        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(4)).toString('base64'));
+        const key = nodeKeyBytes(4);
 
         const opened = await store.streams.openConnectionSession({
             nodePublicKey: key,
@@ -372,7 +489,7 @@ describeDb('observer store', () => {
     });
 
     it('stream store open supersedes a stale open row and surfaces the superseded id', async () => {
-        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(5)).toString('base64'));
+        const key = nodeKeyBytes(5);
         const first = await store.streams.openConnectionSession({
             nodePublicKey: key,
             endpointUrl: 'wss://198.51.100.7:51233',
@@ -395,7 +512,7 @@ describeDb('observer store', () => {
     });
 
     it('stream store wraps unexpected persistence failures in a tagged error', async () => {
-        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(6)).toString('base64'));
+        const key = nodeKeyBytes(6);
 
         const opened = await store.streams.openConnectionSession({
             nodePublicKey: key,
@@ -413,8 +530,8 @@ describeDb('observer store', () => {
     });
 
     it('stream store bulk-closes every open session for restart and shutdown cleanup', async () => {
-        const keyA = nodeKey(Buffer.from(new Uint8Array(33).fill(7)).toString('base64'));
-        const keyB = nodeKey(Buffer.from(new Uint8Array(33).fill(8)).toString('base64'));
+        const keyA = nodeKeyBytes(7);
+        const keyB = nodeKeyBytes(8);
         for (const key of [keyA, keyB]) {
             const opened = await store.streams.openConnectionSession({
                 nodePublicKey: key,

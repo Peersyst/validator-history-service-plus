@@ -1,0 +1,293 @@
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
+import {
+    parseManifestSequence,
+    parseValidatorMasterPublicKey,
+    parseValidatorSigningPublicKey,
+    Result,
+    type DecodedManifestObservation,
+    type ValidatorSigningPublicKey,
+} from '@vhs-plus/domain';
+import { ManifestRpcError } from '@vhs-plus/xrpl';
+import type { Fact } from '@vhs-plus/facts';
+import type { Logger } from '../../../src/runtime/logger.ts';
+import { ManifestBackfillQueue, type ManifestFetcher } from '../../../src/workers/identity/manifest.ts';
+import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
+import { WriterQueueFullError } from '../../../src/writer/writer.ts';
+
+const masterKeyValue = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
+const signingKeyValue = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc';
+
+const logger: Logger = {
+    debug() {},
+    info() {},
+    warn() {},
+    error() {},
+};
+
+function signingKey(): ValidatorSigningPublicKey {
+    const parsed = parseValidatorSigningPublicKey(signingKeyValue);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
+
+function decodedManifest(): DecodedManifestObservation {
+    const masterKey = parseValidatorMasterPublicKey(masterKeyValue);
+    const signing = parseValidatorSigningPublicKey(signingKeyValue);
+    const seq = parseManifestSequence(7);
+    if (Result.isError(masterKey) || Result.isError(signing) || Result.isError(seq)) {
+        throw new Error('invalid test keys');
+    }
+    return {
+        masterKey: masterKey.value,
+        seq: seq.value,
+        signingKey: signing.value,
+        domain: 'example.com',
+        revoked: false,
+        manifestHex: 'ABCD',
+    };
+}
+
+function createQueue(args: {
+    readonly fetchManifest: ManifestFetcher;
+    readonly now: () => Date;
+    readonly minIntervalMs?: number;
+    readonly rpcUrls?: readonly string[];
+}) {
+    const facts: Fact[] = [];
+    const cache = new SigningKeyResolverCache();
+    const queue = new ManifestBackfillQueue({
+        rpcUrls: args.rpcUrls ?? ['https://s1.example.test', 'https://s2.example.test'],
+        minIntervalMs: args.minIntervalMs ?? 1_000,
+        timeoutMs: 10,
+        writer: { enqueue: (fact) => facts.push(fact) },
+        cache,
+        logger,
+        now: args.now,
+        fetchManifest: args.fetchManifest,
+    });
+    return { cache, facts, queue };
+}
+
+afterEach(() => {
+    jest.useRealTimers();
+});
+
+describe('ManifestBackfillQueue', () => {
+    it('accepts a key into a new attempt window, then rejects it while it is queued', async () => {
+        jest.useFakeTimers();
+        const calls: string[] = [];
+        const fetchManifest: ManifestFetcher = async (args) => {
+            calls.push(args.publicKey);
+            return Result.err(new ManifestRpcError('manifest_rpc_failed', 'boom'));
+        };
+        const { queue } = createQueue({ fetchManifest, now: () => new Date(0) });
+
+        await queue.start();
+        expect(queue.enqueue(signingKey())).toBe(true);
+        expect(queue.enqueue(signingKey())).toBe(false);
+        await jest.runOnlyPendingTimersAsync();
+
+        expect(calls).toEqual([signingKeyValue, signingKeyValue]);
+        await queue.stop();
+    });
+
+    it('doubles the per-key backoff window after each consecutive failed attempt', async () => {
+        jest.useFakeTimers();
+        let nowMs = 0;
+        const calls: string[] = [];
+        const fetchManifest: ManifestFetcher = async (args) => {
+            calls.push(args.url);
+            return Result.err(new ManifestRpcError('manifest_rpc_failed', 'boom'));
+        };
+        const { queue } = createQueue({ fetchManifest, now: () => new Date(nowMs) });
+
+        await queue.start();
+        expect(queue.enqueue(signingKey())).toBe(true); // first window: minIntervalMs (1_000ms)
+        await jest.runOnlyPendingTimersAsync();
+
+        expect(queue.enqueue(signingKey())).toBe(false);
+        nowMs = 999;
+        expect(queue.enqueue(signingKey())).toBe(false);
+        nowMs = 1_000;
+        expect(queue.enqueue(signingKey())).toBe(true); // second window doubles to 2_000ms
+        await jest.runOnlyPendingTimersAsync();
+
+        nowMs = 2_999;
+        expect(queue.enqueue(signingKey())).toBe(false);
+        nowMs = 3_000;
+        expect(queue.enqueue(signingKey())).toBe(true);
+        await jest.runOnlyPendingTimersAsync();
+
+        expect(calls).toHaveLength(6);
+        await queue.stop();
+    });
+
+    it('caps the per-key backoff window at 10 minutes', async () => {
+        jest.useFakeTimers();
+        let nowMs = 0;
+        const fetchManifest: ManifestFetcher = async () =>
+            Result.err(new ManifestRpcError('manifest_rpc_failed', 'boom'));
+        const { queue } = createQueue({
+            fetchManifest,
+            now: () => new Date(nowMs),
+            minIntervalMs: 400_000,
+            rpcUrls: ['https://s1.example.test'],
+        });
+
+        await queue.start();
+        expect(queue.enqueue(signingKey())).toBe(true); // window: 400_000ms
+        await jest.runOnlyPendingTimersAsync();
+
+        nowMs = 400_000;
+        expect(queue.enqueue(signingKey())).toBe(true); // would double to 800_000ms, capped at 600_000ms
+        await jest.runOnlyPendingTimersAsync();
+
+        nowMs = 400_000 + 599_999;
+        expect(queue.enqueue(signingKey())).toBe(false);
+        nowMs = 400_000 + 600_000;
+        expect(queue.enqueue(signingKey())).toBe(true);
+        await queue.stop();
+    });
+
+    it('resets the per-key backoff after a successful fetch and persist', async () => {
+        jest.useFakeTimers();
+        let nowMs = 0;
+        let succeed = false;
+        const fetchManifest: ManifestFetcher = async () =>
+            succeed ? Result.ok(decodedManifest()) : Result.err(new ManifestRpcError('manifest_rpc_failed', 'boom'));
+        const { queue } = createQueue({ fetchManifest, now: () => new Date(nowMs) });
+
+        await queue.start();
+        expect(queue.enqueue(signingKey())).toBe(true); // fails: window opens to 1_000ms
+        await jest.runOnlyPendingTimersAsync();
+
+        nowMs = 1_000;
+        succeed = true;
+        expect(queue.enqueue(signingKey())).toBe(true); // succeeds: backoff cleared
+        await jest.runOnlyPendingTimersAsync();
+
+        expect(queue.enqueue(signingKey())).toBe(true); // no wait required immediately after success
+        await queue.stop();
+    });
+
+    it('does window bookkeeping and returns booleans without fetching when no rpc urls are configured', async () => {
+        let nowMs = 0;
+        const fetchManifest: ManifestFetcher = async () => {
+            throw new Error('must not fetch with no configured rpc urls');
+        };
+        const { facts, queue } = createQueue({ fetchManifest, now: () => new Date(nowMs), rpcUrls: [] });
+
+        expect(queue.enqueue(signingKey())).toBe(true);
+        expect(queue.enqueue(signingKey())).toBe(false); // still inside the window: no fetch happened
+        nowMs = 1_000;
+        expect(queue.enqueue(signingKey())).toBe(true);
+
+        expect(facts).toHaveLength(0);
+    });
+
+    it('stop waits for an in-flight fetch so an accepted manifest still reaches the writer', async () => {
+        jest.useFakeTimers();
+        let resolveFetch: (() => void) | undefined;
+        const fetchManifest: ManifestFetcher = async () =>
+            new Promise((resolve) => {
+                resolveFetch = () => resolve(Result.ok(decodedManifest()));
+            });
+        const { facts, queue } = createQueue({ fetchManifest, now: () => new Date(0) });
+
+        await queue.start();
+        expect(queue.enqueue(signingKey())).toBe(true);
+        await jest.advanceTimersByTimeAsync(0); // enter runOnce: the fetch is now in flight
+        expect(resolveFetch).toBeDefined();
+
+        // The component stops before the writer drains, so by the time stop() resolves any
+        // accepted manifest changelog fact must already be enqueued.
+        let factsWhenStopResolved = -1;
+        const stopped = queue.stop().then(() => {
+            factsWhenStopResolved = facts.length;
+        });
+        resolveFetch?.();
+        await stopped;
+
+        expect(factsWhenStopResolved).toBe(1);
+    });
+
+    it('persists a successful manifest and warms the cache', async () => {
+        jest.useFakeTimers();
+        const fetchManifest: ManifestFetcher = async () => Result.ok(decodedManifest());
+        const { cache, facts, queue } = createQueue({ fetchManifest, now: () => new Date(0) });
+        const unresolvedSigningKey = signingKey();
+
+        await queue.start();
+        expect(queue.enqueue(unresolvedSigningKey)).toBe(true);
+        await jest.runOnlyPendingTimersAsync();
+
+        expect(facts).toHaveLength(1);
+        expect(facts[0]).toMatchObject({
+            table: 'manifest',
+            payload: { masterKey: masterKeyValue, signingKey: signingKeyValue },
+        });
+        expect(cache.resolve(unresolvedSigningKey)?.masterKey).toBe(masterKeyValue);
+        await queue.stop();
+    });
+
+    it('catches a writer queue-full error, logs it, skips the cache mutation, and keeps processing', async () => {
+        jest.useFakeTimers();
+        const fetchManifest: ManifestFetcher = async () => Result.ok(decodedManifest());
+        const errors: unknown[] = [];
+        const throwingLogger: Logger = {
+            debug() {},
+            info() {},
+            warn() {},
+            error: (fields) => {
+                errors.push(fields.err);
+            },
+        };
+        let enqueueCalls = 0;
+        const facts: Fact[] = [];
+        const cache = new SigningKeyResolverCache();
+        const queue = new ManifestBackfillQueue({
+            rpcUrls: ['https://s1.example.test'],
+            minIntervalMs: 1_000,
+            timeoutMs: 10,
+            writer: {
+                enqueue: (fact) => {
+                    enqueueCalls++;
+                    if (enqueueCalls === 1) {
+                        throw new WriterQueueFullError({
+                            table: fact.table,
+                            shape: 'changelog',
+                            queuedFacts: 10,
+                            maxBufferedFacts: 10,
+                        });
+                    }
+                    facts.push(fact);
+                },
+            },
+            cache,
+            logger: throwingLogger,
+            now: () => new Date(0),
+            fetchManifest,
+        });
+        const unresolvedSigningKey = signingKey();
+
+        await queue.start();
+        expect(queue.enqueue(unresolvedSigningKey)).toBe(true);
+        await jest.runOnlyPendingTimersAsync();
+
+        expect(errors).toHaveLength(1);
+        expect(errors[0]).toBeInstanceOf(WriterQueueFullError);
+        expect(cache.resolve(unresolvedSigningKey)).toBeNull();
+        expect(facts).toHaveLength(0);
+
+        // The queue must not have crashed: the same key can be attempted again, and this time
+        // persistence succeeds.
+        expect(queue.enqueue(unresolvedSigningKey)).toBe(true);
+        await jest.runOnlyPendingTimersAsync();
+
+        expect(facts).toHaveLength(1);
+        expect(cache.resolve(unresolvedSigningKey)?.masterKey).toBe(masterKeyValue);
+        await queue.stop();
+    });
+});
