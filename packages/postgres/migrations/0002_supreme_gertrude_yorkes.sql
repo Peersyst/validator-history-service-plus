@@ -1,1 +1,0 @@
-ALTER TABLE "node_version" ADD COLUMN "direct" boolean DEFAULT true NOT NULL;

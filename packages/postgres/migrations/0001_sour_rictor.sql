@@ -1,3 +1,0 @@
-ALTER TABLE "unl_list" ALTER COLUMN "publisher_manifest_seq" SET NOT NULL;--> statement-breakpoint
-ALTER TABLE "unl_list_entry" ALTER COLUMN "validator_manifest_seq" DROP NOT NULL;--> statement-breakpoint
-ALTER TABLE "unl_list_entry" ADD CONSTRAINT "unl_list_entry_validator_master_key_validator_manifest_seq_manifest_master_key_seq_fk" FOREIGN KEY ("validator_master_key","validator_manifest_seq") REFERENCES "public"."manifest"("master_key","seq") ON DELETE no action ON UPDATE no action;
