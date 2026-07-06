@@ -192,21 +192,33 @@ export class Writer implements Component, FactWriter {
         if (group.facts.length === 0) {
             return;
         }
-        try {
-            await this.persistFactBatch(toFactBatch(group));
-            this.flushFailureStreaks.delete(group.table);
-        } catch (error) {
-            failed.push(...group.facts);
-            const streak = (this.flushFailureStreaks.get(group.table) ?? 0) + 1;
-            this.flushFailureStreaks.set(group.table, streak);
-            this.logger.error(
-                { module: 'writer', err: error, data: { table: group.table, count: group.facts.length } },
-                'writer flush failed',
-            );
-            if (streak === STALLED_FLUSH_STREAK) {
-                this.escalateStalledFlush(group.table, streak);
+        // Bounded statements: Postgres caps bind parameters per statement, and a failed batch requeues
+        // whole, so an oversized same-table batch would be retried at the same oversized size forever and
+        // never succeed. Slicing into batchSize chunks keeps every statement inside the cap, so a transient
+        // stall cannot become a permanent per-table stall. Chunks persist in order; the first chunk failure
+        // requeues that chunk plus the group's unsent remainder (preserving order) and stops this group, so
+        // already-committed chunks are never resent. The streak counts at most one failed flush per table
+        // because we return on the first failing chunk.
+        for (let start = 0; start < group.facts.length; start += this.batchSize) {
+            const chunk = group.facts.slice(start, start + this.batchSize);
+            try {
+                await this.persistFactBatch(toFactBatch({ table: group.table, facts: chunk }));
+            } catch (error) {
+                failed.push(...group.facts.slice(start));
+                const streak = (this.flushFailureStreaks.get(group.table) ?? 0) + 1;
+                this.flushFailureStreaks.set(group.table, streak);
+                this.logger.error(
+                    { module: 'writer', err: error, data: { table: group.table, count: group.facts.length - start } },
+                    'writer flush failed',
+                );
+                if (streak === STALLED_FLUSH_STREAK) {
+                    this.escalateStalledFlush(group.table, streak);
+                }
+                return;
             }
         }
+        // A fully persisted group clears the streak: every chunk landed, so the table is healthy again.
+        this.flushFailureStreaks.delete(group.table);
     }
 
     // Fire once, at the exact flush that reaches the streak threshold, not on every failure after it, so a
@@ -221,21 +233,25 @@ export class Writer implements Component, FactWriter {
     }
 
     // Drop oldest sample facts until back below the emergency memory limit. Changelog facts are never dropped, so a
-    // queue saturated with changelog can exceed capacity rather than lose a value change. Splices
-    // in place (enqueue overflows one fact at a time) instead of rebuilding the whole queue.
+    // queue saturated with changelog can exceed capacity rather than lose a value change. A single failed flush
+    // requeues its whole batch at once (doFlush prepends the failed facts), so overflow can be thousands of facts
+    // in one call. Compact in one forward pass instead of splicing per element, which would be O(overflow x queue).
     private dropOldestSamples(): void {
-        let toRemove = this.queue.length - this.maxBufferedFacts;
-        let i = 0;
-        while (toRemove > 0 && i < this.queue.length) {
-            const fact = this.queue[i];
-            if (fact !== undefined && shapeByTable[fact.table] === 'sample') {
-                this.queue.splice(i, 1);
-                this.droppedSinceFlush++;
-                toRemove--;
-            } else {
-                i++;
-            }
+        const excess = this.queue.length - this.maxBufferedFacts;
+        if (excess <= 0) {
+            return;
         }
+        const retained: Fact[] = [];
+        let dropped = 0;
+        for (const fact of this.queue) {
+            if (dropped < excess && shapeByTable[fact.table] === 'sample') {
+                dropped++;
+                continue;
+            }
+            retained.push(fact);
+        }
+        this.queue = retained;
+        this.droppedSinceFlush += dropped;
     }
 
     private hasDroppableSamples(): boolean {

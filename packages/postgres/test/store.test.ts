@@ -79,15 +79,15 @@ function validatorSigningKey(value: string) {
 }
 
 function ledgerFact(payload: FactForTable<'ledger'>['payload']): FactForTable<'ledger'> {
-    return { table: 'ledger', observedAt: payload.closeTime, payload };
+    return { table: 'ledger', payload };
 }
 
 function validationFact(payload: FactForTable<'validation'>['payload']): FactForTable<'validation'> {
-    return { table: 'validation', observedAt: payload.arrivalTime, payload };
+    return { table: 'validation', payload };
 }
 
 function manifestFact(payload: FactForTable<'manifest'>['payload']): FactForTable<'manifest'> {
-    return { table: 'manifest', observedAt: payload.observedAt, payload };
+    return { table: 'manifest', payload };
 }
 
 function manifestSeq(value: number) {
@@ -244,7 +244,6 @@ describeDb('observer store', () => {
             facts: [
                 {
                     table: 'collector_event',
-                    observedAt,
                     payload: {
                         observedAt,
                         kind: 'writer_backpressure',

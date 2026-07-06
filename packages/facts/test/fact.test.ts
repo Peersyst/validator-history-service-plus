@@ -97,7 +97,6 @@ describe('fact', () => {
     it('fact envelope is constructible and carries its fields', () => {
         const fact: FactForTable<'validation'> = {
             table: 'validation',
-            observedAt: new Date('2026-06-25T00:00:00.000Z'),
             payload: {
                 validatorMasterKey: validatorKey(capturedMasterKey),
                 ledgerIndex: ledgerIndex(42),
@@ -109,7 +108,6 @@ describe('fact', () => {
 
         expect(fact.table).toBe('validation');
         expect(shapeByTable[fact.table]).toBe('sample');
-        expect(fact.observedAt.toISOString()).toBe('2026-06-25T00:00:00.000Z');
         expect(fact.payload.ledgerIndex).toBe(42);
     });
 
@@ -187,14 +185,12 @@ describe('fact', () => {
         });
 
         expect(fact.table).toBe('collector_event');
-        expect(fact.observedAt).toBe(observedAt);
         expect(fact.payload).toEqual(payload);
     });
 
     it('manifest facts are changelog-shaped envelopes narrowed by their table', () => {
         const fact: FactForTable<'manifest'> = {
             table: 'manifest',
-            observedAt: new Date('2026-06-25T00:00:00.000Z'),
             payload: {
                 masterKey: validatorKey(capturedMasterKey),
                 seq: manifestSeq(4),
@@ -215,7 +211,6 @@ describe('fact', () => {
         const flagLedgerIndex = ledgerIndex(256);
         const statusFact: FactForTable<'validator_status'> = {
             table: 'validator_status',
-            observedAt,
             payload: {
                 validatorMasterKey: validatorKey(capturedMasterKey),
                 changedAt: observedAt,
@@ -225,7 +220,6 @@ describe('fact', () => {
         };
         const voteFact: FactForTable<'amendment_vote'> = {
             table: 'amendment_vote',
-            observedAt,
             payload: {
                 validatorMasterKey: validatorKey(capturedMasterKey),
                 amendmentIds: [amendmentId('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')],
@@ -242,7 +236,6 @@ describe('fact', () => {
         const observedAt = new Date('2026-06-25T00:00:00.000Z');
         const fact: FactForTable<'observer_status'> = {
             table: 'observer_status',
-            observedAt,
             payload: {
                 observedAt,
                 connectedNodes: 0,

@@ -94,7 +94,7 @@ function candidate(
 function fleetCandidates(count: number): StreamEndpointCandidate[] {
     const candidates: StreamEndpointCandidate[] = [];
     for (let i = 1; i <= count; i++) {
-        candidates.push(candidate(`N${i}`, `203.0.113.${i}`));
+        candidates.push(candidate(`N${i}`, `45.55.10.${i}`));
     }
     return candidates;
 }
@@ -415,13 +415,13 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
 
-            expect(h.store.opens).toEqual([{ endpointUrl: 'wss://203.0.113.1:443' }]);
+            expect(h.store.opens).toEqual([{ endpointUrl: 'wss://45.55.10.1:443' }]);
             expect(h.health.connectedNodes()).toBe(1);
             expect(h.eventsOf('stream_subscribed')).toHaveLength(1);
             // The attempt succeeded, so no failure diagnostics were written.
@@ -437,8 +437,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
             h.store.failNextOpen();
 
             await h.supervisor.start();
@@ -465,8 +465,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
             h.store.supersedeOnNextOpen();
 
             await h.supervisor.start();
@@ -485,8 +485,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
             h.store.holdOpens();
 
             await h.supervisor.start();
@@ -520,8 +520,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ validationMaxLedgerLag: 256 });
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -548,12 +548,12 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
-            const connection = connectionFor(h.client, '203.0.113.1');
+            const connection = connectionFor(h.client, '45.55.10.1');
 
             // No ledger stream message has set the watermark yet: the validation cannot be placed in a
             // hot window, so it is dropped rather than written with an uncorroborated index.
@@ -580,12 +580,12 @@ describe('stream supervisor', () => {
             // A large stale-lag isolates the new guard: the converter never pre-drops a below-window
             // validation as stale, so the hot-window bounds are the only thing under test.
             const h = harness({ validationMaxLedgerLag: 10_000_000, validationHotWindowLedgers: 1024 });
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
-            const connection = connectionFor(h.client, '203.0.113.1');
+            const connection = connectionFor(h.client, '45.55.10.1');
 
             // One connection (k = 1) sets the watermark to the tip.
             const tip = capturedLedgerClosed.ledger_index;
@@ -594,7 +594,8 @@ describe('stream supervisor', () => {
 
             const validationAt = (index: number) => ({ ...capturedValidation, ledger_index: String(index) });
 
-            // Just outside each edge: one ledger below the lower bound, one past the ahead slack.
+            // Just outside each edge: one ledger below the lower bound reaches the gate; one past the ahead
+            // slack is intercepted earlier by the converter pre-filter (which shares the same slack).
             connection.callbacks.onMessage(validationAt(tip - 1024 - 1));
             connection.callbacks.onMessage(validationAt(tip + 17));
             expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(0);
@@ -604,8 +605,10 @@ describe('stream supervisor', () => {
             connection.callbacks.onMessage(validationAt(tip + 16));
             expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(2);
 
+            // Only the below-window edge reaches the admission gate: the above-slack edge was pre-filtered
+            // out silently (debug log only, no diagnostic), so exactly one gate rejection is recorded.
             const rejected = h.eventsOf('stream_validation_rejected');
-            expect(rejected).toHaveLength(2);
+            expect(rejected).toHaveLength(1);
             expect(rejected[0]).toMatchObject({
                 payload: {
                     kind: 'stream_validation_rejected',
@@ -614,7 +617,6 @@ describe('stream supervisor', () => {
                     ledgerIndex: tip - 1024 - 1,
                 },
             });
-            expect(rejected[1]).toMatchObject({ payload: { reason: 'outside_hot_window', ledgerIndex: tip + 17 } });
 
             // In-window ingestion advanced the validations-stream heartbeat.
             expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).validationsStreamLastMsg).not.toBeNull();
@@ -629,12 +631,12 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ validationMaxLedgerLag: 256 });
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
-            const connection = connectionFor(h.client, '203.0.113.1');
+            const connection = connectionFor(h.client, '45.55.10.1');
 
             // With one reporter k degenerates to 1: the observer trusts the only vantage it has, so the
             // first ledger initializes the watermark and its fact is written.
@@ -676,7 +678,7 @@ describe('stream supervisor', () => {
             // One node lies ten million ledgers ahead. A single far value is never the second highest, so
             // the watermark stays at the tip and no ledger fact carries the fake index.
             const fakeIndex = capturedLedgerClosed.ledger_index + 10_000_000;
-            connectionFor(h.client, '203.0.113.1').callbacks.onMessage({
+            connectionFor(h.client, '45.55.10.1').callbacks.onMessage({
                 ...capturedLedgerClosed,
                 ledger_index: fakeIndex,
             });
@@ -687,7 +689,7 @@ describe('stream supervisor', () => {
             ).toHaveLength(0);
 
             // The watermark was never poisoned, so a validation at the real tip still clears the cutoff.
-            connectionFor(h.client, '203.0.113.2').callbacks.onMessage(capturedValidation);
+            connectionFor(h.client, '45.55.10.2').callbacks.onMessage(capturedValidation);
             expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
 
             await h.supervisor.stop();
@@ -700,14 +702,14 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ validationMaxLedgerLag: 256 });
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.client.script('wss://203.0.113.2:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1'), candidate('N2', '203.0.113.2')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.client.script('wss://45.55.10.2:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1'), candidate('N2', '45.55.10.2')]);
 
             await h.supervisor.start();
             await h.settle();
-            const first = connectionFor(h.client, '203.0.113.1');
-            const second = connectionFor(h.client, '203.0.113.2');
+            const first = connectionFor(h.client, '45.55.10.1');
+            const second = connectionFor(h.client, '45.55.10.2');
 
             // Both nodes report the tip: with two reporters k = 2 and the watermark settles at the tip.
             first.callbacks.onMessage(capturedLedgerClosed);
@@ -740,14 +742,14 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ validationMaxLedgerLag: 256 });
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.client.script('wss://203.0.113.2:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1'), candidate('N2', '203.0.113.2')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.client.script('wss://45.55.10.2:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1'), candidate('N2', '45.55.10.2')]);
 
             await h.supervisor.start();
             await h.settle();
-            const first = connectionFor(h.client, '203.0.113.1');
-            const second = connectionFor(h.client, '203.0.113.2');
+            const first = connectionFor(h.client, '45.55.10.1');
+            const second = connectionFor(h.client, '45.55.10.2');
 
             // Establish a two-reporter quorum at the base index.
             const base = capturedLedgerClosed.ledger_index;
@@ -792,9 +794,9 @@ describe('stream supervisor', () => {
 
             await h.supervisor.start();
             await h.settle();
-            const honest = connectionFor(h.client, '203.0.113.1');
-            const liar = connectionFor(h.client, '203.0.113.2');
-            const fresh = connectionFor(h.client, '203.0.113.3');
+            const honest = connectionFor(h.client, '45.55.10.1');
+            const liar = connectionFor(h.client, '45.55.10.2');
+            const fresh = connectionFor(h.client, '45.55.10.3');
 
             honest.callbacks.onMessage(capturedLedgerClosed); // initializes the watermark at the tip
             expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
@@ -824,12 +826,41 @@ describe('stream supervisor', () => {
         }
     });
 
+    it('warns with the renamed tip log field when a lone node reports far past the corroborated tip', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ validationMaxLedgerLag: 256 });
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = connectionFor(h.client, '45.55.10.1');
+
+            // Initialize the tip, then report far past it (beyond the far-future log gap) from the same node.
+            connection.callbacks.onMessage(capturedLedgerClosed);
+            const tip = capturedLedgerClosed.ledger_index;
+            connection.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: tip + 2000 });
+
+            // The far-future warn quotes the pre-report tip. The log field is queryable surface, so it is
+            // named `tip` now, not the old `watermark`.
+            const farWarn = h.warns.find((w) => w.data !== undefined && 'index' in w.data);
+            expect(farWarn).toBeDefined();
+            expect(farWarn?.data).toMatchObject({ node: 'N1', index: tip + 2000, tip });
+            expect(farWarn?.data).not.toHaveProperty('watermark');
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
     it('rejects a fractional or negative ledger index without advancing the watermark', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -867,8 +898,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ expectedNetworkId: 0 });
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -906,8 +937,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -953,8 +984,8 @@ describe('stream supervisor', () => {
                     }
                 },
             });
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -1000,8 +1031,8 @@ describe('stream supervisor', () => {
                     }
                 },
             });
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -1033,8 +1064,8 @@ describe('stream supervisor', () => {
                 },
             };
             const h = harness({ signingKeys });
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -1107,8 +1138,8 @@ describe('stream supervisor', () => {
                     }
                 },
             });
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -1155,8 +1186,8 @@ describe('stream supervisor', () => {
                 },
             };
             const h = harness({ signingKeys });
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -1184,8 +1215,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -1205,8 +1236,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.9:443', 'hang');
-            h.registry.applyCrawlSnapshot([candidate('NHANG', '203.0.113.9')]);
+            h.client.script('wss://45.55.10.9:443', 'hang');
+            h.registry.applyCrawlSnapshot([candidate('NHANG', '45.55.10.9')]);
             await h.supervisor.start();
             await h.settle();
             expect(h.client.connectCalls).toHaveLength(1);
@@ -1216,7 +1247,7 @@ describe('stream supervisor', () => {
 
             // Fresh harness for the backoff schedule: failures at 1s, then 2s, then 4s (the cap).
             const h2 = harness();
-            h2.registry.applyCrawlSnapshot([candidate('NDOWN', '203.0.113.1')]);
+            h2.registry.applyCrawlSnapshot([candidate('NDOWN', '45.55.10.1')]);
             await h2.supervisor.start();
             await h2.settle();
             expect(h2.client.connectCalls).toHaveLength(1);
@@ -1250,14 +1281,14 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ ports: [443, 80] });
-            h.client.script('wss://203.0.113.1:443', 'subscribe-failed');
+            h.client.script('wss://45.55.10.1:443', 'subscribe-failed');
             // Port 80 stays unscripted: it fails at connect.
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
 
-            expect(h.client.connectCalls).toEqual(['wss://203.0.113.1:443', 'wss://203.0.113.1:80']);
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443', 'wss://45.55.10.1:80']);
             const events = h.eventsOf('stream_subscribe_failed');
             expect(events).toHaveLength(1);
             expect(events[0]).toMatchObject({ payload: { reason: 'all_endpoints_failed', count: 2 } });
@@ -1272,12 +1303,12 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ ports: [443, 80] });
-            h.client.script('wss://203.0.113.1:80', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:80', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
-            expect(h.client.connectCalls).toEqual(['wss://203.0.113.1:443', 'wss://203.0.113.1:80']);
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443', 'wss://45.55.10.1:80']);
             expect(h.health.connectedNodes()).toBe(1);
 
             // Two close writes fail, the bounded third succeeds after spaced retries.
@@ -1295,7 +1326,7 @@ describe('stream supervisor', () => {
 
             // Reconnect from base backoff, trying the last successful endpoint before the fanout.
             await h.tick(1100);
-            expect(h.client.connectCalls[2]).toBe('wss://203.0.113.1:80');
+            expect(h.client.connectCalls[2]).toBe('wss://45.55.10.1:80');
             expect(h.health.connectedNodes()).toBe(1);
 
             // The retries are spaced 1s apart: the second fails, the third lands the close.
@@ -1314,8 +1345,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -1355,8 +1386,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -1383,8 +1414,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -1420,8 +1451,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('NACTIVE', '203.0.113.1'), candidate('NCOOL', '203.0.113.2')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('NACTIVE', '45.55.10.1'), candidate('NCOOL', '45.55.10.2')]);
 
             await h.supervisor.start();
             await h.settle();
@@ -1449,8 +1480,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
             h.store.holdOpens();
 
             await h.supervisor.start();
@@ -1485,8 +1516,8 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
             h.store.holdOpens();
 
             await h.supervisor.start();
@@ -1517,18 +1548,18 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
-            h.client.script('wss://203.0.113.1:443', 'hang');
-            h.client.script('wss://203.0.113.2:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:443', 'hang');
+            h.client.script('wss://45.55.10.2:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
-            expect(h.client.connectCalls).toEqual(['wss://203.0.113.1:443']);
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443']);
 
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.2')]);
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.2')]);
             await h.tick(100);
 
-            expect(h.client.connectCalls).toEqual(['wss://203.0.113.1:443', 'wss://203.0.113.2:443']);
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443', 'wss://45.55.10.2:443']);
             expect(h.health.connectedNodes()).toBe(1);
 
             await h.supervisor.stop();
@@ -1541,13 +1572,13 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ ports: [443, 80], backoffBaseMs: 600000 });
-            h.client.script('wss://203.0.113.1:80', 'ok');
-            h.client.script('wss://203.0.113.2:443', 'ok');
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+            h.client.script('wss://45.55.10.1:80', 'ok');
+            h.client.script('wss://45.55.10.2:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
             await h.supervisor.start();
             await h.settle();
-            expect(h.client.connections[0]?.url).toBe('wss://203.0.113.1:80');
+            expect(h.client.connections[0]?.url).toBe('wss://45.55.10.1:80');
 
             // Drop the session: with a huge base backoff the node would stay dark for minutes.
             h.client.connections[0]?.callbacks.onClose({ code: 1000, reason: 'bye' });
@@ -1556,12 +1587,12 @@ describe('stream supervisor', () => {
 
             // The next successful crawl reports a new preferred IP: due immediately, and the
             // stale last-good URL for the old IP is not dialed.
-            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.2')]);
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.2')]);
             await h.tick(200);
 
             const redial = h.client.connectCalls.slice(2);
-            expect(redial[0]).toBe('wss://203.0.113.2:443');
-            expect(redial).not.toContain('wss://203.0.113.1:80');
+            expect(redial[0]).toBe('wss://45.55.10.2:443');
+            expect(redial).not.toContain('wss://45.55.10.1:80');
             expect(h.health.connectedNodes()).toBe(1);
 
             await h.supervisor.stop();

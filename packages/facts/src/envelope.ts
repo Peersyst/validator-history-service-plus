@@ -51,7 +51,6 @@ export const shapeByTable: Record<FactTable, FactShape> = {
 
 type FactEnvelope<Table extends FactTable, Payload> = {
     readonly table: Table;
-    readonly observedAt: Date;
     readonly payload: Payload;
 };
 

@@ -85,10 +85,46 @@ describe('validation deduper', () => {
         deduper.firstSeen(key({ ledgerIndex: ledgerIndex(Number.MAX_SAFE_INTEGER - 1) }), 100);
         expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(100) }), 100)).toBe(false);
 
-        // Filling the tracked-ledger cap evicts the oldest indexes instead of growing forever.
+        // Flooding past the tracked-ledger cap with far-future indexes evicts those far-future entries
+        // furthest-first, never the honest near-tip one inside the protected window: ledger 100 stays
+        // deduped rather than being wiped as the lowest index the way the old cap would have done.
         for (let i = 0; i < 1200; i++) {
             deduper.firstSeen(key({ ledgerIndex: ledgerIndex(1000 + i) }), 100);
         }
-        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(100) }), 100)).toBe(true);
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(100) }), 100)).toBe(false);
+    });
+
+    it('over the cap evicts entries furthest above the tip first and never the protected window', () => {
+        const deduper = createValidationDeduper();
+        const tip = 100_000;
+
+        // Honest entries inside the protected window around the tip.
+        for (let i = 0; i < 5; i++) {
+            expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(tip - i) }), tip)).toBe(true);
+        }
+
+        // A far-future flood well past tip + slack blows through the hard cap. Each is evicted
+        // furthest-first, so the honest near-tip entries are never touched.
+        for (let i = 0; i < 1100; i++) {
+            deduper.firstSeen(key({ ledgerIndex: ledgerIndex(tip + 1000 + i) }), tip);
+        }
+
+        // The honest window entries still dedup: their memory survived the flood.
+        for (let i = 0; i < 5; i++) {
+            expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(tip - i) }), tip)).toBe(false);
+        }
+    });
+
+    it('falls back to lowest-first eviction over the cap when the tip is null', () => {
+        const deduper = createValidationDeduper();
+
+        // With a null tip there is no protected window, so the cap degrades to evicting the lowest indexes.
+        for (let i = 0; i < 1100; i++) {
+            deduper.firstSeen(key({ ledgerIndex: ledgerIndex(1000 + i) }), null);
+        }
+
+        // The lowest index was forgotten, while a recent high index stays tracked.
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(1000) }), null)).toBe(true);
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(2099) }), null)).toBe(false);
     });
 });

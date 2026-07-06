@@ -1,4 +1,5 @@
 import type { LedgerHash, LedgerIndex, ValidationStatus, ValidatorSigningPublicKey } from '@vhs-plus/domain';
+import { VALIDATION_AHEAD_SLACK_LEDGERS } from './ledger-quorum.ts';
 
 /**
  * The first-arrival dedup key: `status` is part of the key so a later `full` is still recorded
@@ -28,9 +29,12 @@ export interface ValidationDeduper {
 // are forgotten.
 const PRUNE_WINDOW_LEDGERS = 256;
 
-// Hard cap on tracked ledgers. The corroborated-tip prune is the normal path. This backstop keeps
-// memory bounded even when distinct unauthenticated far-future indexes land faster than the
-// tip-anchored prune forgets them.
+// Hard cap on tracked ledgers, a backstop for the null-tip startup path and any far-future index the
+// converter pre-filter did not stop. The tip-anchored prune is the normal path; only ledgers above the
+// tip escape it, so over the cap the eviction removes entries furthest above tip + slack first. The
+// protected window [tip - PRUNE_WINDOW_LEDGERS, tip + slack] holds the honest hot-window entries and is
+// never cut while any above-window entry remains, so a far-future flood can no longer evict the honest
+// near-tip memory. With a null tip there is no window, so it falls back to lowest-first.
 const MAX_TRACKED_LEDGERS = 1024;
 
 /** Build the deduper. Memory stays bounded by pruning ledgers that fall behind the window. */
@@ -61,7 +65,7 @@ export function createValidationDeduper(): ValidationDeduper {
                 keys = new Set();
                 byLedger.set(key.ledgerIndex, keys);
                 if (byLedger.size > MAX_TRACKED_LEDGERS) {
-                    evictLowestLedgers(byLedger, byLedger.size - MAX_TRACKED_LEDGERS);
+                    evictOverCap(byLedger, byLedger.size - MAX_TRACKED_LEDGERS, corroboratedTip);
                 }
             }
             if (keys.has(id)) {
@@ -85,6 +89,30 @@ export function createValidationDeduper(): ValidationDeduper {
 
 function dedupId(key: ValidationDedupKey): string {
     return `${key.validationPublicKey}\0${key.ledgerHash}\0${key.status}`;
+}
+
+// Over the cap, evict the entries furthest above the protected window first: they are the only ones the
+// tip-anchored prune cannot reclaim, so they are what actually accumulates under a far-future flood.
+// Only after none remain above the window does it fall back to lowest-first, which drops the below-window
+// tail before ever touching the protected window. A null tip has no window, so it degrades to lowest-first.
+function evictOverCap(byLedger: Map<number, Set<string>>, count: number, corroboratedTip: number | null): void {
+    if (corroboratedTip === null) {
+        evictLowestLedgers(byLedger, count);
+        return;
+    }
+    const protectedUpper = corroboratedTip + VALIDATION_AHEAD_SLACK_LEDGERS;
+    const aboveWindow = [...byLedger.keys()].filter((index) => index > protectedUpper).sort((a, b) => b - a);
+    let removed = 0;
+    for (const index of aboveWindow) {
+        if (removed >= count) {
+            break;
+        }
+        byLedger.delete(index);
+        removed++;
+    }
+    if (removed < count) {
+        evictLowestLedgers(byLedger, count - removed);
+    }
 }
 
 function evictLowestLedgers(byLedger: Map<number, Set<string>>, count: number): void {

@@ -1,9 +1,11 @@
 export { Result } from 'better-result';
+export * from './amendment-vote.ts';
+export * from './changelog.ts';
 export * from './crawl-result.ts';
-export * from './endpoint-provenance.ts';
 export * from './flag-ledger.ts';
 export * from './node-coverage.ts';
 export * from './observations.ts';
+export * from './provenance.ts';
 export * from './values/amendment-id.ts';
 export * from './values/crawl-run-id.ts';
 export * from './values/ledger-hash.ts';

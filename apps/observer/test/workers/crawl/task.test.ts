@@ -144,7 +144,7 @@ describe('createCrawlTask', () => {
                         {
                             publicKey: 'P',
                             type: 'out',
-                            ip: '203.0.113.7',
+                            ip: '45.55.10.7',
                             port: null,
                             completeLedgers: '100-200',
                             version: '2.0.0',
@@ -163,7 +163,7 @@ describe('createCrawlTask', () => {
         // Node observations were persisted and the successful crawl data was handed over.
         expect(r.observations).toHaveLength(1);
         expect(snapshots).toHaveLength(1);
-        expect(snapshots[0]).toEqual([{ nodePublicKey: 'P', ip: '203.0.113.7', source: 'listed' }]);
+        expect(snapshots[0]).toEqual([{ nodePublicKey: 'P', ip: '45.55.10.7', source: 'listed' }]);
     });
 
     it('does not call the successful-crawl handler after a failed or timed-out crawl', async () => {

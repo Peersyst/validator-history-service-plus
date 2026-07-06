@@ -109,7 +109,7 @@ const STABLE_SESSION_MS = 60_000;
 export class StreamSupervisor implements Component {
     readonly name = 'stream-supervisor';
     private readonly deps: StreamSupervisorDeps;
-    private readonly entries = new Map<string, CandidateEntry>();
+    private readonly entries = new Map<NodePublicKey, CandidateEntry>();
     private readonly attempts = new Set<Promise<void>>();
     private timer?: NodeJS.Timeout | undefined;
     private running = false;
@@ -176,7 +176,7 @@ export class StreamSupervisor implements Component {
             return;
         }
         const snapshot = this.deps.candidates.snapshot();
-        const byKey = new Map(snapshot.map((c) => [c.nodePublicKey as string, c]));
+        const byKey = new Map(snapshot.map((c) => [c.nodePublicKey, c]));
 
         // A candidate that left the registry stops pending attempts and cooldown state, but an
         // already-open subscribed session stays open.
@@ -188,11 +188,11 @@ export class StreamSupervisor implements Component {
                 entry.state.abort.abort();
             }
             this.entries.delete(key);
-            this.deps.ledgerQuorum.evict(key as NodePublicKey);
+            this.deps.ledgerQuorum.evict(key);
         }
 
         for (const candidate of snapshot) {
-            const key = candidate.nodePublicKey as string;
+            const key = candidate.nodePublicKey;
             const entry = this.entries.get(key);
             if (entry === undefined) {
                 this.entries.set(key, { candidate, state: { kind: 'idle' }, lastGoodUrl: null });
@@ -443,8 +443,8 @@ export class StreamSupervisor implements Component {
             const result = parseStreamMessage(json);
             switch (result.kind) {
                 case 'message': {
-                    // Ledger messages drive the stale-validation watermark, so they run the quorum path
-                    // where an uncorroborated far-future report writes no ledger fact and moves no cutoff.
+                    // Ledger messages drive the corroborated tip, so they run the quorum path where an
+                    // uncorroborated far-future report writes no ledger fact and moves no cutoff.
                     if (result.message.type === 'ledger') {
                         this.dispatchLedgerMessage(node, result.message, arrivalTime);
                         return;
@@ -519,11 +519,10 @@ export class StreamSupervisor implements Component {
     }
 
     /**
-     * Ledger messages set the stale-validation watermark, which is the k-th highest index the connected
-     * nodes report (the quorum rule). A single untrusted node cannot move the cutoff: its far-future
-     * index is stored but only becomes the watermark once at least k connections corroborate it, and the
-     * ledger fact is persisted only once its index is corroborated. Rejection diagnostics from the
-     * converter always flow.
+     * Ledger messages set the corroborated tip, which is the k-th highest index the connected nodes
+     * report (the quorum rule). A single untrusted node cannot move the cutoff: its far-future index is
+     * stored but only becomes the tip once at least k connections corroborate it, and the ledger fact is
+     * persisted only once its index is corroborated. Rejection diagnostics from the converter always flow.
      */
     private dispatchLedgerMessage(
         node: NodePublicKey,
@@ -533,7 +532,7 @@ export class StreamSupervisor implements Component {
         const parsed = parseLedgerIndex(message.raw.ledgerIndex);
         if (Result.isError(parsed)) {
             // Defensive backstop: the wire parser already rejects a non-integer index, so this reparse
-            // only guards the watermark against a fractional, negative, or unsafe value reaching it.
+            // only guards the tip against a fractional, negative, or unsafe value reaching it.
             this.rejectInvalidLedgerIndex(node, message.raw.ledgerIndex, arrivalTime);
             return;
         }
@@ -559,8 +558,8 @@ export class StreamSupervisor implements Component {
         if (facts.some((fact) => fact.table === 'ledger')) {
             if (this.deps.ledgerQuorum.shouldWarnFarFuture(node, ledgerIndex)) {
                 this.deps.logger.warn(
-                    { module: 'streams', data: { node, index: ledgerIndex, watermark: this.deps.ledgerQuorum.tip() } },
-                    'stream ledger far past corroborated watermark from a single node',
+                    { module: 'streams', data: { node, index: ledgerIndex, tip: this.deps.ledgerQuorum.tip() } },
+                    'stream ledger far past corroborated tip from a single node',
                 );
             }
             this.deps.ledgerQuorum.report(node, ledgerIndex);

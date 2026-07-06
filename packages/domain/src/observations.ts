@@ -49,24 +49,6 @@ export interface NodeObservation {
 }
 
 /**
- * One observed node software version, queued as a `node_version` changelog fact after a write path
- * has decided the version actually changed (see {@link firstObservationOrChanged}), so `observedAt` stamps
- * the change time (`changed_at`).
- */
-export interface NodeVersionObservation {
-    readonly nodePublicKey: NodePublicKey;
-    readonly observedAt: Date;
-    readonly version: string;
-}
-
-/** One observed node `server_state`. Listed-only observations have version, not state. */
-export interface NodeStateObservation {
-    readonly nodePublicKey: NodePublicKey;
-    readonly observedAt: Date;
-    readonly serverState: string;
-}
-
-/**
  * One node's ledger coverage at one crawl. Unlike the changelogs this is not a queued fact: it goes
  * through the store facade, which reads the node's current coverage row and updates it in place or
  * opens a new prune epoch (see {@link decideNodeCoverage}). `direct` lets the store keep a stale

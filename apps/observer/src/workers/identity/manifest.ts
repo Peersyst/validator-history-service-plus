@@ -180,7 +180,6 @@ export class ManifestBackfillQueue implements Component {
             // mapping the writer never accepted.
             enqueueFactThenWarmCache(this.opts.writer, this.opts.cache, {
                 table: 'manifest',
-                observedAt,
                 payload: manifest,
             });
             this.recordSuccess(key);

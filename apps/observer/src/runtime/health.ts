@@ -48,7 +48,7 @@ export class HealthServer implements Component {
     }
 
     private readonly onServerError = (error: Error): void => {
-        this.logger.error({ module: 'health', err: error }, 'health server error after listen');
+        this.logger.error({ module: 'health-server', err: error }, 'health server error after listen');
     };
 
     async stop(): Promise<void> {

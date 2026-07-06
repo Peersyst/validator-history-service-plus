@@ -55,6 +55,28 @@ export interface Config {
 
 const DEFAULT_DATABASE_URL = 'postgres://vhs:vhs@localhost:55432/vhs_plus';
 
+// A genuinely absent variable keeps its default (dev convenience). A present-but-empty or whitespace
+// value is a misconfiguration, not a request for the default, so it fails fast like the other knobs.
+function parseNetwork(value: string | undefined): string {
+    if (value === undefined) {
+        return 'mainnet';
+    }
+    if (value.trim() === '') {
+        throw new Error(`Invalid NETWORK '${value}', expected a non-empty string`);
+    }
+    return value;
+}
+
+function parseDatabaseUrl(value: string | undefined): string {
+    if (value === undefined) {
+        return DEFAULT_DATABASE_URL;
+    }
+    if (value.trim() === '') {
+        throw new Error(`Invalid DATABASE_URL '${value}', expected a non-empty connection string`);
+    }
+    return value;
+}
+
 const LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error'];
 
 function parseLogLevel(value: string | undefined): LogLevel {
@@ -283,7 +305,7 @@ function readVersion(): string {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-    const network = env.NETWORK ?? 'mainnet';
+    const network = parseNetwork(env.NETWORK);
     const writerMaxBufferedFacts = parsePositiveInt('WRITER_MAX_BUFFERED_FACTS', env.WRITER_MAX_BUFFERED_FACTS, 100000);
     const writerBatchSize = parsePositiveInt('WRITER_BATCH_SIZE', env.WRITER_BATCH_SIZE, 1000);
     if (writerBatchSize > writerMaxBufferedFacts) {
@@ -327,6 +349,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             `Invalid VALIDATION_HOT_WINDOW_LEDGERS '${validationHotWindowLedgers}', must be at least '${VALIDATION_HOT_WINDOW_MIN_LEDGERS}' and an exact multiple of VALIDATION_PARTITION_LEDGERS '${VALIDATION_PARTITION_LEDGERS}'`,
         );
     }
+    const streamValidationMaxLedgerLag = parsePositiveInt(
+        'STREAM_VALIDATION_MAX_LEDGER_LAG',
+        env.STREAM_VALIDATION_MAX_LEDGER_LAG,
+        256,
+    );
+    if (streamValidationMaxLedgerLag > validationHotWindowLedgers) {
+        // The two knobs set the near-tip lower bound independently: the converter drops a validation
+        // below tip - lag, the quorum admits one only above tip - hotWindow. A lag wider than the window
+        // lets the converter dedup and signature-verify validations the admission gate then drops as
+        // outside_hot_window, paying CPU for facts that never land. Keep the lag inside the window.
+        throw new Error(
+            `Invalid STREAM_VALIDATION_MAX_LEDGER_LAG '${streamValidationMaxLedgerLag}', must not exceed VALIDATION_HOT_WINDOW_LEDGERS '${validationHotWindowLedgers}'`,
+        );
+    }
     const rollupHourlyRetentionDays = parsePositiveInt(
         'ROLLUP_HOURLY_RETENTION_DAYS',
         env.ROLLUP_HOURLY_RETENTION_DAYS,
@@ -349,7 +385,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         logLevel: parseLogLevel(env.LOG_LEVEL),
         healthPort: parsePort('HEALTH_PORT', env.HEALTH_PORT, 8080),
         heartbeatIntervalMs: parsePositiveInt('HEARTBEAT_INTERVAL_MS', env.HEARTBEAT_INTERVAL_MS, 30000),
-        databaseUrl: env.DATABASE_URL || DEFAULT_DATABASE_URL,
+        databaseUrl: parseDatabaseUrl(env.DATABASE_URL),
         writerMaxBufferedFacts,
         writerBatchSize,
         writerFlushIntervalMs: parsePositiveInt('WRITER_FLUSH_INTERVAL_MS', env.WRITER_FLUSH_INTERVAL_MS, 1000),
@@ -371,11 +407,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         streamConnectConcurrency: parsePositiveInt('STREAM_CONNECT_CONCURRENCY', env.STREAM_CONNECT_CONCURRENCY, 25),
         streamHealthIntervalMs: parsePositiveInt('STREAM_HEALTH_INTERVAL_MS', env.STREAM_HEALTH_INTERVAL_MS, 30000),
         expectedNetworkId: parseOptionalNonNegativeInt('NETWORK_ID', env.NETWORK_ID, defaultNetworkId(network)),
-        streamValidationMaxLedgerLag: parsePositiveInt(
-            'STREAM_VALIDATION_MAX_LEDGER_LAG',
-            env.STREAM_VALIDATION_MAX_LEDGER_LAG,
-            256,
-        ),
+        streamValidationMaxLedgerLag,
         validationHotWindowLedgers,
         compactionIntervalMs: parsePositiveInt('COMPACTION_INTERVAL_MS', env.COMPACTION_INTERVAL_MS, 300000),
         rollupHourlyRetentionDays,

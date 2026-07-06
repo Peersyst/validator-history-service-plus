@@ -18,7 +18,7 @@ describe('toIPv4Address', () => {
 describe('isPublicIp', () => {
     it('accepts globally-routable IPv4 and IPv6 addresses', () => {
         expect(isPublicIp('8.8.8.8')).toBe(true);
-        expect(isPublicIp('203.0.113.10')).toBe(true); // TEST-NET-3, not in any non-public range
+        expect(isPublicIp('1.1.1.1')).toBe(true);
         expect(isPublicIp('2606:4700:4700::1111')).toBe(true);
     });
 
@@ -35,6 +35,51 @@ describe('isPublicIp', () => {
     it('rejects multicast and reserved/broadcast IPv4', () => {
         expect(isPublicIp('224.0.0.1')).toBe(false);
         expect(isPublicIp('255.255.255.255')).toBe(false);
+    });
+
+    it('rejects IETF protocol assignments 192.0.0.0/24 at both edges, allows the adjacent block', () => {
+        expect(isPublicIp('192.0.0.0')).toBe(false);
+        expect(isPublicIp('192.0.0.255')).toBe(false);
+        expect(isPublicIp('192.0.1.1')).toBe(true); // 192.0.1.0/24 is not reserved
+    });
+
+    it('rejects TEST-NET-1 192.0.2.0/24 at both edges, allows the adjacent block', () => {
+        expect(isPublicIp('192.0.2.0')).toBe(false);
+        expect(isPublicIp('192.0.2.255')).toBe(false);
+        expect(isPublicIp('192.0.3.0')).toBe(true);
+    });
+
+    it('rejects 6to4 relay anycast 192.88.99.0/24 at both edges, allows the neighbors', () => {
+        expect(isPublicIp('192.88.99.0')).toBe(false);
+        expect(isPublicIp('192.88.99.255')).toBe(false);
+        expect(isPublicIp('192.88.98.255')).toBe(true);
+        expect(isPublicIp('192.88.100.0')).toBe(true);
+    });
+
+    it('rejects the benchmarking range 198.18.0.0/15 across both /24s, allows the neighbors', () => {
+        expect(isPublicIp('198.18.0.0')).toBe(false);
+        expect(isPublicIp('198.19.255.255')).toBe(false);
+        expect(isPublicIp('198.17.255.255')).toBe(true);
+        expect(isPublicIp('198.20.0.0')).toBe(true);
+    });
+
+    it('rejects TEST-NET-2 198.51.100.0/24 at both edges, allows the neighbors', () => {
+        expect(isPublicIp('198.51.100.0')).toBe(false);
+        expect(isPublicIp('198.51.100.255')).toBe(false);
+        expect(isPublicIp('198.51.99.255')).toBe(true);
+        expect(isPublicIp('198.51.101.0')).toBe(true);
+    });
+
+    it('rejects TEST-NET-3 203.0.113.0/24 at both edges, allows the neighbors', () => {
+        expect(isPublicIp('203.0.113.0')).toBe(false);
+        expect(isPublicIp('203.0.113.255')).toBe(false);
+        expect(isPublicIp('203.0.112.255')).toBe(true);
+        expect(isPublicIp('203.0.114.0')).toBe(true);
+    });
+
+    it('fails closed on IPv6 forms embedding a newly blocked special-use IPv4', () => {
+        expect(isPublicIp('::ffff:198.18.0.1')).toBe(false); // v4-mapped benchmarking IP
+        expect(isPublicIp('::ffff:203.0.113.10')).toBe(false); // v4-mapped TEST-NET-3
     });
 
     it('rejects loopback, link-local, unique-local, and multicast IPv6', () => {

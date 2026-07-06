@@ -1,10 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import {
-    decideNodeCoverage,
-    firstObservationOrChanged,
-    type NodeCoverageObservation,
-    type NodeCoverageCurrent,
-} from '../src/index.ts';
+import { decideNodeCoverage, type NodeCoverageObservation, type NodeCoverageCurrent } from '../src/index.ts';
 
 const key = 'N1' as NodeCoverageObservation['nodePublicKey'];
 const at = new Date('2026-06-01T00:00:00.000Z');
@@ -21,14 +16,6 @@ function coverage(over: Partial<NodeCoverageObservation> = {}): NodeCoverageObse
         ...over,
     };
 }
-
-describe('firstObservationOrChanged', () => {
-    it('accepts first observations and changed values only', () => {
-        expect(firstObservationOrChanged(undefined, '2.0.0')).toBe(true);
-        expect(firstObservationOrChanged('2.0.0', '2.1.0')).toBe(true);
-        expect(firstObservationOrChanged('2.0.0', '2.0.0')).toBe(false);
-    });
-});
 
 describe('decideNodeCoverage', () => {
     it('inserts the first epoch with the full span when the first sighting is direct', () => {

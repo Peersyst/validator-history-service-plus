@@ -65,7 +65,6 @@ export function createStreamHealthTask(deps: {
             const observedAt = now();
             deps.writer.enqueue({
                 table: 'observer_status',
-                observedAt,
                 payload: deps.health.snapshot({ observedAt, version: deps.version }),
             });
         },

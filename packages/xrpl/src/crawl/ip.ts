@@ -22,7 +22,13 @@ NON_PUBLIC.addSubnet('100.64.0.0', 10, 'ipv4'); // carrier-grade NAT
 NON_PUBLIC.addSubnet('127.0.0.0', 8, 'ipv4'); // loopback
 NON_PUBLIC.addSubnet('169.254.0.0', 16, 'ipv4'); // link-local (incl. cloud metadata)
 NON_PUBLIC.addSubnet('172.16.0.0', 12, 'ipv4'); // private
+NON_PUBLIC.addSubnet('192.0.0.0', 24, 'ipv4'); // IETF protocol assignments (incl. DNS64 discovery)
+NON_PUBLIC.addSubnet('192.0.2.0', 24, 'ipv4'); // TEST-NET-1 (documentation)
+NON_PUBLIC.addSubnet('192.88.99.0', 24, 'ipv4'); // 6to4 relay anycast
 NON_PUBLIC.addSubnet('192.168.0.0', 16, 'ipv4'); // private
+NON_PUBLIC.addSubnet('198.18.0.0', 15, 'ipv4'); // benchmarking (service-mesh internal virtual IPs)
+NON_PUBLIC.addSubnet('198.51.100.0', 24, 'ipv4'); // TEST-NET-2 (documentation)
+NON_PUBLIC.addSubnet('203.0.113.0', 24, 'ipv4'); // TEST-NET-3 (documentation)
 NON_PUBLIC.addSubnet('224.0.0.0', 4, 'ipv4'); // multicast
 NON_PUBLIC.addSubnet('240.0.0.0', 4, 'ipv4'); // reserved (incl. 255.255.255.255 broadcast)
 NON_PUBLIC.addSubnet('::1', 128, 'ipv6'); // loopback

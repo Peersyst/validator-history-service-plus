@@ -35,6 +35,7 @@ import {
 } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ValidationDeduper } from './deduper.ts';
+import { VALIDATION_AHEAD_SLACK_LEDGERS } from './ledger-quorum.ts';
 
 const VALIDATION_RECEIVED_STREAM_TYPE = 'validationReceived';
 const LEDGER_CLOSED_STREAM_TYPE = 'ledgerClosed';
@@ -120,6 +121,26 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         );
         return [];
     }
+    // Cheap pre-filter protecting the deduper, not the admission owner. The supervisor's admitValidation
+    // gate stays the admission gate with node-attributed diagnostics; this only stops an index far above
+    // the tip from claiming a dedup slot that the tip-anchored prune could never reclaim, so a hostile
+    // node cannot poison dedup memory with far-future indexes before that gate later drops the fact. A
+    // null tip keeps current behavior (no upper bound), mirroring the stale check.
+    if (isFarFutureValidationLedger(ledgerIndex.value, ctx.latestLedgerIndex)) {
+        ctx.logger.debug(
+            {
+                module: 'streams',
+                data: {
+                    streamType: VALIDATION_RECEIVED_STREAM_TYPE,
+                    reason: 'far_future_validation_ledger',
+                    ledgerIndex: ledgerIndex.value,
+                    latestLedgerIndex: ctx.latestLedgerIndex,
+                },
+            },
+            'stream validation ignored',
+        );
+        return [];
+    }
 
     const validationManifest = decodeValidationManifest(raw, ctx);
     const attribution = resolveValidatorMasterKey(raw, ctx, validationManifest);
@@ -147,7 +168,7 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     const accepted = ctx.deduper.firstSeen(dedupKey, ctx.latestLedgerIndex ?? null);
     if (!accepted) {
         return validationManifest.kind === 'verified'
-            ? [{ table: 'manifest', observedAt: ctx.arrivalTime, payload: validationManifest.manifest }]
+            ? [{ table: 'manifest', payload: validationManifest.manifest }]
             : [];
     }
 
@@ -172,7 +193,6 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     const facts: Fact[] = [
         {
             table: 'validation',
-            observedAt: ctx.arrivalTime,
             payload: {
                 validatorMasterKey: attribution.masterKey,
                 ledgerIndex: ledgerIndex.value,
@@ -185,7 +205,7 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         },
     ];
     if (validationManifest.kind === 'verified') {
-        facts.push({ table: 'manifest', observedAt: ctx.arrivalTime, payload: validationManifest.manifest });
+        facts.push({ table: 'manifest', payload: validationManifest.manifest });
     } else if (validationManifest.kind === 'rejected') {
         facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, validationManifest.reason));
     }
@@ -229,7 +249,6 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         } else {
             facts.push({
                 table: 'validator_status',
-                observedAt: ctx.arrivalTime,
                 payload: {
                     validatorMasterKey: attribution.masterKey,
                     changedAt,
@@ -256,7 +275,6 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     }
     facts.push({
         table: 'amendment_vote',
-        observedAt: ctx.arrivalTime,
         payload: {
             validatorMasterKey: attribution.masterKey,
             amendmentIds,
@@ -284,7 +302,6 @@ function ledgerToFacts(raw: RawLedgerClosedMessage, ctx: ConvertContext): readon
     return [
         {
             table: 'ledger',
-            observedAt: ctx.arrivalTime,
             payload: {
                 ledgerIndex: ledgerIndex.value,
                 closeTime: rippleTimeToDate(raw.ledgerTime),
@@ -315,7 +332,7 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
         // cache only after the writer accepts the fact, and only when a non-null manifestHex marks it as
         // decoded from a signature-verified blob. Unverified relayed claims must not poison attribution.
         manifestObservation = { ...decoded.value, observedAt: ctx.arrivalTime };
-        const facts: Fact[] = [{ table: 'manifest', observedAt: ctx.arrivalTime, payload: manifestObservation }];
+        const facts: Fact[] = [{ table: 'manifest', payload: manifestObservation }];
         const claimedMaster = raw.masterKey === null ? null : parseValidatorMasterPublicKey(raw.masterKey);
         if (claimedMaster !== null && !Result.isError(claimedMaster) && claimedMaster.value !== decoded.value.masterKey) {
             const reason = IdentityIngestionEventReason.manifestMasterMismatch;
@@ -363,7 +380,7 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
         revoked: normalized.value.revoked,
         manifestHex: null,
     };
-    return [{ table: 'manifest', observedAt: ctx.arrivalTime, payload: manifestObservation }];
+    return [{ table: 'manifest', payload: manifestObservation }];
 }
 
 function decodeValidationManifest(raw: RawValidationMessage, ctx: ConvertContext): ValidationManifestEvidence {
@@ -461,6 +478,16 @@ function isStaleValidationLedger(
         validationMaxLedgerLag !== null &&
         validationMaxLedgerLag !== undefined &&
         ledgerIndex < latestLedgerIndex - validationMaxLedgerLag
+    );
+}
+
+// The upper-bound twin of the stale check. Shares VALIDATION_AHEAD_SLACK_LEDGERS with the supervisor's
+// admission gate so the ahead-of-tip tolerance cannot diverge between the two. A null tip has no bound.
+function isFarFutureValidationLedger(ledgerIndex: number, latestLedgerIndex: number | null | undefined): boolean {
+    return (
+        latestLedgerIndex !== null &&
+        latestLedgerIndex !== undefined &&
+        ledgerIndex > latestLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS
     );
 }
 

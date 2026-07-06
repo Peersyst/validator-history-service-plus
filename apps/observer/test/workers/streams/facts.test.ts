@@ -220,15 +220,13 @@ describe('streamMessageToFacts', () => {
         expect(verifies).toBe(1);
     });
 
-    it('a junk far-future validation with a failing signature cannot wipe honest dedup memory', () => {
+    it('a junk far-future validation is pre-filtered before it can touch the deduper or verification', () => {
         const deduper = createValidationDeduper();
         const junkLedgerIndex = 9105308231;
         let verifies = 0;
         const countingVerifier: ValidationVerifier = (raw) => {
             verifies++;
-            return raw.ledgerIndex === junkLedgerIndex
-                ? Result.err(new XrplValidationVerifyError('signature_invalid', 'stubbed forgery'))
-                : acceptingVerifier(raw);
+            return acceptingVerifier(raw);
         };
         const tip = { latestLedgerIndex: 105308231, verifyValidation: countingVerifier };
 
@@ -236,17 +234,53 @@ describe('streamMessageToFacts', () => {
         expect(honest.facts.map((f) => f.table)).toEqual(['validation']);
         expect(verifies).toBe(1);
 
-        // The junk copy carries a huge unauthenticated ledger index and fails verification. Its index
-        // must not drive the dedup prune: under the defective anchoring it would wipe the memory of
-        // every honest ledger and each relayed honest copy would pay verification again.
+        // The junk copy sits far above tip + slack. The converter pre-filter drops it before the deduper
+        // and before the ~2.5ms verify, so it can neither claim a dedup slot the tip-anchored prune could
+        // not reclaim nor cost a signature check. This is the cheap guard in front of the admission gate.
         const junk = convert({ ...capturedValidation, ledger_index: String(junkLedgerIndex) }, deduper, tip);
-        expect(junk.facts.some((f) => f.table === 'validation')).toBe(false);
-        expect(verifies).toBe(2);
+        expect(junk.facts).toEqual([]);
+        expect(verifies).toBe(1);
 
-        // A relayed copy of the honest validation is still deduped: no fact and no third verify.
+        // The honest validation's dedup memory is intact: a relayed copy is still deduped with no reverify.
         const relayed = convert(capturedValidation, deduper, tip);
         expect(relayed.facts).toHaveLength(0);
-        expect(verifies).toBe(2);
+        expect(verifies).toBe(1);
+    });
+
+    it('drops a far-future validation above the corroborated tip plus the ahead slack', () => {
+        const tip = 105308231;
+        // Slack is 16 ledgers, so tip + 17 is one past the shared ahead-of-tip bound.
+        const farFuture = convert(
+            { ...capturedValidation, ledger_index: String(tip + 17) },
+            createValidationDeduper(),
+            {
+                latestLedgerIndex: tip,
+                validationMaxLedgerLag: 256,
+            },
+        );
+        // Mirrors the stale drop: no fact and no warn, only a debug log. The supervisor gate is the
+        // admission owner; this pre-filter just keeps the far-future index off the deduper.
+        expect(farFuture.facts).toEqual([]);
+        expect(farFuture.warns).toEqual([]);
+    });
+
+    it('admits a validation exactly at the corroborated tip plus the ahead slack', () => {
+        const tip = 105308231;
+        const atSlack = convert({ ...capturedValidation, ledger_index: String(tip + 16) }, createValidationDeduper(), {
+            latestLedgerIndex: tip,
+            validationMaxLedgerLag: 256,
+        });
+        expect(atSlack.facts[0]).toMatchObject({ table: 'validation' });
+    });
+
+    it('keeps a far-future validation when no tip is known yet (null passthrough)', () => {
+        const farFuture = convert(
+            { ...capturedValidation, ledger_index: String(105308231 + 1_000_000) },
+            createValidationDeduper(),
+            { latestLedgerIndex: null, validationMaxLedgerLag: 256 },
+        );
+        // With a null tip the pre-filter has no upper bound, matching the stale check: the fact still lands.
+        expect(farFuture.facts[0]).toMatchObject({ table: 'validation' });
     });
 
     it('emits a verified validation-carried manifest from a duplicate without a second validation fact', () => {

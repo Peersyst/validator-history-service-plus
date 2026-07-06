@@ -23,7 +23,7 @@ function manifest(over: Partial<ManifestObservation> = {}): ManifestObservation 
 }
 
 function manifestFact(payload: ManifestObservation): Fact {
-    return { table: 'manifest', observedAt: payload.observedAt, payload };
+    return { table: 'manifest', payload };
 }
 
 function harness() {

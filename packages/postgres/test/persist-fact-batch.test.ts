@@ -53,7 +53,6 @@ const validatorKey = (value = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh
 
 const ledgerFact = (): FactForTable<'ledger'> => ({
     table: 'ledger',
-    observedAt,
     payload: {
         ledgerIndex: ledgerIndex(10),
         ledgerHash: ledgerHash(canonicalLedgerHash),
@@ -64,7 +63,6 @@ const ledgerFact = (): FactForTable<'ledger'> => ({
 
 const validationFact = (): FactForTable<'validation'> => ({
     table: 'validation',
-    observedAt,
     payload: {
         validatorMasterKey: validatorKey(),
         ledgerIndex: ledgerIndex(10),
@@ -92,7 +90,6 @@ const manifestSeq = (value: number) => {
 
 const manifestFact = (): FactForTable<'manifest'> => ({
     table: 'manifest',
-    observedAt,
     payload: {
         masterKey: validatorKey(),
         seq: manifestSeq(4),
@@ -105,7 +102,6 @@ const manifestFact = (): FactForTable<'manifest'> => ({
 
 const observerStatusFact = (): FactForTable<'observer_status'> => ({
     table: 'observer_status',
-    observedAt,
     payload: {
         observedAt,
         connectedNodes: 5,
@@ -134,7 +130,6 @@ const amendmentId = (value: string) => {
 
 const validatorStatusFact = (): FactForTable<'validator_status'> => ({
     table: 'validator_status',
-    observedAt,
     payload: {
         validatorMasterKey: validatorKey(),
         changedAt: observedAt,
@@ -145,7 +140,6 @@ const validatorStatusFact = (): FactForTable<'validator_status'> => ({
 
 const amendmentVoteFact = (): FactForTable<'amendment_vote'> => ({
     table: 'amendment_vote',
-    observedAt,
     payload: {
         validatorMasterKey: validatorKey(),
         flagLedgerIndex: ledgerIndex(256),
@@ -156,7 +150,6 @@ const amendmentVoteFact = (): FactForTable<'amendment_vote'> => ({
 
 const collectorEventFact = (): FactForTable<'collector_event'> => ({
     table: 'collector_event',
-    observedAt,
     payload: {
         observedAt,
         kind: 'writer_backpressure',

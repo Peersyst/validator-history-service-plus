@@ -4,6 +4,7 @@ import {
     keepEarliestFirstSeenByKey,
     nodeConnectionSessionIdToNumber,
     nodePublicKeyToString,
+    observationProvenanceReplaces,
     parseNodeConnectionSessionId,
     Result,
     type NodeConnectionCloseReason,
@@ -13,7 +14,7 @@ import {
     type NodeCoverageEpoch,
     type NodeCoverageObservation,
     type NodeObservation,
-    type NodeVersionObservation,
+    type NodePublicKey,
 } from '@vhs-plus/domain';
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
@@ -53,7 +54,7 @@ export interface OpenedNodeConnectionSession {
  */
 export function toNodeAnchors(
     observations: readonly {
-        readonly nodePublicKey: NodeVersionObservation['nodePublicKey'];
+        readonly nodePublicKey: NodePublicKey;
         readonly observedAt: Date;
     }[],
 ): NodeInsert[] {
@@ -383,17 +384,14 @@ function changedNodeVersionRows(
 }
 
 /**
- * Version provenance rule. A direct observation wins and applies whenever the value changed. A
- * listed (second-hand) observation may only apply when there is no current value yet or the current
- * value is itself listed, so a stale peer listing never overwrites a directly observed version (a
- * false downgrade). A node seen directly and then only in listings therefore freezes its version at
- * the last directly observed value until it is reached directly again (see DOCS 5.1 and 6.5).
+ * Version provenance rule: the changelog-append gate ({@link firstObservationOrChanged}) composed
+ * with the shared direct-beats-listed verdict ({@link observationProvenanceReplaces}), so a stale
+ * peer listing never overwrites a directly observed version (a false downgrade). A node seen
+ * directly and then only in listings therefore freezes its version at the last directly observed
+ * value until it is reached directly again (see DOCS 5.1 and 6.5).
  */
 function nodeVersionChanges(current: LatestNodeVersion | undefined, version: string, direct: boolean): boolean {
-    if (!firstObservationOrChanged(current?.version, version)) {
-        return false;
-    }
-    return direct || current === undefined || !current.direct;
+    return firstObservationOrChanged(current?.version, version) && observationProvenanceReplaces(current, { direct });
 }
 
 function changedNodeStateRows(

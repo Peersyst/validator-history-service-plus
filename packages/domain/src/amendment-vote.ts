@@ -1,0 +1,129 @@
+// Domain-only rule for amendment vote transitions. Callers provide the latest persisted vote per
+// (validator, amendment) and this module returns the verdict: changed-only transition rows to
+// append and same-flag contradictions to surface. Persistence mechanics stay with the caller.
+import type { AmendmentVoteSetObservation } from './observations.ts';
+import { amendmentIdToString } from './values/amendment-id.ts';
+import { ledgerIndexToNumber } from './values/ledger-index.ts';
+import { validatorMasterPublicKeyToString } from './values/validator-public-key.ts';
+
+/** The latest known vote for one (validator, amendment) pair, as previously recorded evidence. */
+export interface AmendmentVoteCurrent {
+    readonly vote: boolean;
+    readonly flagLedgerIndex: number;
+}
+
+/**
+ * One derived vote transition or contradiction. Keys are the canonical string forms because prior
+ * state comes back from persistence in string form; the key is validator identity, never node.
+ */
+export interface AmendmentVoteTransition {
+    readonly validatorMasterKey: string;
+    readonly amendmentId: string;
+    readonly changedAt: Date;
+    readonly vote: boolean;
+    readonly flagLedgerIndex: number;
+}
+
+/** Changed-only transitions to append, and same-flag contradictions the caller should quarantine. */
+export interface AmendmentVoteDecision {
+    readonly transitions: readonly AmendmentVoteTransition[];
+    readonly conflicts: readonly AmendmentVoteTransition[];
+}
+
+/**
+ * Decide vote transitions from observed vote sets against the latest known votes, keyed by canonical
+ * validator master key and amendment id strings. Presence in an observed set is a yes, absence is a
+ * no: the set came from an observed pre-flag full validation, so absence is evidence, while a
+ * validator the observer did not see produces no transitions at all. A transition is emitted only
+ * when the vote actually changed, sets older than the latest evidence for an amendment are fenced
+ * out as stale, and contradictory evidence at the same flag ledger becomes a conflict with first
+ * evidence winning.
+ */
+export function decideAmendmentVoteTransitions(
+    observations: readonly AmendmentVoteSetObservation[],
+    latestVotes: ReadonlyMap<string, ReadonlyMap<string, AmendmentVoteCurrent>>,
+): AmendmentVoteDecision {
+    const memory = new Map<string, Map<string, AmendmentVoteCurrent>>();
+    for (const [validatorKey, votes] of latestVotes) {
+        memory.set(validatorKey, new Map(votes));
+    }
+    const transitions: AmendmentVoteTransition[] = [];
+    const pending = new Map<string, boolean>();
+    const conflicts: AmendmentVoteTransition[] = [];
+
+    const push = (transition: AmendmentVoteTransition): void => {
+        const flagKey = transitionFlagKey(transition);
+        const pendingVote = pending.get(flagKey);
+        if (pendingVote !== undefined) {
+            if (pendingVote !== transition.vote) {
+                conflicts.push(transition);
+            }
+            return;
+        }
+        pending.set(flagKey, transition.vote);
+        transitions.push(transition);
+    };
+
+    // Fold in flag-ledger order: folding in arrival order would let a later flag ledger earlier in
+    // the batch fence out an older observation's genuine transition.
+    const ordered = [...observations].sort(
+        (a, b) => ledgerIndexToNumber(a.flagLedgerIndex) - ledgerIndexToNumber(b.flagLedgerIndex),
+    );
+    for (const obs of ordered) {
+        const validatorKey = validatorMasterPublicKeyToString(obs.validatorMasterKey);
+        const flagLedgerIndex = ledgerIndexToNumber(obs.flagLedgerIndex);
+        const observed = new Set(obs.amendmentIds.map((id) => amendmentIdToString(id)));
+        const votes = memory.get(validatorKey) ?? new Map<string, AmendmentVoteCurrent>();
+        memory.set(validatorKey, votes);
+
+        for (const amendmentId of observed) {
+            const previous = votes.get(amendmentId);
+            if (previous !== undefined && flagLedgerIndex < previous.flagLedgerIndex) {
+                continue;
+            }
+            if (previous === undefined || !previous.vote) {
+                push({
+                    validatorMasterKey: validatorKey,
+                    amendmentId,
+                    changedAt: obs.changedAt,
+                    vote: true,
+                    flagLedgerIndex,
+                });
+            }
+            votes.set(amendmentId, { vote: true, flagLedgerIndex });
+        }
+        for (const [amendmentId, previous] of votes) {
+            if (!previous.vote || observed.has(amendmentId)) {
+                continue;
+            }
+            if (flagLedgerIndex === previous.flagLedgerIndex) {
+                // Same flag ledger, contradictory evidence: a yes was already recorded for this
+                // flag and this observed set says absent. Surface it, first evidence wins.
+                conflicts.push({
+                    validatorMasterKey: validatorKey,
+                    amendmentId,
+                    changedAt: obs.changedAt,
+                    vote: false,
+                    flagLedgerIndex,
+                });
+                continue;
+            }
+            if (flagLedgerIndex < previous.flagLedgerIndex) {
+                continue;
+            }
+            push({
+                validatorMasterKey: validatorKey,
+                amendmentId,
+                changedAt: obs.changedAt,
+                vote: false,
+                flagLedgerIndex,
+            });
+            votes.set(amendmentId, { vote: false, flagLedgerIndex });
+        }
+    }
+    return { transitions, conflicts };
+}
+
+function transitionFlagKey(transition: AmendmentVoteTransition): string {
+    return `${transition.validatorMasterKey}\0${transition.amendmentId}\0${transition.flagLedgerIndex}`;
+}

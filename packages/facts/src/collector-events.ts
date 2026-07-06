@@ -53,7 +53,6 @@ export const IdentityIngestionEventReason = {
 export function makeBackpressureEvent(args: { observedAt: Date; dropped: number }): FactForTable<'collector_event'> {
     return {
         table: 'collector_event',
-        observedAt: args.observedAt,
         payload: {
             observedAt: args.observedAt,
             kind: WriterEvent.kind,
@@ -77,7 +76,6 @@ export function makeWriterFlushStalledEvent(args: {
 }): FactForTable<'collector_event'> {
     return {
         table: 'collector_event',
-        observedAt: args.observedAt,
         payload: {
             observedAt: args.observedAt,
             kind: WriterFlushStalledEvent.kind,
@@ -116,7 +114,6 @@ export function makeIdentityIngestionRejectedEvent(args: {
 }): FactForTable<'collector_event'> {
     return {
         table: 'collector_event',
-        observedAt: args.observedAt,
         payload: identityIngestionRejection(args),
     };
 }
@@ -129,7 +126,6 @@ export function makeCrawlIncompleteEvent(args: {
 }): FactForTable<'collector_event'> {
     return {
         table: 'collector_event',
-        observedAt: args.observedAt,
         payload: {
             observedAt: args.observedAt,
             kind: 'crawl_incomplete',
@@ -239,7 +235,6 @@ export function makeStreamLedgerRejectedEvent(args: {
 }): FactForTable<'collector_event'> {
     return {
         table: 'collector_event',
-        observedAt: args.observedAt,
         payload: {
             observedAt: args.observedAt,
             kind: 'stream_message_rejected',
@@ -265,7 +260,6 @@ export function makeStreamValidationRejectedEvent(args: {
 }): FactForTable<'collector_event'> {
     return {
         table: 'collector_event',
-        observedAt: args.observedAt,
         payload: {
             observedAt: args.observedAt,
             kind: 'stream_validation_rejected',
@@ -284,7 +278,6 @@ function streamEvent(
 ): FactForTable<'collector_event'> {
     return {
         table: 'collector_event',
-        observedAt,
         payload: { observedAt, kind, ...fields },
     };
 }

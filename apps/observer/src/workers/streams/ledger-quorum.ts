@@ -17,8 +17,9 @@ const FAR_FUTURE_LEDGER_LOG_GAP = 1024;
 // the k-th-highest quorum statistic lags the true tip by the honest close-time skew between connections,
 // so an honest validation for ledger N can land while the corroborated tip still reads N-few. This slack
 // is the ahead-of-tip tolerance the admission gate adds on top of that quorum lag, so honest tip
-// validations are admitted while an absurd far-future index is still dropped.
-const VALIDATION_AHEAD_SLACK_LEDGERS = 16;
+// validations are admitted while an absurd far-future index is still dropped. Exported so the converter
+// pre-filter and the deduper eviction share this one bound with the admission gate and cannot diverge.
+export const VALIDATION_AHEAD_SLACK_LEDGERS = 16;
 
 /**
  * The ledger quorum: the observer's chain-tip trust policy. It corroborates a tip across a quorum of

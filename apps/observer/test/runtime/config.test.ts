@@ -237,8 +237,28 @@ describe('config', () => {
         expect(config.writerFlushIntervalMs).toBe(250);
     });
 
-    it('falls back to the default datastore when DATABASE_URL is empty', () => {
-        expect(loadConfig({ DATABASE_URL: '' }).databaseUrl).toBe('postgres://vhs:vhs@localhost:55432/vhs_plus');
+    it('defaults DATABASE_URL only when the variable is genuinely absent', () => {
+        // An absent variable keeps the dev-convenience default.
+        expect(loadConfig({}).databaseUrl).toBe('postgres://vhs:vhs@localhost:55432/vhs_plus');
+        // A present-but-empty or whitespace value is a misconfiguration, not a request for the default.
+        expect(() => loadConfig({ DATABASE_URL: '' })).toThrow(/Invalid DATABASE_URL/);
+        expect(() => loadConfig({ DATABASE_URL: '   ' })).toThrow(/Invalid DATABASE_URL/);
+    });
+
+    it('defaults NETWORK only when the variable is genuinely absent', () => {
+        expect(loadConfig({}).network).toBe('mainnet');
+        expect(() => loadConfig({ NETWORK: '' })).toThrow(/Invalid NETWORK/);
+        expect(() => loadConfig({ NETWORK: '   ' })).toThrow(/Invalid NETWORK/);
+    });
+
+    it('rejects a validation ledger lag wider than the hot window, accepting them equal', () => {
+        // A lag above the window makes the converter dedup and verify validations the gate then drops.
+        expect(() =>
+            loadConfig({ STREAM_VALIDATION_MAX_LEDGER_LAG: '1025', VALIDATION_HOT_WINDOW_LEDGERS: '1024' }),
+        ).toThrow(/Invalid STREAM_VALIDATION_MAX_LEDGER_LAG/);
+        // The boundary where lag equals the window is allowed.
+        const config = loadConfig({ STREAM_VALIDATION_MAX_LEDGER_LAG: '1024', VALIDATION_HOT_WINDOW_LEDGERS: '1024' });
+        expect(config.streamValidationMaxLedgerLag).toBe(1024);
     });
 
     it('throws when WRITER_BATCH_SIZE exceeds WRITER_MAX_BUFFERED_FACTS', () => {

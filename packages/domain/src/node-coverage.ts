@@ -3,11 +3,6 @@
 // open a new prune epoch. The store owns coverage state, and IO stays at that boundary.
 import type { NodeCoverageObservation } from './observations.ts';
 
-/** A changelog row is appended on the first observed value or when the value changes. */
-export function firstObservationOrChanged(prev: string | undefined, next: string): boolean {
-    return prev === undefined || prev !== next;
-}
-
 /** The current coverage row fields the prune decision needs. */
 export interface NodeCoverageCurrent {
     readonly oldestLedger: number | null;

@@ -53,7 +53,7 @@ describe('health-server', () => {
         expect(() => underlying.emit('error', new Error('boom'))).not.toThrow();
 
         expect(errors).toHaveLength(1);
-        expect(errors[0]).toMatchObject({ module: 'health' });
+        expect(errors[0]).toMatchObject({ module: 'health-server' });
         expect(String((errors[0] as ErrorLogFields).err)).toContain('boom');
 
         await server.stop();

@@ -28,7 +28,7 @@ const graph: Record<string, RawCrawl> = {
             {
                 publicKey: 'A',
                 type: 'out',
-                ip: '203.0.113.1',
+                ip: '45.55.10.1',
                 port: 51235,
                 completeLedgers: '150-200',
                 version: '2.0.0',
@@ -46,7 +46,7 @@ const graph: Record<string, RawCrawl> = {
             {
                 publicKey: 'C',
                 type: 'out',
-                ip: '203.0.113.3',
+                ip: '45.55.10.3',
                 port: 51235,
                 completeLedgers: '100000-200000',
                 version: '2.0.0',
@@ -54,13 +54,13 @@ const graph: Record<string, RawCrawl> = {
             },
         ],
     },
-    '203.0.113.1': {
+    '45.55.10.1': {
         thisNode: server('A', '150-200'),
         peers: [
             {
                 publicKey: 'S',
                 type: 'in',
-                ip: '203.0.113.9',
+                ip: '45.55.10.9',
                 port: 51235,
                 completeLedgers: '100-200',
                 version: '2.0.0',
@@ -69,7 +69,7 @@ const graph: Record<string, RawCrawl> = {
             {
                 publicKey: 'E',
                 type: 'out',
-                ip: '203.0.113.5',
+                ip: '45.55.10.5',
                 port: 51235,
                 completeLedgers: '150-200',
                 version: '2.0.0',
@@ -77,7 +77,7 @@ const graph: Record<string, RawCrawl> = {
             },
         ],
     },
-    '203.0.113.5': { thisNode: server('E', '150-200'), peers: [] },
+    '45.55.10.5': { thisNode: server('E', '150-200'), peers: [] },
 };
 
 const graphFetcher: CrawlFetcher = async (host) => {
@@ -119,7 +119,7 @@ describe('crawl', () => {
 
     it('reports success with a failed-fetch count when a peer is unreachable', async () => {
         const fetcher: CrawlFetcher = async (host) => {
-            if (host === '203.0.113.1') {
+            if (host === '45.55.10.1') {
                 return { ok: false, reason: 'error' };
             }
             return graphFetcher(host, undefined, new AbortController().signal);
@@ -186,7 +186,7 @@ describe('crawl', () => {
                     {
                         publicKey: 'A',
                         type: 'out',
-                        ip: '203.0.113.1',
+                        ip: '45.55.10.1',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
@@ -194,13 +194,13 @@ describe('crawl', () => {
                     },
                 ],
             },
-            '203.0.113.1': {
+            '45.55.10.1': {
                 thisNode: server('A', '150-200'),
                 peers: [
                     {
                         publicKey: 'P',
                         type: 'out',
-                        ip: '203.0.113.7',
+                        ip: '45.55.10.7',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
@@ -208,7 +208,7 @@ describe('crawl', () => {
                     },
                 ],
             },
-            '203.0.113.7': { thisNode: server('P', '150-200', { version: '9.9.9' }), peers: [] },
+            '45.55.10.7': { thisNode: server('P', '150-200', { version: '9.9.9' }), peers: [] },
         };
         const fetcher: CrawlFetcher = async (host) => {
             const node = shadowGraph[host];
@@ -228,7 +228,7 @@ describe('crawl', () => {
                     {
                         publicKey: 'P',
                         type: 'out',
-                        ip: '203.0.113.9',
+                        ip: '45.55.10.9',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '1.0.0',
@@ -237,7 +237,7 @@ describe('crawl', () => {
                     {
                         publicKey: 'A',
                         type: 'out',
-                        ip: '203.0.113.1',
+                        ip: '45.55.10.1',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
@@ -245,13 +245,13 @@ describe('crawl', () => {
                     },
                 ],
             },
-            '203.0.113.1': {
+            '45.55.10.1': {
                 thisNode: server('A', '150-200'),
                 peers: [
                     {
                         publicKey: 'P',
                         type: 'out',
-                        ip: '203.0.113.7',
+                        ip: '45.55.10.7',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
@@ -259,10 +259,10 @@ describe('crawl', () => {
                     },
                 ],
             },
-            '203.0.113.7': { thisNode: server('P', '150-200', { version: '9.9.9' }), peers: [] },
+            '45.55.10.7': { thisNode: server('P', '150-200', { version: '9.9.9' }), peers: [] },
         };
         const fetcher: CrawlFetcher = async (host) => {
-            if (host === '203.0.113.9') {
+            if (host === '45.55.10.9') {
                 return { ok: false, reason: 'timeout' };
             }
             const node = shadowGraph[host];
@@ -305,10 +305,10 @@ describe('stream candidates', () => {
         const candidates = candidatesByKey(data);
         // B has no ip, C is out of range: neither becomes a candidate.
         expect([...candidates.keys()].sort()).toEqual(['A', 'E', 'S']);
-        expect(candidates.get('A')).toEqual({ nodePublicKey: 'A', ip: '203.0.113.1', source: 'direct' });
-        expect(candidates.get('E')).toEqual({ nodePublicKey: 'E', ip: '203.0.113.5', source: 'direct' });
+        expect(candidates.get('A')).toEqual({ nodePublicKey: 'A', ip: '45.55.10.1', source: 'direct' });
+        expect(candidates.get('E')).toEqual({ nodePublicKey: 'E', ip: '45.55.10.5', source: 'direct' });
         // S was reached through the configured seed host, so its only candidate ip is its listing by A.
-        expect(candidates.get('S')).toEqual({ nodePublicKey: 'S', ip: '203.0.113.9', source: 'listed' });
+        expect(candidates.get('S')).toEqual({ nodePublicKey: 'S', ip: '45.55.10.9', source: 'listed' });
     });
 
     it('never turns private, loopback, link-local, or hostname peer ips into candidates', async () => {
@@ -337,8 +337,8 @@ describe('stream candidates', () => {
 
     it('does not make a configured seed host a candidate, even when the seed is a public ip', async () => {
         const data = await crawl(
-            [{ host: '203.0.113.50', port: 51235 }],
-            deps(fetcherFor({ '203.0.113.50': { thisNode: server('S', '100-200'), peers: [] } })),
+            [{ host: '45.55.10.50', port: 51235 }],
+            deps(fetcherFor({ '45.55.10.50': { thisNode: server('S', '100-200'), peers: [] } })),
         );
 
         expect(data.result).toBe('success');
@@ -356,7 +356,7 @@ describe('stream candidates', () => {
                             {
                                 publicKey: 'P',
                                 type: 'out',
-                                ip: '::ffff:203.0.113.77',
+                                ip: '::ffff:45.55.10.77',
                                 port: null,
                                 completeLedgers: '150-200',
                                 version: '2.0.0',
@@ -370,7 +370,7 @@ describe('stream candidates', () => {
 
         // The crawl port never leaks into stream candidates: the candidate is the bare public ip,
         // normalized from its IPv4-mapped form.
-        expect(data.streamCandidates).toEqual([{ nodePublicKey: 'P', ip: '203.0.113.77', source: 'listed' }]);
+        expect(data.streamCandidates).toEqual([{ nodePublicKey: 'P', ip: '45.55.10.77', source: 'listed' }]);
     });
 
     it('prefers a direct crawl ip over listings and the latest sighting within the same strength', async () => {
@@ -381,7 +381,7 @@ describe('stream candidates', () => {
                     {
                         publicKey: 'A',
                         type: 'out',
-                        ip: '203.0.113.1',
+                        ip: '45.55.10.1',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
@@ -390,7 +390,7 @@ describe('stream candidates', () => {
                     {
                         publicKey: 'L',
                         type: 'in',
-                        ip: '203.0.113.10',
+                        ip: '45.55.10.10',
                         port: null,
                         completeLedgers: '150-200',
                         version: '2.0.0',
@@ -398,13 +398,13 @@ describe('stream candidates', () => {
                     },
                 ],
             },
-            '203.0.113.1': {
+            '45.55.10.1': {
                 thisNode: server('A', '150-200'),
                 peers: [
                     {
                         publicKey: 'L',
                         type: 'in',
-                        ip: '203.0.113.11',
+                        ip: '45.55.10.11',
                         port: null,
                         completeLedgers: '150-200',
                         version: '2.0.0',
@@ -413,7 +413,7 @@ describe('stream candidates', () => {
                     {
                         publicKey: 'E',
                         type: 'out',
-                        ip: '203.0.113.5',
+                        ip: '45.55.10.5',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
@@ -421,13 +421,13 @@ describe('stream candidates', () => {
                     },
                 ],
             },
-            '203.0.113.5': {
+            '45.55.10.5': {
                 thisNode: server('E', '150-200'),
                 peers: [
                     {
                         publicKey: 'A',
                         type: 'in',
-                        ip: '203.0.113.99',
+                        ip: '45.55.10.99',
                         port: null,
                         completeLedgers: '150-200',
                         version: '2.0.0',
@@ -441,8 +441,8 @@ describe('stream candidates', () => {
 
         const candidates = candidatesByKey(data);
         // A was crawled directly at .1. E's later listing of A at .99 must not downgrade it.
-        expect(candidates.get('A')).toEqual({ nodePublicKey: 'A', ip: '203.0.113.1', source: 'direct' });
+        expect(candidates.get('A')).toEqual({ nodePublicKey: 'A', ip: '45.55.10.1', source: 'direct' });
         // L was only ever listed. The later sighting (.11 via A) wins over the earlier one (.10).
-        expect(candidates.get('L')).toEqual({ nodePublicKey: 'L', ip: '203.0.113.11', source: 'listed' });
+        expect(candidates.get('L')).toEqual({ nodePublicKey: 'L', ip: '45.55.10.11', source: 'listed' });
     });
 });
