@@ -57,17 +57,18 @@ class StreamSubscribeAttempt {
     readonly result: Promise<ConnectedXrplStream>;
 
     private readonly args: XrplStreamConnectArgs;
-    private readonly connectTimeoutMs: number;
     private readonly ws: WebSocket;
     private readonly resolve: (stream: ConnectedXrplStream) => void;
     private readonly reject: (error: Error) => void;
+    private opened = false;
     private subscribed = false;
     private settled = false;
-    private subscribeTimer: NodeJS.Timeout | undefined;
+    // One shared deadline for the whole connect. Armed at construction so a slow handshake and a slow
+    // subscribe spend the same budget: the total time to settle never exceeds connectTimeoutMs (not ~2x).
+    private budgetTimer: NodeJS.Timeout | undefined;
 
     constructor(args: XrplStreamConnectArgs, connectTimeoutMs: number, WebSocketImpl: typeof WebSocket) {
         this.args = args;
-        this.connectTimeoutMs = connectTimeoutMs;
         let resolve!: (stream: ConnectedXrplStream) => void;
         let reject!: (error: Error) => void;
         this.result = new Promise((res, rej) => {
@@ -76,18 +77,23 @@ class StreamSubscribeAttempt {
         });
         this.resolve = resolve;
         this.reject = reject;
+        // At construction the remaining budget is the full timeout, so ws gets connectTimeoutMs to
+        // complete the TCP/WS handshake. Whatever it spends is deducted from the shared deadline below.
         this.ws = new WebSocketImpl(args.url, { handshakeTimeout: connectTimeoutMs });
         this.args.signal.addEventListener('abort', this.handleAbort, { once: true });
         this.ws.on('open', this.handleOpen);
         this.ws.on('message', this.handleMessage);
         this.ws.on('close', this.handleClose);
         this.ws.on('error', this.handleError);
+        // The subscribe wait is the time left after the handshake: the deadline keeps running from here,
+        // it is not restarted on open, so handshake plus subscribe stay inside one connectTimeoutMs.
+        this.budgetTimer = setTimeout(this.handleBudgetExpiry, connectTimeoutMs);
     }
 
     private cleanupPending(): void {
-        if (this.subscribeTimer !== undefined) {
-            clearTimeout(this.subscribeTimer);
-            this.subscribeTimer = undefined;
+        if (this.budgetTimer !== undefined) {
+            clearTimeout(this.budgetTimer);
+            this.budgetTimer = undefined;
         }
         this.args.signal.removeEventListener('abort', this.handleAbort);
     }
@@ -106,24 +112,33 @@ class StreamSubscribeAttempt {
         this.fail(new Error('stream connect aborted'));
     };
 
+    private readonly handleBudgetExpiry = (): void => {
+        // Before open the handshake never finished; after open the subscribe command never acknowledged.
+        this.fail(this.opened ? new StreamSubscribeError('timeout') : new Error('stream connect timed out'));
+    };
+
     private readonly handleOpen = (): void => {
+        this.opened = true;
         this.ws.send(buildSubscribeMessage(SUBSCRIBE_ID));
-        this.subscribeTimer = setTimeout(() => {
-            this.fail(new StreamSubscribeError('timeout'));
-        }, this.connectTimeoutMs);
     };
 
     private readonly handleMessage = (data: WebSocket.RawData): void => {
-        const json = parseSocketFrame(data);
-
         if (this.subscribed) {
-            this.args.onMessage(json);
+            this.args.onMessage(parseSocketFrame(data));
             return;
         }
-        this.handlePreSubscribeMessage(json);
+        // Once settled as a failure the socket is terminating: drop late pre-subscribe frames so a
+        // success arriving after fail() can never resolve a connection the supervisor was told rejected.
+        if (this.settled) {
+            return;
+        }
+        this.handlePreSubscribeMessage(parseSocketFrame(data));
     };
 
     private handlePreSubscribeMessage(json: unknown): void {
+        if (this.settled) {
+            return;
+        }
         if (isSubscribeSuccess(json, SUBSCRIBE_ID)) {
             this.completeSubscribe();
             return;
@@ -134,6 +149,9 @@ class StreamSubscribeAttempt {
     }
 
     private completeSubscribe(): void {
+        if (this.settled) {
+            return;
+        }
         this.subscribed = true;
         this.settled = true;
         this.cleanupPending();

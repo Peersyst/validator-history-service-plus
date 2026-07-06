@@ -28,6 +28,17 @@ export function toIntOrNull(value: unknown): number | null {
     return n === null ? null : Math.trunc(n);
 }
 
+/**
+ * Coerce to a non-negative safe integer, rejecting fractional, negative, and unsafe magnitudes.
+ * Ledger indexes and manifest sequences are counts that must never silently truncate or lose
+ * precision, so a value that is not an exact non-negative safe integer returns null and the
+ * downstream null handling rejects it uniformly.
+ */
+export function toUintOrNull(value: unknown): number | null {
+    const n = toNumberOrNull(value);
+    return n !== null && Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
 export function toPortOrNull(value: unknown): number | null {
     const port = typeof value === 'number' && Number.isInteger(value) ? value : null;
     return port !== null && port >= 1 && port <= 65535 ? port : null;

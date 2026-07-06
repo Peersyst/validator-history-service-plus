@@ -43,6 +43,17 @@ export interface ValidatorListPublisherConfig {
     readonly publisherPublicKey: PublisherMasterPublicKey;
 }
 
+/**
+ * One decoded, verified validator-list blob plus whether it was already expired at observer fetch
+ * time. Expiration is surfaced as a distinct outcome (not an error) so the caller can reject an
+ * expired list instead of persisting stale membership. The comparison uses the observer-supplied
+ * `acceptedAt` clock, never a wire timestamp: a list is expired when `expiration <= acceptedAt`.
+ */
+export interface ParsedUnlSnapshot {
+    readonly snapshot: UnlSnapshotObservation;
+    readonly expired: boolean;
+}
+
 export interface FetchValidatorListOptions extends ValidatorListPublisherConfig {
     readonly timeoutMs: number;
     readonly maxBytes?: number;
@@ -54,7 +65,7 @@ const DEFAULT_MAX_BYTES = 1_000_000;
 /** Fetch one HTTPS validator-list response from a configured public list site. */
 export async function fetchAndParseValidatorList(
     opts: FetchValidatorListOptions,
-): Promise<Result<readonly UnlSnapshotObservation[], ValidatorListError>> {
+): Promise<Result<readonly ParsedUnlSnapshot[], ValidatorListError>> {
     try {
         const response = await request(opts.uri, {
             method: 'GET',
@@ -97,7 +108,7 @@ export function parseValidatorListResponse(args: {
     readonly sourceUri: string;
     readonly publisherPublicKey: PublisherMasterPublicKey;
     readonly acceptedAt: Date;
-}): Result<readonly UnlSnapshotObservation[], ValidatorListError> {
+}): Result<readonly ParsedUnlSnapshot[], ValidatorListError> {
     const top = parseJsonObject(args.json);
     if (Result.isError(top)) {
         return Result.err(top.error);
@@ -118,7 +129,7 @@ export function parseValidatorListResponse(args: {
         );
     }
 
-    const snapshots: UnlSnapshotObservation[] = [];
+    const snapshots: ParsedUnlSnapshot[] = [];
     if (version === 1) {
         if (top.value.blobs_v2 !== undefined) {
             return Result.err(new ValidatorListError('unl_json_invalid', 'version 1 list must not include blobs_v2'));
@@ -197,7 +208,7 @@ function parseSignedBlob(opts: {
         readonly publisherPublicKey: PublisherMasterPublicKey;
         readonly acceptedAt: Date;
     };
-}): Result<UnlSnapshotObservation, ValidatorListError> {
+}): Result<ParsedUnlSnapshot, ValidatorListError> {
     const publisherManifest = decodeVerifiedPublisherManifest({
         serializedManifest: opts.publisherManifest,
         publisherPublicKey: opts.args.publisherPublicKey,
@@ -237,11 +248,15 @@ function parseSignedBlob(opts: {
         effectiveTime = rippleTimeToDate(decodedBlob.value.effective);
     }
     const expirationTime = rippleTimeToDate(decodedBlob.value.expiration);
+    // Structural check: a list whose window is inverted is malformed and rejected outright.
     if (effectiveTime !== null && expirationTime <= effectiveTime) {
         return Result.err(
             new ValidatorListError('unl_json_invalid', 'validator-list expiration must be after effective'),
         );
     }
+    // Freshness outcome (not an error): compared against the observer-supplied clock so the caller can
+    // reject an already-expired list rather than persist stale membership.
+    const expired = expirationTime.getTime() <= opts.args.acceptedAt.getTime();
     if (!Array.isArray(decodedBlob.value.validators)) {
         return Result.err(new ValidatorListError('unl_json_invalid', 'validator-list validators must be an array'));
     }
@@ -283,19 +298,22 @@ function parseSignedBlob(opts: {
     }
 
     return Result.ok({
-        publisherPublicKey: opts.args.publisherPublicKey,
-        publisherName: opts.args.publisherName,
-        sourceUri: opts.args.sourceUri,
-        listSequence: sequence.value,
-        version: opts.version,
-        effectiveTime,
-        expirationTime,
-        acceptedAt: opts.args.acceptedAt,
-        blob: opts.blob,
-        blobSha256: createHash('sha256').update(blobBytes).digest('hex').toUpperCase(),
-        signature: signatureHex,
-        publisherManifest: publisherManifest.value,
-        entries,
+        snapshot: {
+            publisherPublicKey: opts.args.publisherPublicKey,
+            publisherName: opts.args.publisherName,
+            sourceUri: opts.args.sourceUri,
+            listSequence: sequence.value,
+            version: opts.version,
+            effectiveTime,
+            expirationTime,
+            acceptedAt: opts.args.acceptedAt,
+            blob: opts.blob,
+            blobSha256: createHash('sha256').update(blobBytes).digest('hex').toUpperCase(),
+            signature: signatureHex,
+            publisherManifest: publisherManifest.value,
+            entries,
+        },
+        expired,
     });
 }
 

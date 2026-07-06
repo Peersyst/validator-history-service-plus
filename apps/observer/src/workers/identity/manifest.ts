@@ -181,6 +181,10 @@ export class ManifestBackfillQueue implements Component {
             this.opts.cache.applyManifest(manifest);
             this.recordSuccess(key);
         } catch (error: unknown) {
+            // Writer saturated (WriterQueueFullError): apply the per-key backoff as a soft failure so the
+            // RPC pool is not re-fetched every cycle while the writer drains. This is not a hard give-up:
+            // the key stays eligible once the backoff window expires, exactly like a failed fetch.
+            this.recordFailure(key);
             this.opts.logger.error(
                 { module: 'manifest-backfill', err: error, data: { signingKey: key } },
                 'manifest backfill persist failed',

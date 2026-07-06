@@ -70,6 +70,36 @@ describe('parseStreamMessage', () => {
         expect(result).toEqual({ kind: 'rejected', reason: 'invalid_ledger_index', streamType: 'validationReceived' });
     });
 
+    it('rejects a fractional, negative, or unsafe-integer validation ledger_index', () => {
+        for (const bad of ['105308228.5', '-5', '9007199254740993']) {
+            expect(parseStreamMessage({ ...fullValidation, ledger_index: bad })).toEqual({
+                kind: 'rejected',
+                reason: 'invalid_ledger_index',
+                streamType: 'validationReceived',
+            });
+        }
+    });
+
+    it('rejects a fractional, negative, or unsafe-integer ledgerClosed ledger_index', () => {
+        for (const bad of [105308231.5, -5, Number.MAX_SAFE_INTEGER + 1]) {
+            expect(parseStreamMessage({ ...ledgerClosed, ledger_index: bad })).toEqual({
+                kind: 'rejected',
+                reason: 'invalid_ledger_index',
+                streamType: 'ledgerClosed',
+            });
+        }
+    });
+
+    it('rejects a fractional, negative, or unsafe-integer manifest seq', () => {
+        for (const bad of [2.5, -1, Number.MAX_SAFE_INTEGER + 1]) {
+            expect(parseStreamMessage({ ...documentedShapeManifest, seq: bad })).toEqual({
+                kind: 'rejected',
+                reason: 'invalid_seq',
+                streamType: 'manifestReceived',
+            });
+        }
+    });
+
     it('parses a captured ledgerClosed message, where ledger_index is a number', () => {
         const result = parseStreamMessage(ledgerClosed);
         if (result.kind !== 'message' || result.message.type !== 'ledger') {

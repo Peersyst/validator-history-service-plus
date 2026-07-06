@@ -31,6 +31,9 @@ export interface RawValidationMessage {
     readonly reserveInc: number | null;
     readonly cookie: string | null;
     readonly manifest: string | null;
+    // The serialized signed STValidation blob (`data`), the wire's only unforgeable evidence. The
+    // signature over its VAL-prefixed signing fields is verified before the message is trusted.
+    readonly data: string | null;
     readonly networkId: number | null;
 }
 

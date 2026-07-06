@@ -37,13 +37,22 @@ export class HealthServer implements Component {
             this.server.once('error', reject);
             this.server.listen(this.configuredPort, () => {
                 this.server.removeListener('error', reject);
+                // A socket error after listen must not become an unhandled error that crashes the
+                // process, so a persistent listener logs it for the server's lifetime, separate from
+                // the one-shot listen-failure rejection above.
+                this.server.on('error', this.onServerError);
                 this.logger.info({ module: 'health-server', data: { port: this.port } }, 'health server listening');
                 resolve();
             });
         });
     }
 
+    private readonly onServerError = (error: Error): void => {
+        this.logger.error({ module: 'health', err: error }, 'health server error after listen');
+    };
+
     async stop(): Promise<void> {
+        this.server.removeListener('error', this.onServerError);
         await new Promise<void>((resolve, reject) => {
             this.server.close((error) => (error ? reject(error) : resolve()));
         });

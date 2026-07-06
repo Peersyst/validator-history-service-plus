@@ -1,5 +1,6 @@
 import {
     makeBackpressureEvent,
+    makeWriterFlushStalledEvent,
     shapeByTable,
     type Fact,
     type FactBatch,
@@ -50,6 +51,10 @@ export interface WriterOptions {
 
 type FactTable = Fact['table'];
 
+// Consecutive per-table flush failures before the writer escalates that table as stalled. Small so a real
+// outage surfaces quickly, but above the transient-retry noise floor so one flaky flush stays quiet.
+const STALLED_FLUSH_STREAK = 5;
+
 interface FactGroup {
     readonly table: FactTable;
     readonly facts: Fact[];
@@ -72,6 +77,9 @@ export class Writer implements Component, FactWriter {
 
     private queue: Fact[] = [];
     private droppedSinceFlush = 0;
+    // Per-table-string count of consecutive failed flushes. Reset on any success. Generic: the writer
+    // never learns table-specific behavior, it only counts failures by table string.
+    private readonly flushFailureStreaks = new Map<FactTable, number>();
     private timer?: NodeJS.Timeout | undefined;
     private flushing?: Promise<void> | undefined;
     private running = false;
@@ -99,7 +107,14 @@ export class Writer implements Component, FactWriter {
             this.dropOldestSamples();
         }
         if (this.queue.length > this.maxBufferedFacts) {
-            this.rejectFullQueue(fact);
+            // Still over capacity after evicting every droppable sample: the queue is saturated by
+            // changelog facts. A changelog fact must never be silently dropped, so reject it. A sample
+            // enqueue must never throw -> the incoming sample was already dropped and counted by
+            // dropOldestSamples above, so just return.
+            if (shapeByTable[fact.table] === 'changelog') {
+                this.rejectFullQueue(fact);
+            }
+            return;
         }
         if (this.queue.length >= this.batchSize) {
             // Detached flush: rejection-safe because doFlush handles every persistence failure per-group in
@@ -179,13 +194,30 @@ export class Writer implements Component, FactWriter {
         }
         try {
             await this.persistFactBatch(toFactBatch(group));
+            this.flushFailureStreaks.delete(group.table);
         } catch (error) {
             failed.push(...group.facts);
+            const streak = (this.flushFailureStreaks.get(group.table) ?? 0) + 1;
+            this.flushFailureStreaks.set(group.table, streak);
             this.logger.error(
                 { module: 'writer', err: error, data: { table: group.table, count: group.facts.length } },
                 'writer flush failed',
             );
+            if (streak === STALLED_FLUSH_STREAK) {
+                this.escalateStalledFlush(group.table, streak);
+            }
         }
+    }
+
+    // Fire once, at the exact flush that reaches the streak threshold, not on every failure after it, so a
+    // persistent outage escalates a single time until a success resets the streak. The diagnostic is
+    // enqueued as an ordinary sample-shaped collector_event so it drains through the normal flush path.
+    private escalateStalledFlush(table: FactTable, streak: number): void {
+        this.logger.error(
+            { module: 'writer', data: { table, count: streak } },
+            'writer flush stalled: consecutive failures reached escalation threshold',
+        );
+        this.enqueue(makeWriterFlushStalledEvent({ observedAt: this.now(), table, consecutiveFailures: streak }));
     }
 
     // Drop oldest sample facts until back below the emergency memory limit. Changelog facts are never dropped, so a

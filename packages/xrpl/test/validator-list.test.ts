@@ -126,15 +126,16 @@ describe('validator-list parsing', () => {
         }
 
         expect(snapshots.value).toHaveLength(1);
-        expect(snapshots.value[0]).toMatchObject({
+        expect(snapshots.value[0]?.expired).toBe(false);
+        expect(snapshots.value[0]?.snapshot).toMatchObject({
             publisherName: 'Ripple',
             sourceUri: 'https://vl.ripple.com',
             listSequence: 85,
             version: 1,
             expirationTime: new Date('2027-04-06T17:51:34.000Z'),
         });
-        expect(snapshots.value[0]?.entries).toHaveLength(35);
-        expect(snapshots.value[0]?.entries[0]).toMatchObject({
+        expect(snapshots.value[0]?.snapshot.entries).toHaveLength(35);
+        expect(snapshots.value[0]?.snapshot.entries[0]).toMatchObject({
             validatorMasterKey: 'nHBWa56Vr7csoFcCnEPzCCKVvnDQw3L28mATgHYQMGtbEfUjuYyB',
             validatorManifestSeq: 1,
         });
@@ -153,8 +154,8 @@ describe('validator-list parsing', () => {
         }
 
         expect(snapshots.value).toHaveLength(1);
-        expect(snapshots.value[0]?.publisherManifest.seq).toBe(2026032442);
-        expect(snapshots.value[0]?.entries).toHaveLength(35);
+        expect(snapshots.value[0]?.snapshot.publisherManifest.seq).toBe(2026032442);
+        expect(snapshots.value[0]?.snapshot.entries).toHaveLength(35);
     });
 
     it('returns a signature error for a malformed list signature instead of throwing', () => {
@@ -211,7 +212,7 @@ describe('validator-list parsing', () => {
             throw snapshots.error;
         }
 
-        expect(snapshots.value[0]?.entries).toEqual([
+        expect(snapshots.value[0]?.snapshot.entries).toEqual([
             {
                 validatorMasterKey: encodeNodePublic(Buffer.from(validatorMaster.publicKey, 'hex')),
                 validatorManifestSeq: null,
@@ -337,8 +338,8 @@ describe('validator-list parsing', () => {
         }
 
         expect(snapshots.value).toHaveLength(1);
-        expect(snapshots.value[0]).toMatchObject({ version: 2, listSequence: 7 });
-        expect(snapshots.value[0]?.entries).toHaveLength(1);
+        expect(snapshots.value[0]?.snapshot).toMatchObject({ version: 2, listSequence: 7 });
+        expect(snapshots.value[0]?.snapshot.entries).toHaveLength(1);
     });
 
     it('rejects a version 2 list with more than five blobs_v2 entries', () => {
@@ -373,6 +374,51 @@ describe('validator-list parsing', () => {
             expect(snapshots.error.reason).toBe('unl_json_invalid');
             expect(snapshots.error.message).toContain('after effective');
         }
+    });
+
+    it('reports a validly-signed but already-expired blob as expired without throwing or rejecting', () => {
+        const validatorMaster = keypair();
+        // Ripple time 1 resolves to 2000-01-01, well before the observer clock below.
+        const list = makeSignedList({
+            validators: [{ validation_public_key: validatorMaster.publicKey }],
+            expiration: 1,
+        });
+        const snapshots = parseValidatorListResponse({
+            json: list.json,
+            publisherName: null,
+            sourceUri: 'https://example.test',
+            publisherPublicKey: publisherKey(list.publisherPublicKey),
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        });
+        if (Result.isError(snapshots)) {
+            throw snapshots.error;
+        }
+
+        expect(snapshots.value).toHaveLength(1);
+        expect(snapshots.value[0]?.expired).toBe(true);
+        // The blob still decodes and verifies; expiration is an outcome, not a parse failure.
+        expect(snapshots.value[0]?.snapshot.listSequence).toBe(7);
+    });
+
+    it('treats an expiration exactly at the observer clock as expired', () => {
+        const validatorMaster = keypair();
+        // Ripple time 900000000 -> 2028-07-08T16:00:00Z; use it as both expiration and the observer clock.
+        const list = makeSignedList({
+            validators: [{ validation_public_key: validatorMaster.publicKey }],
+            expiration: 900000000,
+        });
+        const snapshots = parseValidatorListResponse({
+            json: list.json,
+            publisherName: null,
+            sourceUri: 'https://example.test',
+            publisherPublicKey: publisherKey(list.publisherPublicKey),
+            acceptedAt: new Date('2028-07-08T16:00:00.000Z'),
+        });
+        if (Result.isError(snapshots)) {
+            throw snapshots.error;
+        }
+
+        expect(snapshots.value[0]?.expired).toBe(true);
     });
 
     it('rejects unknown top-level versions instead of treating them as latest', () => {

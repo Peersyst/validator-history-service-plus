@@ -10,6 +10,7 @@ export * from './validator-list.ts';
 export * from './streams/types.ts';
 export * from './streams/subscribe.ts';
 export * from './streams/messages.ts';
+export * from './streams/validation.ts';
 export * from './streams/manifest.ts';
 export * from './streams/endpoints.ts';
 export * from './streams/client.ts';

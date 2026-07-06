@@ -22,7 +22,7 @@ import * as ledgers from '../src/repositories/ledgers.ts';
 import * as amendments from '../src/repositories/amendments.ts';
 import * as nodes from '../src/repositories/nodes.ts';
 import * as unl from '../src/repositories/unl.ts';
-import { PublisherManifestConflictError } from '../src/errors.ts';
+import { PublisherManifestConflictError, UnlSequenceConflictError } from '../src/errors.ts';
 import * as ops from '../src/repositories/ops.ts';
 import * as crawlRuns from '../src/repositories/crawl.ts';
 import {
@@ -44,6 +44,7 @@ import {
     nodeConnectionSession,
     unlList,
     unlListEntry,
+    publisherManifest,
     negativeUnl,
     observerStatus,
     crawlRun,
@@ -335,6 +336,61 @@ describeDb('repositories', () => {
             expect(firstRow(rows).status).toBe('full');
         });
 
+        it('insertValidations full-beats-partial fold commutes: [full, partial] yields full', async () => {
+            // Mirror of the [partial, full] fold above with the batch order reversed. The merge must
+            // be order-independent, so full still wins when it arrives before the partial in the batch.
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidations(h.db, [
+                {
+                    validatorMasterKey: 'V1',
+                    ledgerIndex: 10,
+                    ledgerHash: 'H',
+                    status: 'full',
+                    signingTime: new Date('2026-01-01T00:00:02.000Z'),
+                    arrivalTime: new Date('2026-01-01T00:00:02.000Z'),
+                },
+                {
+                    validatorMasterKey: 'V1',
+                    ledgerIndex: 10,
+                    ledgerHash: 'H',
+                    status: 'partial',
+                    arrivalTime: new Date('2026-01-01T00:00:01.000Z'),
+                },
+            ]);
+            const rows = await h.db.select().from(validation);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).status).toBe('full');
+            expect(firstRow(rows).signingTime?.toISOString()).toBe('2026-01-01T00:00:02.000Z');
+        });
+
+        it('insertValidations keeps full when a partial arrives in a later write (full-then-partial DB order)', async () => {
+            // Cross-write commutativity: a full row already persisted must not be downgraded by a
+            // later partial for the same (validator, ledger, hash).
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await validators.insertValidations(h.db, [
+                {
+                    validatorMasterKey: 'V1',
+                    ledgerIndex: 10,
+                    ledgerHash: 'H',
+                    status: 'full',
+                    signingTime: new Date('2026-01-01T00:00:02.000Z'),
+                    arrivalTime: new Date('2026-01-01T00:00:02.000Z'),
+                },
+            ]);
+            await validators.insertValidations(h.db, [
+                {
+                    validatorMasterKey: 'V1',
+                    ledgerIndex: 10,
+                    ledgerHash: 'H',
+                    status: 'partial',
+                    arrivalTime: new Date('2026-01-01T00:00:04.000Z'),
+                },
+            ]);
+            const row = firstRow(await h.db.select().from(validation));
+            expect(row.status).toBe('full');
+            expect(row.signingTime?.toISOString()).toBe('2026-01-01T00:00:02.000Z');
+        });
+
         it('insertLedgers is idempotent on ledger_index for the same hash', async () => {
             const row = { ledgerIndex: 5, closeTime: new Date(), ledgerHash: 'H', txnCount: 3 };
             await ledgers.insertLedgers(h.db, [row]);
@@ -451,6 +507,28 @@ describeDb('repositories', () => {
             expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
         });
 
+        it('recordAmendmentVoteObservations rolls back the validator anchor when the amendment write fails', async () => {
+            // A non-upper-hex amendment id violates the amendment_id_upper_hex check (23514) at the
+            // amendment-id insert, which runs after the validator anchor insert in the same
+            // transaction. The anchor must roll back with it, leaving no partial state.
+            const badAmendmentId = 'z'.repeat(64) as unknown as ReturnType<typeof amendmentId>;
+            await expectRejectsWithCode(
+                amendments.recordAmendmentVoteObservations(h.db, [
+                    {
+                        validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
+                        flagLedgerIndex: ledgerIndex(256),
+                        changedAt: new Date('2026-01-01T00:00:00.000Z'),
+                        amendmentIds: [badAmendmentId],
+                    },
+                ]),
+                '23514',
+            );
+
+            expect(await h.db.select().from(validator)).toHaveLength(0);
+            expect(await h.db.select().from(amendment)).toHaveLength(0);
+            expect(await h.db.select().from(amendmentVote)).toHaveLength(0);
+        });
+
         it('recordAmendmentVoteObservations quarantines a same-flag contradiction, first evidence wins', async () => {
             await amendments.recordAmendmentVoteObservations(h.db, [
                 {
@@ -518,6 +596,33 @@ describeDb('repositories', () => {
             const rows = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
             expect(rows.map((r) => r.vote)).toEqual([true, false, true]);
             expect(rows.map((r) => r.flagLedgerIndex)).toEqual([256, 512, 768]);
+        });
+
+        it('recordAmendmentVoteObservations flips a persisted yes to no from a later empty set', async () => {
+            const key = validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
+            // The prior yes lands in its own batch, so the no transition must be derived from the
+            // persisted latest vote, not in-batch memory. This is the "validator stopped voting" path:
+            // rippled omits Amendments, the converter emits an empty set, and the deriver records
+            // yes -> no from the absence.
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                {
+                    validatorMasterKey: key,
+                    flagLedgerIndex: ledgerIndex(256),
+                    changedAt: new Date('2026-01-01T00:00:00.000Z'),
+                    amendmentIds: [amendmentId(amendmentIdA)],
+                },
+            ]);
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                {
+                    validatorMasterKey: key,
+                    flagLedgerIndex: ledgerIndex(512),
+                    changedAt: new Date('2026-01-02T00:00:00.000Z'),
+                    amendmentIds: [],
+                },
+            ]);
+            const rows = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
+            expect(rows.map((r) => r.vote)).toEqual([true, false]);
+            expect(rows.map((r) => r.flagLedgerIndex)).toEqual([256, 512]);
         });
 
         it('recordAmendmentVoteObservations suppresses unchanged yes votes across flag ledgers', async () => {
@@ -824,26 +929,86 @@ describeDb('repositories', () => {
             expect(firstRow(coverageRows)).toMatchObject({ newestLedger: 260, ledgerCount: 161 });
         });
 
-        it('recordNodeObservations records listed-only version changes without opening prune epochs', async () => {
-            await nodes.recordNodeObservations(h.db, [obs()]);
-            await nodes.recordNodeObservations(h.db, [
-                obs({
-                    observedAt: t('02'),
-                    direct: false,
-                    version: '9.9.9',
-                    oldestLedger: 150,
-                    newestLedger: 240,
-                    ledgerCount: 91,
-                }),
-            ]);
-            await nodes.recordNodeObservations(h.db, [
-                obs({ observedAt: t('03'), version: '2.1.0', newestLedger: 260, ledgerCount: 161 }),
-            ]);
+        it('recordNodeObservations rolls back the changelog rows when the coverage write fails', async () => {
+            // 1e19 overflows a Postgres bigint (max ~9.22e18), so the final coverage insert raises
+            // numeric_value_out_of_range (22003) after the node identity + version + state changelog
+            // rows were already staged in the same transaction. All of it must roll back together.
+            await expectRejectsWithCode(
+                nodes.recordNodeObservations(h.db, [obs({ ledgerCount: 1e19 })]),
+                '22003',
+            );
 
+            expect(await h.db.select().from(node)).toHaveLength(0);
+            expect(await h.db.select().from(nodeVersion)).toHaveLength(0);
+            expect(await h.db.select().from(nodeState)).toHaveLength(0);
+            expect(await h.db.select().from(nodeCoverage)).toHaveLength(0);
+        });
+
+        // Version provenance: a listing carries the lister's possibly-stale cache of a peer, so it
+        // must never overwrite a directly observed version. These cases exercise the write rule in
+        // changedNodeVersionRows (DOCS 5.1, 6.5). `listed` mirrors a real listed-only peer: no state.
+        function listed(over: Partial<Parameters<typeof nodes.recordNodeObservations>[1][number]> = {}) {
+            return obs({ direct: false, serverState: null, ...over });
+        }
+
+        async function versionRows() {
+            return (await h.db.select().from(nodeVersion).orderBy(nodeVersion.changedAt)).map((r) => ({
+                version: r.version,
+                direct: r.direct,
+            }));
+        }
+
+        it('recordNodeObservations does not let a stale listing downgrade a directly observed version', async () => {
+            await nodes.recordNodeObservations(h.db, [obs({ version: '2.0.0' })]);
+            await nodes.recordNodeObservations(h.db, [listed({ observedAt: t('02'), version: '1.9.0' })]);
+
+            // The direct 2.0.0 stands; the second-hand 1.9.0 writes no downgrade row.
+            expect(await versionRows()).toEqual([{ version: '2.0.0', direct: true }]);
+        });
+
+        it('recordNodeObservations lets a direct observation correct a listed value', async () => {
+            await nodes.recordNodeObservations(h.db, [listed({ version: '1.9.0' })]);
+            await nodes.recordNodeObservations(h.db, [obs({ observedAt: t('02'), version: '2.0.0' })]);
+
+            expect(await versionRows()).toEqual([
+                { version: '1.9.0', direct: false },
+                { version: '2.0.0', direct: true },
+            ]);
+        });
+
+        it('recordNodeObservations updates a listed value from another listing (both second-hand)', async () => {
+            await nodes.recordNodeObservations(h.db, [listed({ version: '1.9.0' })]);
+            await nodes.recordNodeObservations(h.db, [listed({ observedAt: t('02'), version: '1.9.1' })]);
+
+            expect(await versionRows()).toEqual([
+                { version: '1.9.0', direct: false },
+                { version: '1.9.1', direct: false },
+            ]);
+        });
+
+        it('recordNodeObservations updates a direct value from another direct observation', async () => {
+            await nodes.recordNodeObservations(h.db, [obs({ version: '2.0.0' })]);
+            await nodes.recordNodeObservations(h.db, [obs({ observedAt: t('02'), version: '2.1.0' })]);
+
+            expect(await versionRows()).toEqual([
+                { version: '2.0.0', direct: true },
+                { version: '2.1.0', direct: true },
+            ]);
+        });
+
+        it('recordNodeObservations records a first-sighting listing and lets a later direct correct it', async () => {
+            // First sighting is a listing -> stored as direct = false, correctable later.
+            await nodes.recordNodeObservations(h.db, [listed({ version: '3.0.0-rc1' })]);
+            await nodes.recordNodeObservations(h.db, [obs({ observedAt: t('02'), version: '3.0.0' })]);
+
+            expect(await versionRows()).toEqual([
+                { version: '3.0.0-rc1', direct: false },
+                { version: '3.0.0', direct: true },
+            ]);
+            // node_state is untouched by the listed-only sighting (listers carry version, not state).
             expect(
-                (await h.db.select().from(nodeVersion).orderBy(nodeVersion.changedAt)).map((r) => r.version),
-            ).toEqual(['2.0.0', '9.9.9', '2.1.0']);
-            expect(await h.db.select().from(nodeCoverage)).toHaveLength(1);
+                (await h.db.select().from(nodeState).orderBy(nodeState.changedAt)).map((r) => r.serverState),
+            ).toEqual(['full']);
         });
 
         it('recordNodeCoverage inserts the first epoch and creates the node anchor', async () => {
@@ -1119,6 +1284,22 @@ describeDb('repositories', () => {
             expect(await h.db.select().from(unlListEntry)).toHaveLength(0);
         });
 
+        it('appendPublisherManifests is idempotent on identical same-seq evidence', async () => {
+            await unl.upsertPublishers(h.db, [{ publisherId: publisherIdA, uri: 'u', name: 'n' }]);
+            await unl.appendPublisherManifests(h.db, [publisherManifestRow(1)]);
+            // A replay of the exact same evidence for the same (publisher_id, seq) is a no-op.
+            await unl.appendPublisherManifests(h.db, [publisherManifestRow(1)]);
+            expect(await h.db.select().from(publisherManifest)).toHaveLength(1);
+        });
+
+        it('appendPublisherManifests raises the tagged conflict when same-seq evidence diverges', async () => {
+            await unl.upsertPublishers(h.db, [{ publisherId: publisherIdA, uri: 'u', name: 'n' }]);
+            await unl.appendPublisherManifests(h.db, [publisherManifestRow(1)]);
+            await expect(
+                unl.appendPublisherManifests(h.db, [{ ...publisherManifestRow(1), manifestHex: 'forked' }]),
+            ).rejects.toThrow(PublisherManifestConflictError);
+        });
+
         it('recordPublisherUnlSnapshot treats the same list from a different source URI as replay', async () => {
             await unl.recordPublisherUnlSnapshot(h.db, unlSnapshot('https://example.test/unl'));
             await unl.recordPublisherUnlSnapshot(h.db, unlSnapshot('https://mirror.example.test/unl'));
@@ -1139,6 +1320,37 @@ describeDb('repositories', () => {
                     publisherManifest: { ...diverged.publisherManifest, manifestHex: 'publisher-manifest-1-forked' },
                 }),
             ).rejects.toThrow(PublisherManifestConflictError);
+        });
+
+        it('recordPublisherUnlSnapshot raises the tagged UNL sequence conflict when list evidence diverges', async () => {
+            await unl.recordPublisherUnlSnapshot(h.db, unlSnapshot('https://example.test/unl'));
+
+            // Same publisher and list sequence, identical manifest evidence (so the manifest replay
+            // check passes), but a different signed blob: the list-row replay check must reject it as a
+            // sequence conflict rather than swallowing the divergence via onConflictDoNothing. The
+            // diverging snapshot also carries a new validator entry to prove the whole tx rolls back.
+            const newValidator = validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
+            const diverged = unlSnapshot('https://example.test/unl');
+            await expect(
+                unl.recordPublisherUnlSnapshot(h.db, {
+                    ...diverged,
+                    blobSha256: 'B'.repeat(64),
+                    signature: 'DIVERGENT-SIGNATURE',
+                    entries: [{ validatorMasterKey: newValidator, validatorManifestSeq: null, manifest: null }],
+                }),
+            ).rejects.toThrow(UnlSequenceConflictError);
+
+            // The transaction rolled back: no second list row lands, the first snapshot's signature is
+            // untouched, and the diverging snapshot's validator anchor never persisted.
+            const lists = await h.db.select().from(unlList);
+            expect(lists).toHaveLength(1);
+            expect(firstRow(lists).signature).toBe('ABCD');
+            expect(
+                await h.db
+                    .select()
+                    .from(validator)
+                    .where(eq(validator.masterKey, 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf')),
+            ).toHaveLength(0);
         });
 
         it('recordPublisherUnlSnapshot links accepted and replayed embedded validator manifests', async () => {

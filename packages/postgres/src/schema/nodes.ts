@@ -1,6 +1,7 @@
 import {
     pgTable,
     text,
+    boolean,
     bigint,
     bigserial,
     integer,
@@ -35,7 +36,11 @@ export const nodeGeo = pgTable(
     (t) => [primaryKey({ columns: [t.nodePublicKey, t.changedAt] })],
 );
 
-// Changelog: one row only when a node's reported software version changes.
+// Changelog: one row only when a node's reported software version changes. `direct` records
+// provenance: true when the value came from the node's own `/crawl` fetch, false when it came
+// second-hand from a peer listing. A listed observation must never overwrite a value whose current
+// provenance is direct, so a stale lister can never write a false downgrade (see DOCS 5.1 and 6.5).
+// The default backfills historical rows (which predate the distinction) as direct.
 export const nodeVersion = pgTable(
     'node_version',
     {
@@ -44,6 +49,7 @@ export const nodeVersion = pgTable(
             .references(() => node.publicKey),
         changedAt: timestamp('changed_at', { withTimezone: true }).notNull(),
         version: text('version').notNull(),
+        direct: boolean('direct').notNull().default(true),
     },
     (t) => [primaryKey({ columns: [t.nodePublicKey, t.changedAt] })],
 );

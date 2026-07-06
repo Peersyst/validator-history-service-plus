@@ -5,10 +5,13 @@ import {
     parseLedgerIndex,
     parseManifestSequence,
     parseNodePublicKey,
+    parsePublisherMasterPublicKey,
+    parseUnlListSequence,
     parseValidatorMasterPublicKey,
     parseValidatorSigningPublicKey,
     Result,
     type LedgerHash,
+    type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
 import type { FactForTable } from '@vhs-plus/facts';
 import { createPostgresStore, type ObserverStore } from '../src/index.ts';
@@ -21,6 +24,7 @@ import {
     nodeConnectionSession,
     nodeState,
     nodeVersion,
+    unlList,
     validation,
     validator,
 } from '../src/schema/index.ts';
@@ -92,6 +96,52 @@ function manifestSeq(value: number) {
         throw result.error;
     }
     return result.value;
+}
+
+const publisherIdValue = `ED${'1'.repeat(64)}`;
+
+function publisherKey(value: string) {
+    const result = parsePublisherMasterPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function unlListSeq(value: number) {
+    const result = parseUnlListSequence(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function unlSnapshot(over: Partial<UnlSnapshotObservation> = {}): UnlSnapshotObservation {
+    const acceptedAt = new Date('2026-01-01T00:00:00.000Z');
+    return {
+        publisherPublicKey: publisherKey(publisherIdValue),
+        publisherName: 'Example Publisher',
+        sourceUri: 'https://example.test/unl',
+        listSequence: unlListSeq(1),
+        version: 1,
+        effectiveTime: null,
+        expirationTime: new Date('2027-01-01T00:00:00.000Z'),
+        acceptedAt,
+        blob: Buffer.from('{"sequence":1,"validators":[]}').toString('base64'),
+        blobSha256: '1'.padStart(64, 'A').slice(0, 64),
+        signature: 'ABCD',
+        publisherManifest: {
+            publisherPublicKey: publisherKey(publisherIdValue),
+            seq: manifestSeq(1),
+            observedAt: acceptedAt,
+            signingKey: null,
+            domain: null,
+            revoked: false,
+            manifestHex: 'publisher-manifest-1',
+        },
+        entries: [],
+        ...over,
+    };
 }
 
 describeDb('observer store', () => {
@@ -302,6 +352,37 @@ describeDb('observer store', () => {
         });
     });
 
+    it('unl store records a snapshot and treats a same-sequence replay as a no-op', async () => {
+        const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
+        expect(Result.isOk(first)).toBe(true);
+        const replay = await store.unl.recordPublisherUnlSnapshot(unlSnapshot({ sourceUri: 'https://mirror.test/unl' }));
+        expect(Result.isOk(replay)).toBe(true);
+        expect(await h.db.select().from(validator)).toHaveLength(0); // no entries, so no anchors
+    });
+
+    it('unl store maps a divergent same-sequence snapshot to a tagged UnlSequenceConflict result', async () => {
+        const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
+        if (Result.isError(first)) {
+            throw first.error;
+        }
+
+        // Same publisher and list sequence, identical manifest, but a divergent signed blob: the store
+        // facade must surface this as the tagged UnlSequenceConflict (not a generic PostgresOperationFailed),
+        // which the observer maps to the unl_sequence_conflict collector event.
+        const conflict = await store.unl.recordPublisherUnlSnapshot(
+            unlSnapshot({ blobSha256: 'B'.repeat(64), signature: 'DIVERGENT' }),
+        );
+        expect(Result.isError(conflict)).toBe(true);
+        if (!Result.isError(conflict)) {
+            throw new Error('expected a UNL sequence conflict');
+        }
+        expect(conflict.error).toMatchObject({ _tag: 'UnlSequenceConflict', listSequence: 1 });
+        // The conflicting write rolled back, leaving the first snapshot's signed blob intact.
+        const rows = await h.db.select().from(unlList);
+        expect(rows).toHaveLength(1);
+        expect(firstRow(rows).signature).toBe('ABCD');
+    });
+
     it('rolls back validator anchors when a validation cannot be written', async () => {
         await expectRejectsWithCode(
             store.persistFactBatch({
@@ -321,36 +402,6 @@ describeDb('observer store', () => {
 
         expect(await h.db.select().from(validator)).toHaveLength(0);
         expect(await h.db.select().from(validation)).toHaveLength(0);
-    });
-
-    it('persists node version and state facts, each creating the node anchor', async () => {
-        const key = nodeKeyBytes(2);
-        const observedAt = new Date('2026-03-01T00:00:01.000Z');
-
-        await store.persistFactBatch({
-            table: 'node_version',
-            facts: [
-                {
-                    table: 'node_version',
-                    observedAt,
-                    payload: { nodePublicKey: key, observedAt, version: '2.0.0' },
-                },
-            ],
-        });
-        await store.persistFactBatch({
-            table: 'node_state',
-            facts: [
-                {
-                    table: 'node_state',
-                    observedAt,
-                    payload: { nodePublicKey: key, observedAt, serverState: 'full' },
-                },
-            ],
-        });
-
-        expect(await h.db.select().from(node)).toHaveLength(1);
-        expect(firstRow(await h.db.select().from(nodeVersion)).version).toBe('2.0.0');
-        expect(firstRow(await h.db.select().from(nodeState)).serverState).toBe('full');
     });
 
     it('crawl store writes node history and suppresses unchanged changelog rows', async () => {

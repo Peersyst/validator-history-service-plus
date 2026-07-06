@@ -14,6 +14,9 @@ export interface ValidationDedupKey {
 /** Bounded first-arrival dedup across all connected nodes. */
 export interface ValidationDeduper {
     firstSeen(key: ValidationDedupKey): boolean;
+    // Release a slot claimed by `firstSeen`. Used when a first-arrival copy loses its dedup race by
+    // failing signature verification, so an honest copy of the same validation can still land.
+    evict(key: ValidationDedupKey): void;
 }
 
 // Dedup memory window in ledgers (~4s each). Late duplicates and full-after-partial upgrades land
@@ -44,7 +47,7 @@ export function createValidationDeduper(): ValidationDeduper {
     return {
         firstSeen(key) {
             pruneBelow(key.ledgerIndex - PRUNE_WINDOW_LEDGERS);
-            const id = `${key.validationPublicKey}\0${key.ledgerHash}\0${key.status}`;
+            const id = dedupId(key);
             let keys = byLedger.get(key.ledgerIndex);
             if (keys === undefined) {
                 keys = new Set();
@@ -59,7 +62,21 @@ export function createValidationDeduper(): ValidationDeduper {
             keys.add(id);
             return true;
         },
+        evict(key) {
+            const keys = byLedger.get(key.ledgerIndex);
+            if (keys === undefined) {
+                return;
+            }
+            keys.delete(dedupId(key));
+            if (keys.size === 0) {
+                byLedger.delete(key.ledgerIndex);
+            }
+        },
     };
+}
+
+function dedupId(key: ValidationDedupKey): string {
+    return `${key.validationPublicKey}\0${key.ledgerHash}\0${key.status}`;
 }
 
 function evictLowestLedgers(byLedger: Map<number, Set<string>>, count: number): void {

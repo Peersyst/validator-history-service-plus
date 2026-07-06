@@ -1,5 +1,5 @@
 import { parseValidatorSigningPublicKey, Result } from '@vhs-plus/domain';
-import { asRecord, toNumberOrNull, toStringOrNull } from '../value-parsers.ts';
+import { asRecord, toNumberOrNull, toStringOrNull, toUintOrNull } from '../value-parsers.ts';
 import type { XrplStreamMessage } from './types.ts';
 
 /** Envelope type for any WebSocket command response, success or error, not a stream message. */
@@ -73,7 +73,9 @@ function parseValidationMessage(record: Record<string, unknown>): ParseStreamMes
     }
 
     // The validations stream delivers ledger_index as a decimal string, unlike the ledger stream.
-    const ledgerIndex = toNumberOrNull(record.ledger_index);
+    // A ledger index must be a non-negative safe integer: fractional, negative, or unsafe values are
+    // rejected here so downstream null handling never trusts a truncated or imprecise index.
+    const ledgerIndex = toUintOrNull(record.ledger_index);
     if (ledgerIndex === null) {
         return rejected('invalid_ledger_index', VALIDATION_MESSAGE_TYPE);
     }
@@ -102,6 +104,9 @@ function parseValidationMessage(record: Record<string, unknown>): ParseStreamMes
                 reserveInc: toNumberOrNull(record.reserve_inc),
                 cookie: toStringOrNull(record.cookie),
                 manifest: toStringOrNull(record.manifest),
+                // The serialized signed STValidation blob. Honest rippled always includes it on the
+                // validations stream; the fact converter verifies it before trusting the message.
+                data: toStringOrNull(record.data),
                 networkId: networkId.value,
             },
         },
@@ -114,7 +119,7 @@ function parseLedgerMessage(record: Record<string, unknown>): ParseStreamMessage
         return rejected('invalid_network_id', LEDGER_MESSAGE_TYPE);
     }
 
-    const ledgerIndex = toNumberOrNull(record.ledger_index);
+    const ledgerIndex = toUintOrNull(record.ledger_index);
     if (ledgerIndex === null) {
         return rejected('invalid_ledger_index', LEDGER_MESSAGE_TYPE);
     }
@@ -159,7 +164,9 @@ function parseManifestMessage(record: Record<string, unknown>): ParseStreamMessa
     if (masterKey === null) {
         return rejected('missing_master_key', MANIFEST_MESSAGE_TYPE);
     }
-    const seq = toNumberOrNull(record.seq);
+    // A manifest sequence is a non-negative safe integer: reject fractional, negative, or unsafe
+    // values here rather than passing an imprecise seq to the manifest fact converter.
+    const seq = toUintOrNull(record.seq);
     if (seq === null) {
         return rejected('invalid_seq', MANIFEST_MESSAGE_TYPE);
     }

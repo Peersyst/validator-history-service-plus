@@ -195,6 +195,10 @@ describe('config', () => {
         expect(() => loadConfig({ HEALTH_PORT: 'abc' })).toThrow(/Invalid HEALTH_PORT/);
     });
 
+    it('rejects a HEALTH_PORT above 65535', () => {
+        expect(() => loadConfig({ HEALTH_PORT: '99999' })).toThrow(/Invalid HEALTH_PORT/);
+    });
+
     it('throws on non-positive-int HEARTBEAT_INTERVAL_MS', () => {
         expect(() => loadConfig({ HEARTBEAT_INTERVAL_MS: '0' })).toThrow(/Invalid HEARTBEAT_INTERVAL_MS/);
         expect(() => loadConfig({ HEARTBEAT_INTERVAL_MS: '-100' })).toThrow(/Invalid HEARTBEAT_INTERVAL_MS/);

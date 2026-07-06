@@ -25,10 +25,13 @@ import {
     decodeValidatorManifest,
     normalizeStreamManifest,
     rippleTimeToDate,
+    verifyValidationSignature,
     type RawLedgerClosedMessage,
     type RawManifestMessage,
     type RawValidationMessage,
+    type VerifiedValidation,
     type XrplStreamMessage,
+    type XrplValidationVerifyError,
 } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ValidationDeduper } from './deduper.ts';
@@ -41,6 +44,11 @@ export interface SigningKeyResolver {
     resolve(signingKey: ValidatorSigningPublicKey): { readonly masterKey: ValidatorMasterPublicKey } | null;
     applyManifest(manifest: ManifestObservation): void;
 }
+
+// Injectable seam for validation signature verification: real crypto in production (the default),
+// a stub in observer tests so they need not carry signed blobs. Verification lives in packages/xrpl,
+// the layer that owns wire trust.
+export type ValidationVerifier = (raw: RawValidationMessage) => Result<VerifiedValidation, XrplValidationVerifyError>;
 
 export interface ManifestBackfill {
     // Returns true when the key opened a NEW attempt window (not already pending, not in flight,
@@ -60,6 +68,7 @@ export function streamMessageToFacts(args: {
     readonly validationMaxLedgerLag?: number | null;
     readonly signingKeys?: SigningKeyResolver;
     readonly manifestBackfill?: ManifestBackfill;
+    readonly verifyValidation?: ValidationVerifier | undefined;
 }): readonly Fact[] {
     switch (args.message.type) {
         case 'validation':
@@ -80,6 +89,7 @@ interface ConvertContext {
     readonly validationMaxLedgerLag?: number | null;
     readonly signingKeys?: SigningKeyResolver;
     readonly manifestBackfill?: ManifestBackfill;
+    readonly verifyValidation?: ValidationVerifier | undefined;
 }
 
 type ValidationManifestEvidence =
@@ -127,19 +137,36 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     const status = raw.full ? 'full' : 'partial';
     // Validate first, dedup last: a rejected message must not burn the dedup key for a valid copy
     // arriving later from another node. The transient validation public key never leaves this scope.
-    const accepted = ctx.deduper.firstSeen({
+    const dedupKey = {
         validationPublicKey: raw.validationPublicKey,
         ledgerIndex: ledgerIndex.value,
         ledgerHash: ledgerHash.value,
         status,
-    });
+    } as const;
+    const accepted = ctx.deduper.firstSeen(dedupKey);
     if (!accepted) {
         return validationManifest.kind === 'verified'
             ? [{ table: 'manifest', observedAt: ctx.arrivalTime, payload: validationManifest.manifest }]
             : [];
     }
 
-    const signingTime = raw.signingTime === null ? null : rippleTimeToDate(raw.signingTime);
+    // Signature verification runs AFTER dedup, not before, on purpose. A secp256k1/ed25519 verify is
+    // ~2.5ms on this machine (~400 ops/sec), and the honest worst case relays each validation from up
+    // to 25 connections (~130 validations/ledger => ~3250 messages per 3-4s window). Verifying every
+    // copy would need ~8s of CPU per window and fall behind; verifying only the first-seen copy needs
+    // ~130 verifies (~0.35s). To keep the forged-first-arrival guarantee, a copy that wins the dedup
+    // slot but fails verification is evicted, so an honest copy of the same validation can still land.
+    // Processing is synchronous per message, so the evict-and-reject completes before any later copy
+    // is handled: a forgery never masks the honest copy's arrival timing.
+    const verify = ctx.verifyValidation ?? verifyValidationSignature;
+    const verified = verify(raw);
+    if (Result.isError(verified)) {
+        ctx.deduper.evict(dedupKey);
+        return [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, verified.error.reason)];
+    }
+
+    // Consume the authenticated signing time from the verified blob, not the untrusted JSON echo.
+    const signingTime = verified.value.signingTime === null ? null : rippleTimeToDate(verified.value.signingTime);
     const changedAt = signingTime ?? ctx.arrivalTime;
     const facts: Fact[] = [
         {
@@ -180,8 +207,10 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         return facts;
     }
 
+    // The amendment vote set is read from the authenticated blob, not the relayer-editable JSON echo.
+    const voteSet = verified.value.amendments;
     const preFlag = isPreFlagLedgerValidation(ledgerIndex.value);
-    if (!preFlag && (raw.serverVersion !== null || raw.amendments !== null)) {
+    if (!preFlag && (raw.serverVersion !== null || voteSet !== null)) {
         facts.push(flagSignalDiscarded(ctx, attribution.masterKey, IdentityIngestionEventReason.offCadenceFlagSignal));
         return facts;
     }
@@ -210,29 +239,30 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         }
     }
 
-    if (raw.amendments !== null) {
-        const amendmentIds: AmendmentId[] = [];
-        for (const rawAmendment of raw.amendments) {
-            const amendmentId = parseAmendmentId(rawAmendment);
-            if (Result.isError(amendmentId)) {
-                facts.push(
-                    flagSignalDiscarded(ctx, attribution.masterKey, IdentityIngestionEventReason.invalidAmendmentId),
-                );
-                return facts;
-            }
-            amendmentIds.push(amendmentId.value);
+    // A full pre-flag validation always carries a vote decision, even when it is a vote for nothing:
+    // rippled omits the Amendments field when the set is empty, so an absent set (null) is emitted as
+    // an empty vote observation, not skipped. Emitting the empty set lets the deriver record yes -> no
+    // transitions when a validator drops a previously-held vote. One malformed id still quarantines the
+    // whole set: blob entries are codec-validated hashes, so this is a defensive backstop.
+    const amendmentIds: AmendmentId[] = [];
+    for (const rawAmendment of voteSet ?? []) {
+        const amendmentId = parseAmendmentId(rawAmendment);
+        if (Result.isError(amendmentId)) {
+            facts.push(flagSignalDiscarded(ctx, attribution.masterKey, IdentityIngestionEventReason.invalidAmendmentId));
+            return facts;
         }
-        facts.push({
-            table: 'amendment_vote',
-            observedAt: ctx.arrivalTime,
-            payload: {
-                validatorMasterKey: attribution.masterKey,
-                amendmentIds,
-                changedAt,
-                flagLedgerIndex,
-            },
-        });
+        amendmentIds.push(amendmentId.value);
     }
+    facts.push({
+        table: 'amendment_vote',
+        observedAt: ctx.arrivalTime,
+        payload: {
+            validatorMasterKey: attribution.masterKey,
+            amendmentIds,
+            changedAt,
+            flagLedgerIndex,
+        },
+    });
 
     return facts;
 }
@@ -275,15 +305,32 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
         if (Result.isError(decoded)) {
             return [reject(ctx, MANIFEST_RECEIVED_STREAM_TYPE, decoded.error.reason)];
         }
-        const rawMasterKey = parseValidatorMasterPublicKey(raw.masterKey);
-        if (Result.isError(rawMasterKey) || rawMasterKey.value !== decoded.value.masterKey) {
-            return [reject(ctx, MANIFEST_RECEIVED_STREAM_TYPE, IdentityIngestionEventReason.manifestMasterMismatch)];
-        }
+        // The signature-verified blob is authoritative: persist the manifest keyed by the VERIFIED
+        // master and ignore the untrusted wire master_key claim, so a lying relayer cannot suppress a
+        // legitimate manifest by attaching a wrong master_key. Only a blob that fails to verify is
+        // rejected (handled above). A valid-but-divergent wire claim only feeds a low-severity mismatch
+        // diagnostic; the manifest fact is still emitted under the verified key.
         // The converter never mutates signing-key attribution: the supervisor applies the manifest to the
         // cache only after the writer accepts the fact, and only when a non-null manifestHex marks it as
         // decoded from a signature-verified blob. Unverified relayed claims must not poison attribution.
         manifestObservation = { ...decoded.value, observedAt: ctx.arrivalTime };
-        return [{ table: 'manifest', observedAt: ctx.arrivalTime, payload: manifestObservation }];
+        const facts: Fact[] = [{ table: 'manifest', observedAt: ctx.arrivalTime, payload: manifestObservation }];
+        const claimedMaster = raw.masterKey === null ? null : parseValidatorMasterPublicKey(raw.masterKey);
+        if (claimedMaster !== null && !Result.isError(claimedMaster) && claimedMaster.value !== decoded.value.masterKey) {
+            const reason = IdentityIngestionEventReason.manifestMasterMismatch;
+            ctx.logger.warn(
+                { module: 'streams', data: { streamType: MANIFEST_RECEIVED_STREAM_TYPE, reason } },
+                'stream manifest wire master_key mismatch',
+            );
+            facts.push(
+                makeIdentityIngestionRejectedEvent({
+                    observedAt: ctx.arrivalTime,
+                    subject: validatorMasterPublicKeyToString(claimedMaster.value),
+                    reason,
+                }),
+            );
+        }
+        return facts;
     }
 
     const normalized = normalizeStreamManifest(raw);

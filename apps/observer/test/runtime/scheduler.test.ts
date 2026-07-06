@@ -142,6 +142,43 @@ describe('scheduler', () => {
         }
     });
 
+    it('stop awaits a long-running in-flight run that ignores the abort signal', async () => {
+        const scheduler = new Scheduler({ logger: silentLogger() });
+        let completed = false;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        // The task never listens to signal.abort, so aborting cannot end it: stop() must block on the
+        // in-flight promise until the work resolves on its own.
+        scheduler.register({
+            name: 'stubborn',
+            intervalMs: 100000,
+            runOnStart: true,
+            run: async () => {
+                await gate;
+                completed = true;
+            },
+        });
+
+        await scheduler.start();
+        await flush();
+
+        let stopResolved = false;
+        const stopPromise = scheduler.stop().then(() => {
+            stopResolved = true;
+        });
+        await flush();
+        // The run is still gated, so stop has not resolved yet.
+        expect(stopResolved).toBe(false);
+        expect(completed).toBe(false);
+
+        release();
+        await stopPromise;
+        expect(completed).toBe(true);
+        expect(stopResolved).toBe(true);
+    });
+
     it('stop halts further runs', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {

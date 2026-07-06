@@ -13,8 +13,21 @@ import { createStreamHealth } from '../../../src/workers/streams/health.ts';
 import { WriterQueueFullError } from '../../../src/writer/writer.ts';
 import { StreamSupervisor } from '../../../src/workers/streams/supervisor.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
-import type { ManifestBackfill, SigningKeyResolver } from '../../../src/workers/streams/facts.ts';
+import type { ManifestBackfill, SigningKeyResolver, ValidationVerifier } from '../../../src/workers/streams/facts.ts';
 import type { StreamStore } from '../../../src/workers/streams/store.ts';
+
+// These supervisor tests craft synthetic validations with edited keys and ledger indices, which have
+// no matching signed blob, so they stub verification. The stub accepts the envelope as an honest
+// signed blob would decode; real crypto is exercised in packages/xrpl.
+const acceptingVerifier: ValidationVerifier = (raw) =>
+    Result.ok({
+        signingPublicKey: raw.validationPublicKey,
+        ledgerIndex: raw.ledgerIndex,
+        ledgerHash: raw.ledgerHash.toUpperCase(),
+        full: raw.full,
+        signingTime: raw.signingTime,
+        amendments: raw.amendments,
+    });
 
 // Captured from a real public XRPL node (wss://xrplcluster.com, 2026-07-01).
 const capturedLedgerClosed = {
@@ -77,6 +90,14 @@ function candidate(
     return { nodePublicKey: node as NodePublicKey, ip, source };
 }
 
+function fleetCandidates(count: number): StreamEndpointCandidate[] {
+    const candidates: StreamEndpointCandidate[] = [];
+    for (let i = 1; i <= count; i++) {
+        candidates.push(candidate(`N${i}`, `203.0.113.${i}`));
+    }
+    return candidates;
+}
+
 function sid(value: number) {
     const result = parseNodeConnectionSessionId(value);
     if (Result.isError(result)) {
@@ -132,6 +153,14 @@ class FakeStreamClient implements XrplStreamClient {
             },
         });
     }
+}
+
+function connectionFor(client: FakeStreamClient, ip: string): FakeConnection {
+    const conn = client.connections.find((c) => c.url === `wss://${ip}:443`);
+    if (conn === undefined) {
+        throw new Error(`expected a connection for ${ip}`);
+    }
+    return conn;
 }
 
 class FakeStoreError extends Error {
@@ -220,6 +249,7 @@ function harness(
         readonly validationMaxLedgerLag?: number;
         readonly signingKeys?: SigningKeyResolver;
         readonly manifestBackfill?: ManifestBackfill;
+        readonly verifyValidation?: ValidationVerifier;
         readonly onAcceptedFact?: (fact: Fact) => void;
         readonly onRejectedFact?: (fact: Fact) => void;
     } = {},
@@ -279,6 +309,7 @@ function harness(
         validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
         signingKeys: options.signingKeys ?? { resolve: () => null, applyManifest: () => {} },
         manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
+        verifyValidation: options.verifyValidation ?? acceptingVerifier,
     });
 
     const settle = async (): Promise<void> => {
@@ -503,6 +534,280 @@ describe('stream supervisor', () => {
             expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
             expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
             expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('a single connection initializes the watermark and writes its first ledger fact', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ validationMaxLedgerLag: 256 });
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = connectionFor(h.client, '203.0.113.1');
+
+            // With one reporter k degenerates to 1: the observer trusts the only vantage it has, so the
+            // first ledger initializes the watermark and its fact is written.
+            connection.callbacks.onMessage(capturedLedgerClosed);
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+            expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).not.toBeNull();
+
+            // A validation at that tip clears the stale cutoff keyed on the initialized watermark.
+            connection.callbacks.onMessage(capturedValidation);
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('a lone liar among honest reporters writes no ledger fact and does not move the watermark', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ validationMaxLedgerLag: 256 });
+            const candidates = fleetCandidates(11); // eleven reporters => k = max(2, ceil(11 * 0.1)) = 2
+            for (const c of candidates) {
+                h.client.script(`wss://${c.ip}:443`, 'ok');
+            }
+            h.registry.applyCrawlSnapshot(candidates);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.client.connections).toHaveLength(11);
+
+            // All eleven honest nodes report the real tip: the k-th highest is the tip.
+            for (const c of candidates) {
+                connectionFor(h.client, c.ip).callbacks.onMessage(capturedLedgerClosed);
+            }
+            const honestLedgerFacts = h.facts.filter((f) => f.table === 'ledger').length;
+            expect(honestLedgerFacts).toBe(11);
+
+            // One node lies ten million ledgers ahead. A single far value is never the second highest, so
+            // the watermark stays at the tip and no ledger fact carries the fake index.
+            const fakeIndex = capturedLedgerClosed.ledger_index + 10_000_000;
+            connectionFor(h.client, '203.0.113.1').callbacks.onMessage({
+                ...capturedLedgerClosed,
+                ledger_index: fakeIndex,
+            });
+
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(honestLedgerFacts);
+            expect(
+                h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === fakeIndex),
+            ).toHaveLength(0);
+
+            // The watermark was never poisoned, so a validation at the real tip still clears the cutoff.
+            connectionFor(h.client, '203.0.113.2').callbacks.onMessage(capturedValidation);
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('advances the watermark on a large gap only once a second node corroborates the far index', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ validationMaxLedgerLag: 256 });
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.client.script('wss://203.0.113.2:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1'), candidate('N2', '203.0.113.2')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const first = connectionFor(h.client, '203.0.113.1');
+            const second = connectionFor(h.client, '203.0.113.2');
+
+            // Both nodes report the tip: with two reporters k = 2 and the watermark settles at the tip.
+            first.callbacks.onMessage(capturedLedgerClosed);
+            second.callbacks.onMessage(capturedLedgerClosed);
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(2);
+
+            // A real stall then jump. The first far-future report is uncorroborated: no ledger fact, and
+            // the watermark stays at the tip because the far value is only the single highest.
+            const gap = capturedLedgerClosed.ledger_index + 5_000;
+            first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: gap });
+            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === gap)).toHaveLength(0);
+
+            // The second node corroborates the same far index: k = 2 is met, the far index becomes the
+            // second highest, so the watermark advances and the ledger fact is written. No gap-specific
+            // logic, just the order statistic moving.
+            second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: gap });
+            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === gap)).toHaveLength(1);
+
+            // The watermark advanced past the old tip, so a validation back at the old tip is now stale.
+            first.callbacks.onMessage(capturedValidation);
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(0);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('with two reporters a new tip needs a second copy before its fact is written and freshness marks', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ validationMaxLedgerLag: 256 });
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.client.script('wss://203.0.113.2:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1'), candidate('N2', '203.0.113.2')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const first = connectionFor(h.client, '203.0.113.1');
+            const second = connectionFor(h.client, '203.0.113.2');
+
+            // Establish a two-reporter quorum at the base index.
+            const base = capturedLedgerClosed.ledger_index;
+            first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: base });
+            second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: base });
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(2);
+            const freshAtBase = h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg;
+            expect(freshAtBase).not.toBeNull();
+
+            // Advance the clock so a later freshness mark is distinguishable from the base mark.
+            await h.tick(1000);
+
+            const next = base + 1;
+            // First copy of the new tip: k = 2 not yet met, so no ledger fact and freshness does not move.
+            first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: next });
+            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === next)).toHaveLength(0);
+            expect(
+                h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg?.getTime(),
+            ).toBe(freshAtBase?.getTime());
+
+            // Second copy corroborates: the ledger fact is written and freshness advances to now.
+            second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: next });
+            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === next)).toHaveLength(1);
+            const freshAtNext = h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg;
+            expect(freshAtNext?.getTime() ?? 0).toBeGreaterThan(freshAtBase?.getTime() ?? 0);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('evicts a disconnected far-future liar so its report no longer corroborates', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ validationMaxLedgerLag: 256 });
+            const candidates = fleetCandidates(3);
+            for (const c of candidates) {
+                h.client.script(`wss://${c.ip}:443`, 'ok');
+            }
+            h.registry.applyCrawlSnapshot(candidates);
+
+            await h.supervisor.start();
+            await h.settle();
+            const honest = connectionFor(h.client, '203.0.113.1');
+            const liar = connectionFor(h.client, '203.0.113.2');
+            const fresh = connectionFor(h.client, '203.0.113.3');
+
+            honest.callbacks.onMessage(capturedLedgerClosed); // initializes the watermark at the tip
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+
+            // The liar reports far future. With two reporters k = 2 keeps the watermark at the tip.
+            const fakeIndex = capturedLedgerClosed.ledger_index + 10_000_000;
+            liar.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: fakeIndex });
+            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === fakeIndex)).toHaveLength(0);
+
+            // The liar disconnects: its far report is evicted from the quorum.
+            liar.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.settle();
+
+            // A fresh node now reports the same far index. Had the disconnected liar's report survived,
+            // two far reports would corroborate and move the watermark. Because it was evicted, k = 2
+            // still resolves to the honest tip and the far index is never written.
+            fresh.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: fakeIndex });
+            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === fakeIndex)).toHaveLength(0);
+
+            // The watermark is still the honest tip, so a validation at the tip ingests.
+            honest.callbacks.onMessage(capturedValidation);
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('rejects a fractional or negative ledger index without advancing the watermark', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) {
+                throw new Error('expected a connection');
+            }
+
+            // Initialize at the real tip so a later bad index cannot be confused with first-message init.
+            connection.callbacks.onMessage(capturedLedgerClosed);
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+
+            connection.callbacks.onMessage({
+                ...capturedLedgerClosed,
+                ledger_index: capturedLedgerClosed.ledger_index + 0.5,
+            });
+            connection.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: -5 });
+
+            // A fractional or negative ledger_index is now rejected at the parser boundary before the
+            // supervisor watermark guard sees it, so neither produced a ledger fact and neither
+            // advanced the watermark. The reject carries the parser reason keyed on the stream type.
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+            const rejected = h.eventsOf('stream_message_rejected');
+            expect(rejected).toHaveLength(2);
+            expect(rejected[0]).toMatchObject({ payload: { subject: 'ledgerClosed', reason: 'invalid_ledger_index' } });
+            expect(rejected[1]).toMatchObject({ payload: { subject: 'ledgerClosed', reason: 'invalid_ledger_index' } });
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('a wrong-network validation flood does not advance stream freshness', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ expectedNetworkId: 0 });
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) {
+                throw new Error('expected a connection');
+            }
+
+            // A burst of validations from the wrong network: each is filtered to a rejection with no
+            // validation fact, so the validations-stream heartbeat must stay null.
+            const wrongNetwork = { ...capturedValidation, network_id: 21337 };
+            for (let i = 0; i < 5; i++) {
+                connection.callbacks.onMessage(wrongNetwork);
+            }
+
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(0);
+            expect(h.eventsOf('stream_message_rejected')).toHaveLength(5);
+            expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).validationsStreamLastMsg).toBeNull();
+
+            // A matching-network validation ingests and does advance freshness, proving the mark works.
+            connection.callbacks.onMessage(capturedValidation);
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+            expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).validationsStreamLastMsg).not.toBeNull();
 
             await h.supervisor.stop();
         } finally {
@@ -907,6 +1212,47 @@ describe('stream supervisor', () => {
             expect(h.errors).toHaveLength(2);
 
             await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('exhausts all three close-write attempts, stays reconnectable, and leaves the row for reap', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.health.connectedNodes()).toBe(1);
+
+            // Every bounded close write fails: the detached retry burns its whole budget of three.
+            h.store.failCloses(3);
+            h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.settle();
+            // First attempt failed; the node already cooled down and counts disconnected.
+            expect(h.errors).toHaveLength(1);
+            expect(h.health.connectedNodes()).toBe(0);
+            expect(h.eventsOf('stream_reconnect_scheduled')).toHaveLength(1);
+
+            // At t=1000 the base-backoff reconnect fires (a fresh session, sessionId 2) while the second
+            // close attempt for the old session also fails: the lost close leaves no zombie active entry.
+            await h.tick(1100);
+            expect(h.store.opens).toHaveLength(2);
+            expect(h.health.connectedNodes()).toBe(1);
+            expect(h.errors).toHaveLength(2);
+
+            // At t=2000 the third and final attempt fails and the retry loop gives up. No close row was
+            // ever persisted, and in-memory state stayed consistent throughout.
+            await h.tick(1000);
+            expect(h.errors).toHaveLength(3);
+            expect(h.store.closes).toEqual([]);
+
+            // The stale open row is reaped by the bulk observer_shutdown write at stop.
+            await h.supervisor.stop();
+            expect(h.store.bulkCloses[1]).toMatchObject({ reason: 'observer_shutdown' });
         } finally {
             jest.useRealTimers();
         }

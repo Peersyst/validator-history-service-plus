@@ -2,7 +2,6 @@ import type { PersistFactBatch } from '@vhs-plus/facts';
 import type { Db } from './db.ts';
 import { recordLedgerCloses } from './repositories/ledgers.ts';
 import { recordAmendmentVoteObservations } from './repositories/amendments.ts';
-import { recordNodeStateObservations, recordNodeVersionObservations } from './repositories/nodes.ts';
 import { recordCollectorEvents, recordObserverStatusObservations } from './repositories/ops.ts';
 import {
     recordManifestObservations,
@@ -29,16 +28,6 @@ export function createPersistFactBatch(db: Db): PersistFactBatch {
                 );
             case 'collector_event':
                 return recordCollectorEvents(
-                    db,
-                    batch.facts.map((f) => f.payload),
-                );
-            case 'node_version':
-                return recordNodeVersionObservations(
-                    db,
-                    batch.facts.map((f) => f.payload),
-                );
-            case 'node_state':
-                return recordNodeStateObservations(
                     db,
                     batch.facts.map((f) => f.payload),
                 );

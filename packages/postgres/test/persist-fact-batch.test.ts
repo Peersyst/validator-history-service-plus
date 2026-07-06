@@ -4,7 +4,6 @@ import {
     parseLedgerIndex,
     parseAmendmentId,
     parseManifestSequence,
-    parseNodePublicKey,
     parseValidatorMasterPublicKey,
     parseValidatorSigningPublicKey,
     parseXrplServerVersion,
@@ -18,9 +17,6 @@ import {
     collectorEvent,
     ledger,
     manifest,
-    node,
-    nodeState,
-    nodeVersion,
     observerStatus,
     validation,
     validator,
@@ -120,27 +116,6 @@ const observerStatusFact = (): FactForTable<'observer_status'> => ({
     },
 });
 
-// base64 peer-listing form of 33 bytes -> normalized to canonical base58 by the parser.
-const nodeKey = () => {
-    const result = parseNodePublicKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
-    if (Result.isError(result)) {
-        throw result.error;
-    }
-    return result.value;
-};
-
-const nodeVersionFact = (): FactForTable<'node_version'> => ({
-    table: 'node_version',
-    observedAt,
-    payload: { nodePublicKey: nodeKey(), observedAt, version: '2.0.0' },
-});
-
-const nodeStateFact = (): FactForTable<'node_state'> => ({
-    table: 'node_state',
-    observedAt,
-    payload: { nodePublicKey: nodeKey(), observedAt, serverState: 'full' },
-});
-
 const serverVersion = (value: string) => {
     const result = parseXrplServerVersion(value);
     if (Result.isError(result)) {
@@ -225,24 +200,6 @@ describeDb('persist fact batch', () => {
 
         expect(await h.db.select().from(validator)).toHaveLength(1);
         expect(await h.db.select().from(validation)).toHaveLength(1);
-    });
-
-    it('routes node_version facts to the version write path, creating the anchor', async () => {
-        await persistFactBatch({ table: 'node_version', facts: [nodeVersionFact()] });
-
-        expect(await h.db.select().from(node)).toHaveLength(1);
-        const rows = await h.db.select().from(nodeVersion);
-        expect(rows).toHaveLength(1);
-        expect(firstRow(rows).version).toBe('2.0.0');
-    });
-
-    it('routes node_state facts to the state write path, creating the anchor', async () => {
-        await persistFactBatch({ table: 'node_state', facts: [nodeStateFact()] });
-
-        expect(await h.db.select().from(node)).toHaveLength(1);
-        const rows = await h.db.select().from(nodeState);
-        expect(rows).toHaveLength(1);
-        expect(firstRow(rows).serverState).toBe('full');
     });
 
     it('routes collector_event facts (the writer backpressure path) to the event log', async () => {

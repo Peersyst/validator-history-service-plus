@@ -1,4 +1,5 @@
 import {
+    parseLedgerIndex,
     Result,
     type NodeConnectionCloseReason,
     type NodeConnectionSessionId,
@@ -7,6 +8,7 @@ import {
 import {
     makeStreamConnectFailedEvent,
     makeStreamDisconnectedEvent,
+    makeStreamLedgerRejectedEvent,
     makeStreamMessageRejectedEvent,
     makeStreamReconnectScheduledEvent,
     makeStreamSessionSupersededEvent,
@@ -24,12 +26,13 @@ import {
     type StreamEndpointDefaults,
     type StreamName,
     type XrplStreamClient,
+    type XrplStreamMessage,
 } from '@vhs-plus/xrpl';
 import type { Component } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/index.ts';
 import type { StreamCandidateRegistry } from './registry.ts';
-import { streamMessageToFacts, type ManifestBackfill, type SigningKeyResolver } from './facts.ts';
+import { streamMessageToFacts, type ManifestBackfill, type SigningKeyResolver, type ValidationVerifier } from './facts.ts';
 import type { StreamHealth } from './health.ts';
 import type { StreamStore } from './store.ts';
 import type { ValidationDeduper } from './deduper.ts';
@@ -52,6 +55,8 @@ export interface StreamSupervisorDeps {
     readonly validationMaxLedgerLag: number;
     readonly signingKeys: SigningKeyResolver;
     readonly manifestBackfill: ManifestBackfill;
+    // Optional test seam. Undefined in production, where the converter falls back to real crypto.
+    readonly verifyValidation?: ValidationVerifier;
 }
 
 interface ActiveSession {
@@ -86,6 +91,19 @@ const SESSION_CLOSE_RETRY_DELAY_MS = 1_000;
 // failure, so a node that accepts the subscribe and then drops keeps backing off.
 const STABLE_SESSION_MS = 60_000;
 
+// The stale-validation watermark is corroborated by a quorum of connections, not trusted from one node.
+// With `size` reporting connections the corroboration threshold is k = 1 when size is 1, otherwise
+// k = max(2, ceil(size * QUORUM_FRACTION)). k encodes how many colluding connections it takes to move
+// the watermark: the 10% fraction scales the threshold with the active set (10 nodes at 100
+// connections), the floor of 2 preserves two-independent-sources at small scale, and a single
+// connection degenerates to trusting the only vantage the observer has.
+const QUORUM_FRACTION = 0.1;
+
+// A lone node reporting a `ledgerClosed` this far past the corroborated watermark is logged once so a
+// lying node stays visible. The report never persists and never moves the cutoff on its own, so there is
+// no collector event; an honest new tip is at most a few ledgers ahead, so this never fires normally.
+const FAR_FUTURE_LEDGER_LOG_GAP = 1024;
+
 /**
  * The stream worker: owns one connection state machine per crawl-discovered candidate
  * (`idle | connecting | active | cooldown`), opens a `node_connection_session` only after a
@@ -101,6 +119,11 @@ export class StreamSupervisor implements Component {
     private timer?: NodeJS.Timeout | undefined;
     private running = false;
     private latestLedgerIndex: number | null = null;
+    // The latest valid ledgerClosed index each connected node reported. The watermark is the k-th highest
+    // value here, recomputed after every update, so a value installed while a liar dominated a tiny
+    // startup quorum self-heals as more connections report. Entries are evicted when a connection is torn
+    // down so a stale report cannot keep corroborating.
+    private readonly reportedLedgerIndexes = new Map<NodePublicKey, number>();
 
     constructor(deps: StreamSupervisorDeps) {
         this.deps = deps;
@@ -139,6 +162,7 @@ export class StreamSupervisor implements Component {
             }
             entry.state = { kind: 'idle' };
         }
+        this.reportedLedgerIndexes.clear();
         this.deps.health.setConnectedNodes(0);
         await Promise.all([...this.attempts]);
 
@@ -175,6 +199,7 @@ export class StreamSupervisor implements Component {
                 entry.state.abort.abort();
             }
             this.entries.delete(key);
+            this.reportedLedgerIndexes.delete(key as NodePublicKey);
         }
 
         for (const candidate of snapshot) {
@@ -429,7 +454,12 @@ export class StreamSupervisor implements Component {
             const result = parseStreamMessage(json);
             switch (result.kind) {
                 case 'message': {
-                    this.deps.health.markMessage(streamNameOf(result.message.type), arrivalTime);
+                    // Ledger messages drive the stale-validation watermark, so they run the quorum path
+                    // where an uncorroborated far-future report writes no ledger fact and moves no cutoff.
+                    if (result.message.type === 'ledger') {
+                        this.dispatchLedgerMessage(node, result.message, arrivalTime);
+                        return;
+                    }
                     const facts = streamMessageToFacts({
                         message: result.message,
                         arrivalTime,
@@ -440,13 +470,18 @@ export class StreamSupervisor implements Component {
                         validationMaxLedgerLag: this.deps.validationMaxLedgerLag,
                         signingKeys: this.deps.signingKeys,
                         manifestBackfill: this.deps.manifestBackfill,
+                        verifyValidation: this.deps.verifyValidation,
                     });
                     for (const fact of facts) {
                         this.deps.writer.enqueue(fact);
                         applyVerifiedManifestFact(fact, this.deps.signingKeys);
                     }
-                    if (result.message.type === 'ledger' && facts.some((fact) => fact.table === 'ledger')) {
-                        this.latestLedgerIndex = Math.max(this.latestLedgerIndex ?? 0, result.message.raw.ledgerIndex);
+                    // Freshness tracks ingested data, not raw arrivals: advance the per-stream
+                    // heartbeat only when the converter produced an ingested fact, so a frame filtered
+                    // by network id, dropped as stale, or rejected leaves it untouched and the
+                    // observer_status heartbeat stays distinguishable from chain staleness.
+                    if (producedIngestedFact(facts)) {
+                        this.deps.health.markMessage(streamNameOf(result.message.type), arrivalTime);
                     }
                     return;
                 }
@@ -477,6 +512,126 @@ export class StreamSupervisor implements Component {
     }
 
     /**
+     * Ledger messages set the stale-validation watermark, which is the k-th highest index the connected
+     * nodes report (the quorum rule). A single untrusted node cannot move the cutoff: its far-future
+     * index is stored but only becomes the watermark once at least k connections corroborate it, and the
+     * ledger fact is persisted only once its index is corroborated. Rejection diagnostics from the
+     * converter always flow.
+     */
+    private dispatchLedgerMessage(
+        node: NodePublicKey,
+        message: Extract<XrplStreamMessage, { readonly type: 'ledger' }>,
+        arrivalTime: Date,
+    ): void {
+        const parsed = parseLedgerIndex(message.raw.ledgerIndex);
+        if (Result.isError(parsed)) {
+            // Defensive backstop: the wire parser already rejects a non-integer index, so this reparse
+            // only guards the watermark against a fractional, negative, or unsafe value reaching it.
+            this.rejectInvalidLedgerIndex(node, message.raw.ledgerIndex, arrivalTime);
+            return;
+        }
+        const ledgerIndex: number = parsed.value;
+
+        const facts = streamMessageToFacts({
+            message,
+            arrivalTime,
+            deduper: this.deps.deduper,
+            logger: this.deps.logger,
+            expectedNetworkId: this.deps.expectedNetworkId,
+            latestLedgerIndex: this.latestLedgerIndex,
+            validationMaxLedgerLag: this.deps.validationMaxLedgerLag,
+            signingKeys: this.deps.signingKeys,
+            manifestBackfill: this.deps.manifestBackfill,
+        });
+
+        // A ledger fact means the message passed network-id and hash validation. Only then does this
+        // node's report count toward the quorum and recompute the watermark. A network-id or hash
+        // rejection produces only a diagnostic, which still flows unconditionally below.
+        if (facts.some((fact) => fact.table === 'ledger')) {
+            this.warnUncorroboratedFarFuture(node, ledgerIndex);
+            this.reportedLedgerIndexes.set(node, ledgerIndex);
+            this.recomputeLedgerWatermark();
+        }
+
+        // Every non-ledger fact (rejection diagnostics) is enqueued unconditionally. The ledger fact is
+        // persisted only once its index is corroborated, i.e. at or below the recomputed watermark, so
+        // at least k connections have reported this far. Freshness marks the ledger stream only when the
+        // fact was actually enqueued.
+        let ledgerFactEnqueued = false;
+        for (const fact of facts) {
+            if (fact.table === 'ledger') {
+                if (this.latestLedgerIndex !== null && fact.payload.ledgerIndex <= this.latestLedgerIndex) {
+                    this.deps.writer.enqueue(fact);
+                    ledgerFactEnqueued = true;
+                }
+                continue;
+            }
+            this.deps.writer.enqueue(fact);
+        }
+        if (ledgerFactEnqueued) {
+            this.deps.health.markMessage(streamNameOf(message.type), arrivalTime);
+        }
+    }
+
+    /**
+     * Recompute the watermark as the k-th highest reported index. Deliberately not monotonic: it is the
+     * pure order statistic, so a poisoned value installed while a liar dominated a tiny startup quorum
+     * self-heals as more connections report. A temporarily regressing watermark only loosens the stale
+     * cutoff, which the deduper absorbs, so it is safe.
+     */
+    private recomputeLedgerWatermark(): void {
+        const size = this.reportedLedgerIndexes.size;
+        if (size === 0) {
+            return; // eviction leaves the last watermark until the next report recomputes it
+        }
+        const k = size === 1 ? 1 : Math.max(2, Math.ceil(size * QUORUM_FRACTION));
+        const descending = [...this.reportedLedgerIndexes.values()].sort((a, b) => b - a);
+        this.latestLedgerIndex = descending[k - 1] ?? null;
+    }
+
+    /**
+     * Log once when a lone node reports far past the corroborated watermark. No collector event: the
+     * uncorroborated report never persists and never moves the cutoff, so there is nothing to alert on,
+     * but the log keeps a lying node visible. Fires only on the transition into far-future territory, so
+     * a node repeating its lie does not flood. Called before the map entry is overwritten.
+     */
+    private warnUncorroboratedFarFuture(node: NodePublicKey, ledgerIndex: number): void {
+        if (this.latestLedgerIndex === null) {
+            return; // no watermark yet: the first report initializes it, nothing to exceed
+        }
+        const watermark = this.latestLedgerIndex;
+        if (ledgerIndex - watermark <= FAR_FUTURE_LEDGER_LOG_GAP) {
+            return;
+        }
+        const previous = this.reportedLedgerIndexes.get(node);
+        if (previous !== undefined && previous - watermark > FAR_FUTURE_LEDGER_LOG_GAP) {
+            return; // this node was already far-future last time: do not re-log the same liar
+        }
+        this.deps.logger.warn(
+            { module: 'streams', data: { node, index: ledgerIndex, watermark } },
+            'stream ledger far past corroborated watermark from a single node',
+        );
+    }
+
+    private rejectInvalidLedgerIndex(node: NodePublicKey, rawLedgerIndex: number, arrivalTime: Date): void {
+        this.deps.logger.warn(
+            {
+                module: 'streams',
+                data: { node, streamType: 'ledgerClosed', reason: 'invalid_ledger_index', ledgerIndex: rawLedgerIndex },
+            },
+            'stream ledger rejected: invalid ledger index',
+        );
+        this.enqueueDiagnostic(
+            makeStreamLedgerRejectedEvent({
+                observedAt: arrivalTime,
+                nodePublicKey: node,
+                reason: 'invalid_ledger_index',
+                ledgerIndex: null,
+            }),
+        );
+    }
+
+    /**
      * Close the interval, emit diagnostics, and cool down. A stable session cools down from base
      * so a brief drop recovers fast; a short-lived one escalates so a flapper keeps backing off.
      */
@@ -493,6 +648,9 @@ export class StreamSupervisor implements Component {
             }
 
             session.stream.close();
+            // The connection is torn down: drop its ledger report so a stale far-future value cannot
+            // keep corroborating the watermark after the node stops reporting.
+            this.reportedLedgerIndexes.delete(node);
             const nowMs = this.deps.now().getTime();
             if (this.running && this.deps.candidates.snapshot().some((c) => c.nodePublicKey === node)) {
                 const stable = nowMs - entry.state.connectedAtMs >= STABLE_SESSION_MS;
@@ -590,6 +748,13 @@ export class StreamSupervisor implements Component {
 // Unref'd so a detached close retry never holds the process open past shutdown.
 function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms).unref());
+}
+
+// An ingested fact is any product fact, not a diagnostic. Only these mean the observer actually
+// recorded something for the stream, so only these advance per-stream freshness. Every rejection or
+// backpressure diagnostic is a `collector_event`, which must not look like fresh ingestion.
+function producedIngestedFact(facts: readonly Fact[]): boolean {
+    return facts.some((fact) => fact.table !== 'collector_event');
 }
 
 function streamNameOf(type: 'validation' | 'ledger' | 'manifest'): StreamName {

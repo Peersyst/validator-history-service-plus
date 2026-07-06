@@ -68,12 +68,6 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
         case 'collector_event':
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
-        case 'node_version':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
-            break;
-        case 'node_state':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
-            break;
         case 'manifest':
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
@@ -416,6 +410,100 @@ describe('writer', () => {
             throw new Error('expected retried validation facts');
         }
         expect(retried.facts.map((f) => f.payload.ledgerIndex)).toEqual([1]);
+    });
+
+    it('drops (never throws) a sample enqueued while the queue is saturated over capacity by changelog facts', async () => {
+        // Drive the queue past capacity with changelog-only facts through the real requeue path (a failed
+        // in-flight flush prepends its batch on top of facts enqueued meanwhile), not by hacking internals.
+        let releaseGate: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            releaseGate = resolve;
+        });
+        let firstManifest = true;
+        const calls: RecordedCall[] = [];
+        const persistFactBatch: PersistFactBatch = async (batch) => {
+            recordBatch(calls, batch);
+            if (batch.table === 'manifest') {
+                if (firstManifest) {
+                    firstManifest = false;
+                    await gate;
+                }
+                throw new Error('persist failed for manifest');
+            }
+        };
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger(),
+            maxBufferedFacts: 2,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            now: fixedClock(),
+        });
+
+        writer.enqueue(manifestFact(1));
+        writer.enqueue(manifestFact(2));
+        const firstFlush = writer.flush(); // in-flight, gated inside the failing manifest persist
+        writer.enqueue(manifestFact(3));
+        writer.enqueue(manifestFact(4));
+        releaseGate();
+        await firstFlush; // requeue leaves 4 changelog facts, over capacity 2, with nothing evictable
+
+        // A changelog fact would still throw here, but a sample must not: it is dropped and counted instead.
+        expect(() => writer.enqueue(validationFact(9))).not.toThrow();
+        await writer.flush();
+
+        const backpressure = findCall(calls, 'collector_event')?.facts[0];
+        if (backpressure?.table !== 'collector_event') {
+            throw new Error('expected a backpressure collector_event fact');
+        }
+        expect(backpressure.payload.kind).toBe('writer_backpressure');
+        expect(backpressure.payload.count).toBe(1);
+    });
+
+    it('escalates a stalled table once per streak and re-escalates after a success resets it', async () => {
+        let validationShouldFail = true;
+        const calls: RecordedCall[] = [];
+        const persistFactBatch: PersistFactBatch = async (batch) => {
+            recordBatch(calls, batch);
+            if (batch.table === 'validation' && validationShouldFail) {
+                throw new Error('persist failed for validation');
+            }
+        };
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger(),
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            now: fixedClock(),
+        });
+
+        const stalledEvents = () =>
+            calls
+                .filter((c): c is RecordedCallFor<'collector_event'> => c.table === 'collector_event')
+                .flatMap((c) => c.facts)
+                .filter((f) => f.payload.kind === 'writer_flush_stalled');
+
+        writer.enqueue(validationFact(1));
+        // Five failing flushes reach the escalation threshold; a sixth delivers the queued diagnostic.
+        for (let i = 0; i < 6; i++) {
+            await writer.flush();
+        }
+
+        expect(stalledEvents()).toHaveLength(1);
+        expect(stalledEvents()[0]?.payload.subject).toBe('validation');
+        expect(stalledEvents()[0]?.payload.count).toBe(5);
+
+        // One success resets the streak, so a fresh run of failures escalates again (proving no latch).
+        validationShouldFail = false;
+        await writer.flush();
+        validationShouldFail = true;
+        writer.enqueue(validationFact(2));
+        for (let i = 0; i < 6; i++) {
+            await writer.flush();
+        }
+
+        expect(stalledEvents()).toHaveLength(2);
     });
 
     it('reapplies sample capacity when a failed in-flight batch is requeued', async () => {

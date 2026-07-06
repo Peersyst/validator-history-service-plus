@@ -1,6 +1,6 @@
 import { Result, type ManifestObservation, type UnlSnapshotObservation } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, makeIdentityIngestionRejectedEvent } from '@vhs-plus/facts';
-import { fetchAndParseValidatorList, type ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
+import { fetchAndParseValidatorList, type ParsedUnlSnapshot, type ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/index.ts';
@@ -15,7 +15,7 @@ export interface FetchUnlSnapshotsOptions extends ValidatorListPublisherConfig {
 
 export type FetchUnlSnapshots = (
     opts: FetchUnlSnapshotsOptions,
-) => Promise<Result<readonly UnlSnapshotObservation[], UnlFetchError>>;
+) => Promise<Result<readonly ParsedUnlSnapshot[], UnlFetchError>>;
 
 export interface ManifestSink {
     applyManifest(manifest: ManifestObservation): void;
@@ -72,8 +72,11 @@ async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void>
             );
             return;
         }
-        for (const snapshot of parsed.value) {
-            if (snapshot.expirationTime <= acceptedAt) {
+        for (const { snapshot, expired } of parsed.value) {
+            if (expired) {
+                // An expired list is stale evidence, so it is a rejected fetch, not a flagged write: emit
+                // the rejection event and skip both the store write and cache warming for this blob. Other
+                // publishers, and fresh blobs in the same list, are unaffected.
                 const reason = IdentityIngestionEventReason.unlExpiredWhenFetched;
                 opts.logger.warn(
                     { module: 'unl', data: { publisher: publisher.uri, reason } },
@@ -82,6 +85,7 @@ async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void>
                 opts.writer.enqueue(
                     makeIdentityIngestionRejectedEvent({ observedAt: acceptedAt, subject: publisher.uri, reason }),
                 );
+                continue;
             }
             await writeSnapshot(opts, snapshot, publisher.uri, acceptedAt);
         }

@@ -69,6 +69,17 @@ function parsePositiveInt(name: string, value: string | undefined, fallback: num
     return parsed;
 }
 
+function parsePort(name: string, value: string | undefined, fallback: number): number {
+    if (value === undefined) {
+        return fallback;
+    }
+    const port = Number(value);
+    if (!/^\d+$/.test(value) || port < 1 || port > 65535) {
+        throw new Error(`Invalid ${name} '${value}', expected an integer between 1 and 65535`);
+    }
+    return port;
+}
+
 function parseOptionalNonNegativeInt(name: string, value: string | undefined, fallback: number | null): number | null {
     const trimmed = value?.trim();
     if (trimmed === undefined || trimmed === '') {
@@ -283,7 +294,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         network,
         nodeEnv: env.NODE_ENV ?? 'development',
         logLevel: parseLogLevel(env.LOG_LEVEL),
-        healthPort: parsePositiveInt('HEALTH_PORT', env.HEALTH_PORT, 8080),
+        healthPort: parsePort('HEALTH_PORT', env.HEALTH_PORT, 8080),
         heartbeatIntervalMs: parsePositiveInt('HEARTBEAT_INTERVAL_MS', env.HEARTBEAT_INTERVAL_MS, 30000),
         databaseUrl: env.DATABASE_URL || DEFAULT_DATABASE_URL,
         writerMaxBufferedFacts,

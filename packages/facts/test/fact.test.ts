@@ -18,6 +18,7 @@ import {
     makeIdentityIngestionRejectedEvent,
     makeStreamConnectFailedEvent,
     makeStreamMessageRejectedEvent,
+    makeWriterFlushStalledEvent,
     shapeByTable,
     type FactForTable,
 } from '../src/index.ts';
@@ -116,8 +117,6 @@ describe('fact', () => {
         expect(shapeByTable).toEqual({
             ledger: 'sample',
             validation: 'sample',
-            node_version: 'changelog',
-            node_state: 'changelog',
             manifest: 'changelog',
             validator_status: 'changelog',
             amendment_vote: 'changelog',
@@ -139,6 +138,21 @@ describe('fact', () => {
             subject: 'sample',
             reason: 'buffer_over_capacity',
             count: 7,
+        });
+    });
+
+    it('builds writer flush stalled events keyed by table with the failure streak', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+
+        const fact = makeWriterFlushStalledEvent({ observedAt, table: 'validation', consecutiveFailures: 5 });
+
+        expect(fact.table).toBe('collector_event');
+        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'writer_flush_stalled',
+            subject: 'validation',
+            count: 5,
         });
     });
 

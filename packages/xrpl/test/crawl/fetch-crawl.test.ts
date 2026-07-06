@@ -59,6 +59,30 @@ describe('createCrawlFetcher', () => {
         const res = await fetcher('host', undefined, new AbortController().signal);
         expect(res).toEqual({ ok: false, reason: 'error' });
     });
+
+    it('rethrows an external (shutdown) abort instead of reporting it as a crawl timeout', async () => {
+        const controller = new AbortController();
+        controller.abort(new Error('shutting down'));
+        const httpGet: HttpGet = async () => {
+            // The composite signal is already aborted by the caller's signal, so the GET rejects.
+            throw new Error('aborted');
+        };
+        const fetcher = createCrawlFetcher({ httpGet });
+        // signal.aborted is true, so the loop rethrows rather than swallowing it as a failed attempt.
+        await expect(fetcher('host', 51235, controller.signal)).rejects.toThrow('aborted');
+    });
+
+    it('reports a timeout when the per-request timeout fires and the caller signal stays clear', async () => {
+        // The GET never resolves on its own; it rejects only when the composite (timeout) signal fires.
+        const httpGet: HttpGet = (_url, signal) =>
+            new Promise((_resolve, reject) => {
+                signal.addEventListener('abort', () => reject(new Error('composite aborted')), { once: true });
+            });
+        const fetcher = createCrawlFetcher({ httpGet, timeoutMs: 5 });
+        const res = await fetcher('host', 51235, new AbortController().signal);
+        // timeout.aborted (not signal.aborted) drives sawTimeout, so the terminal reason is 'timeout'.
+        expect(res).toEqual({ ok: false, reason: 'timeout' });
+    });
 });
 
 describe('createCrawlFetcherHandle', () => {

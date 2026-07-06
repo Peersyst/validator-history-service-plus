@@ -49,6 +49,48 @@ describe('isPublicIp', () => {
     it('classifies IPv4-mapped IPv6 by its embedded IPv4', () => {
         expect(isPublicIp('::ffff:192.168.0.1')).toBe(false);
         expect(isPublicIp('::ffff:8.8.8.8')).toBe(true);
+        expect(isPublicIp('::FFFF:8.8.8.8')).toBe(true); // mixed case prefix still normalizes
+        expect(isPublicIp('::ffff:127.0.0.1')).toBe(false); // loopback embedded
+    });
+
+    it('rejects IPv4-compatible IPv6 (::/96) embedding private or public IPv4', () => {
+        expect(isPublicIp('::127.0.0.1')).toBe(false);
+        expect(isPublicIp('::192.168.0.1')).toBe(false);
+        expect(isPublicIp('0:0:0:0:0:0:7f00:1')).toBe(false); // expanded ::127.0.0.1
+        expect(isPublicIp('::8.8.8.8')).toBe(false); // deprecated special-use range, fails closed
+    });
+
+    it('rejects NAT64 (64:ff9b::/96) embedding private or public IPv4', () => {
+        expect(isPublicIp('64:ff9b::7f00:1')).toBe(false); // embeds 127.0.0.1
+        expect(isPublicIp('64:FF9B::7F00:1')).toBe(false); // mixed case
+        expect(isPublicIp('0064:ff9b:0000:0000:0000:0000:7f00:0001')).toBe(false); // expanded
+        expect(isPublicIp('64:ff9b::c0a8:1')).toBe(false); // embeds 192.168.0.1
+        expect(isPublicIp('64:ff9b::808:808')).toBe(false); // embeds 8.8.8.8, still special-use
+    });
+
+    it('rejects 6to4 (2002::/16) embedding private or public IPv4', () => {
+        expect(isPublicIp('2002:7f00:0001::1')).toBe(false); // embeds 127.0.0.1
+        expect(isPublicIp('2002:7F00:1::1')).toBe(false); // mixed case, compressed group
+        expect(isPublicIp('2002:7f00:0001:0000:0000:0000:0000:0001')).toBe(false); // expanded
+        expect(isPublicIp('2002:c0a8:0001::1')).toBe(false); // embeds 192.168.0.1
+        expect(isPublicIp('2002:0808:0808::1')).toBe(false); // embeds 8.8.8.8, still special-use
+    });
+
+    it('rejects Teredo (2001::/32) embedding private or public IPv4', () => {
+        expect(isPublicIp('2001::80ff:fffe')).toBe(false); // XOR-decodes to 127.0.0.1
+        expect(isPublicIp('2001::80FF:FFFE')).toBe(false); // mixed case
+        expect(isPublicIp('2001:0000:0000:0000:0000:0000:80ff:fffe')).toBe(false); // expanded
+        expect(isPublicIp('2001::f7f7:f7f7')).toBe(false); // XOR-decodes to 8.8.8.8, still special-use
+    });
+
+    it('rejects the discard-only and documentation IPv6 ranges', () => {
+        expect(isPublicIp('100::1')).toBe(false); // discard-only
+        expect(isPublicIp('2001:db8::1')).toBe(false); // documentation (not misread as Teredo)
+    });
+
+    it('accepts genuine public IPv6 that does not embed IPv4', () => {
+        expect(isPublicIp('2620:0:2830::1')).toBe(true);
+        expect(isPublicIp('2606:4700:4700::1111')).toBe(true);
     });
 
     it('fails closed on hostnames and unparseable values', () => {

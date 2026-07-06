@@ -17,6 +17,11 @@ export const WriterEvent = {
     reason: 'buffer_over_capacity',
 } as const;
 
+/** Diagnostic the writer emits when one table's flush has failed enough consecutive times to be stalled. */
+export const WriterFlushStalledEvent = {
+    kind: 'writer_flush_stalled',
+} as const;
+
 /** Stable collector-event reasons emitted by identity ingestion paths. */
 export const IdentityIngestionEventReason = {
     invalidManifestBlob: 'invalid_manifest_blob',
@@ -55,6 +60,29 @@ export function makeBackpressureEvent(args: { observedAt: Date; dropped: number 
             subject: 'sample',
             reason: WriterEvent.reason,
             count: args.dropped,
+        },
+    };
+}
+
+/**
+ * Build the diagnostic fact the writer emits when a table's flush has failed enough consecutive times
+ * to be operationally stalled. Emitted once per streak escalation, not per failed flush. `subject` carries
+ * the affected table and `count` carries the consecutive-failure streak for SQL aggregation. It stays
+ * `sample`-shaped like the other writer diagnostics: best-effort telemetry, not product history.
+ */
+export function makeWriterFlushStalledEvent(args: {
+    observedAt: Date;
+    table: string;
+    consecutiveFailures: number;
+}): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        observedAt: args.observedAt,
+        payload: {
+            observedAt: args.observedAt,
+            kind: WriterFlushStalledEvent.kind,
+            subject: args.table,
+            count: args.consecutiveFailures,
         },
     };
 }
@@ -189,6 +217,30 @@ export function makeStreamMessageRejectedEvent(args: {
         subject: args.streamType ?? 'unknown',
         reason: args.reason,
     });
+}
+
+/**
+ * Build the diagnostic fact for a `ledgerClosed` whose index failed to parse at the supervisor
+ * boundary (fractional, negative, or unsafe). `subject` carries the reporting node so the source is
+ * attributable, and `ledgerIndex` is null because the index itself was the reason it was rejected.
+ */
+export function makeStreamLedgerRejectedEvent(args: {
+    readonly observedAt: Date;
+    readonly nodePublicKey: NodePublicKey;
+    readonly reason: string;
+    readonly ledgerIndex: LedgerIndex | null;
+}): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        observedAt: args.observedAt,
+        payload: {
+            observedAt: args.observedAt,
+            kind: 'stream_message_rejected',
+            subject: args.nodePublicKey,
+            reason: args.reason,
+            ledgerIndex: args.ledgerIndex,
+        },
+    };
 }
 
 function streamEvent(

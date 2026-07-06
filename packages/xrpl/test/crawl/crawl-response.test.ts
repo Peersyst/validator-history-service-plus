@@ -65,6 +65,26 @@ describe('parseCrawlResponse', () => {
         expect(parseCrawlResponse('nope')).toBeNull();
         expect(parseCrawlResponse(null)).toBeNull();
     });
+
+    it('returns null for a malformed root that is not a JSON object', () => {
+        expect(parseCrawlResponse(42)).toBeNull();
+        expect(parseCrawlResponse(['not', 'a', 'record'])).toBeNull();
+        expect(parseCrawlResponse(undefined)).toBeNull();
+    });
+
+    it('returns null when overlay.active is present but not an array', () => {
+        // A non-array active (string, object, null) is not a usable overlay, so the crawl is dropped.
+        expect(parseCrawlResponse({ server: { pubkey_node: 'n' }, overlay: { active: 'peers' } })).toBeNull();
+        expect(parseCrawlResponse({ server: { pubkey_node: 'n' }, overlay: { active: { 0: {} } } })).toBeNull();
+        expect(parseCrawlResponse({ server: { pubkey_node: 'n' }, overlay: { active: null } })).toBeNull();
+    });
+
+    it('returns null when the server block parses to no usable node (missing pubkey_node)', () => {
+        // overlay.active is a valid array, but the server block has no string pubkey_node, so
+        // parseCrawlServer returns null and the whole crawl is treated as unusable.
+        expect(parseCrawlResponse({ server: {}, overlay: { active: [] } })).toBeNull();
+        expect(parseCrawlResponse({ server: { pubkey_node: 123 }, overlay: { active: [] } })).toBeNull();
+    });
 });
 
 describe('parseCrawlServer', () => {

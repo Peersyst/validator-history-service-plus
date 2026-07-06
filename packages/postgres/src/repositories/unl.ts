@@ -47,10 +47,26 @@ export async function upsertPublishers(db: Db, rows: PublisherInsert[]): Promise
 
 export async function appendPublisherManifests(db: Db, rows: PublisherManifestInsert[]): Promise<void> {
     if (rows.length === 0) return;
+    // Insert first, verify on conflict: a precheck SELECT before the insert is a race window in which
+    // another writer of the same (publisher_id, seq) could slip in, letting a divergent manifest be
+    // swallowed by onConflictDoNothing with no conflict signal. This mirrors the unl_list write in
+    // recordPublisherUnlSnapshot: only the rows that did not insert are re-checked against the row that
+    // actually won, so identical-evidence replay stays idempotent while divergence raises the conflict.
+    const inserted = await db
+        .insert(publisherManifest)
+        .values(rows)
+        .onConflictDoNothing()
+        .returning({ publisherId: publisherManifest.publisherId, seq: publisherManifest.seq });
+    const insertedKeys = new Set(inserted.map((row) => publisherManifestKey(row.publisherId, row.seq)));
     for (const row of rows) {
-        await assertPublisherManifestReplayOrNew(db, row);
+        if (!insertedKeys.has(publisherManifestKey(row.publisherId, row.seq))) {
+            await assertPublisherManifestReplayOrNew(db, row);
+        }
     }
-    await db.insert(publisherManifest).values(rows).onConflictDoNothing();
+}
+
+function publisherManifestKey(publisherId: string, seq: number): string {
+    return `${publisherId} ${seq}`;
 }
 
 // Write workflows and state transitions

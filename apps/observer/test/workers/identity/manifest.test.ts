@@ -232,8 +232,9 @@ describe('ManifestBackfillQueue', () => {
         await queue.stop();
     });
 
-    it('catches a writer queue-full error, logs it, skips the cache mutation, and keeps processing', async () => {
+    it('applies a cooldown on writer queue-full, suppressing immediate re-fetch without giving up the key', async () => {
         jest.useFakeTimers();
+        let nowMs = 0;
         const fetchManifest: ManifestFetcher = async () => Result.ok(decodedManifest());
         const errors: unknown[] = [];
         const throwingLogger: Logger = {
@@ -267,7 +268,7 @@ describe('ManifestBackfillQueue', () => {
             },
             cache,
             logger: throwingLogger,
-            now: () => new Date(0),
+            now: () => new Date(nowMs),
             fetchManifest,
         });
         const unresolvedSigningKey = signingKey();
@@ -281,8 +282,13 @@ describe('ManifestBackfillQueue', () => {
         expect(cache.resolve(unresolvedSigningKey)).toBeNull();
         expect(facts).toHaveLength(0);
 
-        // The queue must not have crashed: the same key can be attempted again, and this time
+        // Queue-full applied the per-key backoff (soft failure): the key must not re-fetch the RPC pool
+        // immediately while the writer is saturated.
+        expect(queue.enqueue(unresolvedSigningKey)).toBe(false);
+
+        // The key was not given up: once the cooldown window expires it is eligible again, and this time
         // persistence succeeds.
+        nowMs = 1_000;
         expect(queue.enqueue(unresolvedSigningKey)).toBe(true);
         await jest.runOnlyPendingTimersAsync();
 

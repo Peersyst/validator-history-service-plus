@@ -11,7 +11,7 @@ import {
     type ValidatorSigningPublicKey,
 } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, identityIngestionRejection, type Fact } from '@vhs-plus/facts';
-import type { ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
+import type { ParsedUnlSnapshot, ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
 import { createUnlTask, type FetchUnlSnapshots, type ManifestSink } from '../../../src/workers/unl/task.ts';
 import type { UnlStore, UnlStoreError } from '../../../src/workers/unl/store.ts';
@@ -157,6 +157,12 @@ function unlSnapshot(overrides: Partial<UnlSnapshotObservation> = {}): UnlSnapsh
     };
 }
 
+// The fetch seam returns parsed blobs paired with their expired-at-fetch outcome, so tests wrap a
+// snapshot in that envelope. Fresh unless a case opts into expiry.
+function parsed(snapshot: UnlSnapshotObservation, expired = false): ParsedUnlSnapshot {
+    return { snapshot, expired };
+}
+
 function snapshotWithManifest(): UnlSnapshotObservation {
     return unlSnapshot({
         entries: [
@@ -224,17 +230,46 @@ describe('createUnlTask', () => {
         ]);
     });
 
-    it('records expired snapshots and emits the expired-list diagnostic', async () => {
+    it('rejects an expired snapshot: emits the diagnostic, does not store it, and does not warm the cache', async () => {
         const r = recorder();
+        const logs = recordingLogger();
+        const task = createUnlTask({
+            ...baseDeps(r, async () => Result.ok([parsed(snapshotWithManifest(), true)])),
+            logger: logs.logger,
+        });
+
+        await task.run(ctx);
+
+        expect(r.snapshots).toHaveLength(0);
+        expect(r.manifests).toHaveLength(0);
+        expect(r.facts).toEqual([
+            expect.objectContaining({
+                payload: identityRejectionPayload({
+                    observedAt: now(),
+                    subject: publisher.uri,
+                    reason: IdentityIngestionEventReason.unlExpiredWhenFetched,
+                }),
+            }),
+        ]);
+        expect(logs.warns).toEqual([
+            expect.objectContaining({
+                module: 'unl',
+                data: { publisher: publisher.uri, reason: IdentityIngestionEventReason.unlExpiredWhenFetched },
+            }),
+        ]);
+    });
+
+    it('rejects an expired blob but still persists a fresh blob in the same run', async () => {
+        const r = recorder();
+        const fresh = snapshotWithManifest();
         const task = createUnlTask(
-            baseDeps(r, async (opts) =>
-                Result.ok([unlSnapshot({ acceptedAt: opts.acceptedAt, expirationTime: opts.acceptedAt })]),
-            ),
+            baseDeps(r, async () => Result.ok([parsed(unlSnapshot(), true), parsed(fresh, false)])),
         );
 
         await task.run(ctx);
 
-        expect(r.snapshots).toHaveLength(1);
+        expect(r.snapshots).toEqual([fresh]);
+        expect(r.manifests).toHaveLength(1);
         expect(r.facts).toEqual([
             expect.objectContaining({
                 payload: expect.objectContaining({ reason: IdentityIngestionEventReason.unlExpiredWhenFetched }),
@@ -247,7 +282,7 @@ describe('createUnlTask', () => {
         const logs = recordingLogger();
         r.failStore(new StoreError('PostgresOperationFailed'));
         const task = createUnlTask({
-            ...baseDeps(r, async () => Result.ok([snapshotWithManifest()])),
+            ...baseDeps(r, async () => Result.ok([parsed(snapshotWithManifest())])),
             logger: logs.logger,
         });
 
@@ -271,7 +306,7 @@ describe('createUnlTask', () => {
     it('classifies an explicitly tagged sequence conflict', async () => {
         const r = recorder();
         r.failStore(new StoreError('UnlSequenceConflict'));
-        const task = createUnlTask(baseDeps(r, async () => Result.ok([unlSnapshot()])));
+        const task = createUnlTask(baseDeps(r, async () => Result.ok([parsed(unlSnapshot())])));
 
         await task.run(ctx);
 
@@ -285,7 +320,7 @@ describe('createUnlTask', () => {
     it('warms the signing-key cache after a snapshot is stored', async () => {
         const r = recorder();
         const snapshot = snapshotWithManifest();
-        const task = createUnlTask(baseDeps(r, async () => Result.ok([snapshot])));
+        const task = createUnlTask(baseDeps(r, async () => Result.ok([parsed(snapshot)])));
 
         await task.run(ctx);
 

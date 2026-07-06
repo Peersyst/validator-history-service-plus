@@ -145,4 +145,29 @@ describe('decideNodeCoverage', () => {
         const d = decideNodeCoverage(current, coverage({ newestLedger: 150, ledgerCount: 51 }));
         expect(d).toEqual({ kind: 'update', patch: { newestLedger: 200, ledgerCount: 101 } });
     });
+
+    it('open-epoch takes newest/count from the observation, so an out-of-order prune moves newest backward', () => {
+        // PINNED BEHAVIOR (finding domain-4), source left as-is: the open-epoch branch builds the new
+        // epoch straight from the observation and does NOT route newest/count through the forward-only
+        // advanceCoverage guard the 'update' branch uses. A direct observation whose span differs
+        // (a prune) but whose newest is older than the current row therefore opens a new epoch whose
+        // newestLedger is the older value, pulling the liveness signal backward. The 'update' branch
+        // above holds newest forward; this prune branch does not. Recorded here so a regression that
+        // changes it fails loudly; whether the asymmetry is desirable is a source decision, out of
+        // scope for this test-debt pass.
+        const current: NodeCoverageCurrent = {
+            oldestLedger: 100,
+            ledgerRanges: 1,
+            newestLedger: 200,
+            ledgerCount: 101,
+        };
+        const d = decideNodeCoverage(
+            current,
+            coverage({ oldestLedger: 150, newestLedger: 150, ledgerCount: 51 }),
+        );
+        expect(d).toEqual({
+            kind: 'open-epoch',
+            epoch: { oldestLedger: 150, ledgerRanges: 1, newestLedger: 150, ledgerCount: 51 },
+        });
+    });
 });
