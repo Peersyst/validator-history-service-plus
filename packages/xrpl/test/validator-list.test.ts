@@ -342,6 +342,69 @@ describe('validator-list parsing', () => {
         expect(snapshots.value[0]?.snapshot.entries).toHaveLength(1);
     });
 
+    it('verifies a v2 blob under its own per-entry publisher manifest, not the default manifest', () => {
+        // XLS-0045 lets a publisher rotate its signing key and carry the new manifest on a specific
+        // blobs_v2 entry. The parser must prefer that per-entry manifest over the top-level default,
+        // or a blob signed by the rotated key would fail verification.
+        const publisherMaster = keypair();
+        const defaultSigning = keypair();
+        const rotatedSigning = keypair();
+        const defaultManifest = makeManifestHex(publisherMaster, defaultSigning, 1);
+        const rotatedManifest = makeManifestHex(publisherMaster, rotatedSigning, 2);
+
+        // Entry 0 is a control signed by the default signing key (no per-entry manifest). Entry 1 is
+        // signed by the rotated signing key and carries the rotated publisher manifest inline.
+        const controlBlob = signBlob(defaultSigning, {
+            sequence: 7,
+            expiration: 900000000,
+            validators: [{ validation_public_key: keypair().publicKey }],
+        });
+        const rotatedBlob = signBlob(rotatedSigning, {
+            sequence: 8,
+            expiration: 900000000,
+            validators: [{ validation_public_key: keypair().publicKey }],
+        });
+
+        const build = (entryManifest: string | undefined): string =>
+            JSON.stringify({
+                public_key: publisherMaster.publicKey,
+                manifest: defaultManifest,
+                blobs_v2: [
+                    controlBlob,
+                    entryManifest === undefined ? rotatedBlob : { ...rotatedBlob, manifest: entryManifest },
+                ],
+                version: 2,
+            });
+
+        const parse = (json: string) =>
+            parseValidatorListResponse({
+                json,
+                publisherName: null,
+                sourceUri: 'https://example.test',
+                publisherPublicKey: publisherKey(publisherMaster.publicKey),
+                acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+            });
+
+        // With the per-entry manifest present, the rotated blob verifies under its rotated signing key
+        // alongside the control blob under the default manifest.
+        const withPerEntry = parse(build(rotatedManifest));
+        if (Result.isError(withPerEntry)) {
+            throw withPerEntry.error;
+        }
+        expect(withPerEntry.value).toHaveLength(2);
+        expect(withPerEntry.value[0]?.snapshot.publisherManifest.seq).toBe(1);
+        expect(withPerEntry.value[1]?.snapshot.publisherManifest.seq).toBe(2);
+        expect(withPerEntry.value[1]?.snapshot.listSequence).toBe(8);
+
+        // Strip the per-entry manifest and the same blob is checked against the default signing key,
+        // which never signed it. This proves precedence is per-entry-first, not always-default.
+        const withoutPerEntry = parse(build(undefined));
+        expect(Result.isError(withoutPerEntry)).toBe(true);
+        if (Result.isError(withoutPerEntry)) {
+            expect(withoutPerEntry.error.reason).toBe('unl_signature_invalid');
+        }
+    });
+
     it('rejects a version 2 list with more than five blobs_v2 entries', () => {
         const list = makeSignedListV2(6);
         const snapshots = parseValidatorListResponse({

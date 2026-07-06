@@ -100,6 +100,36 @@ describe('parseStreamMessage', () => {
         }
     });
 
+    it('rejects a validation missing its ledger_hash with a stable reason', () => {
+        const withoutHash: Record<string, unknown> = { ...fullValidation };
+        delete withoutHash.ledger_hash;
+
+        expect(parseStreamMessage(withoutHash)).toEqual({
+            kind: 'rejected',
+            reason: 'missing_ledger_hash',
+            streamType: 'validationReceived',
+        });
+    });
+
+    it('rejects a ledgerClosed missing its ledger_hash with a stable reason', () => {
+        const withoutHash: Record<string, unknown> = { ...ledgerClosed };
+        delete withoutHash.ledger_hash;
+
+        expect(parseStreamMessage(withoutHash)).toEqual({
+            kind: 'rejected',
+            reason: 'missing_ledger_hash',
+            streamType: 'ledgerClosed',
+        });
+    });
+
+    it('rejects a ledgerClosed whose ledger_time is not numeric with a stable reason', () => {
+        expect(parseStreamMessage({ ...ledgerClosed, ledger_time: 'soon' })).toEqual({
+            kind: 'rejected',
+            reason: 'invalid_ledger_time',
+            streamType: 'ledgerClosed',
+        });
+    });
+
     it('parses a captured ledgerClosed message, where ledger_index is a number', () => {
         const result = parseStreamMessage(ledgerClosed);
         if (result.kind !== 'message' || result.message.type !== 'ledger') {

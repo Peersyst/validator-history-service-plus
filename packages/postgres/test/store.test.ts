@@ -622,4 +622,40 @@ describeDb('observer store', () => {
             operation: 'closeOpenConnectionSessions',
         });
     });
+
+    it('compaction store wraps unexpected validation-compaction failures in a tagged error', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const result = await broken.compaction.runValidationCompaction({ hotWindowLedgers: 512 });
+
+        expect(Result.isError(result)).toBe(true);
+        if (!Result.isError(result)) {
+            throw new Error('expected compaction to fail');
+        }
+        expect(result.error).toMatchObject({
+            _tag: 'PostgresOperationFailed',
+            operation: 'runValidationCompaction',
+        });
+    });
+
+    it('compaction store wraps a successful ops prune in a Result.ok summary', async () => {
+        const result = await store.compaction.pruneOps({
+            opsRetentionDays: 90,
+            hourlyRetentionDays: 90,
+            dailyRetentionDays: 90,
+        });
+
+        expect(Result.isOk(result)).toBe(true);
+        if (Result.isError(result)) {
+            throw result.error;
+        }
+        // Nothing to prune on the freshly truncated store, so every deletion count is zero.
+        expect(result.value).toEqual({
+            collectorEventsDeleted: 0,
+            observerStatusDeleted: 0,
+            hourlyRollupsDeleted: 0,
+            dailyRollupsDeleted: 0,
+        });
+    });
 });

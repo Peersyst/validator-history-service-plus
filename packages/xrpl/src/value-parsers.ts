@@ -34,6 +34,19 @@ export function readHexField(decoded: Record<string, unknown>, field: string): s
     return /^[0-9A-F]+$/.test(normalized) && normalized.length % 2 === 0 ? normalized : null;
 }
 
+/**
+ * Narrow to a readonly string array or null. A non-string entry invalidates the whole array (null),
+ * it is never silently filtered out, so callers reject a partially-typed array rather than trusting
+ * a subset of it.
+ */
+export function toStringArrayOrNull(value: unknown): readonly string[] | null {
+    if (!Array.isArray(value)) {
+        return null;
+    }
+    const strings = value.filter((entry): entry is string => typeof entry === 'string');
+    return strings.length === value.length ? strings : null;
+}
+
 export function toNumberOrNull(value: unknown): number | null {
     if (typeof value === 'number') {
         return Number.isFinite(value) ? value : null;

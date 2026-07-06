@@ -30,6 +30,12 @@ interface KeyBackoffState {
 // at a flat rate forever.
 const MAX_BACKOFF_MS = 10 * 60_000;
 
+// Flood backstops. Keys arrive pre-verification (a hostile relayer can flood unlimited unique signing
+// keys), so both the pending list and the per-key backoff map must bound memory. Honest cardinality is
+// tiny (~35 UNL validators plus a short non-UNL tail), so these caps sit far above real traffic.
+const MAX_PENDING = 1024;
+const MAX_BACKOFF_KEYS = 4096;
+
 /** Deduplicated, rate-limited public manifest RPC backfill for unresolved signing keys. */
 export class ManifestBackfillQueue implements Component {
     readonly name = 'manifest-backfill';
@@ -63,6 +69,12 @@ export class ManifestBackfillQueue implements Component {
         if (this.opts.rpcUrls.length === 0) {
             this.recordFailure(key);
             return true;
+        }
+        // A full pending list means a flood is outrunning the drain rate. Reject silently without
+        // burning a backoff window: the key was never attempted, so attribution.ts treats the false
+        // return as a clean silent reject with no diagnostic.
+        if (this.pendingKeys.size >= MAX_PENDING) {
+            return false;
         }
         this.pendingKeys.add(key);
         this.pending.push(signingKey);
@@ -156,7 +168,18 @@ export class ManifestBackfillQueue implements Component {
         const state = this.backoffByKey.get(key);
         const intervalMs =
             state === undefined ? this.opts.minIntervalMs : Math.min(state.intervalMs * 2, MAX_BACKOFF_MS);
+        // Delete-then-set refreshes recency: Map preserves insertion order, so re-setting moves the key
+        // to the end and keeps the oldest entry at the front for eviction.
+        this.backoffByKey.delete(key);
         this.backoffByKey.set(key, { intervalMs, nextAllowedAtMs: this.opts.now().getTime() + intervalMs });
+        if (this.backoffByKey.size > MAX_BACKOFF_KEYS) {
+            // Flood eviction: drop the oldest entry. Evicting a live-window key just makes it retriable
+            // early, an acceptable degradation under a hostile unique-key flood.
+            const oldest = this.backoffByKey.keys().next().value;
+            if (oldest !== undefined) {
+                this.backoffByKey.delete(oldest);
+            }
+        }
     }
 
     private recordSuccess(key: string): void {

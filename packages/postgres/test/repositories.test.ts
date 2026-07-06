@@ -874,6 +874,83 @@ describeDb('repositories', () => {
             expect(firstRow(events).reason).toBe('manifest_conflict');
         });
 
+        it('appendManifests keeps the earliest observed_at whether replays land in one batch or split', async () => {
+            const t1 = new Date('2026-01-01T00:00:00.000Z');
+            const t2 = new Date('2026-01-02T00:00:00.000Z');
+            const at = (observedAt: Date) => ({
+                masterKey: 'V1',
+                seq: 1,
+                observedAt,
+                signingKey: 'SK',
+                revoked: false,
+                manifestHex: null,
+            });
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+
+            // One call: the fold keeps the earliest observed_at even when the later sighting is first.
+            await validators.appendManifests(h.db, [at(t2), at(t1)]);
+            const oneCall = await h.db.select().from(manifest);
+            expect(oneCall).toHaveLength(1);
+            expect(firstRow(oneCall).observedAt).toEqual(t1);
+
+            // Two calls, later sighting first: the persisted-row upsert must reach the same final row.
+            await truncateAll(h.db);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+            await validators.appendManifests(h.db, [at(t2)]);
+            await validators.appendManifests(h.db, [at(t1)]);
+            const twoCalls = await h.db.select().from(manifest);
+            expect(twoCalls).toHaveLength(1);
+            expect(firstRow(twoCalls).observedAt).toEqual(t1);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('appendManifests keeps the earliest observed_at when replays arrive earliest-first across batches', async () => {
+            const t1 = new Date('2026-01-01T00:00:00.000Z');
+            const t2 = new Date('2026-01-02T00:00:00.000Z');
+            const at = (observedAt: Date) => ({
+                masterKey: 'V1',
+                seq: 1,
+                observedAt,
+                signingKey: 'SK',
+                revoked: false,
+                manifestHex: null,
+            });
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+            await validators.appendManifests(h.db, [at(t1)]);
+            await validators.appendManifests(h.db, [at(t2)]);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).observedAt).toEqual(t1);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('appendManifests adopts the verified evidence observed_at when it supersedes a persisted claim', async () => {
+            const t1 = new Date('2026-01-01T00:00:00.000Z');
+            const t2 = new Date('2026-01-02T00:00:00.000Z');
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+            await validators.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: t1, signingKey: 'FORGED', revoked: false, manifestHex: null },
+            ]);
+            await validators.appendManifests(h.db, [
+                {
+                    masterKey: 'V1',
+                    seq: 1,
+                    observedAt: t2,
+                    signingKey: 'SK',
+                    domain: 'example.com',
+                    revoked: false,
+                    manifestHex: 'AB',
+                },
+            ]);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).signingKey).toBe('SK');
+            expect(firstRow(rows).manifestHex).toBe('AB');
+            // The quarantined claim's earlier timestamp leaves with the claim; the verified sighting stays.
+            expect(firstRow(rows).observedAt).toEqual(t2);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
         it('appendNodeGeo stores one row per placement change and dedupes on (node, changed_at)', async () => {
             await nodes.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
             const t1 = new Date('2026-01-01T00:00:00.000Z');

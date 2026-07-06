@@ -121,6 +121,12 @@ async function loadLatestAmendmentVotes(
     return byValidator;
 }
 
+/**
+ * Observability backstop for same-flag contradictions the domain fold could not see: batch replays
+ * across calls and concurrent-writer races. The domain owns the same-flag first-evidence-wins verdict
+ * (it quarantines against persisted evidence too, since it owns batch memory); this only converts what
+ * arrives too late for the fold into quarantine events instead of letting the insert throw.
+ */
 async function rejectConflictingAmendmentVoteRows(
     db: Db,
     rows: readonly AmendmentVoteInsert[],

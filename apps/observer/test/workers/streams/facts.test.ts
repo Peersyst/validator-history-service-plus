@@ -21,6 +21,8 @@ const acceptingVerifier: ValidationVerifier = (raw) =>
         // An honest signed blob's decoded Amendments equals the envelope array (rippled derives both
         // from the same source and omits the field when the vote set is empty), so the stub echoes it.
         amendments: raw.amendments,
+        // An honest signed blob's decoded ServerVersion equals the envelope echo, so the stub echoes it.
+        serverVersion: raw.serverVersion,
     });
 
 const rejectingVerifier: ValidationVerifier = () =>
@@ -1024,5 +1026,76 @@ describe('streamMessageToFacts', () => {
                 reason: 'off_cadence_flag_signal',
             },
         });
+    });
+
+    // A verifier that decodes a server version diverging from the envelope echo, proving the status fact
+    // is built from the signed blob, not the relayer-editable JSON.
+    const serverVersionVerifier =
+        (serverVersion: string | null): ValidationVerifier =>
+        (raw) =>
+            Result.ok({
+                signingPublicKey: raw.validationPublicKey,
+                ledgerIndex: raw.ledgerIndex,
+                ledgerHash: raw.ledgerHash.toUpperCase(),
+                full: raw.full,
+                signingTime: raw.signingTime,
+                amendments: raw.amendments,
+                serverVersion,
+            });
+
+    it('builds validator status from the verified server version, ignoring a divergent envelope echo', () => {
+        const verifiedVersion = '1745990418282389504';
+        const withForgedEcho = {
+            ...capturedValidation,
+            full: true,
+            ledger_index: '255',
+            // A relayer echo that disagrees with the signed blob: it must never reach the fact.
+            server_version: '999999999999999999',
+        };
+
+        const { facts } = convert(withForgedEcho, createValidationDeduper(), {
+            verifyValidation: serverVersionVerifier(verifiedVersion),
+        });
+
+        expect(facts.map((f) => f.table)).toEqual(['validation', 'validator_status', 'amendment_vote']);
+        expect(facts[1]).toMatchObject({
+            table: 'validator_status',
+            payload: { version: verifiedVersion, flagLedgerIndex: 256 },
+        });
+    });
+
+    it('emits no validator status when the verified blob omits the version despite an envelope echo', () => {
+        const withEchoOnly = {
+            ...capturedValidation,
+            full: true,
+            ledger_index: '255',
+            server_version: '1745990418282389504',
+        };
+
+        const { facts } = convert(withEchoOnly, createValidationDeduper(), {
+            verifyValidation: serverVersionVerifier(null),
+        });
+
+        // Pre-flag full validation with no verified version: the empty vote set still lands, but no
+        // validator_status fact is built from the untrusted echo.
+        expect(facts.map((f) => f.table)).toEqual(['validation', 'amendment_vote']);
+        expect(facts.some((f) => f.table === 'validator_status')).toBe(false);
+    });
+
+    it('does not flag off-cadence when the envelope echoes a version the verified blob omits', () => {
+        // The off-cadence discard is decided on the verified blob, not the relayer echo: a non-pre-flag
+        // validation whose blob carries no version and no amendments is clean, even if the envelope lies.
+        const nonPreFlagWithEcho = {
+            ...capturedValidation,
+            full: true,
+            server_version: '1745990418282389504',
+        };
+
+        const { facts } = convert(nonPreFlagWithEcho, createValidationDeduper(), {
+            verifyValidation: serverVersionVerifier(null),
+        });
+
+        expect(facts.map((f) => f.table)).toEqual(['validation']);
+        expect(facts.some((f) => f.table === 'collector_event')).toBe(false);
     });
 });

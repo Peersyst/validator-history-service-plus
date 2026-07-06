@@ -239,10 +239,13 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         return facts;
     }
 
-    // The amendment vote set is read from the authenticated blob, not the relayer-editable JSON echo.
+    // The amendment vote set and server version are read from the authenticated blob, not the
+    // relayer-editable JSON echo, so both the off-cadence discard and the persisted status reflect what
+    // the validator signed.
     const voteSet = verified.value.amendments;
+    const serverVersion = verified.value.serverVersion;
     const preFlag = isPreFlagLedgerValidation(ledgerIndex.value);
-    if (!preFlag && (raw.serverVersion !== null || voteSet !== null)) {
+    if (!preFlag && (serverVersion !== null || voteSet !== null)) {
         facts.push(flagSignalDiscarded(ctx, attribution.masterKey, IdentityIngestionEventReason.offCadenceFlagSignal));
         return facts;
     }
@@ -251,8 +254,8 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     }
 
     const flagLedgerIndex = flagLedgerIndexForValidation(ledgerIndex.value);
-    if (raw.serverVersion !== null) {
-        const version = parseXrplServerVersion(raw.serverVersion);
+    if (serverVersion !== null) {
+        const version = parseXrplServerVersion(serverVersion);
         if (Result.isError(version)) {
             facts.push(
                 flagSignalDiscarded(ctx, attribution.masterKey, IdentityIngestionEventReason.invalidServerVersion),

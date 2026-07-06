@@ -1,9 +1,24 @@
 import { BlockList, isIP } from 'node:net';
 
-/** Normalize an IPv6-mapped IPv4 address (`::ffff:a.b.c.d`) to its bare IPv4 form for recursion. */
+/**
+ * Normalize an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to its bare IPv4 form so one peer keeps a
+ * single endpoint identity regardless of spelling. Any valid v4-mapped spelling resolves the same
+ * way (compressed `::ffff:8.8.8.8`, mixed case `::FFFF:8.8.8.8`, expanded
+ * `0:0:0:0:0:ffff:8.8.8.8`), because classification works off the canonical 16-byte form.
+ *
+ * Only the v4-mapped prefix `::ffff:0:0/96` normalizes. Other IPv4-embedding forms (v4-compatible
+ * `::/96`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, Teredo `2001::/32`) are NOT the same endpoint as
+ * their embedded IPv4, so they pass through unchanged (and the IPv6 blocklist rejects them anyway).
+ * Non-IPv6 input (plain IPv4, hostnames, non-IP strings) passes through unchanged.
+ */
 export function toIPv4Address(ip: string): string {
-    const prefix = '::ffff:';
-    return ip.startsWith(prefix) ? ip.slice(prefix.length) : ip;
+    if (isIP(ip) !== 6) return ip;
+    const bytes = ipv6ToBytes(ip);
+    if (bytes === null) return ip;
+
+    const isV4Mapped =
+        bytes.subarray(0, 10).every((b) => b === 0) && bytes[10] === 0xff && bytes[11] === 0xff;
+    return isV4Mapped ? `${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}` : ip;
 }
 
 /** Format a host for a URL authority: bracket IPv6 literals, pass IPv4 and hostnames through. */

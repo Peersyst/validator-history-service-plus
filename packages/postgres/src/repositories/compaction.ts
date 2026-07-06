@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { VALIDATION_PARTITION_LEDGERS } from '../partitioning.ts';
+import { VALIDATION_PARTITION_LEDGERS, validationPartitionEnd } from '../partitioning.ts';
 
 // Row and operation types
 //
@@ -157,8 +157,8 @@ async function loadPartitionLayout(db: Db): Promise<readonly PartitionLayout[]> 
  * oldest present partition. Returns null when there are no ledger rows to anchor either frontier.
  */
 async function loadCoverage(db: Db, oldestPresentStart: number, activeStart: number): Promise<Coverage | null> {
-    const activeEnd = activeStart + VALIDATION_PARTITION_LEDGERS;
-    const oldestEnd = oldestPresentStart + VALIDATION_PARTITION_LEDGERS;
+    const activeEnd = validationPartitionEnd(activeStart);
+    const oldestEnd = validationPartitionEnd(oldestPresentStart);
     const res = await db.execute(
         sql`select
             (select min(close_time) from ledger where ledger_index >= ${activeStart} and ledger_index < ${activeEnd}) as active_min,

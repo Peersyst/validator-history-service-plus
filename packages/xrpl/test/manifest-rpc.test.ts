@@ -80,6 +80,78 @@ describe('fetchManifestRpc', () => {
         }
     });
 
+    it('decodes and returns a manifest that belongs to the requested key', async () => {
+        const validators = rippleValidators();
+        const entry = validators[0];
+        if (entry === undefined) {
+            throw new Error('fixture needs at least one validator');
+        }
+        const requestedMasterKey = validatorMasterKeyFromHex(entry.validation_public_key);
+        if (Result.isError(requestedMasterKey)) {
+            throw requestedMasterKey.error;
+        }
+        const server = await startRpcServer({ result: { manifest: entry.manifest } });
+        try {
+            const result = await fetchManifestRpc({
+                url: server.url,
+                publicKey: requestedMasterKey.value,
+                timeoutMs: 1000,
+            });
+
+            expect(Result.isError(result)).toBe(false);
+            if (!Result.isError(result)) {
+                // The decoded manifest keys on the same validator master key that was requested.
+                expect(result.value.masterKey).toBe(requestedMasterKey.value);
+                // Fixture entries are live, non-revocation manifests, so signing evidence is present.
+                expect(result.value.signingKey).not.toBeNull();
+                expect(result.value.revoked).toBe(false);
+                // manifestHex is the canonical hex re-encoding used downstream as identity evidence.
+                expect(result.value.manifestHex).not.toBeNull();
+                expect(result.value.manifestHex.length).toBeGreaterThan(0);
+            }
+        } finally {
+            await server.close();
+        }
+    });
+
+    it('rejects a response whose result carries no manifest field', async () => {
+        const server = await startRpcServer({ result: {} });
+        try {
+            const result = await fetchManifestRpc({
+                url: server.url,
+                publicKey: 'irrelevant',
+                timeoutMs: 1000,
+            });
+
+            expect(Result.isError(result)).toBe(true);
+            if (Result.isError(result)) {
+                expect(result.error.reason).toBe('manifest_rpc_not_found');
+            }
+        } finally {
+            await server.close();
+        }
+    });
+
+    it('rejects a body that is not a JSON object', async () => {
+        // startRpcServer JSON-stringifies whatever it gets, so a plain string serializes to a JSON
+        // string that parses back to a non-object and hits the "RPC response must be an object" branch.
+        const server = await startRpcServer('not-an-object');
+        try {
+            const result = await fetchManifestRpc({
+                url: server.url,
+                publicKey: 'irrelevant',
+                timeoutMs: 1000,
+            });
+
+            expect(Result.isError(result)).toBe(true);
+            if (Result.isError(result)) {
+                expect(result.error.reason).toBe('manifest_rpc_invalid');
+            }
+        } finally {
+            await server.close();
+        }
+    });
+
     it('rejects a valid manifest that does not belong to the requested key', async () => {
         const validators = rippleValidators();
         const manifestEntry = validators[0];

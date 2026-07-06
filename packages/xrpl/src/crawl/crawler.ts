@@ -167,16 +167,17 @@ function coverageOf(
 
 /**
  * Resolve a peer's advertised endpoint to a reachable public one, or null when it cannot or must not be
- * crawled: listed-only peers (no ip/port), non-public addresses, and out-of-range ports are all rejected.
- * The SSRF guard keeps the crawler on public XRPL surfaces only. A null result must not mark the peer
- * seen, so a later sighting of the same key with a public endpoint can still be fetched directly.
+ * crawled: listed-only peers (no ip/port) and non-public addresses are rejected here. The port range is
+ * guaranteed upstream by `toPortOrNull` in value-parsers.ts, the rule's single owner. The SSRF guard
+ * keeps the crawler on public XRPL surfaces only. A null result must not mark the peer seen, so a later
+ * sighting of the same key with a public endpoint can still be fetched directly.
  */
 function reachableEndpoint(peer: CrawlPeer): Endpoint | null {
     if (peer.ip === null || peer.port === null) {
         return null;
     }
     const host = toIPv4Address(peer.ip);
-    if (!isPublicIp(host) || peer.port < 1 || peer.port > 65535) {
+    if (!isPublicIp(host)) {
         return null;
     }
     return { host, port: peer.port };

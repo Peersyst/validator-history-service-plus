@@ -37,7 +37,8 @@ export interface AmendmentVoteDecision {
  * validator the observer did not see produces no transitions at all. A transition is emitted only
  * when the vote actually changed, sets older than the latest evidence for an amendment are fenced
  * out as stale, and contradictory evidence at the same flag ledger becomes a conflict with first
- * evidence winning.
+ * evidence winning. This module owns the whole same-flag first-evidence-wins verdict, including against
+ * persisted evidence, because only the layer that owns batch memory can quarantine without flipping it.
  */
 export function decideAmendmentVoteTransitions(
     observations: readonly AmendmentVoteSetObservation[],
@@ -80,6 +81,20 @@ export function decideAmendmentVoteTransitions(
         for (const amendmentId of observed) {
             const previous = votes.get(amendmentId);
             if (previous !== undefined && flagLedgerIndex < previous.flagLedgerIndex) {
+                continue;
+            }
+            if (previous !== undefined && flagLedgerIndex === previous.flagLedgerIndex && !previous.vote) {
+                // Same flag ledger, contradictory evidence: a no was already recorded for this flag
+                // and this observed set says present. Surface it, first evidence wins, and leave
+                // in-batch memory as the quarantined no so a later present at a newer flag still
+                // emits its genuine yes rather than being folded into an accepted-yes refresh.
+                conflicts.push({
+                    validatorMasterKey: validatorKey,
+                    amendmentId,
+                    changedAt: obs.changedAt,
+                    vote: true,
+                    flagLedgerIndex,
+                });
                 continue;
             }
             // A previous yes needs no push: refreshing its flag ledger is not new evidence and is

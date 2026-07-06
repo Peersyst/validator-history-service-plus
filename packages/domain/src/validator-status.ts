@@ -35,7 +35,8 @@ export interface ValidatorStatusDecision {
  * canonical validator master key string. A transition is emitted only on the first observed version or
  * when the version actually changed, signals older than the latest evidence for a validator are fenced
  * out as stale, and two contradictory versions at the same flag ledger become a conflict with first
- * evidence winning.
+ * evidence winning. This module owns the whole same-flag first-evidence-wins verdict, including against
+ * persisted evidence, because only the layer that owns batch memory can quarantine without flipping it.
  */
 export function decideValidatorStatusTransitions(
     observations: readonly ValidatorStatusObservation[],
@@ -71,6 +72,20 @@ export function decideValidatorStatusTransitions(
         const flagLedgerIndex = ledgerIndexToNumber(obs.flagLedgerIndex);
         const previous = memory.get(validatorKey);
         if (previous !== undefined && flagLedgerIndex < previous.flagLedgerIndex) {
+            continue;
+        }
+        if (
+            previous !== undefined &&
+            flagLedgerIndex === previous.flagLedgerIndex &&
+            firstObservationOrChanged(previous.version, version)
+        ) {
+            // Same flag ledger, contradictory evidence: a different version is already recorded for
+            // this flag and this signal disagrees. Surface it, first evidence wins, and leave in-batch
+            // memory as the quarantined version so a later changed version at a newer flag still emits
+            // its genuine transition rather than being folded into an accepted-version refresh. This
+            // holds against persisted evidence too: only the layer that owns batch memory can
+            // quarantine without flipping it.
+            conflicts.push({ validatorMasterKey: validatorKey, changedAt: obs.changedAt, version, flagLedgerIndex });
             continue;
         }
         // An unchanged version needs no push: refreshing its flag ledger is not new evidence and is

@@ -16,7 +16,7 @@ import {
 import { IdentityIngestionEventReason, identityIngestionRejection, type CollectorEvent } from '@vhs-plus/facts';
 import { and, desc, inArray, isNotNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { VALIDATION_PARTITION_LEDGERS, validationPartitionName, validationPartitionStart } from '../partitioning.ts';
+import { validationPartitionDdl, validationPartitionName, validationPartitionStart } from '../partitioning.ts';
 import { manifest, validation, validator, validatorStatus } from '../schema/index.ts';
 import { recordCollectorEvents } from './ops.ts';
 
@@ -131,11 +131,16 @@ export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<A
                 // Verified beats unverified: when the persisted row is a blobless relayed claim and
                 // the incoming row was decoded from a signature-verified blob, the incoming evidence
                 // is authoritative; otherwise only an exact replay may coalesce in the blob hex.
+                // observed_at follows the same two-branch rule as its sibling fields: a supersede
+                // adopts the verified evidence's sighting (the quarantined claim's timestamp leaves
+                // with the claim), and a replay keeps the earliest sighting via least(...) so the
+                // final row is order-independent across batches, matching foldManifestRows.
                 set: {
                     signingKey: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.signing_key else ${manifest.signingKey} end`,
                     domain: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.domain else ${manifest.domain} end`,
                     revoked: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.revoked else ${manifest.revoked} end`,
                     manifestHex: sql`coalesce(${manifest.manifestHex}, excluded.manifest_hex)`,
+                    observedAt: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.observed_at else least(${manifest.observedAt}, excluded.observed_at) end`,
                 },
                 setWhere: sql`(${manifest.signingKey} is not distinct from excluded.signing_key
                     and ${manifest.domain} is not distinct from excluded.domain
@@ -306,15 +311,7 @@ async function ensureValidationPartitions(db: Db, ledgerIndexes: readonly number
         const probe = await db.execute(sql`select to_regclass(${`public.${name}`}) as reg`);
         const reg = (probe.rows[0] as { reg: string | null } | undefined)?.reg;
         if (reg != null) continue;
-        // Partition bounds must be constant expressions, so the aligned integers are inlined rather than
-        // bound as parameters. Both are safe: start is an aligned multiple from a Math.floor product and
-        // name is derived from it, never from wire data.
-        const end = start + VALIDATION_PARTITION_LEDGERS;
-        await db.execute(
-            sql.raw(
-                `create table if not exists "${name}" partition of "validation" for values from (${start}) to (${end})`,
-            ),
-        );
+        await db.execute(sql.raw(validationPartitionDdl(start)));
     }
 }
 
@@ -337,6 +334,12 @@ async function loadLatestValidatorStatuses(
     return new Map(rows.map((row) => [row.key, { version: row.version, flagLedgerIndex: row.flagLedgerIndex }]));
 }
 
+/**
+ * Observability backstop for same-flag contradictions the domain fold could not see: batch replays
+ * across calls and concurrent-writer races. The domain owns the same-flag first-evidence-wins verdict
+ * (it quarantines against persisted evidence too, since it owns batch memory); this only converts what
+ * arrives too late for the fold into quarantine events instead of letting the insert throw.
+ */
 async function rejectConflictingValidatorStatusRows(
     db: Db,
     rows: readonly ValidatorStatusInsert[],

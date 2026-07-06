@@ -202,6 +202,52 @@ describe('decideAmendmentVoteTransitions', () => {
         ]);
     });
 
+    it('does not flip in-batch memory to a quarantined yes, so a later present still emits its yes', () => {
+        // Persisted no at 512. Present at 512 contradicts it (quarantined, no wins), and present at
+        // the newer flag 768 is genuine new evidence that must still emit its yes: the quarantined
+        // present must not flip in-batch memory to yes, which would silently swallow the 768 yes.
+        const d = decideAmendmentVoteTransitions(
+            [
+                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0 }),
+                set({ flagLedgerIndex: 768 as LedgerIndex, changedAt: t1 }),
+            ],
+            latest([['VA', amendmentA, { vote: false, flagLedgerIndex: 512 }]]),
+        );
+        expect(d.transitions).toEqual([
+            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: true, flagLedgerIndex: 768 },
+        ]);
+        expect(d.conflicts).toEqual([
+            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: true, flagLedgerIndex: 512 },
+        ]);
+    });
+
+    it('quarantines a same-flag present contradicting a persisted no, first evidence wins', () => {
+        const d = decideAmendmentVoteTransitions(
+            [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0 })],
+            latest([['VA', amendmentA, { vote: false, flagLedgerIndex: 512 }]]),
+        );
+        expect(d.transitions).toEqual([]);
+        expect(d.conflicts).toEqual([
+            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: true, flagLedgerIndex: 512 },
+        ]);
+    });
+
+    it('mirrors the presence case for absence: same-flag absent quarantines and a later absent still emits its no', () => {
+        const d = decideAmendmentVoteTransitions(
+            [
+                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, amendmentIds: [] }),
+                set({ flagLedgerIndex: 768 as LedgerIndex, changedAt: t1, amendmentIds: [] }),
+            ],
+            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 512 }]]),
+        );
+        expect(d.transitions).toEqual([
+            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: false, flagLedgerIndex: 768 },
+        ]);
+        expect(d.conflicts).toEqual([
+            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: false, flagLedgerIndex: 512 },
+        ]);
+    });
+
     it('keys transitions per validator, so one validator absence never speaks for another', () => {
         const d = decideAmendmentVoteTransitions(
             [

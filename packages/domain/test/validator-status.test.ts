@@ -78,17 +78,47 @@ describe('decideValidatorStatusTransitions', () => {
             latest([['VA', { version: '2', flagLedgerIndex: 512 }]]),
         );
         expect(replay).toEqual({ transitions: [], conflicts: [] });
-        // Same flag, changed version: not fenced, so the changed-only gate emits a transition. Whether
-        // it contradicts persisted evidence at that flag is the repository precheck's call, not the
-        // domain's; the domain only fences on flag ledger and detects in-batch same-flag conflicts.
+        // Same flag, changed version against persisted evidence: contradictory, first evidence wins, so
+        // this is a conflict and no transition. The domain owns this verdict because it owns batch
+        // memory: the repository precheck fires only after the domain fold has finished, so it arrives
+        // too late to protect in-batch memory (it would quarantine the contradiction but the fold would
+        // already have flipped memory to the losing version, silently swallowing a later genuine one).
+        // The precheck is a backstop for replays and races, not the owner of the same-flag rule.
         const changed = decideValidatorStatusTransitions(
             [obs({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1, version: '9' as XrplServerVersion })],
             latest([['VA', { version: '2', flagLedgerIndex: 512 }]]),
         );
-        expect(changed.transitions).toEqual([
+        expect(changed.transitions).toEqual([]);
+        expect(changed.conflicts).toEqual([
             { validatorMasterKey: 'VA', changedAt: t1, version: '9', flagLedgerIndex: 512 },
         ]);
-        expect(changed.conflicts).toEqual([]);
+    });
+
+    it('does not flip in-batch memory to a quarantined version, so a later change still emits its transition', () => {
+        // Persisted v2@512. A changed v9 at the same flag 512 contradicts it (quarantined, v2 wins), and
+        // v9 at the newer flag 768 is genuine new evidence that must still emit its transition: the
+        // quarantined v9@512 must not flip in-batch memory to v9, which would fold v9@768 into an
+        // accepted-version refresh and silently swallow it.
+        const d = decideValidatorStatusTransitions(
+            [
+                obs({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, version: '9' as XrplServerVersion }),
+                obs({ flagLedgerIndex: 768 as LedgerIndex, changedAt: t1, version: '9' as XrplServerVersion }),
+            ],
+            latest([['VA', { version: '2', flagLedgerIndex: 512 }]]),
+        );
+        expect(d.transitions).toEqual([
+            { validatorMasterKey: 'VA', changedAt: t1, version: '9', flagLedgerIndex: 768 },
+        ]);
+        expect(d.conflicts).toEqual([{ validatorMasterKey: 'VA', changedAt: t0, version: '9', flagLedgerIndex: 512 }]);
+    });
+
+    it('quarantines a same-flag changed version contradicting persisted evidence, first evidence wins', () => {
+        const d = decideValidatorStatusTransitions(
+            [obs({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, version: '9' as XrplServerVersion })],
+            latest([['VA', { version: '2', flagLedgerIndex: 512 }]]),
+        );
+        expect(d.transitions).toEqual([]);
+        expect(d.conflicts).toEqual([{ validatorMasterKey: 'VA', changedAt: t0, version: '9', flagLedgerIndex: 512 }]);
     });
 
     it('folds one batch in flag-ledger order regardless of arrival order', () => {

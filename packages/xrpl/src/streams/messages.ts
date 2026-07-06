@@ -1,5 +1,5 @@
 import { parseValidatorSigningPublicKey, Result } from '@vhs-plus/domain';
-import { asRecord, toNumberOrNull, toStringOrNull, toUintOrNull } from '../value-parsers.ts';
+import { asRecord, toNumberOrNull, toStringArrayOrNull, toStringOrNull, toUintOrNull } from '../value-parsers.ts';
 import type { XrplStreamMessage } from './types.ts';
 
 /** Envelope type for any WebSocket command response, success or error, not a stream message. */
@@ -185,12 +185,4 @@ function parseManifestMessage(record: Record<string, unknown>): ParseStreamMessa
             },
         },
     };
-}
-
-function toStringArrayOrNull(value: unknown): readonly string[] | null {
-    if (!Array.isArray(value)) {
-        return null;
-    }
-    const strings = value.filter((entry): entry is string => typeof entry === 'string');
-    return strings.length === value.length ? strings : null;
 }

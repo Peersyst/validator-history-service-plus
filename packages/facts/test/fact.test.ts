@@ -17,8 +17,13 @@ import {
     makeCrawlIncompleteEvent,
     makeIdentityIngestionRejectedEvent,
     makeStreamConnectFailedEvent,
+    makeStreamDisconnectedEvent,
     makeStreamLedgerRejectedEvent,
     makeStreamMessageRejectedEvent,
+    makeStreamReconnectScheduledEvent,
+    makeStreamSessionSupersededEvent,
+    makeStreamSubscribeFailedEvent,
+    makeStreamSubscribedEvent,
     makeStreamValidationRejectedEvent,
     makeWriterFlushStalledEvent,
     shapeByTable,
@@ -271,6 +276,86 @@ describe('fact', () => {
             subject: key,
             reason: 'all_endpoints_failed',
             count: 12,
+        });
+    });
+
+    it('builds aggregate stream subscribe failure events keyed by node public key', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamSubscribeFailedEvent({
+            observedAt,
+            nodePublicKey: key,
+            reason: 'subscribe_timeout',
+            attemptedUrls: 4,
+        });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_subscribe_failed',
+            subject: key,
+            reason: 'subscribe_timeout',
+            count: 4,
+        });
+    });
+
+    it('builds stream disconnected events keyed by node public key with a close reason', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamDisconnectedEvent({ observedAt, nodePublicKey: key, reason: 'socket_closed' });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_disconnected',
+            subject: key,
+            reason: 'socket_closed',
+        });
+    });
+
+    it('builds stream reconnect scheduled events keyed by node public key with the retry count', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamReconnectScheduledEvent({ observedAt, nodePublicKey: key, retryCount: 3 });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_reconnect_scheduled',
+            subject: key,
+            count: 3,
+        });
+    });
+
+    it('builds stream subscribed events keyed by node public key', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamSubscribedEvent({ observedAt, nodePublicKey: key });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_subscribed',
+            subject: key,
+        });
+    });
+
+    it('builds stream session superseded events keyed by node public key with the superseded reason', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamSessionSupersededEvent({ observedAt, nodePublicKey: key });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_session_superseded',
+            subject: key,
+            reason: 'superseded',
         });
     });
 

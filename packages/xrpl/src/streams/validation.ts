@@ -1,7 +1,7 @@
 import { Result, type ValidatorSigningPublicKey } from '@vhs-plus/domain';
 import { decode, encode } from 'ripple-binary-codec';
 import { validatorSigningKeyFromHex, verifySafely } from '../manifest.ts';
-import { readHexField } from '../value-parsers.ts';
+import { readHexField, toStringArrayOrNull } from '../value-parsers.ts';
 import type { RawValidationMessage } from './types.ts';
 
 // STValidation signing prefix 'VAL\0' (0x56414C00): rippled prepends it to the serialized signing
@@ -39,6 +39,11 @@ export interface VerifiedValidation {
     // validator votes for nothing, so null means an omitted (empty) vote set, distinct from any
     // present-but-empty array. The pipeline reads this instead of the relayer-editable JSON echo.
     readonly amendments: readonly string[] | null;
+    // The authenticated 64-bit server version as canonical decimal text. rippled includes ServerVersion
+    // only on pre-flag-ledger validations (same cadence as Amendments) and omits it when the validator
+    // signs no version, so null means an omitted field. The pipeline reads this instead of the
+    // relayer-editable JSON echo.
+    readonly serverVersion: string | null;
 }
 
 /**
@@ -112,7 +117,12 @@ export function verifyValidationSignature(
         ledgerHash,
         full,
         signingTime: readUInt32Field(decoded, 'SigningTime'),
-        amendments: readVector256Field(decoded, 'Amendments'),
+        // STValidation carries the amendment vote set as an optional STVector256; the codec renders each
+        // entry as a 64-char upper-hex hash. rippled omits the whole field when the vote set is empty, so
+        // an absent field decodes to null. A malformed decode (non-array, or non-string entries) is treated
+        // as absent rather than throwing, matching the boundary-tolerant style of the other field readers.
+        amendments: toStringArrayOrNull(decoded.Amendments),
+        serverVersion: readUInt64HexField(decoded, 'ServerVersion'),
     });
 }
 
@@ -126,17 +136,17 @@ function validationSigningDataHex(decoded: Record<string, unknown>): string | nu
     }
 }
 
-// STValidation carries the amendment vote set as an optional STVector256; the codec renders each
-// entry as a 64-char upper-hex hash. rippled omits the whole field when the vote set is empty, so an
-// absent field is reported as null. A malformed decode (non-array, or non-string entries) is treated
-// as absent rather than throwing, matching the boundary-tolerant style of the other field readers.
-function readVector256Field(decoded: Record<string, unknown>, field: string): readonly string[] | null {
+// STValidation carries ServerVersion as an optional UInt64; the codec renders it as a 1..16 char
+// upper-hex string. rippled omits the whole field when the validator signs no version, so an absent
+// field is reported as null. A malformed value (non-string, or not 1..16 hex chars) is treated as
+// absent rather than throwing, matching the boundary-tolerant style of the other field readers. The
+// value is returned as canonical decimal text so parseXrplServerVersion stays the validation owner.
+function readUInt64HexField(decoded: Record<string, unknown>, field: string): string | null {
     const value = decoded[field];
-    if (!Array.isArray(value)) {
+    if (typeof value !== 'string' || !/^[0-9a-fA-F]{1,16}$/.test(value)) {
         return null;
     }
-    const hashes = value.filter((entry): entry is string => typeof entry === 'string');
-    return hashes.length === value.length ? hashes : null;
+    return BigInt(`0x${value}`).toString();
 }
 
 function readUInt32Field(decoded: Record<string, unknown>, field: string): number | null {

@@ -8,7 +8,16 @@ import {
     truncateAll,
     type TestDb,
 } from './support/pg.ts';
-import { validator, validation, negativeUnl, crawlRun } from '../src/schema/index.ts';
+import {
+    validator,
+    validation,
+    negativeUnl,
+    crawlRun,
+    manifest,
+    publisher,
+    publisherManifest,
+    unlList,
+} from '../src/schema/index.ts';
 
 describeDb('schema constraints', () => {
     let h: TestDb;
@@ -21,6 +30,20 @@ describeDb('schema constraints', () => {
     afterEach(async () => {
         await truncateAll(h.db);
     });
+
+    // A 66-char upper-hex publisher id satisfying publisher_id_upper_hex, reused as the FK parent for
+    // the unl_list constraint cases below.
+    const PUBLISHER_ID = 'A'.repeat(66);
+
+    // unl_list carries a FK to publisher and a composite FK to publisher_manifest, so both parents must
+    // exist for a row to reach (and fail) the CHECK constraints under test rather than a FK violation.
+    async function seedPublisherAndManifest(): Promise<void> {
+        await h.db.insert(publisher).values({ publisherId: PUBLISHER_ID }).onConflictDoNothing();
+        await h.db
+            .insert(publisherManifest)
+            .values({ publisherId: PUBLISHER_ID, seq: 1, observedAt: new Date(), manifestHex: 'hex' })
+            .onConflictDoNothing();
+    }
 
     it('applies migrations: an empty table is queryable', async () => {
         const rows = await h.db.select().from(validator);
@@ -142,6 +165,81 @@ describeDb('schema constraints', () => {
         await expectRejectsWithCode(
             h.db.insert(negativeUnl).values({ validatorMasterKey: 'V4', disabledFromIndex: 300, disabledToIndex: 200 }),
             '23514', // check_violation (negative_unl_interval_order)
+        );
+    });
+
+    it('rejects a revocation manifest that still carries a signing key (manifest_revoked_shape)', async () => {
+        await h.db.insert(validator).values({ masterKey: 'V6', firstSeen: new Date() }).onConflictDoNothing();
+        await expectRejectsWithCode(
+            h.db.insert(manifest).values({
+                masterKey: 'V6',
+                seq: 1,
+                observedAt: new Date(),
+                signingKey: 'SIGNING_KEY',
+                revoked: true,
+            }),
+            '23514', // check_violation (manifest_revoked_shape)
+        );
+    });
+
+    it('rejects a publisher id that is not 66 upper-hex chars (publisher_id_upper_hex)', async () => {
+        await expectRejectsWithCode(
+            h.db.insert(publisher).values({ publisherId: 'ed0123' }),
+            '23514', // check_violation (publisher_id_upper_hex): lowercase and too short
+        );
+    });
+
+    it('rejects a revocation publisher manifest that still carries a signing key (publisher_manifest_revoked_shape)', async () => {
+        await h.db.insert(publisher).values({ publisherId: PUBLISHER_ID }).onConflictDoNothing();
+        await expectRejectsWithCode(
+            h.db.insert(publisherManifest).values({
+                publisherId: PUBLISHER_ID,
+                seq: 1,
+                observedAt: new Date(),
+                signingKey: 'SIGNING_KEY',
+                revoked: true,
+                manifestHex: 'publisher-manifest-hex',
+            }),
+            '23514', // check_violation (publisher_manifest_revoked_shape)
+        );
+    });
+
+    it('rejects an unl_list version outside the supported set (unl_list_version_check)', async () => {
+        await seedPublisherAndManifest();
+        await expectRejectsWithCode(
+            h.db.insert(unlList).values({
+                publisherId: PUBLISHER_ID,
+                listSequence: 1,
+                version: 3,
+                sourceUri: 'https://example.test/unl',
+                expirationTime: new Date('2027-01-01T00:00:00.000Z'),
+                acceptedAt: new Date(),
+                blob: 'blob',
+                blobSha256: 'A'.repeat(64),
+                signature: 'sig',
+                publisherManifestSeq: 1,
+            }),
+            '23514', // check_violation (unl_list_version_check)
+        );
+    });
+
+    it('rejects an unl_list whose expiration is not after its effective time (unl_list_expiration_after_effective)', async () => {
+        await seedPublisherAndManifest();
+        await expectRejectsWithCode(
+            h.db.insert(unlList).values({
+                publisherId: PUBLISHER_ID,
+                listSequence: 1,
+                version: 1,
+                sourceUri: 'https://example.test/unl',
+                effectiveTime: new Date('2027-01-01T00:00:00.000Z'),
+                expirationTime: new Date('2026-01-01T00:00:00.000Z'),
+                acceptedAt: new Date(),
+                blob: 'blob',
+                blobSha256: 'A'.repeat(64),
+                signature: 'sig',
+                publisherManifestSeq: 1,
+            }),
+            '23514', // check_violation (unl_list_expiration_after_effective)
         );
     });
 });

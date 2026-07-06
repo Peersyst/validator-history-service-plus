@@ -28,6 +28,7 @@ const acceptingVerifier: ValidationVerifier = (raw) =>
         full: raw.full,
         signingTime: raw.signingTime,
         amendments: raw.amendments,
+        serverVersion: raw.serverVersion,
     });
 
 // Captured from a real public XRPL node (wss://xrplcluster.com, 2026-07-01).

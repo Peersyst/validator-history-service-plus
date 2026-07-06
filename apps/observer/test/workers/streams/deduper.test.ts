@@ -115,6 +115,39 @@ describe('validation deduper', () => {
         }
     });
 
+    it('does not let the just-inserted lowest ledger evict itself when the agreed index is null', () => {
+        const deduper = createValidationDeduper();
+
+        // Fill exactly to the 1024-ledger cap with a high, contiguous band of indexes.
+        for (let i = 0; i < 1024; i++) {
+            deduper.firstSeen(key({ ledgerIndex: ledgerIndex(1000 + i) }), null);
+        }
+
+        // The incoming index 500 is lower than every tracked one, so lowest-first eviction would pick it.
+        // With self-exclusion it stays, and a second copy is deduped: its memory survived.
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(500) }), null)).toBe(true);
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(500) }), null)).toBe(false);
+
+        // Some other entry was evicted in its place: the previous lowest tracked index (1000) is gone,
+        // so re-inserting it returns true again, proving it was the victim rather than the new entry.
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(1000) }), null)).toBe(true);
+    });
+
+    it('does not let the just-inserted furthest-above-window ledger evict itself with a non-null agreed index', () => {
+        const deduper = createValidationDeduper();
+        const agreedIndex = 100_000;
+
+        // Fill to the cap with a band well above the protected window [agreed - 256, agreed + slack].
+        for (let i = 0; i < 1024; i++) {
+            deduper.firstSeen(key({ ledgerIndex: ledgerIndex(200_000 + i) }), agreedIndex);
+        }
+
+        // The incoming index is furthest above the window, so aboveWindow eviction would pick it first.
+        // With self-exclusion it stays tracked and a second copy is deduped.
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(300_000) }), agreedIndex)).toBe(true);
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(300_000) }), agreedIndex)).toBe(false);
+    });
+
     it('falls back to lowest-first eviction over the cap when the agreed index is null', () => {
         const deduper = createValidationDeduper();
 

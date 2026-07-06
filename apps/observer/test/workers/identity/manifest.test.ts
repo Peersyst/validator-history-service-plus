@@ -41,6 +41,13 @@ function secondSigningKey(): ValidatorSigningPublicKey {
     return parsed.value;
 }
 
+// The queue keys opaquely on the string form (Set/array/Map membership), so a unique opaque value
+// exercises the flood memory bounds exactly like a codec-valid key would. Thousands are minted in a
+// loop rather than parsed, which is what a hostile unique-key flood looks like.
+function floodKey(i: number): ValidatorSigningPublicKey {
+    return `n-flood-${i}` as ValidatorSigningPublicKey;
+}
+
 function decodedManifest(): DecodedManifestObservation {
     const masterKey = parseValidatorMasterPublicKey(masterKeyValue);
     const signing = parseValidatorSigningPublicKey(signingKeyValue);
@@ -315,6 +322,48 @@ describe('ManifestBackfillQueue', () => {
         await jest.advanceTimersByTimeAsync(1);
         expect(fetched).toEqual([signingKeyValue, secondSigningKeyValue]);
         await queue.stop();
+    });
+
+    it('rejects new keys once the pending cap is reached, without burning a backoff window on the rejected key', async () => {
+        jest.useFakeTimers();
+        const fetchManifest: ManifestFetcher = async () =>
+            Result.err(new ManifestRpcError('manifest_rpc_failed', 'boom'));
+        const { queue } = createQueue({ fetchManifest, now: () => new Date(0) });
+
+        await queue.start();
+        // Fill the pending list to its cap with unique keys. The drain timer is scheduled but fake
+        // timers are not advanced, so nothing drains and the list stays full.
+        for (let i = 0; i < 1024; i++) {
+            expect(queue.enqueue(floodKey(i))).toBe(true);
+        }
+        const overflowKey = floodKey(1024);
+        expect(queue.enqueue(overflowKey)).toBe(false); // cap reached: rejected without enqueueing
+
+        // Draining one item frees a slot. The overflow key was never attempted, so no backoff window was
+        // burned for it: it enqueues cleanly the moment there is room again.
+        await jest.advanceTimersByTimeAsync(0);
+        expect(queue.enqueue(overflowKey)).toBe(true);
+
+        await queue.stop();
+    });
+
+    it('evicts the oldest backoff entry once the backoff map cap is exceeded, freeing that key to retry', () => {
+        const fetchManifest: ManifestFetcher = async () => {
+            throw new Error('must not fetch with no configured rpc urls');
+        };
+        // now stays at 0 so every recorded window (nextAllowedAtMs = minIntervalMs) is still closed.
+        const { queue } = createQueue({ fetchManifest, now: () => new Date(0), rpcUrls: [] });
+
+        // With no rpc urls, every unique key records a backoff entry. Push one past the cap so the
+        // oldest entry is evicted by insertion order.
+        for (let i = 0; i <= 4096; i++) {
+            expect(queue.enqueue(floodKey(i))).toBe(true);
+        }
+
+        // A recent key is still inside its backoff window, so it is not retriable yet.
+        expect(queue.enqueue(floodKey(4096))).toBe(false);
+        // The oldest key's entry was evicted, so its window is gone: it is immediately retriable again.
+        expect(queue.enqueue(floodKey(0))).toBe(true);
     });
 
     it('applies a cooldown on writer queue-full, suppressing immediate re-fetch without giving up the key', async () => {

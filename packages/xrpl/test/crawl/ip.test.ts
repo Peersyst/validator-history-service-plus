@@ -6,11 +6,23 @@ describe('toIPv4Address', () => {
         expect(toIPv4Address('::ffff:192.168.0.1')).toBe('192.168.0.1');
     });
 
+    it('normalizes the mixed-case v4-mapped spelling', () => {
+        expect(toIPv4Address('::FFFF:8.8.8.8')).toBe('8.8.8.8');
+    });
+
+    it('normalizes the fully expanded v4-mapped spelling', () => {
+        expect(toIPv4Address('0:0:0:0:0:ffff:8.8.8.8')).toBe('8.8.8.8');
+    });
+
     it('passes through a plain IPv4 address', () => {
         expect(toIPv4Address('10.0.0.5')).toBe('10.0.0.5');
     });
 
-    it('passes through a non-mapped value unchanged', () => {
+    it('passes through a non-mapped IPv6 address unchanged', () => {
+        expect(toIPv4Address('2606:4700:4700::1111')).toBe('2606:4700:4700::1111');
+    });
+
+    it('passes through a non-IP value unchanged', () => {
         expect(toIPv4Address('example.com')).toBe('example.com');
     });
 });

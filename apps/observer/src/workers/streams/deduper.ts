@@ -67,7 +67,10 @@ export function createValidationDeduper(): ValidationDeduper {
                 keys = new Set();
                 byLedger.set(key.ledgerIndex, keys);
                 if (byLedger.size > MAX_TRACKED_LEDGERS) {
-                    evictOverCap(byLedger, byLedger.size - MAX_TRACKED_LEDGERS, agreedLedgerIndex);
+                    // The entry just inserted is never its own eviction victim: if it were, firstSeen would
+                    // delete it and then `keys.add(id)` below would mutate an orphaned Set, returning true while
+                    // retaining no dedup memory, so every relayed copy would re-pay signature verification.
+                    evictOverCap(byLedger, byLedger.size - MAX_TRACKED_LEDGERS, agreedLedgerIndex, key.ledgerIndex);
                 }
             }
             if (keys.has(id)) {
@@ -97,14 +100,23 @@ function dedupId(key: ValidationDedupKey): string {
 // quorum-anchored prune cannot reclaim, so they are what actually accumulates under a far-future flood.
 // Only after none remain above the window does it fall back to lowest-first, which drops the below-window
 // tail before ever touching the protected window. A null agreed index has no window, so it degrades to
-// lowest-first.
-function evictOverCap(byLedger: Map<number, Set<string>>, count: number, agreedLedgerIndex: number | null): void {
+// lowest-first. `keepLedgerIndex` is the ledger index just inserted by the caller and is excluded from
+// candidacy in both paths: it must never evict itself (see firstSeen). Because the map only exceeds the
+// cap by that one new entry, there are always >= count other candidates to bring it back to the cap.
+function evictOverCap(
+    byLedger: Map<number, Set<string>>,
+    count: number,
+    agreedLedgerIndex: number | null,
+    keepLedgerIndex: number,
+): void {
     if (agreedLedgerIndex === null) {
-        evictLowestLedgers(byLedger, count);
+        evictLowestLedgers(byLedger, count, keepLedgerIndex);
         return;
     }
     const protectedUpper = agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS;
-    const aboveWindow = [...byLedger.keys()].filter((index) => index > protectedUpper).sort((a, b) => b - a);
+    const aboveWindow = [...byLedger.keys()]
+        .filter((index) => index > protectedUpper && index !== keepLedgerIndex)
+        .sort((a, b) => b - a);
     let removed = 0;
     for (const index of aboveWindow) {
         if (removed >= count) {
@@ -114,12 +126,15 @@ function evictOverCap(byLedger: Map<number, Set<string>>, count: number, agreedL
         removed++;
     }
     if (removed < count) {
-        evictLowestLedgers(byLedger, count - removed);
+        evictLowestLedgers(byLedger, count - removed, keepLedgerIndex);
     }
 }
 
-function evictLowestLedgers(byLedger: Map<number, Set<string>>, count: number): void {
-    const lowest = [...byLedger.keys()].sort((a, b) => a - b).slice(0, count);
+function evictLowestLedgers(byLedger: Map<number, Set<string>>, count: number, keepLedgerIndex: number): void {
+    const lowest = [...byLedger.keys()]
+        .filter((index) => index !== keepLedgerIndex)
+        .sort((a, b) => a - b)
+        .slice(0, count);
     for (const index of lowest) {
         byLedger.delete(index);
     }

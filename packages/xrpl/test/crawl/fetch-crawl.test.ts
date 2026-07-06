@@ -47,6 +47,20 @@ describe('createCrawlFetcher', () => {
         expect(calls).toEqual(['https://host:2459/crawl', 'https://host:51235/crawl']);
     });
 
+    it('falls through to the next default port when a 2xx body is not a usable crawl', async () => {
+        // A 2459 response that parses to null (unusable crawl body) must not short-circuit the loop:
+        // the fetcher keeps guessing and succeeds on 51235, in that order.
+        const calls: string[] = [];
+        const httpGet: HttpGet = async (url) => {
+            calls.push(url);
+            return url.includes(':2459') ? {} : validBody;
+        };
+        const fetcher = createCrawlFetcher({ httpGet });
+        const res = await fetcher('host', undefined, new AbortController().signal);
+        expect(res.ok).toBe(true);
+        expect(calls).toEqual(['https://host:2459/crawl', 'https://host:51235/crawl']);
+    });
+
     it('returns error when all attempts fail with non-timeout errors', async () => {
         const httpGet: HttpGet = async () => {
             throw new Error('refused');

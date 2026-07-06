@@ -27,7 +27,7 @@ function reencode(dataHex: string, mutate: (fields: Record<string, unknown>) => 
 // Build a real ed25519-signed validation (the captured fixtures are all secp256k1) with a matching
 // JSON envelope, exercising the second key algorithm end to end.
 function ed25519Validation(
-    opts: { readonly amendments?: readonly string[] } = {},
+    opts: { readonly amendments?: readonly string[]; readonly serverVersion?: string } = {},
 ): { readonly envelope: Record<string, unknown>; readonly signingKey: string } {
     const keypair = deriveKeypair(generateSeed({ algorithm: 'ed25519' }));
     const ledgerHash = 'A'.repeat(64);
@@ -38,6 +38,11 @@ function ed25519Validation(
         LedgerHash: ledgerHash,
         SigningPubKey: keypair.publicKey,
         ...(opts.amendments !== undefined ? { Amendments: opts.amendments } : {}),
+        // The codec encodes ServerVersion (a UInt64) from its upper-hex form, so a decimal option is
+        // converted to hex here to mirror how rippled serializes it.
+        ...(opts.serverVersion !== undefined
+            ? { ServerVersion: BigInt(opts.serverVersion).toString(16).toUpperCase() }
+            : {}),
     };
     const payloadHex = `56414C00${encode(signingFields)}`;
     const signature = sign(payloadHex, keypair.privateKey);
@@ -73,7 +78,29 @@ describe('verifyValidationSignature', () => {
             // The captured blob carries no Amendments field: rippled omits it when the validator
             // votes for nothing, so the authenticated vote set is reported as an omitted (null) set.
             amendments: null,
+            // The captured blob is not a pre-flag validation, so it carries no ServerVersion field:
+            // the omitted authenticated version is reported as null.
+            serverVersion: null,
         });
+    });
+
+    it('surfaces the authenticated server version from the signed blob', () => {
+        const { envelope } = ed25519Validation({ serverVersion: '1745990418282389504' });
+        const verified = verifyValidationSignature(rawFrom(envelope));
+        if (Result.isError(verified)) {
+            throw verified.error;
+        }
+        // The codec renders the UInt64 as upper-hex; the reader canonicalizes it back to decimal text.
+        expect(verified.value.serverVersion).toBe('1745990418282389504');
+    });
+
+    it('reports an omitted server version as null', () => {
+        const { envelope } = ed25519Validation();
+        const verified = verifyValidationSignature(rawFrom(envelope));
+        if (Result.isError(verified)) {
+            throw verified.error;
+        }
+        expect(verified.value.serverVersion).toBeNull();
     });
 
     it('surfaces the authenticated amendment vote set from the signed blob', () => {

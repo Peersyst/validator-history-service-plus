@@ -5,11 +5,7 @@ import { sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { createDb, type Db } from '../../src/db.ts';
-import {
-    VALIDATION_PARTITION_LEDGERS,
-    validationPartitionName,
-    validationPartitionStart,
-} from '../../src/partitioning.ts';
+import { validationPartitionDdl, validationPartitionStart } from '../../src/partitioning.ts';
 
 const migrationsFolder = fileURLToPath(new URL('../../migrations', import.meta.url));
 
@@ -84,13 +80,7 @@ export function firstRow<T>(rows: readonly T[]): T {
 // lazily) need the covering partition to exist first, or tuple routing rejects the row.
 export async function ensureValidationPartition(db: Db, ledgerIndex: number): Promise<void> {
     const start = validationPartitionStart(ledgerIndex);
-    const name = validationPartitionName(start);
-    const end = start + VALIDATION_PARTITION_LEDGERS;
-    await db.execute(
-        sql.raw(
-            `create table if not exists "${name}" partition of "validation" for values from (${start}) to (${end})`,
-        ),
-    );
+    await db.execute(sql.raw(validationPartitionDdl(start)));
 }
 
 export async function truncateAll(db: Db): Promise<void> {

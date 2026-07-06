@@ -285,6 +285,19 @@ describe('crawl', () => {
         const errored = await crawl([{ host: 'seed' }], deps(errorFetcher));
         expect(errored.result).toBe('error');
     });
+
+    it('ranks a seed timeout over a seed error when no seed reaches a node', async () => {
+        // Two seeds fail differently: one times out, one errors, and neither reaches a live node. The
+        // result must be 'timeout' so a slow or unreachable network is not reported as a hard failure.
+        // Homogeneous fetchers cannot catch an inverted precedence; a mixed run pins it.
+        const mixedFetcher: CrawlFetcher = async (host) =>
+            host === 'slow' ? { ok: false, reason: 'timeout' } : { ok: false, reason: 'error' };
+
+        // The erroring seed is listed first so a first-status-wins bug would surface as 'error'.
+        const data = await crawl([{ host: 'down' }, { host: 'slow' }], deps(mixedFetcher));
+        expect(data.result).toBe('timeout');
+        expect(data.nodesDiscovered).toBe(0);
+    });
 });
 
 describe('stream candidates', () => {
@@ -370,6 +383,34 @@ describe('stream candidates', () => {
 
         // The crawl port never leaks into stream candidates: the candidate is the bare public ip,
         // normalized from its IPv4-mapped form.
+        expect(data.streamCandidates).toEqual([{ nodePublicKey: 'P', ip: '45.55.10.77', source: 'listed' }]);
+    });
+
+    it('normalizes an expanded IPv4-mapped listing to the same bare candidate key', async () => {
+        const data = await crawl(
+            [{ host: 'seed', port: 51235 }],
+            deps(
+                fetcherFor({
+                    seed: {
+                        thisNode: server('S', '100-200'),
+                        peers: [
+                            {
+                                publicKey: 'P',
+                                type: 'out',
+                                ip: '0:0:0:0:0:FFFF:45.55.10.77',
+                                port: null,
+                                completeLedgers: '150-200',
+                                version: '2.0.0',
+                                uptimeS: 5,
+                            },
+                        ],
+                    },
+                }),
+            ),
+        );
+
+        // Any valid v4-mapped spelling collapses to one endpoint identity, so the recorded candidate
+        // key is the bare dotted-quad regardless of how the peer advertised it.
         expect(data.streamCandidates).toEqual([{ nodePublicKey: 'P', ip: '45.55.10.77', source: 'listed' }]);
     });
 
