@@ -118,7 +118,11 @@ export async function appendValidatorStatus(db: Db, rows: ValidatorStatusInsert[
     const deduped = dedupeValidatorStatusRows(rows);
     const checked = await rejectConflictingValidatorStatusRows(db, deduped.rows);
     if (checked.rows.length > 0) {
-        await db.insert(validatorStatus).values(checked.rows);
+        // The precheck quarantines observed contradictions; this targetless backstop covers both the
+        // (master_key, changed_at) primary key and the validator_status_one_per_flag unique index, so the
+        // insert itself can never throw on a conflict and wedge the writer's forever-retrying group.
+        // First observation wins on any conflict, matching this table's first-evidence-wins semantics.
+        await db.insert(validatorStatus).values(checked.rows).onConflictDoNothing();
     }
     await quarantine(db, [...deduped.conflicts, ...checked.conflicts]);
 }

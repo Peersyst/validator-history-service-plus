@@ -1,5 +1,6 @@
 export { Result } from 'better-result';
 export * from './crawl-result.ts';
+export * from './endpoint-provenance.ts';
 export * from './flag-ledger.ts';
 export * from './node-coverage.ts';
 export * from './observations.ts';

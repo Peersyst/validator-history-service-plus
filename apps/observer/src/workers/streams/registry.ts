@@ -1,3 +1,4 @@
+import { endpointObservationReplaces } from '@vhs-plus/domain';
 import type { StreamEndpointCandidate } from '@vhs-plus/xrpl';
 
 /**
@@ -26,7 +27,13 @@ export function createStreamCandidateRegistry(): StreamCandidateRegistry {
             const incoming = new Map<string, StreamEndpointCandidate>();
             for (const candidate of candidates) {
                 const existing = incoming.get(candidate.nodePublicKey);
-                if (existing !== undefined && existing.source === 'direct' && candidate.source === 'listed') {
+                if (
+                    existing !== undefined &&
+                    !endpointObservationReplaces(
+                        { direct: existing.source === 'direct' },
+                        { direct: candidate.source === 'direct' },
+                    )
+                ) {
                     continue;
                 }
                 incoming.set(candidate.nodePublicKey, candidate);

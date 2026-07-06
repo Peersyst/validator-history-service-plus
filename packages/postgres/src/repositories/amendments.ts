@@ -68,7 +68,11 @@ export async function recordAmendmentVoteObservations(
         const transitions = amendmentVoteTransitionRows(observations, latest);
         const checked = await rejectConflictingAmendmentVoteRows(tx, transitions.rows);
         if (checked.rows.length > 0) {
-            await tx.insert(amendmentVote).values(checked.rows);
+            // The precheck quarantines observed contradictions; this targetless backstop covers both the
+            // (validator_master_key, amendment_id, changed_at) primary key and the amendment_vote_one_per_flag
+            // unique index, so the insert itself can never throw on a conflict and wedge the writer's
+            // forever-retrying group. First observation wins, matching this table's first-evidence-wins semantics.
+            await tx.insert(amendmentVote).values(checked.rows).onConflictDoNothing();
         }
         const conflicts = [...transitions.conflicts, ...checked.conflicts];
         if (conflicts.length > 0) {

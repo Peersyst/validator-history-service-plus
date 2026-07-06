@@ -13,6 +13,7 @@ import { createStreamHealth } from '../../../src/workers/streams/health.ts';
 import { WriterQueueFullError } from '../../../src/writer/writer.ts';
 import { StreamSupervisor } from '../../../src/workers/streams/supervisor.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
+import { createLedgerQuorum } from '../../../src/workers/streams/ledger-quorum.ts';
 import type { ManifestBackfill, SigningKeyResolver, ValidationVerifier } from '../../../src/workers/streams/facts.ts';
 import type { StreamStore } from '../../../src/workers/streams/store.ts';
 
@@ -299,6 +300,7 @@ function harness(
         client,
         health,
         deduper: createValidationDeduper(),
+        ledgerQuorum: createLedgerQuorum({ hotWindowLedgers: options.validationHotWindowLedgers ?? 1024 }),
         logger,
         now: () => new Date(clock.ms),
         endpointDefaults: { protocols: ['wss'], ports: options.ports ?? [443] },
@@ -308,7 +310,6 @@ function harness(
         connectConcurrency: 25,
         expectedNetworkId: options.expectedNetworkId ?? 0,
         validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
-        validationHotWindowLedgers: options.validationHotWindowLedgers ?? 1024,
         signingKeys: options.signingKeys ?? { resolve: () => null, applyManifest: () => {} },
         manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
         verifyValidation: options.verifyValidation ?? acceptingVerifier,

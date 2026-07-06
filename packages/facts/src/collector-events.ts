@@ -22,15 +22,15 @@ export const WriterFlushStalledEvent = {
     kind: 'writer_flush_stalled',
 } as const;
 
-/** Stable collector-event reasons emitted by identity ingestion paths. */
+/**
+ * Stable collector-event reasons owned by the observer and persistence layers: store conflicts,
+ * off-cadence flag signals, unresolved signing keys, and similar observer-internal outcomes.
+ * Reason vocabularies produced by xrpl wire parsing are not owned here. They live in that layer's
+ * closed, compiler-checked unions (ValidatorListParseReason, ManifestDecodeReason) and flow through
+ * the open `reason` field unchanged, so a rename there cannot silently diverge from a facts mirror.
+ */
 export const IdentityIngestionEventReason = {
-    invalidManifestBlob: 'invalid_manifest_blob',
     manifestMasterMismatch: 'manifest_master_mismatch',
-    manifestRevocationShapeInvalid: 'manifest_revocation_shape_invalid',
-    unlFetchFailed: 'unl_fetch_failed',
-    unlJsonInvalid: 'unl_json_invalid',
-    unlSignatureInvalid: 'unl_signature_invalid',
-    unlPublisherKeyMismatch: 'unl_publisher_key_mismatch',
     unlSequenceConflict: 'unl_sequence_conflict',
     unlExpiredWhenFetched: 'unl_expired_when_fetched',
     invalidAmendmentId: 'invalid_amendment_id',
@@ -87,7 +87,14 @@ export function makeWriterFlushStalledEvent(args: {
     };
 }
 
-/** Build the diagnostic payload emitted when identity ingestion rejects or quarantines evidence. */
+/**
+ * Build the diagnostic payload emitted when identity ingestion rejects or quarantines evidence.
+ * `reason` is an open string on purpose, like `kind`: each reason vocabulary is owned by its
+ * producing layer (the xrpl closed unions for wire-parse failures, this package's
+ * `IdentityIngestionEventReason` for observer and persistence outcomes), and the DB column is an
+ * open set. The producer's string is forwarded verbatim so a rename there stays compiler-checked
+ * at its source instead of drifting from a second registry here.
+ */
 export function identityIngestionRejection(args: {
     readonly observedAt: Date;
     readonly subject: string;

@@ -200,6 +200,55 @@ describe('streamMessageToFacts', () => {
         expect(honest.facts[0]).toMatchObject({ table: 'validation' });
     });
 
+    it('relayed copies of an honest validation dedup without re-verification', () => {
+        const deduper = createValidationDeduper();
+        let verifies = 0;
+        const countingVerifier: ValidationVerifier = (raw) => {
+            verifies++;
+            return acceptingVerifier(raw);
+        };
+        const tip = { latestLedgerIndex: 105308231, verifyValidation: countingVerifier };
+
+        const first = convert(capturedValidation, deduper, tip);
+        expect(first.facts.map((f) => f.table)).toEqual(['validation']);
+
+        // Every relayed copy from other connections collapses on the dedup key before the ~2.5ms
+        // signature verify runs: one verification total, no facts for the copies.
+        for (let i = 0; i < 5; i++) {
+            expect(convert(capturedValidation, deduper, tip).facts).toHaveLength(0);
+        }
+        expect(verifies).toBe(1);
+    });
+
+    it('a junk far-future validation with a failing signature cannot wipe honest dedup memory', () => {
+        const deduper = createValidationDeduper();
+        const junkLedgerIndex = 9105308231;
+        let verifies = 0;
+        const countingVerifier: ValidationVerifier = (raw) => {
+            verifies++;
+            return raw.ledgerIndex === junkLedgerIndex
+                ? Result.err(new XrplValidationVerifyError('signature_invalid', 'stubbed forgery'))
+                : acceptingVerifier(raw);
+        };
+        const tip = { latestLedgerIndex: 105308231, verifyValidation: countingVerifier };
+
+        const honest = convert(capturedValidation, deduper, tip);
+        expect(honest.facts.map((f) => f.table)).toEqual(['validation']);
+        expect(verifies).toBe(1);
+
+        // The junk copy carries a huge unauthenticated ledger index and fails verification. Its index
+        // must not drive the dedup prune: under the defective anchoring it would wipe the memory of
+        // every honest ledger and each relayed honest copy would pay verification again.
+        const junk = convert({ ...capturedValidation, ledger_index: String(junkLedgerIndex) }, deduper, tip);
+        expect(junk.facts.some((f) => f.table === 'validation')).toBe(false);
+        expect(verifies).toBe(2);
+
+        // A relayed copy of the honest validation is still deduped: no fact and no third verify.
+        const relayed = convert(capturedValidation, deduper, tip);
+        expect(relayed.facts).toHaveLength(0);
+        expect(verifies).toBe(2);
+    });
+
     it('emits a verified validation-carried manifest from a duplicate without a second validation fact', () => {
         const deduper = createValidationDeduper();
         const validationWithoutManifest = {

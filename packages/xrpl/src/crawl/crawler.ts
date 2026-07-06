@@ -1,3 +1,4 @@
+import { endpointObservationReplaces } from '@vhs-plus/domain';
 import type { CrawlIncompleteReason, CrawlResult, NodeObservation, NodePublicKey } from '@vhs-plus/domain';
 import { isPublicIp, toIPv4Address } from './ip.ts';
 import { ledgerInRange, parseCompleteLedgers } from './ledger-range.ts';
@@ -35,7 +36,10 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
     // candidates by themselves. Only crawl-discovered public IPs do.
     const recordCandidate = (key: NodePublicKey, ip: string, source: StreamEndpointCandidate['source']): void => {
         const existing = streamCandidates.get(key);
-        if (existing !== undefined && existing.source === 'direct' && source === 'listed') {
+        if (
+            existing !== undefined &&
+            !endpointObservationReplaces({ direct: existing.source === 'direct' }, { direct: source === 'direct' })
+        ) {
             return;
         }
         streamCandidates.set(key, { nodePublicKey: key, ip, source });

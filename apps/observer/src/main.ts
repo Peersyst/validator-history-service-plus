@@ -6,6 +6,7 @@ import { createStreamCandidateRegistry } from './workers/streams/registry.ts';
 import { createStreamHealth, createStreamHealthTask } from './workers/streams/health.ts';
 import { StreamSupervisor } from './workers/streams/supervisor.ts';
 import { createValidationDeduper } from './workers/streams/deduper.ts';
+import { createLedgerQuorum } from './workers/streams/ledger-quorum.ts';
 import { ManifestBackfillQueue } from './workers/identity/manifest.ts';
 import { SigningKeyResolverCache } from './workers/identity/signing-key.ts';
 import { createUnlTask } from './workers/unl/task.ts';
@@ -95,6 +96,7 @@ async function main(): Promise<void> {
         client: streamClient,
         health: streamHealth,
         deduper: createValidationDeduper(),
+        ledgerQuorum: createLedgerQuorum({ hotWindowLedgers: config.validationHotWindowLedgers }),
         logger,
         now: () => new Date(),
         endpointDefaults: { protocols: config.streamWsProtocols, ports: config.streamWsPorts },
@@ -104,7 +106,6 @@ async function main(): Promise<void> {
         connectConcurrency: config.streamConnectConcurrency,
         expectedNetworkId: config.expectedNetworkId,
         validationMaxLedgerLag: config.streamValidationMaxLedgerLag,
-        validationHotWindowLedgers: config.validationHotWindowLedgers,
         signingKeys,
         manifestBackfill,
     });

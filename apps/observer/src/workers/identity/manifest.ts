@@ -4,6 +4,7 @@ import type { Component } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/index.ts';
 import type { SigningKeyResolverCache } from './signing-key.ts';
+import { enqueueFactThenWarmCache } from './accepted-manifest.ts';
 
 export type ManifestFetcher = typeof fetchManifestRpc;
 
@@ -174,11 +175,14 @@ export class ManifestBackfillQueue implements Component {
             manifestHex: decoded.manifestHex,
         };
         try {
-            // Enqueue before the cache mutation: a WriterQueueFullError must skip applyManifest, or the
-            // cache would attribute validations to a mapping the writer never accepted (mirrors the
-            // stream supervisor's applyVerifiedManifestFacts ordering rule).
-            this.opts.writer.enqueue({ table: 'manifest', observedAt, payload: manifest });
-            this.opts.cache.applyManifest(manifest);
+            // The shared accept-then-warm helper enqueues before the cache mutation: a
+            // WriterQueueFullError skips applyManifest, so the cache never attributes validations to a
+            // mapping the writer never accepted.
+            enqueueFactThenWarmCache(this.opts.writer, this.opts.cache, {
+                table: 'manifest',
+                observedAt,
+                payload: manifest,
+            });
             this.recordSuccess(key);
         } catch (error: unknown) {
             // Writer saturated (WriterQueueFullError): apply the per-key backoff as a soft failure so the

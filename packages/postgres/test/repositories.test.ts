@@ -579,6 +579,24 @@ describeDb('repositories', () => {
             expect(firstRow(events).reason).toBe('validator_status_conflict');
         });
 
+        it('appendValidatorStatus is conflict-safe for same changedAt on different flag ledgers', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            const changedAt = new Date('2026-01-01T00:00:00.000Z');
+            // Two rows share the (master_key, changed_at) primary key but key distinct flag ledgers, so
+            // the dedupe and the precheck both pass them through. The targetless onConflictDoNothing must
+            // let the insert land one row instead of throwing and wedging the writer's retry loop.
+            const batch = [
+                { masterKey: 'V1', changedAt, version: '2.0.0', flagLedgerIndex: 256 },
+                { masterKey: 'V1', changedAt, version: '2.0.0', flagLedgerIndex: 512 },
+            ];
+            await expect(validators.appendValidatorStatus(h.db, batch)).resolves.toBeUndefined();
+            expect(await h.db.select().from(validatorStatus)).toHaveLength(1);
+            // Replaying the same batch stays idempotent: no throw, still one row, no quarantine event.
+            await validators.appendValidatorStatus(h.db, batch);
+            expect(await h.db.select().from(validatorStatus)).toHaveLength(1);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
         it('recordAmendmentVoteObservations is idempotent on exact set replay', async () => {
             const set = {
                 validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
@@ -590,6 +608,32 @@ describeDb('repositories', () => {
             await amendments.recordAmendmentVoteObservations(h.db, [set]);
             const rows = await h.db.select().from(amendmentVote);
             expect(rows).toHaveLength(1);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('recordAmendmentVoteObservations is conflict-safe for same changedAt on different flag ledgers', async () => {
+            const key = validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
+            const changedAt = new Date('2026-01-01T00:00:00.000Z');
+            // A yes at flag 256 then an observed-no at flag 512 both carry the same changedAt, so their
+            // vote rows collide on the (validator_master_key, amendment_id, changed_at) primary key while
+            // keying distinct flag ledgers. The insert must land one row instead of throwing.
+            await amendments.recordAmendmentVoteObservations(h.db, [
+                {
+                    validatorMasterKey: key,
+                    flagLedgerIndex: ledgerIndex(256),
+                    changedAt,
+                    amendmentIds: [amendmentId(amendmentIdA)],
+                },
+                {
+                    validatorMasterKey: key,
+                    flagLedgerIndex: ledgerIndex(512),
+                    changedAt,
+                    amendmentIds: [],
+                },
+            ]);
+            const rows = await h.db.select().from(amendmentVote);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).vote).toBe(true);
             expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
         });
 

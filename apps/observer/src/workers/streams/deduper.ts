@@ -13,18 +13,24 @@ export interface ValidationDedupKey {
 
 /** Bounded first-arrival dedup across all connected nodes. */
 export interface ValidationDeduper {
-    firstSeen(key: ValidationDedupKey): boolean;
+    // `corroboratedTip` anchors pruning and must be the quorum-corroborated tip, never the incoming
+    // message's own index: an unauthenticated far-future index driving the prune would wipe the dedup
+    // memory of every honest ledger, so each relayed honest copy would pay signature verification
+    // again (the CPU amplification this dedup exists to prevent). A null tip (startup) never prunes.
+    firstSeen(key: ValidationDedupKey, corroboratedTip: number | null): boolean;
     // Release a slot claimed by `firstSeen`. Used when a first-arrival copy loses its dedup race by
     // failing signature verification, so an honest copy of the same validation can still land.
     evict(key: ValidationDedupKey): void;
 }
 
-// Dedup memory window in ledgers (~4s each). Late duplicates and full-after-partial upgrades land
-// within seconds. Ledgers behind the highest seen index by more than the window are forgotten.
+// Dedup memory window in ledgers (~4s each) behind the corroborated tip. Late duplicates and
+// full-after-partial upgrades land within seconds. Ledgers behind the tip by more than the window
+// are forgotten.
 const PRUNE_WINDOW_LEDGERS = 256;
 
-// Hard cap on tracked ledgers. The watermark prune is the normal path. This backstop keeps memory
-// bounded even if one untrusted node poisons the monotonic watermark with a far-future index.
+// Hard cap on tracked ledgers. The corroborated-tip prune is the normal path. This backstop keeps
+// memory bounded even when distinct unauthenticated far-future indexes land faster than the
+// tip-anchored prune forgets them.
 const MAX_TRACKED_LEDGERS = 1024;
 
 /** Build the deduper. Memory stays bounded by pruning ledgers that fall behind the window. */
@@ -45,8 +51,10 @@ export function createValidationDeduper(): ValidationDeduper {
     }
 
     return {
-        firstSeen(key) {
-            pruneBelow(key.ledgerIndex - PRUNE_WINDOW_LEDGERS);
+        firstSeen(key, corroboratedTip) {
+            if (corroboratedTip !== null) {
+                pruneBelow(corroboratedTip - PRUNE_WINDOW_LEDGERS);
+            }
             const id = dedupId(key);
             let keys = byLedger.get(key.ledgerIndex);
             if (keys === undefined) {

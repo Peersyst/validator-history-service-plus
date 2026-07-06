@@ -202,10 +202,13 @@ describe('createUnlTask', () => {
     });
 
     it('enqueues and logs an identity diagnostic when fetching or parsing fails', async () => {
+        // The reason string is produced by the xrpl layer's closed unions and forwarded verbatim, so the
+        // test uses the wire literal rather than a facts-registry mirror.
+        const unlFetchFailed = 'unl_fetch_failed';
         const r = recorder();
         const logs = recordingLogger();
         const task = createUnlTask({
-            ...baseDeps(r, async () => Result.err(new FetchError(IdentityIngestionEventReason.unlFetchFailed))),
+            ...baseDeps(r, async () => Result.err(new FetchError(unlFetchFailed))),
             logger: logs.logger,
         });
 
@@ -218,14 +221,14 @@ describe('createUnlTask', () => {
                 payload: identityRejectionPayload({
                     observedAt: now(),
                     subject: publisher.uri,
-                    reason: IdentityIngestionEventReason.unlFetchFailed,
+                    reason: unlFetchFailed,
                 }),
             }),
         ]);
         expect(logs.warns).toEqual([
             expect.objectContaining({
                 module: 'unl',
-                data: { publisher: publisher.uri, reason: IdentityIngestionEventReason.unlFetchFailed },
+                data: { publisher: publisher.uri, reason: unlFetchFailed },
             }),
         ]);
     });

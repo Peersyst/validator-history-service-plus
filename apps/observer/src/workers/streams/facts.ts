@@ -143,7 +143,8 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         ledgerHash: ledgerHash.value,
         status,
     } as const;
-    const accepted = ctx.deduper.firstSeen(dedupKey);
+    // Pruning is anchored to the corroborated tip, never to this message's own unauthenticated index.
+    const accepted = ctx.deduper.firstSeen(dedupKey, ctx.latestLedgerIndex ?? null);
     if (!accepted) {
         return validationManifest.kind === 'verified'
             ? [{ table: 'manifest', observedAt: ctx.arrivalTime, payload: validationManifest.manifest }]
