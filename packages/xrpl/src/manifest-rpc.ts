@@ -1,7 +1,8 @@
 import { Result, type DecodedManifestObservation } from '@vhs-plus/domain';
 import { request } from 'undici';
-import { decodeValidatorManifest, type ManifestDecodeReason, XrplManifestDecodeError } from './manifest.ts';
+import { decodeValidatorManifest, type ManifestDecodeReason } from './manifest.ts';
 import { dumpResponseBody, readBoundedResponseBody } from './response-body.ts';
+import { asRecord } from './value-parsers.ts';
 
 export type ManifestRpcReason =
     | 'manifest_rpc_failed'
@@ -67,9 +68,6 @@ export async function fetchManifestRpc(args: {
         }
         return Result.ok(decoded.value);
     } catch (cause: unknown) {
-        if (cause instanceof XrplManifestDecodeError) {
-            return Result.err(new ManifestRpcError(cause.reason, cause.message));
-        }
         return Result.err(new ManifestRpcError('manifest_rpc_failed', String(cause)));
     }
 }
@@ -80,8 +78,8 @@ function manifestMatchesRequestedKey(publicKey: string, manifest: DecodedManifes
 
 function parseRpcJson(json: string): Result<{ readonly result?: { readonly manifest?: unknown } }, ManifestRpcError> {
     try {
-        const parsed: unknown = JSON.parse(json);
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        const parsed = asRecord(JSON.parse(json));
+        if (parsed === null) {
             return Result.err(new ManifestRpcError('manifest_rpc_invalid', 'RPC response must be an object'));
         }
         return Result.ok(parsed as { readonly result?: { readonly manifest?: unknown } });

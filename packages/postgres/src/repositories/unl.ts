@@ -73,16 +73,6 @@ export async function appendPublisherManifests(db: Db, rows: PublisherManifestIn
 
 // Write workflows and state transitions
 //
-// UNL entries reference an existing publisher and validators, so callers must prepare those anchors first.
-export async function insertUnlSnapshot(db: Db, list: UnlListInsert, entries: UnlListEntryInsert[]): Promise<void> {
-    await db.transaction(async (tx) => {
-        await tx.insert(unlList).values(list).onConflictDoNothing();
-        if (entries.length > 0) {
-            await tx.insert(unlListEntry).values(entries).onConflictDoNothing();
-        }
-    });
-}
-
 /** Record one verified publisher UNL snapshot in one transaction. */
 export async function recordPublisherUnlSnapshot(db: Db, snapshot: UnlSnapshotObservation): Promise<void> {
     await db.transaction(async (tx) => {

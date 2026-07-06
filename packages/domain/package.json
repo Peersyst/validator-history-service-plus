@@ -20,7 +20,7 @@
     },
     "dependencies": {
         "better-result": "^2.9.2",
-        "ripple-address-codec": "^5.0.0"
+        "ripple-address-codec": "^5.0.1"
     },
     "devDependencies": {
         "@vhs-plus/tsconfig": "workspace:*"

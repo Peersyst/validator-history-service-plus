@@ -1,6 +1,7 @@
 import { Result, type ValidatorSigningPublicKey } from '@vhs-plus/domain';
 import { decode, encode } from 'ripple-binary-codec';
 import { validatorSigningKeyFromHex, verifySafely } from '../manifest.ts';
+import { readHexField } from '../value-parsers.ts';
 import type { RawValidationMessage } from './types.ts';
 
 // STValidation signing prefix 'VAL\0' (0x56414C00): rippled prepends it to the serialized signing
@@ -123,15 +124,6 @@ function validationSigningDataHex(decoded: Record<string, unknown>): string | nu
     } catch {
         return null;
     }
-}
-
-function readHexField(decoded: Record<string, unknown>, field: string): string | null {
-    const value = decoded[field];
-    if (typeof value !== 'string') {
-        return null;
-    }
-    const normalized = value.toUpperCase();
-    return /^[0-9A-F]+$/.test(normalized) && normalized.length % 2 === 0 ? normalized : null;
 }
 
 // STValidation carries the amendment vote set as an optional STVector256; the codec renders each

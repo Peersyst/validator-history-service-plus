@@ -30,10 +30,9 @@ function decodeStrictBase64PublicKeyBytes(input: string): Uint8Array | null {
         return null;
     }
     const bytes = Buffer.from(input, 'base64');
+    // 33 bytes is a whole multiple of 3, so base64 is padding-free and bijective here: a matching
+    // length already guarantees `input` is the canonical encoding of these bytes.
     if (bytes.length !== 33) {
-        return null;
-    }
-    if (bytes.toString('base64') !== input) {
         return null;
     }
     return bytes;

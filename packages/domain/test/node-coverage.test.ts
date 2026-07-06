@@ -133,15 +133,15 @@ describe('decideNodeCoverage', () => {
         expect(d).toEqual({ kind: 'update', patch: { newestLedger: 200, ledgerCount: 101 } });
     });
 
-    it('open-epoch takes newest/count from the observation, so an out-of-order prune moves newest backward', () => {
-        // PINNED BEHAVIOR (finding domain-4), source left as-is: the open-epoch branch builds the new
-        // epoch straight from the observation and does NOT route newest/count through the forward-only
-        // advanceCoverage guard the 'update' branch uses. A direct observation whose span differs
-        // (a prune) but whose newest is older than the current row therefore opens a new epoch whose
-        // newestLedger is the older value, pulling the liveness signal backward. The 'update' branch
-        // above holds newest forward; this prune branch does not. Recorded here so a regression that
-        // changes it fails loudly; whether the asymmetry is desirable is a source decision, out of
-        // scope for this test-debt pass.
+    it('opens a prune epoch from the direct observation span as-is, taking its newest/count without the forward-only guard', () => {
+        // Forward-only is a within-epoch rule. Opening a prune epoch is the deliberate exemption: a
+        // fresh epoch takes the direct observation's whole span (newest and count included) as
+        // authoritative, because only a direct reading reaches this branch and the node itself just
+        // reported its own prune state. Routing newest/count through advanceCoverage would be wrong: its
+        // non-advancing arm would pair the superseded epoch's newest/count with the new epoch's
+        // oldest/ranges, an internally inconsistent row. So a prune whose newest is older than the
+        // current row opens an epoch whose newest and count are that observed (older) span, not the
+        // prior liveness values. Pinned so a regression that reintroduces the guard here fails loudly.
         const current: NodeCoverageCurrent = {
             oldestLedger: 100,
             ledgerRanges: 1,

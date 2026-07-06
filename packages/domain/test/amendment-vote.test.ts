@@ -167,6 +167,41 @@ describe('decideAmendmentVoteTransitions', () => {
         expect(d.conflicts).toEqual([]);
     });
 
+    it('does not flip in-batch memory to a quarantined yes, so no spurious no follows', () => {
+        const d = decideAmendmentVoteTransitions(
+            [
+                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, amendmentIds: [] }),
+                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1 }),
+                set({ flagLedgerIndex: 768 as LedgerIndex, changedAt: t2, amendmentIds: [] }),
+            ],
+            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 256 }]]),
+        );
+        expect(d.transitions).toEqual([
+            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: false, flagLedgerIndex: 512 },
+        ]);
+        expect(d.conflicts).toEqual([
+            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: true, flagLedgerIndex: 512 },
+        ]);
+    });
+
+    it('still emits a later clean transition after a quarantined yes left memory as no', () => {
+        const d = decideAmendmentVoteTransitions(
+            [
+                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, amendmentIds: [] }),
+                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1 }),
+                set({ flagLedgerIndex: 768 as LedgerIndex, changedAt: t2 }),
+            ],
+            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 256 }]]),
+        );
+        expect(d.transitions).toEqual([
+            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: false, flagLedgerIndex: 512 },
+            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t2, vote: true, flagLedgerIndex: 768 },
+        ]);
+        expect(d.conflicts).toEqual([
+            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: true, flagLedgerIndex: 512 },
+        ]);
+    });
+
     it('keys transitions per validator, so one validator absence never speaks for another', () => {
         const d = decideAmendmentVoteTransitions(
             [

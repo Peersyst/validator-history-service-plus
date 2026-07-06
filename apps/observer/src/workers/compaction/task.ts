@@ -1,6 +1,25 @@
 import { Result } from '@vhs-plus/domain';
-import type { ObserverStoreError, OpsPruneSummary, ValidationCompactionSummary } from '@vhs-plus/postgres';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
+
+/** Tagged retention-store failure surfaced by the compaction worker. */
+export type CompactionStoreError = Error & { readonly _tag: string };
+
+/** The validation-compaction counters this worker logs. Mirrors the Postgres summary structurally. */
+export interface CompactionSummary {
+    readonly hoursRecomputed: number;
+    readonly daysRecomputed: number;
+    readonly partitionsDropped: number;
+    readonly recomputeSkipped: boolean;
+    readonly partitionsSkippedOnLock: number;
+}
+
+/** The ops-prune counters this worker logs. Mirrors the Postgres summary structurally. */
+export interface PruneSummary {
+    readonly collectorEventsDeleted: number;
+    readonly observerStatusDeleted: number;
+    readonly hourlyRollupsDeleted: number;
+    readonly dailyRollupsDeleted: number;
+}
 
 /**
  * The narrow retention surface this worker drives. It mirrors the Postgres compaction facade
@@ -10,12 +29,12 @@ import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 export interface CompactionStore {
     runValidationCompaction(opts: {
         readonly hotWindowLedgers: number;
-    }): Promise<Result<ValidationCompactionSummary, ObserverStoreError>>;
+    }): Promise<Result<CompactionSummary, CompactionStoreError>>;
     pruneOps(opts: {
         readonly opsRetentionDays: number;
         readonly hourlyRetentionDays: number;
         readonly dailyRetentionDays: number;
-    }): Promise<Result<OpsPruneSummary, ObserverStoreError>>;
+    }): Promise<Result<PruneSummary, CompactionStoreError>>;
 }
 
 export interface CompactionTaskDeps {
@@ -42,6 +61,11 @@ async function runCompaction(deps: CompactionTaskDeps, ctx: TaskContext): Promis
     // The two steps are independent: a failed compaction must not block the prune, and vice versa.
     // Each failure is logged and the next tick retries.
     await runValidationCompaction(deps, ctx);
+    // A shutdown between the steps skips the prune so the scheduler stops promptly. Both steps are
+    // idempotent and the runOnStart tick clears any backlog on next boot, so skipping is safe.
+    if (ctx.signal.aborted) {
+        return;
+    }
     await pruneOps(deps, ctx);
 }
 

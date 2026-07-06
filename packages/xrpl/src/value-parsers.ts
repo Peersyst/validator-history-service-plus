@@ -2,14 +2,36 @@
  * Primitive value parsers for raw JSON bodies returned by rippled endpoints.
  * rippled emits numeric metrics as strings and omits absent fields, so callers narrow
  * unknown values into typed-or-null here before building domain-facing records.
+ * The same narrowing also serves records decoded from the XRPL binary codec, not only raw JSON bodies.
  */
 
 export function asRecord(value: unknown): Record<string, unknown> | null {
-    return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : null;
 }
 
 export function toStringOrNull(value: unknown): string | null {
     return typeof value === 'string' ? value : null;
+}
+
+/** Narrow to a non-empty string, rejecting empty strings and non-strings alike. */
+export function toNonEmptyStringOrNull(value: unknown): string | null {
+    return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/**
+ * Read a codec field as canonical upper-hex or null. rippled's binary codec renders blob fields as
+ * hex strings; a field that is absent, non-string, non-hex, or odd-length byte count returns null so
+ * downstream signature and identity checks reject it uniformly rather than trusting a partial value.
+ */
+export function readHexField(decoded: Record<string, unknown>, field: string): string | null {
+    const value = decoded[field];
+    if (typeof value !== 'string') {
+        return null;
+    }
+    const normalized = value.toUpperCase();
+    return /^[0-9A-F]+$/.test(normalized) && normalized.length % 2 === 0 ? normalized : null;
 }
 
 export function toNumberOrNull(value: unknown): number | null {

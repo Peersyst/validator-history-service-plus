@@ -1,6 +1,8 @@
-import { Agent } from 'undici';
+import { Agent, request, type Dispatcher } from 'undici';
+import { Result } from '@vhs-plus/domain';
 import { parseCrawlResponse } from './crawl-response.ts';
 import { hostForUrl } from './ip.ts';
+import { dumpResponseBody, readBoundedResponseBody } from '../response-body.ts';
 import type { CrawlFetcher, CrawlFetchResult } from './types.ts';
 
 /** Low-level HTTP GET seam: fetch a URL and return parsed JSON, or throw. Injected for testing. */
@@ -22,8 +24,11 @@ const MAX_CRAWL_RESPONSE_BYTES = 10 * 1024 * 1024;
  * the peer port, so TLS verification is disabled via an undici Agent. The returned handle owns that
  * Agent and must be closed by the app lifecycle.
  */
-export function createCrawlFetcherHandle(opts: { readonly timeoutMs?: number } = {}): CrawlFetcherHandle {
-    const { httpGet, close } = createDefaultHttpGet();
+export function createCrawlFetcherHandle(
+    opts: { readonly timeoutMs?: number; readonly dispatcher?: Dispatcher } = {},
+): CrawlFetcherHandle {
+    // `dispatcher` is a test seam: production leaves it unset so the self-signed-cert Agent is built.
+    const { httpGet, close } = createDefaultHttpGet(opts.dispatcher);
     return {
         fetchCrawl: createCrawlFetcher(
             opts.timeoutMs === undefined ? { httpGet } : { httpGet, timeoutMs: opts.timeoutMs },
@@ -66,63 +71,38 @@ export function createCrawlFetcher(opts: { readonly httpGet: HttpGet; readonly t
     };
 }
 
-/** Read and parse a `/crawl` response as JSON while enforcing a byte limit on the response body. */
-export async function readCrawlResponseJson(
-    response: Response,
-    maxBytes: number = MAX_CRAWL_RESPONSE_BYTES,
-): Promise<unknown> {
-    const contentLength = response.headers.get('content-length');
-    if (contentLength !== null) {
-        const bytes = Number(contentLength);
-        if (Number.isFinite(bytes) && bytes > maxBytes) {
-            await response.body?.cancel();
-            throw new Error('crawl response body too large');
-        }
-    }
-
-    if (response.body === null) {
-        return JSON.parse(await response.text());
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let totalBytes = 0;
-    let text = '';
-
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) {
-            break;
-        }
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-            await reader.cancel();
-            throw new Error('crawl response body too large');
-        }
-        text += decoder.decode(value, { stream: true });
-    }
-
-    text += decoder.decode();
-    return JSON.parse(text);
-}
-
-function createDefaultHttpGet(): { readonly httpGet: HttpGet; close(): Promise<void> } {
-    const dispatcher = new Agent({ connect: { rejectUnauthorized: false } });
+function createDefaultHttpGet(dispatcher?: Dispatcher): { readonly httpGet: HttpGet; close(): Promise<void> } {
+    // rippled serves `/crawl` over HTTPS with a self-signed cert on the peer port, so TLS verification
+    // is disabled on the owned Agent. A test may inject a mock dispatcher instead.
+    const agent = dispatcher ?? new Agent({ connect: { rejectUnauthorized: false } });
     return {
         httpGet: async (url, signal) => {
-            // Node's global fetch accepts an undici `dispatcher` at runtime, but the global RequestInit
-            // type carries it via the @types/node-bundled undici-types, which version-skews against the
-            // installed undici Agent. Cast through unknown to bridge the two Dispatcher declarations.
-            // `redirect: 'error'` keeps a malicious peer from 302-redirecting the crawl to a private
-            // address the IP blocklist never saw.
-            const response = await fetch(url, { dispatcher, signal, redirect: 'error' } as unknown as RequestInit);
-            if (!response.ok) {
-                throw new Error(`crawl http ${response.status}`);
+            const response = await request(url, { dispatcher: agent, signal });
+            // undici request() never follows redirects, so a non-2xx status (a 3xx redirect included)
+            // is a hard failure here. Not following redirects is load-bearing for the IP blocklist: it
+            // stops a malicious peer from 302-redirecting the crawl to a private address the blocklist
+            // never saw.
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+                await dumpResponseBody(response.body);
+                throw new Error(`crawl http ${response.statusCode}`);
             }
-            return readCrawlResponseJson(response);
+            // Cheap precheck: reject an over-cap body announced by content-length before buffering it.
+            const contentLength = response.headers['content-length'];
+            if (typeof contentLength === 'string' && Number(contentLength) > MAX_CRAWL_RESPONSE_BYTES) {
+                await dumpResponseBody(response.body);
+                throw new Error('crawl response body too large');
+            }
+            // The HttpGet seam is throw-based; callers map a thrown error to { ok: false }.
+            const body = await readBoundedResponseBody(response.body, MAX_CRAWL_RESPONSE_BYTES);
+            if (Result.isError(body)) {
+                throw new Error(
+                    body.error.kind === 'too_large' ? 'crawl response body too large' : String(body.error.cause),
+                );
+            }
+            return JSON.parse(body.value.toString('utf8'));
         },
         async close() {
-            await dispatcher.close();
+            await agent.close();
         },
     };
 }

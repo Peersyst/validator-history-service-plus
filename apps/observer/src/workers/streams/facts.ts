@@ -34,6 +34,7 @@ import {
     type XrplValidationVerifyError,
 } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
+import { resolveValidatorMasterKey } from './attribution.ts';
 import type { ValidationDeduper } from './deduper.ts';
 import { VALIDATION_AHEAD_SLACK_LEDGERS } from './ledger-quorum.ts';
 
@@ -65,7 +66,7 @@ export function streamMessageToFacts(args: {
     readonly deduper: ValidationDeduper;
     readonly logger: Logger;
     readonly expectedNetworkId?: number | null;
-    readonly latestLedgerIndex?: number | null;
+    readonly agreedLedgerIndex?: number | null;
     readonly validationMaxLedgerLag?: number | null;
     readonly signingKeys?: SigningKeyResolver;
     readonly manifestBackfill?: ManifestBackfill;
@@ -86,14 +87,14 @@ interface ConvertContext {
     readonly deduper: ValidationDeduper;
     readonly logger: Logger;
     readonly expectedNetworkId?: number | null;
-    readonly latestLedgerIndex?: number | null;
+    readonly agreedLedgerIndex?: number | null;
     readonly validationMaxLedgerLag?: number | null;
     readonly signingKeys?: SigningKeyResolver;
     readonly manifestBackfill?: ManifestBackfill;
     readonly verifyValidation?: ValidationVerifier | undefined;
 }
 
-type ValidationManifestEvidence =
+export type ValidationManifestEvidence =
     | { readonly kind: 'none' }
     | { readonly kind: 'verified'; readonly manifest: ManifestObservation }
     | { readonly kind: 'rejected'; readonly reason: string };
@@ -106,7 +107,7 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     if (Result.isError(ledgerIndex)) {
         return [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, 'invalid_ledger_index')];
     }
-    if (isStaleValidationLedger(ledgerIndex.value, ctx.latestLedgerIndex, ctx.validationMaxLedgerLag)) {
+    if (isStaleValidationLedger(ledgerIndex.value, ctx.agreedLedgerIndex, ctx.validationMaxLedgerLag)) {
         ctx.logger.debug(
             {
                 module: 'streams',
@@ -114,7 +115,7 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
                     streamType: VALIDATION_RECEIVED_STREAM_TYPE,
                     reason: 'stale_validation_ledger',
                     ledgerIndex: ledgerIndex.value,
-                    latestLedgerIndex: ctx.latestLedgerIndex,
+                    agreedLedgerIndex: ctx.agreedLedgerIndex,
                 },
             },
             'stream validation ignored',
@@ -123,10 +124,11 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     }
     // Cheap pre-filter protecting the deduper, not the admission owner. The supervisor's admitValidation
     // gate stays the admission gate with node-attributed diagnostics; this only stops an index far above
-    // the tip from claiming a dedup slot that the tip-anchored prune could never reclaim, so a hostile
-    // node cannot poison dedup memory with far-future indexes before that gate later drops the fact. A
-    // null tip keeps current behavior (no upper bound), mirroring the stale check.
-    if (isFarFutureValidationLedger(ledgerIndex.value, ctx.latestLedgerIndex)) {
+    // the agreed ledger index from claiming a dedup slot that the quorum-anchored prune could never
+    // reclaim, so a hostile node cannot poison dedup memory with far-future indexes before that gate
+    // later drops the fact. A null agreed index keeps current behavior (no upper bound), mirroring the
+    // stale check.
+    if (isFarFutureValidationLedger(ledgerIndex.value, ctx.agreedLedgerIndex)) {
         ctx.logger.debug(
             {
                 module: 'streams',
@@ -134,7 +136,7 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
                     streamType: VALIDATION_RECEIVED_STREAM_TYPE,
                     reason: 'far_future_validation_ledger',
                     ledgerIndex: ledgerIndex.value,
-                    latestLedgerIndex: ctx.latestLedgerIndex,
+                    agreedLedgerIndex: ctx.agreedLedgerIndex,
                 },
             },
             'stream validation ignored',
@@ -143,10 +145,19 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     }
 
     const validationManifest = decodeValidationManifest(raw, ctx);
-    const attribution = resolveValidatorMasterKey(raw, ctx, validationManifest);
+    const attribution = resolveValidatorMasterKey(raw, validationManifest, {
+        signingKeys: ctx.signingKeys,
+        manifestBackfill: ctx.manifestBackfill,
+        rejectValidation: (reason) => reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, reason),
+    });
     if (attribution.kind === 'rejected') {
-        return validationManifest.kind === 'rejected'
-            ? [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, validationManifest.reason), ...attribution.facts]
+        if (validationManifest.kind === 'rejected') {
+            return [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, validationManifest.reason), ...attribution.facts];
+        }
+        // A signature-verified manifest is authoritative identity evidence and must not be dropped
+        // silently just because the validation itself could not be attributed.
+        return validationManifest.kind === 'verified'
+            ? [{ table: 'manifest', payload: validationManifest.manifest }, ...attribution.facts]
             : attribution.facts;
     }
 
@@ -164,8 +175,8 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         ledgerHash: ledgerHash.value,
         status,
     } as const;
-    // Pruning is anchored to the corroborated tip, never to this message's own unauthenticated index.
-    const accepted = ctx.deduper.firstSeen(dedupKey, ctx.latestLedgerIndex ?? null);
+    // Pruning is anchored to the agreed ledger index, never to this message's own unauthenticated index.
+    const accepted = ctx.deduper.firstSeen(dedupKey, ctx.agreedLedgerIndex ?? null);
     if (!accepted) {
         return validationManifest.kind === 'verified'
             ? [{ table: 'manifest', payload: validationManifest.manifest }]
@@ -394,100 +405,32 @@ function decodeValidationManifest(raw: RawValidationMessage, ctx: ConvertContext
     return { kind: 'verified', manifest: { ...decoded.value, observedAt: ctx.arrivalTime } };
 }
 
-type Attribution =
-    | {
-          readonly kind: 'accepted';
-          readonly masterKey: ValidatorMasterPublicKey;
-          readonly mismatch: { readonly claimedMasterKey: ValidatorMasterPublicKey } | null;
-      }
-    | { readonly kind: 'rejected'; readonly facts: readonly Fact[] };
-
-function resolveValidatorMasterKey(
-    raw: RawValidationMessage,
-    ctx: ConvertContext,
-    validationManifest: ValidationManifestEvidence,
-): Attribution {
-    // Verified manifest evidence outranks relayed claims: when the signature-verified cache maps this
-    // signing key, attribution always uses the cached master. The wire master_key is an unverified
-    // relayer claim, used only as a fallback when no verified mapping exists yet.
-    const cached = ctx.signingKeys?.resolve(raw.validationPublicKey) ?? null;
-    if (cached !== null) {
-        if (raw.masterKey !== null) {
-            const claimed = parseValidatorMasterPublicKey(raw.masterKey);
-            if (!Result.isError(claimed) && claimed.value !== cached.masterKey) {
-                // Attribute to the cache; the claim only feeds the post-dedup mismatch diagnostic.
-                return {
-                    kind: 'accepted',
-                    masterKey: cached.masterKey,
-                    mismatch: { claimedMasterKey: claimed.value },
-                };
-            }
-        }
-        return { kind: 'accepted', masterKey: cached.masterKey, mismatch: null };
-    }
-
-    if (validationManifest.kind === 'verified' && validationManifest.manifest.signingKey === raw.validationPublicKey) {
-        if (raw.masterKey !== null) {
-            const claimed = parseValidatorMasterPublicKey(raw.masterKey);
-            if (!Result.isError(claimed) && claimed.value !== validationManifest.manifest.masterKey) {
-                return {
-                    kind: 'accepted',
-                    masterKey: validationManifest.manifest.masterKey,
-                    mismatch: { claimedMasterKey: claimed.value },
-                };
-            }
-        }
-        return { kind: 'accepted', masterKey: validationManifest.manifest.masterKey, mismatch: null };
-    }
-
-    if (raw.masterKey !== null) {
-        const masterKey = parseValidatorMasterPublicKey(raw.masterKey);
-        if (Result.isError(masterKey)) {
-            return { kind: 'rejected', facts: [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, 'invalid_master_key')] };
-        }
-        // No verified mapping yet: attribute to the claim (best available evidence) and warm the
-        // verified mapping for future validations. The enqueue is silent, no diagnostic here.
-        ctx.manifestBackfill?.enqueue(raw.validationPublicKey);
-        return { kind: 'accepted', masterKey: masterKey.value, mismatch: null };
-    }
-
-    // Unresolved: no verified mapping and no claim. Enqueue a backfill attempt and emit the
-    // diagnostic only once per backoff window (enqueue returns true only for a new attempt window),
-    // so an uncached masterless validator does not flood one event per relayed copy.
-    if (ctx.manifestBackfill === undefined || !ctx.manifestBackfill.enqueue(raw.validationPublicKey)) {
-        return { kind: 'rejected', facts: [] };
-    }
-    return {
-        kind: 'rejected',
-        facts: [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, IdentityIngestionEventReason.unresolvedSigningKey)],
-    };
-}
-
 function networkMismatched(actual: number | null, expected: number | null | undefined): boolean {
     return actual !== null && expected !== null && expected !== undefined && actual !== expected;
 }
 
 function isStaleValidationLedger(
     ledgerIndex: number,
-    latestLedgerIndex: number | null | undefined,
+    agreedLedgerIndex: number | null | undefined,
     validationMaxLedgerLag: number | null | undefined,
 ): boolean {
     return (
-        latestLedgerIndex !== null &&
-        latestLedgerIndex !== undefined &&
+        agreedLedgerIndex !== null &&
+        agreedLedgerIndex !== undefined &&
         validationMaxLedgerLag !== null &&
         validationMaxLedgerLag !== undefined &&
-        ledgerIndex < latestLedgerIndex - validationMaxLedgerLag
+        ledgerIndex < agreedLedgerIndex - validationMaxLedgerLag
     );
 }
 
 // The upper-bound twin of the stale check. Shares VALIDATION_AHEAD_SLACK_LEDGERS with the supervisor's
-// admission gate so the ahead-of-tip tolerance cannot diverge between the two. A null tip has no bound.
-function isFarFutureValidationLedger(ledgerIndex: number, latestLedgerIndex: number | null | undefined): boolean {
+// admission gate so the ahead-of-quorum tolerance cannot diverge between the two. A null agreed ledger
+// index has no bound.
+function isFarFutureValidationLedger(ledgerIndex: number, agreedLedgerIndex: number | null | undefined): boolean {
     return (
-        latestLedgerIndex !== null &&
-        latestLedgerIndex !== undefined &&
-        ledgerIndex > latestLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS
+        agreedLedgerIndex !== null &&
+        agreedLedgerIndex !== undefined &&
+        ledgerIndex > agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS
     );
 }
 

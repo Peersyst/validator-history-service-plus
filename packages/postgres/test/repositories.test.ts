@@ -128,22 +128,6 @@ function amendmentId(value: string) {
 const amendmentIdA = 'A'.repeat(64);
 const publisherIdA = `ED${'1'.repeat(64)}`;
 
-function unlListRow(listSequence: number) {
-    return {
-        publisherId: publisherIdA,
-        listSequence,
-        version: 1,
-        sourceUri: 'https://example.test/unl',
-        effectiveTime: null,
-        expirationTime: new Date('2027-01-01T00:00:00.000Z'),
-        acceptedAt: new Date('2026-01-01T00:00:00.000Z'),
-        blob: Buffer.from(`{"sequence":${listSequence},"validators":[]}`).toString('base64'),
-        blobSha256: `${listSequence}`.padStart(64, 'A').slice(0, 64),
-        signature: 'ABCD',
-        publisherManifestSeq: 1,
-    };
-}
-
 function publisherManifestRow(seq = 1) {
     return {
         publisherId: publisherIdA,
@@ -466,7 +450,12 @@ describeDb('repositories', () => {
             await validators.insertValidations(h.db, [partialLow, fullHigh]);
             await validators.insertValidations(h.db, [
                 { ...partialLow, status: 'full', signingTime: new Date('2026-01-01T00:00:03.000Z') },
-                { ...fullHigh, status: 'partial', signingTime: null, arrivalTime: new Date('2026-01-01T00:00:09.000Z') },
+                {
+                    ...fullHigh,
+                    status: 'partial',
+                    signingTime: null,
+                    arrivalTime: new Date('2026-01-01T00:00:09.000Z'),
+                },
             ]);
             const rows = await h.db.select().from(validation).orderBy(validation.ledgerIndex);
             expect(rows.map((r) => [r.ledgerIndex, r.status])).toEqual([
@@ -512,91 +501,6 @@ describeDb('repositories', () => {
     });
 
     describe('domain changelog appenders', () => {
-        it('appendValidatorStatus stores one row per change and is idempotent on exact replay', async () => {
-            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            const t1 = new Date('2026-01-01T00:00:00.000Z');
-            const t2 = new Date('2026-01-02T00:00:00.000Z');
-            const second = { masterKey: 'V1', changedAt: t2, version: '2.1.0', flagLedgerIndex: 512 };
-            await validators.appendValidatorStatus(h.db, [
-                { masterKey: 'V1', changedAt: t1, version: '2.0.0', flagLedgerIndex: 256 },
-            ]);
-            await validators.appendValidatorStatus(h.db, [second]);
-            await validators.appendValidatorStatus(h.db, [second]);
-            const rows = await h.db.select().from(validatorStatus).where(eq(validatorStatus.changedAt, t2));
-            expect(await h.db.select().from(validatorStatus)).toHaveLength(2);
-            expect(firstRow(rows).version).toBe('2.1.0');
-        });
-
-        it('appendValidatorStatus quarantines conflicting versions for the same flag ledger', async () => {
-            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await validators.appendValidatorStatus(h.db, [
-                {
-                    masterKey: 'V1',
-                    changedAt: new Date('2026-01-01T00:00:00.000Z'),
-                    version: '2.1.0',
-                    flagLedgerIndex: 512,
-                },
-            ]);
-
-            await validators.appendValidatorStatus(h.db, [
-                {
-                    masterKey: 'V1',
-                    changedAt: new Date('2026-01-01T00:00:01.000Z'),
-                    version: '9.9.9',
-                    flagLedgerIndex: 512,
-                },
-            ]);
-            const rows = await h.db.select().from(validatorStatus);
-            expect(rows).toHaveLength(1);
-            expect(firstRow(rows).version).toBe('2.1.0');
-            const events = await h.db.select().from(collectorEvent);
-            expect(events).toHaveLength(1);
-            expect(firstRow(events).reason).toBe('validator_status_conflict');
-        });
-
-        it('appendValidatorStatus quarantines in-batch conflicting versions for the same flag ledger', async () => {
-            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-
-            await validators.appendValidatorStatus(h.db, [
-                {
-                    masterKey: 'V1',
-                    changedAt: new Date('2026-01-01T00:00:00.000Z'),
-                    version: '2.1.0',
-                    flagLedgerIndex: 512,
-                },
-                {
-                    masterKey: 'V1',
-                    changedAt: new Date('2026-01-01T00:00:01.000Z'),
-                    version: '9.9.9',
-                    flagLedgerIndex: 512,
-                },
-            ]);
-            const rows = await h.db.select().from(validatorStatus);
-            expect(rows).toHaveLength(1);
-            expect(firstRow(rows).version).toBe('2.1.0');
-            const events = await h.db.select().from(collectorEvent);
-            expect(events).toHaveLength(1);
-            expect(firstRow(events).reason).toBe('validator_status_conflict');
-        });
-
-        it('appendValidatorStatus is conflict-safe for same changedAt on different flag ledgers', async () => {
-            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            const changedAt = new Date('2026-01-01T00:00:00.000Z');
-            // Two rows share the (master_key, changed_at) primary key but key distinct flag ledgers, so
-            // the dedupe and the precheck both pass them through. The targetless onConflictDoNothing must
-            // let the insert land one row instead of throwing and wedging the writer's retry loop.
-            const batch = [
-                { masterKey: 'V1', changedAt, version: '2.0.0', flagLedgerIndex: 256 },
-                { masterKey: 'V1', changedAt, version: '2.0.0', flagLedgerIndex: 512 },
-            ];
-            await expect(validators.appendValidatorStatus(h.db, batch)).resolves.toBeUndefined();
-            expect(await h.db.select().from(validatorStatus)).toHaveLength(1);
-            // Replaying the same batch stays idempotent: no throw, still one row, no quarantine event.
-            await validators.appendValidatorStatus(h.db, batch);
-            expect(await h.db.select().from(validatorStatus)).toHaveLength(1);
-            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
-        });
-
         it('recordAmendmentVoteObservations is idempotent on exact set replay', async () => {
             const set = {
                 validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
@@ -870,7 +774,14 @@ describeDb('repositories', () => {
         it('appendManifests lets verified evidence supersede a persisted unverified claim', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await validators.appendManifests(h.db, [
-                { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'FORGED', revoked: false, manifestHex: null },
+                {
+                    masterKey: 'V1',
+                    seq: 1,
+                    observedAt: new Date(),
+                    signingKey: 'FORGED',
+                    revoked: false,
+                    manifestHex: null,
+                },
             ]);
 
             await validators.appendManifests(h.db, [
@@ -895,11 +806,25 @@ describeDb('repositories', () => {
         it('appendManifests keeps verified evidence when a conflicting unverified claim arrives later', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await validators.appendManifests(h.db, [
-                { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK', revoked: false, manifestHex: 'AB' },
+                {
+                    masterKey: 'V1',
+                    seq: 1,
+                    observedAt: new Date(),
+                    signingKey: 'SK',
+                    revoked: false,
+                    manifestHex: 'AB',
+                },
             ]);
 
             await validators.appendManifests(h.db, [
-                { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'FORGED', revoked: false, manifestHex: null },
+                {
+                    masterKey: 'V1',
+                    seq: 1,
+                    observedAt: new Date(),
+                    signingKey: 'FORGED',
+                    revoked: false,
+                    manifestHex: null,
+                },
             ]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
@@ -1063,10 +988,7 @@ describeDb('repositories', () => {
             // 1e19 overflows a Postgres bigint (max ~9.22e18), so the final coverage insert raises
             // numeric_value_out_of_range (22003) after the node identity + version + state changelog
             // rows were already staged in the same transaction. All of it must roll back together.
-            await expectRejectsWithCode(
-                nodes.recordNodeObservations(h.db, [obs({ ledgerCount: 1e19 })]),
-                '22003',
-            );
+            await expectRejectsWithCode(nodes.recordNodeObservations(h.db, [obs({ ledgerCount: 1e19 })]), '22003');
 
             expect(await h.db.select().from(node)).toHaveLength(0);
             expect(await h.db.select().from(nodeVersion)).toHaveLength(0);
@@ -1388,32 +1310,6 @@ describeDb('repositories', () => {
     });
 
     describe('unl', () => {
-        it('insertUnlSnapshot inserts list + entries and is idempotent', async () => {
-            await validators.insertValidatorIdentities(h.db, [
-                { masterKey: 'V1', firstSeen: new Date() },
-                { masterKey: 'V2', firstSeen: new Date() },
-            ]);
-            await unl.upsertPublishers(h.db, [{ publisherId: publisherIdA, uri: 'u', name: 'n' }]);
-            await unl.appendPublisherManifests(h.db, [publisherManifestRow()]);
-            const list = unlListRow(1);
-            const entries = [
-                { publisherId: publisherIdA, listSequence: 1, validatorMasterKey: 'V1', validatorManifestSeq: null },
-                { publisherId: publisherIdA, listSequence: 1, validatorMasterKey: 'V2', validatorManifestSeq: null },
-            ];
-            await unl.insertUnlSnapshot(h.db, list, entries);
-            await unl.insertUnlSnapshot(h.db, list, entries);
-            expect(await h.db.select().from(unlList)).toHaveLength(1);
-            expect(await h.db.select().from(unlListEntry)).toHaveLength(2);
-        });
-
-        it('insertUnlSnapshot writes the list row even with no entries', async () => {
-            await unl.upsertPublishers(h.db, [{ publisherId: publisherIdA, uri: 'u', name: 'n' }]);
-            await unl.appendPublisherManifests(h.db, [publisherManifestRow()]);
-            await unl.insertUnlSnapshot(h.db, unlListRow(7), []);
-            expect(await h.db.select().from(unlList)).toHaveLength(1);
-            expect(await h.db.select().from(unlListEntry)).toHaveLength(0);
-        });
-
         it('appendPublisherManifests is idempotent on identical same-seq evidence', async () => {
             await unl.upsertPublishers(h.db, [{ publisherId: publisherIdA, uri: 'u', name: 'n' }]);
             await unl.appendPublisherManifests(h.db, [publisherManifestRow(1)]);
@@ -1742,6 +1638,7 @@ describeDb('repositories', () => {
                 signingKey: signingKeyValue,
                 domain: 'example.com',
                 revoked: false,
+                manifestHex: null,
             };
             await validators.recordManifestObservations(h.db, [observation]);
             await validators.recordManifestObservations(h.db, [observation]);
@@ -1763,6 +1660,7 @@ describeDb('repositories', () => {
                     signingKey: null,
                     domain: null,
                     revoked: true,
+                    manifestHex: null,
                 },
             ]);
 
@@ -1795,25 +1693,58 @@ describeDb('repositories', () => {
             expect(rows.map((row) => row.version)).toEqual(['1', '2']);
         });
 
-        it('recordValidatorStatusObservations folds a batch in flag-ledger order, not arrival order', async () => {
-            const later = {
+        it('recordValidatorStatusObservations is idempotent on exact replay', async () => {
+            const first = {
                 validatorMasterKey: masterKey,
-                changedAt: new Date('2026-05-01T00:00:04.000Z'),
-                version: serverVersion('2'),
+                changedAt: new Date('2026-05-01T00:00:03.000Z'),
+                version: serverVersion('1'),
+                flagLedgerIndex: ledgerIndex(256),
+            };
+            await validators.recordValidatorStatusObservations(h.db, [first]);
+            await validators.recordValidatorStatusObservations(h.db, [first]);
+            const rows = await h.db.select().from(validatorStatus);
+            expect(rows).toHaveLength(1);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('recordValidatorStatusObservations quarantines an in-batch same-flag version contradiction', async () => {
+            const base = {
+                validatorMasterKey: masterKey,
                 flagLedgerIndex: ledgerIndex(512),
             };
             await validators.recordValidatorStatusObservations(h.db, [
-                later,
+                { ...base, changedAt: new Date('2026-05-01T00:00:03.000Z'), version: serverVersion('1') },
+                { ...base, changedAt: new Date('2026-05-01T00:00:04.000Z'), version: serverVersion('9') },
+            ]);
+            const rows = await h.db.select().from(validatorStatus);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).version).toBe('1');
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('validator_status_conflict');
+        });
+
+        it('recordValidatorStatusObservations is conflict-safe for same changedAt on different flag ledgers', async () => {
+            const changedAt = new Date('2026-05-01T00:00:03.000Z');
+            // A changed version at flag 256 then flag 512 both carry the same changedAt, so their rows
+            // collide on the (master_key, changed_at) primary key while keying distinct flag ledgers. The
+            // insert must land one row instead of throwing and wedging the writer's retry loop.
+            await validators.recordValidatorStatusObservations(h.db, [
                 {
-                    ...later,
-                    changedAt: new Date('2026-05-01T00:00:03.000Z'),
+                    validatorMasterKey: masterKey,
+                    changedAt,
                     version: serverVersion('1'),
                     flagLedgerIndex: ledgerIndex(256),
                 },
+                {
+                    validatorMasterKey: masterKey,
+                    changedAt,
+                    version: serverVersion('2'),
+                    flagLedgerIndex: ledgerIndex(512),
+                },
             ]);
-
-            const rows = await h.db.select().from(validatorStatus).orderBy(validatorStatus.flagLedgerIndex);
-            expect(rows.map((row) => row.version)).toEqual(['1', '2']);
+            expect(await h.db.select().from(validatorStatus)).toHaveLength(1);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
         });
 
         it('recordValidatorStatusObservations rejects conflicting versions for the same flag ledger', async () => {

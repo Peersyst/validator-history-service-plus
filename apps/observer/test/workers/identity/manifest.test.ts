@@ -16,6 +16,7 @@ import { WriterQueueFullError } from '../../../src/writer/writer.ts';
 
 const masterKeyValue = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
 const signingKeyValue = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc';
+const secondSigningKeyValue = 'n94a894ARPe5RdcaRgdMBB9gG9ukS5mqsd7q2oNmC1NKqtZqEJnb';
 
 const logger: Logger = {
     debug() {},
@@ -26,6 +27,14 @@ const logger: Logger = {
 
 function signingKey(): ValidatorSigningPublicKey {
     const parsed = parseValidatorSigningPublicKey(signingKeyValue);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
+
+function secondSigningKey(): ValidatorSigningPublicKey {
+    const parsed = parseValidatorSigningPublicKey(secondSigningKeyValue);
     if (Result.isError(parsed)) {
         throw parsed.error;
     }
@@ -229,6 +238,82 @@ describe('ManifestBackfillQueue', () => {
             payload: { masterKey: masterKeyValue, signingKey: signingKeyValue },
         });
         expect(cache.resolve(unresolvedSigningKey)?.masterKey).toBe(masterKeyValue);
+        await queue.stop();
+    });
+
+    it('falls through to the next rpc url when the first fails, warning about the failed url', async () => {
+        jest.useFakeTimers();
+        const failingUrl = 'https://s1.example.test';
+        const succeedingUrl = 'https://s2.example.test';
+        const fetchManifest: ManifestFetcher = async (args) =>
+            args.url === succeedingUrl
+                ? Result.ok(decodedManifest())
+                : Result.err(new ManifestRpcError('manifest_rpc_failed', 'boom'));
+        const warnings: { data: Record<string, unknown> | undefined; msg: string }[] = [];
+        const warnLogger: Logger = {
+            debug() {},
+            info() {},
+            warn: (fields, msg) => warnings.push({ data: fields.data, msg }),
+            error() {},
+        };
+        const facts: Fact[] = [];
+        const cache = new SigningKeyResolverCache();
+        const queue = new ManifestBackfillQueue({
+            rpcUrls: [failingUrl, succeedingUrl],
+            minIntervalMs: 1_000,
+            timeoutMs: 10,
+            writer: { enqueue: (fact) => facts.push(fact) },
+            cache,
+            logger: warnLogger,
+            now: () => new Date(0),
+            fetchManifest,
+        });
+        const unresolvedSigningKey = signingKey();
+
+        await queue.start();
+        expect(queue.enqueue(unresolvedSigningKey)).toBe(true);
+        await jest.runOnlyPendingTimersAsync();
+
+        // The success on the second url propagated: the manifest fact landed and the cache warmed.
+        expect(facts).toHaveLength(1);
+        expect(cache.resolve(unresolvedSigningKey)?.masterKey).toBe(masterKeyValue);
+        // Exactly one warn, naming the failed first url (the succeeding url must not warn).
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]?.msg).toBe('manifest RPC backfill failed');
+        expect(warnings[0]?.data).toMatchObject({ url: failingUrl });
+        await queue.stop();
+    });
+
+    it('spaces the second pending key by the min interval before it fetches', async () => {
+        jest.useFakeTimers();
+        const minIntervalMs = 5_000;
+        const fetched: string[] = [];
+        const fetchManifest: ManifestFetcher = async (args) => {
+            fetched.push(args.publicKey);
+            return Result.err(new ManifestRpcError('manifest_rpc_failed', 'boom'));
+        };
+        // A single rpc url keeps one fetch per key, so `fetched` tracks key-level attempts directly.
+        const { queue } = createQueue({
+            fetchManifest,
+            now: () => new Date(0),
+            minIntervalMs,
+            rpcUrls: ['https://s1.example.test'],
+        });
+
+        await queue.start();
+        expect(queue.enqueue(signingKey())).toBe(true);
+        expect(queue.enqueue(secondSigningKey())).toBe(true);
+
+        // The first key runs on the zero-delay schedule.
+        await jest.advanceTimersByTimeAsync(0);
+        expect(fetched).toEqual([signingKeyValue]);
+
+        // The second key is chained minIntervalMs behind the first: it must not fetch early.
+        await jest.advanceTimersByTimeAsync(minIntervalMs - 1);
+        expect(fetched).toEqual([signingKeyValue]);
+
+        await jest.advanceTimersByTimeAsync(1);
+        expect(fetched).toEqual([signingKeyValue, secondSigningKeyValue]);
         await queue.stop();
     });
 

@@ -32,6 +32,11 @@ export class Scheduler implements Component {
     }
 
     register(task: ScheduledTask): void {
+        // Registration is a wiring-time act. Timers are only created in start(), so a task
+        // registered afterward would never tick. Fail fast rather than run silently dead.
+        if (this.running) {
+            throw new Error(`scheduler task '${task.name}' registered after start`);
+        }
         this.tasks.push({ task });
     }
 

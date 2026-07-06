@@ -47,6 +47,7 @@ function manifest(
         signingKey: nextSigningKey,
         domain: null,
         revoked: nextSigningKey === null,
+        manifestHex: null,
     };
 }
 

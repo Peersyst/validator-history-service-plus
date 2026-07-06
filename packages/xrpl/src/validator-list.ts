@@ -7,6 +7,7 @@ import {
     type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
 import { request } from 'undici';
+import { asRecord, toNonEmptyStringOrNull } from './value-parsers.ts';
 import { dumpResponseBody, readBoundedResponseBody } from './response-body.ts';
 import { rippleTimeToDate } from './time.ts';
 import {
@@ -122,7 +123,7 @@ export function parseValidatorListResponse(args: {
         return Result.err(new ValidatorListError('unsupported_version', 'validator-list version must be 1 or 2'));
     }
 
-    const defaultPublisherManifest = requireString(top.value.manifest);
+    const defaultPublisherManifest = toNonEmptyStringOrNull(top.value.manifest);
     if (defaultPublisherManifest === null) {
         return Result.err(
             new ValidatorListError('invalid_manifest_blob', 'validator-list is missing publisher manifest'),
@@ -134,8 +135,8 @@ export function parseValidatorListResponse(args: {
         if (top.value.blobs_v2 !== undefined) {
             return Result.err(new ValidatorListError('unl_json_invalid', 'version 1 list must not include blobs_v2'));
         }
-        const blob = requireString(top.value.blob);
-        const signature = requireString(top.value.signature);
+        const blob = toNonEmptyStringOrNull(top.value.blob);
+        const signature = toNonEmptyStringOrNull(top.value.signature);
         if (blob === null || signature === null) {
             return Result.err(new ValidatorListError('unl_json_invalid', 'version 1 list requires blob and signature'));
         }
@@ -174,11 +175,12 @@ export function parseValidatorListResponse(args: {
         );
     }
     for (const entry of top.value.blobs_v2) {
-        if (!isRecord(entry)) {
+        const record = asRecord(entry);
+        if (record === null) {
             return Result.err(new ValidatorListError('unl_json_invalid', 'blobs_v2 entry must be an object'));
         }
-        const blob = requireString(entry.blob);
-        const signature = requireString(entry.signature);
+        const blob = toNonEmptyStringOrNull(record.blob);
+        const signature = toNonEmptyStringOrNull(record.signature);
         if (blob === null || signature === null) {
             return Result.err(new ValidatorListError('unl_json_invalid', 'blobs_v2 entry requires blob and signature'));
         }
@@ -186,7 +188,7 @@ export function parseValidatorListResponse(args: {
             blob,
             signature,
             version,
-            publisherManifest: requireString(entry.manifest) ?? defaultPublisherManifest,
+            publisherManifest: toNonEmptyStringOrNull(record.manifest) ?? defaultPublisherManifest,
             args,
         });
         if (Result.isError(parsed)) {
@@ -263,10 +265,11 @@ function parseSignedBlob(opts: {
 
     const entries = [];
     for (const validatorEntry of decodedBlob.value.validators) {
-        if (!isRecord(validatorEntry)) {
+        const record = asRecord(validatorEntry);
+        if (record === null) {
             return Result.err(new ValidatorListError('unl_json_invalid', 'validator entry must be an object'));
         }
-        const validationPublicKey = requireString(validatorEntry.validation_public_key);
+        const validationPublicKey = toNonEmptyStringOrNull(record.validation_public_key);
         if (validationPublicKey === null) {
             return Result.err(new ValidatorListError('unl_json_invalid', 'validator entry requires a public key'));
         }
@@ -276,7 +279,7 @@ function parseSignedBlob(opts: {
         }
         // The entry manifest is optional on the wire (rippled requires only validation_public_key).
         // When present it must decode, verify its own signatures, and match the entry's master key.
-        const manifest = requireString(validatorEntry.manifest);
+        const manifest = toNonEmptyStringOrNull(record.manifest);
         if (manifest === null) {
             entries.push({ validatorMasterKey: masterKey.value, validatorManifestSeq: null, manifest: null });
             continue;
@@ -320,19 +323,12 @@ function parseSignedBlob(opts: {
 function parseJsonObject(json: string): Result<Record<string, unknown>, ValidatorListError> {
     try {
         const parsed: unknown = JSON.parse(json);
-        if (!isRecord(parsed)) {
+        const record = asRecord(parsed);
+        if (record === null) {
             return Result.err(new ValidatorListError('unl_json_invalid', 'JSON value must be an object'));
         }
-        return Result.ok(parsed);
+        return Result.ok(record);
     } catch (cause: unknown) {
         return Result.err(new ValidatorListError('unl_json_invalid', String(cause)));
     }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function requireString(value: unknown): string | null {
-    return typeof value === 'string' && value.length > 0 ? value : null;
 }

@@ -13,6 +13,7 @@ import {
 import { decode, encode } from 'ripple-binary-codec';
 import { encodeNodePublic } from 'ripple-address-codec';
 import { verify } from 'ripple-keypairs';
+import { readHexField } from './value-parsers.ts';
 
 const MANIFEST_SIGNING_PREFIX_HEX = '4D414E00';
 const VALIDATOR_PUBLIC_KEY_HEX_BYTES = 33;
@@ -284,15 +285,6 @@ function serializedManifestToHex(serializedManifest: string): Result<string, Xrp
     } catch (cause: unknown) {
         return Result.err(new XrplManifestDecodeError('invalid_manifest_blob', String(cause)));
     }
-}
-
-function readHexField(decoded: Record<string, unknown>, field: string): string | null {
-    const value = decoded[field];
-    if (typeof value !== 'string') {
-        return null;
-    }
-    const normalized = value.toUpperCase();
-    return /^[0-9A-F]+$/.test(normalized) && normalized.length % 2 === 0 ? normalized : null;
 }
 
 function decodeDomain(value: unknown): string | null | undefined {

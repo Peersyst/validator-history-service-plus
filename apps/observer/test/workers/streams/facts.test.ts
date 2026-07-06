@@ -126,7 +126,7 @@ function convert(
     deduper = createValidationDeduper(),
     filters: {
         readonly expectedNetworkId?: number | null;
-        readonly latestLedgerIndex?: number | null;
+        readonly agreedLedgerIndex?: number | null;
         readonly validationMaxLedgerLag?: number | null;
         readonly signingKeys?: SigningKeyResolver;
         readonly manifestBackfill?: ManifestBackfill;
@@ -207,15 +207,15 @@ describe('streamMessageToFacts', () => {
             verifies++;
             return acceptingVerifier(raw);
         };
-        const tip = { latestLedgerIndex: 105308231, verifyValidation: countingVerifier };
+        const agreed = { agreedLedgerIndex: 105308231, verifyValidation: countingVerifier };
 
-        const first = convert(capturedValidation, deduper, tip);
+        const first = convert(capturedValidation, deduper, agreed);
         expect(first.facts.map((f) => f.table)).toEqual(['validation']);
 
         // Every relayed copy from other connections collapses on the dedup key before the ~2.5ms
         // signature verify runs: one verification total, no facts for the copies.
         for (let i = 0; i < 5; i++) {
-            expect(convert(capturedValidation, deduper, tip).facts).toHaveLength(0);
+            expect(convert(capturedValidation, deduper, agreed).facts).toHaveLength(0);
         }
         expect(verifies).toBe(1);
     });
@@ -228,33 +228,34 @@ describe('streamMessageToFacts', () => {
             verifies++;
             return acceptingVerifier(raw);
         };
-        const tip = { latestLedgerIndex: 105308231, verifyValidation: countingVerifier };
+        const agreed = { agreedLedgerIndex: 105308231, verifyValidation: countingVerifier };
 
-        const honest = convert(capturedValidation, deduper, tip);
+        const honest = convert(capturedValidation, deduper, agreed);
         expect(honest.facts.map((f) => f.table)).toEqual(['validation']);
         expect(verifies).toBe(1);
 
-        // The junk copy sits far above tip + slack. The converter pre-filter drops it before the deduper
-        // and before the ~2.5ms verify, so it can neither claim a dedup slot the tip-anchored prune could
-        // not reclaim nor cost a signature check. This is the cheap guard in front of the admission gate.
-        const junk = convert({ ...capturedValidation, ledger_index: String(junkLedgerIndex) }, deduper, tip);
+        // The junk copy sits far above the agreed index + slack. The converter pre-filter drops it before
+        // the deduper and before the ~2.5ms verify, so it can neither claim a dedup slot the quorum-anchored
+        // prune could not reclaim nor cost a signature check. This is the cheap guard in front of the
+        // admission gate.
+        const junk = convert({ ...capturedValidation, ledger_index: String(junkLedgerIndex) }, deduper, agreed);
         expect(junk.facts).toEqual([]);
         expect(verifies).toBe(1);
 
         // The honest validation's dedup memory is intact: a relayed copy is still deduped with no reverify.
-        const relayed = convert(capturedValidation, deduper, tip);
+        const relayed = convert(capturedValidation, deduper, agreed);
         expect(relayed.facts).toHaveLength(0);
         expect(verifies).toBe(1);
     });
 
-    it('drops a far-future validation above the corroborated tip plus the ahead slack', () => {
-        const tip = 105308231;
-        // Slack is 16 ledgers, so tip + 17 is one past the shared ahead-of-tip bound.
+    it('drops a far-future validation above the agreed ledger index plus the ahead slack', () => {
+        const agreedIndex = 105308231;
+        // Slack is 16 ledgers, so agreed + 17 is one past the shared ahead-of-quorum bound.
         const farFuture = convert(
-            { ...capturedValidation, ledger_index: String(tip + 17) },
+            { ...capturedValidation, ledger_index: String(agreedIndex + 17) },
             createValidationDeduper(),
             {
-                latestLedgerIndex: tip,
+                agreedLedgerIndex: agreedIndex,
                 validationMaxLedgerLag: 256,
             },
         );
@@ -264,22 +265,27 @@ describe('streamMessageToFacts', () => {
         expect(farFuture.warns).toEqual([]);
     });
 
-    it('admits a validation exactly at the corroborated tip plus the ahead slack', () => {
-        const tip = 105308231;
-        const atSlack = convert({ ...capturedValidation, ledger_index: String(tip + 16) }, createValidationDeduper(), {
-            latestLedgerIndex: tip,
-            validationMaxLedgerLag: 256,
-        });
+    it('admits a validation exactly at the agreed ledger index plus the ahead slack', () => {
+        const agreedIndex = 105308231;
+        const atSlack = convert(
+            { ...capturedValidation, ledger_index: String(agreedIndex + 16) },
+            createValidationDeduper(),
+            {
+                agreedLedgerIndex: agreedIndex,
+                validationMaxLedgerLag: 256,
+            },
+        );
         expect(atSlack.facts[0]).toMatchObject({ table: 'validation' });
     });
 
-    it('keeps a far-future validation when no tip is known yet (null passthrough)', () => {
+    it('keeps a far-future validation when no agreed index is known yet (null passthrough)', () => {
         const farFuture = convert(
             { ...capturedValidation, ledger_index: String(105308231 + 1_000_000) },
             createValidationDeduper(),
-            { latestLedgerIndex: null, validationMaxLedgerLag: 256 },
+            { agreedLedgerIndex: null, validationMaxLedgerLag: 256 },
         );
-        // With a null tip the pre-filter has no upper bound, matching the stale check: the fact still lands.
+        // With a null agreed index the pre-filter has no upper bound, matching the stale check: the fact
+        // still lands.
         expect(farFuture.facts[0]).toMatchObject({ table: 'validation' });
     });
 
@@ -428,6 +434,37 @@ describe('streamMessageToFacts', () => {
         });
         expect(enqueued).toEqual([]);
         expect(warns).toEqual([]);
+    });
+
+    it('emits a verified validation-carried manifest even when the validation cannot be attributed', () => {
+        // The verified manifest's signing key does not match this validation's signing key, so it cannot
+        // resolve attribution. With a cold cache and no wire master_key the validation stays unresolved,
+        // but the signature-verified manifest is authoritative identity evidence and must still be stored.
+        const withUnrelatedManifest: Record<string, unknown> = {
+            ...capturedValidation,
+            manifest: signedManifestFixture.manifest,
+        };
+        delete withUnrelatedManifest.master_key;
+        const manifestBackfill: ManifestBackfill = { enqueue: () => true };
+
+        const { facts, warns } = convert(withUnrelatedManifest, createValidationDeduper(), { manifestBackfill });
+
+        expect(facts.map((f) => f.table)).toEqual(['manifest', 'collector_event']);
+        expect(facts[0]).toMatchObject({
+            table: 'manifest',
+            payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
+        });
+        expect(facts[1]).toMatchObject({
+            table: 'collector_event',
+            payload: {
+                kind: 'stream_message_rejected',
+                subject: 'validationReceived',
+                reason: 'unresolved_signing_key',
+            },
+        });
+        // The unattributed validation itself is not stored.
+        expect(facts.some((f) => f.table === 'validation')).toBe(false);
+        expect(warns).toHaveLength(1);
     });
 
     it('attributes to the verified manifest master and flags a conflicting wire master_key', () => {
@@ -619,14 +656,14 @@ describe('streamMessageToFacts', () => {
 
     it('ignores stale validations behind the latest observed ledger window', () => {
         const stale = convert({ ...capturedValidation, ledger_index: '105307000' }, createValidationDeduper(), {
-            latestLedgerIndex: 105308231,
+            agreedLedgerIndex: 105308231,
             validationMaxLedgerLag: 256,
         });
         expect(stale.facts).toEqual([]);
         expect(stale.warns).toEqual([]);
 
         const current = convert(capturedValidation, createValidationDeduper(), {
-            latestLedgerIndex: 105308231,
+            agreedLedgerIndex: 105308231,
             validationMaxLedgerLag: 256,
         });
         expect(current.facts[0]).toMatchObject({ table: 'validation' });

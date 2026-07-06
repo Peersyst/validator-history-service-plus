@@ -155,6 +155,7 @@ const manifestFact = (seq: number): FactForTable<'manifest'> => ({
         signingKey: null,
         domain: null,
         revoked: false,
+        manifestHex: null,
     },
 });
 

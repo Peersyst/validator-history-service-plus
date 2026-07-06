@@ -14,27 +14,29 @@ export interface ValidationDedupKey {
 
 /** Bounded first-arrival dedup across all connected nodes. */
 export interface ValidationDeduper {
-    // `corroboratedTip` anchors pruning and must be the quorum-corroborated tip, never the incoming
-    // message's own index: an unauthenticated far-future index driving the prune would wipe the dedup
-    // memory of every honest ledger, so each relayed honest copy would pay signature verification
-    // again (the CPU amplification this dedup exists to prevent). A null tip (startup) never prunes.
-    firstSeen(key: ValidationDedupKey, corroboratedTip: number | null): boolean;
+    // `agreedLedgerIndex` anchors pruning and must be the ledger index agreed by the connection quorum,
+    // never the incoming message's own index: an unauthenticated far-future index driving the prune
+    // would wipe the dedup memory of every honest ledger, so each relayed honest copy would pay
+    // signature verification again (the CPU amplification this dedup exists to prevent). A null agreed
+    // index (startup) never prunes.
+    firstSeen(key: ValidationDedupKey, agreedLedgerIndex: number | null): boolean;
     // Release a slot claimed by `firstSeen`. Used when a first-arrival copy loses its dedup race by
     // failing signature verification, so an honest copy of the same validation can still land.
     evict(key: ValidationDedupKey): void;
 }
 
-// Dedup memory window in ledgers (~4s each) behind the corroborated tip. Late duplicates and
-// full-after-partial upgrades land within seconds. Ledgers behind the tip by more than the window
-// are forgotten.
+// Dedup memory window in ledgers (~4s each) behind the agreed ledger index. Late duplicates and
+// full-after-partial upgrades land within seconds. Ledgers behind the agreed index by more than the
+// window are forgotten.
 const PRUNE_WINDOW_LEDGERS = 256;
 
-// Hard cap on tracked ledgers, a backstop for the null-tip startup path and any far-future index the
-// converter pre-filter did not stop. The tip-anchored prune is the normal path; only ledgers above the
-// tip escape it, so over the cap the eviction removes entries furthest above tip + slack first. The
-// protected window [tip - PRUNE_WINDOW_LEDGERS, tip + slack] holds the honest hot-window entries and is
-// never cut while any above-window entry remains, so a far-future flood can no longer evict the honest
-// near-tip memory. With a null tip there is no window, so it falls back to lowest-first.
+// Hard cap on tracked ledgers, a backstop for the null-agreed-index startup path and any far-future
+// index the converter pre-filter did not stop. The quorum-anchored prune is the normal path; only
+// ledgers above the agreed index escape it, so over the cap the eviction removes entries furthest above
+// the agreed index + slack first. The protected window [agreed - PRUNE_WINDOW_LEDGERS, agreed + slack]
+// holds the honest hot-window entries and is never cut while any above-window entry remains, so a
+// far-future flood can no longer evict the honest near-agreed-index memory. With a null agreed index
+// there is no window, so it falls back to lowest-first.
 const MAX_TRACKED_LEDGERS = 1024;
 
 /** Build the deduper. Memory stays bounded by pruning ledgers that fall behind the window. */
@@ -55,9 +57,9 @@ export function createValidationDeduper(): ValidationDeduper {
     }
 
     return {
-        firstSeen(key, corroboratedTip) {
-            if (corroboratedTip !== null) {
-                pruneBelow(corroboratedTip - PRUNE_WINDOW_LEDGERS);
+        firstSeen(key, agreedLedgerIndex) {
+            if (agreedLedgerIndex !== null) {
+                pruneBelow(agreedLedgerIndex - PRUNE_WINDOW_LEDGERS);
             }
             const id = dedupId(key);
             let keys = byLedger.get(key.ledgerIndex);
@@ -65,7 +67,7 @@ export function createValidationDeduper(): ValidationDeduper {
                 keys = new Set();
                 byLedger.set(key.ledgerIndex, keys);
                 if (byLedger.size > MAX_TRACKED_LEDGERS) {
-                    evictOverCap(byLedger, byLedger.size - MAX_TRACKED_LEDGERS, corroboratedTip);
+                    evictOverCap(byLedger, byLedger.size - MAX_TRACKED_LEDGERS, agreedLedgerIndex);
                 }
             }
             if (keys.has(id)) {
@@ -92,15 +94,16 @@ function dedupId(key: ValidationDedupKey): string {
 }
 
 // Over the cap, evict the entries furthest above the protected window first: they are the only ones the
-// tip-anchored prune cannot reclaim, so they are what actually accumulates under a far-future flood.
+// quorum-anchored prune cannot reclaim, so they are what actually accumulates under a far-future flood.
 // Only after none remain above the window does it fall back to lowest-first, which drops the below-window
-// tail before ever touching the protected window. A null tip has no window, so it degrades to lowest-first.
-function evictOverCap(byLedger: Map<number, Set<string>>, count: number, corroboratedTip: number | null): void {
-    if (corroboratedTip === null) {
+// tail before ever touching the protected window. A null agreed index has no window, so it degrades to
+// lowest-first.
+function evictOverCap(byLedger: Map<number, Set<string>>, count: number, agreedLedgerIndex: number | null): void {
+    if (agreedLedgerIndex === null) {
         evictLowestLedgers(byLedger, count);
         return;
     }
-    const protectedUpper = corroboratedTip + VALIDATION_AHEAD_SLACK_LEDGERS;
+    const protectedUpper = agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS;
     const aboveWindow = [...byLedger.keys()].filter((index) => index > protectedUpper).sort((a, b) => b - a);
     let removed = 0;
     for (const index of aboveWindow) {

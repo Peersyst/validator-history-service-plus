@@ -13,32 +13,32 @@ describe('ledger quorum', () => {
 
             quorum.report(node('N1'), 100);
 
-            expect(quorum.tip()).toBe(100);
+            expect(quorum.agreedLedgerIndex()).toBe(100);
         });
 
         it('takes the second highest with eleven reporters (k = 2)', () => {
             const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
 
-            // Eleven distinct reporters => k = max(2, ceil(11 * 0.1)) = 2, so the tip is the 2nd highest.
+            // Eleven distinct reporters => k = max(2, ceil(11 * 0.1)) = 2, so the agreed index is the 2nd highest.
             for (let i = 1; i <= 11; i++) {
                 quorum.report(node(`N${i}`), 100 + i);
             }
 
-            expect(quorum.tip()).toBe(110);
+            expect(quorum.agreedLedgerIndex()).toBe(110);
         });
 
         it('grows the threshold with the active set (k = 3 at thirty reporters)', () => {
             const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
 
-            // Thirty reporters => k = max(2, ceil(30 * 0.1)) = 3, so the tip is the 3rd highest index.
+            // Thirty reporters => k = max(2, ceil(30 * 0.1)) = 3, so the agreed index is the 3rd highest index.
             for (let i = 1; i <= 30; i++) {
                 quorum.report(node(`N${i}`), i);
             }
 
-            expect(quorum.tip()).toBe(28);
+            expect(quorum.agreedLedgerIndex()).toBe(28);
         });
 
-        it('a lone far-future report is never the corroborated tip', () => {
+        it('a lone far-future report is never the agreed ledger index', () => {
             const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
 
             quorum.report(node('H1'), 100);
@@ -46,25 +46,25 @@ describe('ledger quorum', () => {
             quorum.report(node('LIAR'), 10_000_000);
 
             // Three reporters => k = 2. A single far value is only the highest, never the second, so the
-            // tip stays at the honest index.
-            expect(quorum.tip()).toBe(100);
+            // agreed index stays at the honest value.
+            expect(quorum.agreedLedgerIndex()).toBe(100);
         });
     });
 
-    describe('tip stability on eviction', () => {
-        it('keeps the last tip when eviction empties the map', () => {
+    describe('agreed-index stability on eviction', () => {
+        it('keeps the last agreed index when eviction empties the map', () => {
             const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
             quorum.report(node('N1'), 100);
 
             quorum.evict(node('N1'));
 
-            // An empty map leaves the last tip until the next report recomputes it.
-            expect(quorum.tip()).toBe(100);
+            // An empty map leaves the last agreed index until the next report recomputes it.
+            expect(quorum.agreedLedgerIndex()).toBe(100);
         });
     });
 
     describe('clear', () => {
-        it('resets the tip and the far-future transition state', () => {
+        it('resets the agreed index and the far-future transition state', () => {
             const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
             quorum.report(node('H1'), 100);
             quorum.report(node('H2'), 100);
@@ -75,8 +75,8 @@ describe('ledger quorum', () => {
 
             quorum.clear();
 
-            expect(quorum.tip()).toBeNull();
-            // With the transition state cleared the same node's far-future report warns again on a fresh tip.
+            expect(quorum.agreedLedgerIndex()).toBeNull();
+            // With the transition state cleared the same node's far-future report warns again on a fresh agreed index.
             quorum.report(node('H1'), 100);
             quorum.report(node('H2'), 100);
             expect(quorum.shouldWarnFarFuture(node('LIAR'), 10_000)).toBe(true);
@@ -84,25 +84,25 @@ describe('ledger quorum', () => {
     });
 
     describe('admitLedgerFact', () => {
-        it('admits an index at the tip, rejects one past it, and rejects when there is no tip', () => {
+        it('admits an index at the agreed index, rejects one past it, and rejects when there is none', () => {
             const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
-            expect(quorum.admitLedgerFact(100)).toBe(false); // no corroborated tip yet
+            expect(quorum.admitLedgerFact(100)).toBe(false); // no agreed index yet
 
             quorum.report(node('N1'), 100);
 
-            expect(quorum.admitLedgerFact(100)).toBe(true); // equal to the tip
-            expect(quorum.admitLedgerFact(101)).toBe(false); // one past the tip
+            expect(quorum.admitLedgerFact(100)).toBe(true); // equal to the agreed index
+            expect(quorum.admitLedgerFact(101)).toBe(false); // one past the agreed index
         });
     });
 
     describe('admitValidation', () => {
-        it('gates on the exact hot-window bounds around the tip', () => {
+        it('gates on the exact hot-window bounds around the agreed index', () => {
             const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
-            expect(quorum.admitValidation(100)).toBe('no_corroborated_tip');
+            expect(quorum.admitValidation(100)).toBe('no_agreed_ledger_index');
 
             quorum.report(node('N1'), 2000);
 
-            // Lower bound is tip - hotWindow; upper bound is tip + 16 (the ahead slack).
+            // Lower bound is agreed - hotWindow; upper bound is agreed + 16 (the ahead slack).
             expect(quorum.admitValidation(2000 - 1024)).toBe('admitted');
             expect(quorum.admitValidation(2000 - 1024 - 1)).toBe('outside_hot_window');
             expect(quorum.admitValidation(2000 + 16)).toBe('admitted');
@@ -113,11 +113,11 @@ describe('ledger quorum', () => {
     describe('shouldWarnFarFuture', () => {
         it('fires once on the transition and re-arms only after the node recovers', () => {
             const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
-            // Two honest reporters hold the tip so the liar's report never moves it.
+            // Two honest reporters hold the agreed index so the liar's report never moves it.
             quorum.report(node('H1'), 100);
             quorum.report(node('H2'), 100);
 
-            // No tip is exceeded within the gap, so an honest near-tip report never warns.
+            // No agreed index is exceeded within the gap, so an honest near-agreed-index report never warns.
             expect(quorum.shouldWarnFarFuture(node('H1'), 100 + 1024)).toBe(false);
 
             // First far-future report from the liar transitions into far-future territory: warn.
@@ -128,12 +128,12 @@ describe('ledger quorum', () => {
             expect(quorum.shouldWarnFarFuture(node('LIAR'), 100 + 1025)).toBe(false);
             quorum.report(node('LIAR'), 100 + 1025);
 
-            // The liar recovers back to the honest tip: the transition re-arms.
+            // The liar recovers back to the honest agreed index: the transition re-arms.
             quorum.report(node('LIAR'), 100);
             expect(quorum.shouldWarnFarFuture(node('LIAR'), 100 + 1025)).toBe(true);
         });
 
-        it('never warns before a tip is corroborated', () => {
+        it('never warns before an agreed index is formed', () => {
             const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
 
             expect(quorum.shouldWarnFarFuture(node('N1'), 10_000_000)).toBe(false);

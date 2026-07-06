@@ -1,17 +1,22 @@
 import { describe, expect, it } from '@jest/globals';
 import { Result } from '@vhs-plus/domain';
-import type { ObserverStoreError, OpsPruneSummary, ValidationCompactionSummary } from '@vhs-plus/postgres';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
-import { createCompactionTask, type CompactionStore } from '../../../src/workers/compaction/task.ts';
+import {
+    createCompactionTask,
+    type CompactionStore,
+    type CompactionStoreError,
+    type CompactionSummary,
+    type PruneSummary,
+} from '../../../src/workers/compaction/task.ts';
 
 const ctxLoggerName = 'compaction';
 
-function storeError(message: string): ObserverStoreError {
+function storeError(message: string): CompactionStoreError {
     // The worker only reads it as an opaque cause for the error log, so a tagged Error is enough.
-    return Object.assign(new Error(message), { _tag: 'PostgresOperationFailed' }) as unknown as ObserverStoreError;
+    return Object.assign(new Error(message), { _tag: 'PostgresOperationFailed' });
 }
 
-function validationSummary(overrides: Partial<ValidationCompactionSummary> = {}): ValidationCompactionSummary {
+function validationSummary(overrides: Partial<CompactionSummary> = {}): CompactionSummary {
     return {
         hoursRecomputed: 0,
         daysRecomputed: 0,
@@ -22,7 +27,7 @@ function validationSummary(overrides: Partial<ValidationCompactionSummary> = {})
     };
 }
 
-function pruneSummary(overrides: Partial<OpsPruneSummary> = {}): OpsPruneSummary {
+function pruneSummary(overrides: Partial<PruneSummary> = {}): PruneSummary {
     return {
         collectorEventsDeleted: 0,
         observerStatusDeleted: 0,
@@ -62,8 +67,8 @@ interface RecordedStore {
 }
 
 function recorder(opts: {
-    readonly validation: Result<ValidationCompactionSummary, ObserverStoreError>;
-    readonly prune: Result<OpsPruneSummary, ObserverStoreError>;
+    readonly validation: Result<CompactionSummary, CompactionStoreError>;
+    readonly prune: Result<PruneSummary, CompactionStoreError>;
 }): RecordedStore {
     const validationCalls: RecordedStore['validationCalls'] = [];
     const pruneCalls: RecordedStore['pruneCalls'] = [];
@@ -186,6 +191,39 @@ describe('createCompactionTask', () => {
                 fields: expect.objectContaining({ module: 'compaction' }),
             }),
         ]);
+    });
+
+    it('skips the prune when a shutdown aborts the signal during compaction', async () => {
+        const controller = new AbortController();
+        const pruneCalls: RecordedStore['pruneCalls'] = [];
+        const store: CompactionStore = {
+            runValidationCompaction: async () => {
+                // A shutdown lands mid-compaction; the worker must not start the prune afterward.
+                controller.abort();
+                return Result.ok(validationSummary());
+            },
+            pruneOps: async (args) => {
+                pruneCalls.push(args);
+                return Result.ok(pruneSummary());
+            },
+        };
+        const logs = recordingLogger();
+        const task = createCompactionTask(taskDeps(store));
+
+        await task.run({ task: ctxLoggerName, signal: controller.signal, logger: logs.logger });
+
+        expect(pruneCalls).toHaveLength(0);
+    });
+
+    it('runs both steps when the signal is not aborted', async () => {
+        const r = recorder({ validation: Result.ok(validationSummary()), prune: Result.ok(pruneSummary()) });
+        const logs = recordingLogger();
+        const task = createCompactionTask(taskDeps(r.store));
+
+        await task.run(makeCtx(logs.logger));
+
+        expect(r.validationCalls).toHaveLength(1);
+        expect(r.pruneCalls).toHaveLength(1);
     });
 
     it('warns when partitions were skipped on a reader lock', async () => {

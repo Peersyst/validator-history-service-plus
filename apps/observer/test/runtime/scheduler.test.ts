@@ -179,6 +179,18 @@ describe('scheduler', () => {
         expect(stopResolved).toBe(true);
     });
 
+    it('throws when a task is registered after start', async () => {
+        const scheduler = new Scheduler({ logger: silentLogger() });
+        await scheduler.start();
+        try {
+            expect(() => scheduler.register({ name: 'late', intervalMs: 100, run: () => undefined })).toThrow(
+                "scheduler task 'late' registered after start",
+            );
+        } finally {
+            await scheduler.stop();
+        }
+    });
+
     it('stop halts further runs', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {

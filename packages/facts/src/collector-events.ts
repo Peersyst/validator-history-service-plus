@@ -224,8 +224,10 @@ export function makeStreamMessageRejectedEvent(args: {
 
 /**
  * Build the diagnostic fact for a `ledgerClosed` whose index failed to parse at the supervisor
- * boundary (fractional, negative, or unsafe). `subject` carries the reporting node so the source is
- * attributable, and `ledgerIndex` is null because the index itself was the reason it was rejected.
+ * boundary (fractional, negative, or unsafe). Its own `kind` keeps it a distinct series: unlike
+ * `makeStreamMessageRejectedEvent`, whose `subject` is a stream type, this event's `subject` is the
+ * reporting node public key, so sharing a kind would mix node keys and stream types under a
+ * group-by (kind, reason). `ledgerIndex` is null because the index itself was the reason it was rejected.
  */
 export function makeStreamLedgerRejectedEvent(args: {
     readonly observedAt: Date;
@@ -237,7 +239,7 @@ export function makeStreamLedgerRejectedEvent(args: {
         table: 'collector_event',
         payload: {
             observedAt: args.observedAt,
-            kind: 'stream_message_rejected',
+            kind: 'stream_ledger_rejected',
             subject: args.nodePublicKey,
             reason: args.reason,
             ledgerIndex: args.ledgerIndex,
@@ -248,7 +250,7 @@ export function makeStreamLedgerRejectedEvent(args: {
 /**
  * Build the diagnostic fact for a validation the supervisor dropped at the hot-window ingestion guard,
  * before it could reach the ledger-range-partitioned table. `subject` carries the reporting node so the
- * source is attributable, `reason` is the stable drop cause ('no_corroborated_tip' or 'outside_hot_window'),
+ * source is attributable, `reason` is the stable drop cause ('no_agreed_ledger_index' or 'outside_hot_window'),
  * and `ledgerIndex` records the out-of-window index. `count` stays 1 (one dropped fact) so a burst of drops
  * groups by kind and reason under SQL aggregation, exactly like the other counted stream diagnostics.
  */

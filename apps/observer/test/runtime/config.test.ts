@@ -141,6 +141,18 @@ describe('config', () => {
         expect(() => loadConfig({ ROLLUP_DAILY_RETENTION_DAYS: '1.5' })).toThrow(/Invalid ROLLUP_DAILY_RETENTION_DAYS/);
     });
 
+    it('rejects a present-but-empty integer knob instead of coercing it to zero', () => {
+        // Number('') === 0, so an empty non-negative knob would silently configure 0. It must fail fast.
+        expect(() => loadConfig({ ROLLUP_DAILY_RETENTION_DAYS: '' })).toThrow(/Invalid ROLLUP_DAILY_RETENTION_DAYS/);
+        expect(() => loadConfig({ HEARTBEAT_INTERVAL_MS: '' })).toThrow(/Invalid HEARTBEAT_INTERVAL_MS/);
+    });
+
+    it('rejects integer knobs written in scientific or hex notation', () => {
+        // Number coercion accepts '1e3' and '0x10'; the digit-only guard rejects them like ports do.
+        expect(() => loadConfig({ ROLLUP_DAILY_RETENTION_DAYS: '0x10' })).toThrow(/Invalid ROLLUP_DAILY_RETENTION_DAYS/);
+        expect(() => loadConfig({ HEARTBEAT_INTERVAL_MS: '1e3' })).toThrow(/Invalid HEARTBEAT_INTERVAL_MS/);
+    });
+
     it('parses CRAWL_SEEDS into host/port pairs', () => {
         const config = loadConfig({ CRAWL_SEEDS: 'a.example.com, b.example.com:2459' });
         expect(config.crawlSeeds).toEqual([
@@ -173,6 +185,46 @@ describe('config', () => {
     it('rejects a CRAWL_SEEDS port written in scientific notation', () => {
         // Number('1e3') === 1000, which Number.isInteger would accept. The digit-only guard rejects it.
         expect(() => loadConfig({ CRAWL_SEEDS: 'a.example.com:1e3' })).toThrow(/Invalid CRAWL_SEEDS/);
+    });
+
+    it('rejects a bracketed CRAWL_SEEDS entry with no closing bracket', () => {
+        expect(() => loadConfig({ CRAWL_SEEDS: '[::1' })).toThrow(
+            "Invalid CRAWL_SEEDS entry '[::1', expected host[:port] or [ipv6][:port]",
+        );
+    });
+
+    it('rejects a bracketed CRAWL_SEEDS entry that is not an IPv6 literal', () => {
+        expect(() => loadConfig({ CRAWL_SEEDS: '[1.2.3.4]:2459' })).toThrow(
+            "Invalid CRAWL_SEEDS entry '[1.2.3.4]:2459', expected bracketed IPv6 literal",
+        );
+    });
+
+    it('rejects a bracketed CRAWL_SEEDS entry whose suffix is not a colon-port', () => {
+        expect(() => loadConfig({ CRAWL_SEEDS: '[::1]80' })).toThrow(
+            "Invalid CRAWL_SEEDS entry '[::1]80', expected host[:port] or [ipv6][:port]",
+        );
+    });
+
+    it('rejects a UNL_PUBLISHERS entry that is not an object', () => {
+        expect(() => loadConfig({ UNL_PUBLISHERS: JSON.stringify(['not-an-object']) })).toThrow(
+            'Invalid UNL_PUBLISHERS entry, expected an object',
+        );
+    });
+
+    it('rejects a UNL_PUBLISHERS entry with an empty name', () => {
+        expect(() =>
+            loadConfig({
+                UNL_PUBLISHERS: JSON.stringify([{ name: '', uri: 'https://u', publisherPublicKey: 'ed' + '1'.repeat(64) }]),
+            }),
+        ).toThrow('Invalid UNL_PUBLISHERS entry, name must be a non-empty string');
+    });
+
+    it('rejects a UNL_PUBLISHERS entry with an empty uri', () => {
+        expect(() =>
+            loadConfig({
+                UNL_PUBLISHERS: JSON.stringify([{ name: 'Custom', uri: '', publisherPublicKey: 'ed' + '1'.repeat(64) }]),
+            }),
+        ).toThrow('Invalid UNL_PUBLISHERS entry, uri must be a non-empty string');
     });
 
     it('parses UNL publishers and manifest RPC config', () => {

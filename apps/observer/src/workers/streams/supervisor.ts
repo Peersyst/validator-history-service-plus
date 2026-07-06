@@ -443,7 +443,7 @@ export class StreamSupervisor implements Component {
             const result = parseStreamMessage(json);
             switch (result.kind) {
                 case 'message': {
-                    // Ledger messages drive the corroborated tip, so they run the quorum path where an
+                    // Ledger messages drive the agreed ledger index, so they run the quorum path where an
                     // uncorroborated far-future report writes no ledger fact and moves no cutoff.
                     if (result.message.type === 'ledger') {
                         this.dispatchLedgerMessage(node, result.message, arrivalTime);
@@ -455,14 +455,14 @@ export class StreamSupervisor implements Component {
                         deduper: this.deps.deduper,
                         logger: this.deps.logger,
                         expectedNetworkId: this.deps.expectedNetworkId,
-                        latestLedgerIndex: this.deps.ledgerQuorum.tip(),
+                        agreedLedgerIndex: this.deps.ledgerQuorum.agreedLedgerIndex(),
                         validationMaxLedgerLag: this.deps.validationMaxLedgerLag,
                         signingKeys: this.deps.signingKeys,
                         manifestBackfill: this.deps.manifestBackfill,
                         verifyValidation: this.deps.verifyValidation,
                     });
                     // Validation facts are the only family gated here: they land in the ledger-range
-                    // partitioned table, where an index far outside the corroborated tip would target a
+                    // partitioned table, where an index far outside the agreed ledger index would target a
                     // partition the observer must not create. Manifest, validator_status, and
                     // amendment_vote facts keep their own flag-ledger and identity logic and enqueue
                     // unconditionally.
@@ -519,10 +519,10 @@ export class StreamSupervisor implements Component {
     }
 
     /**
-     * Ledger messages set the corroborated tip, which is the k-th highest index the connected nodes
+     * Ledger messages set the agreed ledger index, which is the k-th highest index the connected nodes
      * report (the quorum rule). A single untrusted node cannot move the cutoff: its far-future index is
-     * stored but only becomes the tip once at least k connections corroborate it, and the ledger fact is
-     * persisted only once its index is corroborated. Rejection diagnostics from the converter always flow.
+     * stored but only becomes the agreed index once at least k connections corroborate it, and the ledger
+     * fact is persisted only once its index is agreed. Rejection diagnostics from the converter always flow.
      */
     private dispatchLedgerMessage(
         node: NodePublicKey,
@@ -532,7 +532,7 @@ export class StreamSupervisor implements Component {
         const parsed = parseLedgerIndex(message.raw.ledgerIndex);
         if (Result.isError(parsed)) {
             // Defensive backstop: the wire parser already rejects a non-integer index, so this reparse
-            // only guards the tip against a fractional, negative, or unsafe value reaching it.
+            // only guards the agreed index against a fractional, negative, or unsafe value reaching it.
             this.rejectInvalidLedgerIndex(node, message.raw.ledgerIndex, arrivalTime);
             return;
         }
@@ -544,30 +544,37 @@ export class StreamSupervisor implements Component {
             deduper: this.deps.deduper,
             logger: this.deps.logger,
             expectedNetworkId: this.deps.expectedNetworkId,
-            latestLedgerIndex: this.deps.ledgerQuorum.tip(),
+            agreedLedgerIndex: this.deps.ledgerQuorum.agreedLedgerIndex(),
             validationMaxLedgerLag: this.deps.validationMaxLedgerLag,
             signingKeys: this.deps.signingKeys,
             manifestBackfill: this.deps.manifestBackfill,
         });
 
         // A ledger fact means the message passed network-id and hash validation. Only then does this
-        // node's report count toward the quorum and recompute the corroborated tip. The far-future
-        // signal is checked before the report overwrites the node's prior entry; the tip read here is
-        // still the pre-report value the warn line quotes. A network-id or hash rejection produces only a
-        // diagnostic, which still flows unconditionally below.
+        // node's report count toward the quorum and recompute the agreed ledger index. The far-future
+        // signal is checked before the report overwrites the node's prior entry; the agreed index read
+        // here is still the pre-report value the warn line quotes. A network-id or hash rejection produces
+        // only a diagnostic, which still flows unconditionally below.
         if (facts.some((fact) => fact.table === 'ledger')) {
             if (this.deps.ledgerQuorum.shouldWarnFarFuture(node, ledgerIndex)) {
                 this.deps.logger.warn(
-                    { module: 'streams', data: { node, index: ledgerIndex, tip: this.deps.ledgerQuorum.tip() } },
-                    'stream ledger far past corroborated tip from a single node',
+                    {
+                        module: 'streams',
+                        data: {
+                            node,
+                            index: ledgerIndex,
+                            agreedLedgerIndex: this.deps.ledgerQuorum.agreedLedgerIndex(),
+                        },
+                    },
+                    'stream ledger far past agreed ledger index from a single node',
                 );
             }
             this.deps.ledgerQuorum.report(node, ledgerIndex);
         }
 
         // Every non-ledger fact (rejection diagnostics) is enqueued unconditionally. The ledger fact is
-        // persisted only once its index is corroborated, i.e. at or below the recomputed tip, so at least
-        // k connections have reported this far. Freshness marks the ledger stream only when the fact was
+        // persisted only once its index is agreed, i.e. at or below the recomputed agreed index, so at
+        // least k connections have reported this far. Freshness marks the ledger stream only when the fact was
         // actually enqueued.
         let ledgerFactEnqueued = false;
         for (const fact of facts) {
@@ -621,7 +628,7 @@ export class StreamSupervisor implements Component {
 
             session.stream.close();
             // The connection is torn down: drop its ledger report so a stale far-future value cannot
-            // keep corroborating the tip after the node stops reporting.
+            // keep corroborating the agreed ledger index after the node stops reporting.
             this.deps.ledgerQuorum.evict(node);
             const nowMs = this.deps.now().getTime();
             if (this.running && this.deps.candidates.snapshot().some((c) => c.nodePublicKey === node)) {
@@ -710,7 +717,7 @@ export class StreamSupervisor implements Component {
 
     /**
      * Enqueue one validation fact only when the ledger quorum admits its index into the hot window around
-     * the corroborated tip. A drop emits a stable diagnostic whose reason is the admission verdict and
+     * the agreed ledger index. A drop emits a stable diagnostic whose reason is the admission verdict and
      * never counts as ingested. Returns true only when the fact was enqueued. The gated fact already won
      * the first-arrival deduper inside the converter, so a burst of relayed copies of the same validation
      * collapses to one drop diagnostic rather than flooding the queue.

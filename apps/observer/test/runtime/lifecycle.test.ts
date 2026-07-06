@@ -41,6 +41,29 @@ describe('lifecycle', () => {
         expect(log).toEqual(['start:a', 'stop:a']);
     });
 
+    it('stop isolates a throwing component and still stops the rest, resolving', async () => {
+        // The central shutdown invariant: the store, registered first, must close last even when
+        // another component throws in stop. stop swallows the error per-component and resolves.
+        const log: string[] = [];
+        const throwingStop = (name: string): Component => ({
+            name,
+            start: async () => {
+                log.push(`start:${name}`);
+            },
+            stop: async () => {
+                throw new Error(`${name} stop failed`);
+            },
+        });
+        const app = new Application({
+            logger: silentLogger(),
+            components: [recordingComponent('a', log), throwingStop('b'), recordingComponent('c', log)],
+        });
+        await app.start();
+        await expect(app.stop()).resolves.toBeUndefined();
+        // Reverse-order stop: c stops, b throws (no log), a still stops. a and c both ran.
+        expect(log).toEqual(['start:a', 'start:b', 'start:c', 'stop:c', 'stop:a']);
+    });
+
     it('stop is idempotent', async () => {
         const log: string[] = [];
         const app = new Application({

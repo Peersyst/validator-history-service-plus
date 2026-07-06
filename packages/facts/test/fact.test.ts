@@ -17,7 +17,9 @@ import {
     makeCrawlIncompleteEvent,
     makeIdentityIngestionRejectedEvent,
     makeStreamConnectFailedEvent,
+    makeStreamLedgerRejectedEvent,
     makeStreamMessageRejectedEvent,
+    makeStreamValidationRejectedEvent,
     makeWriterFlushStalledEvent,
     shapeByTable,
     type FactForTable,
@@ -198,6 +200,7 @@ describe('fact', () => {
                 signingKey: signingKey(capturedSigningKey),
                 domain: 'example.com',
                 revoked: false,
+                manifestHex: null,
             },
         };
 
@@ -282,5 +285,57 @@ describe('fact', () => {
             subject: 'unknown',
             reason: 'invalid_json_shape',
         });
+    });
+
+    it('builds stream ledger rejection events under their own kind keyed by node public key', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamLedgerRejectedEvent({
+            observedAt,
+            nodePublicKey: key,
+            reason: 'invalid_ledger_index',
+            ledgerIndex: null,
+        });
+
+        expect(fact.table).toBe('collector_event');
+        // Distinct kind from makeStreamMessageRejectedEvent: subject here is the node key, not a stream
+        // type, so a shared kind would mix vocabularies under a group-by (kind, reason).
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_ledger_rejected',
+            subject: key,
+            reason: 'invalid_ledger_index',
+        });
+        // The index was itself the reason for rejection, so it is carried through as null.
+        expect(fact.payload.ledgerIndex).toBeNull();
+    });
+
+    it('forwards a present ledger index on stream ledger rejection events', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamLedgerRejectedEvent({
+            observedAt,
+            nodePublicKey: key,
+            reason: 'invalid_ledger_index',
+            ledgerIndex: ledgerIndex(9001),
+        });
+
+        expect(fact.payload.ledgerIndex).toBe(9001);
+    });
+
+    it('counts each stream validation rejection as one so bursts group by kind and reason', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamValidationRejectedEvent({
+            observedAt,
+            nodePublicKey: key,
+            reason: 'outside_hot_window',
+            ledgerIndex: ledgerIndex(9001),
+        });
+
+        expect(fact.payload.count).toBe(1);
     });
 });

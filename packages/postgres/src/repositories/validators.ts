@@ -1,16 +1,17 @@
 import {
-    firstObservationOrChanged,
+    decideValidatorStatusTransitions,
     keepEarliestFirstSeenByKey,
     ledgerHashToString,
     ledgerIndexToNumber,
     manifestSequenceToNumber,
     validatorMasterPublicKeyToString,
     validatorSigningPublicKeyToString,
-    xrplServerVersionToString,
     type ManifestObservation,
     type ValidationObservation,
     type ValidatorMasterPublicKey,
+    type ValidatorStatusCurrent,
     type ValidatorStatusObservation,
+    type ValidatorStatusTransition,
 } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, identityIngestionRejection, type CollectorEvent } from '@vhs-plus/facts';
 import { and, desc, inArray, isNotNull, sql } from 'drizzle-orm';
@@ -97,34 +98,11 @@ export function toManifestValidatorAnchors(ms: readonly ManifestObservation[]): 
     ];
 }
 
-export function toValidatorStatusRow(o: ValidatorStatusObservation): ValidatorStatusInsert {
-    return {
-        masterKey: validatorMasterPublicKeyToString(o.validatorMasterKey),
-        changedAt: o.changedAt,
-        version: xrplServerVersionToString(o.version),
-        flagLedgerIndex: ledgerIndexToNumber(o.flagLedgerIndex),
-    };
-}
-
 // Primitive writes
 //
 export async function insertValidatorIdentities(db: Db, rows: ValidatorInsert[]): Promise<void> {
     if (rows.length === 0) return;
     await db.insert(validator).values(rows).onConflictDoNothing();
-}
-
-export async function appendValidatorStatus(db: Db, rows: ValidatorStatusInsert[]): Promise<void> {
-    if (rows.length === 0) return;
-    const deduped = dedupeValidatorStatusRows(rows);
-    const checked = await rejectConflictingValidatorStatusRows(db, deduped.rows);
-    if (checked.rows.length > 0) {
-        // The precheck quarantines observed contradictions; this targetless backstop covers both the
-        // (master_key, changed_at) primary key and the validator_status_one_per_flag unique index, so the
-        // insert itself can never throw on a conflict and wedge the writer's forever-retrying group.
-        // First observation wins on any conflict, matching this table's first-evidence-wins semantics.
-        await db.insert(validatorStatus).values(checked.rows).onConflictDoNothing();
-    }
-    await quarantine(db, [...deduped.conflicts, ...checked.conflicts]);
 }
 
 /**
@@ -238,8 +216,12 @@ export async function recordValidationObservations(
 }
 
 /**
- * Apply one batch of validator status observations: anchor validator identities, load latest status,
- * then append only the first or changed version rows while ignoring stale flag-ledger signals.
+ * Apply one batch of validator status observations as a changed-only changelog. The domain decides
+ * ({@link decideValidatorStatusTransitions}): observations fold in flag-ledger order, stale flag
+ * signals are fenced, only first-or-changed versions become transitions, and same-flag contradictory
+ * versions come back as conflicts. This only executes the verdict. Conflicting evidence is quarantined
+ * as a collector event instead of failing the batch: the writer retries a failed group forever, so a
+ * thrown conflict would wedge validator-status persistence.
  */
 export async function recordValidatorStatusObservations(
     db: Db,
@@ -255,7 +237,22 @@ export async function recordValidatorStatusObservations(
         );
         const keys = [...new Set(observations.map((o) => validatorMasterPublicKeyToString(o.validatorMasterKey)))];
         const latest = await loadLatestValidatorStatuses(tx, keys);
-        await appendValidatorStatus(tx, changedValidatorStatusRows(observations, latest));
+        const decision = decideValidatorStatusTransitions(observations, latest);
+        const checked = await rejectConflictingValidatorStatusRows(tx, decision.transitions.map(toValidatorStatusRow));
+        if (checked.rows.length > 0) {
+            // The precheck quarantines observed contradictions; this targetless backstop covers both the
+            // (master_key, changed_at) primary key and the validator_status_one_per_flag unique index, so the
+            // insert itself can never throw on a conflict and wedge the writer's forever-retrying group.
+            // First observation wins on any conflict, matching this table's first-evidence-wins semantics.
+            await tx.insert(validatorStatus).values(checked.rows).onConflictDoNothing();
+        }
+        const conflicts = [
+            ...decision.conflicts.map(toValidatorStatusRow).map(validatorStatusConflictEvent),
+            ...checked.conflicts,
+        ];
+        if (conflicts.length > 0) {
+            await recordCollectorEvents(tx, conflicts);
+        }
     });
 }
 
@@ -321,15 +318,10 @@ async function ensureValidationPartitions(db: Db, ledgerIndexes: readonly number
     }
 }
 
-interface LatestValidatorStatusValue {
-    readonly version: string;
-    readonly flagLedgerIndex: number;
-}
-
 async function loadLatestValidatorStatuses(
     db: Db,
     keys: readonly string[],
-): Promise<ReadonlyMap<string, LatestValidatorStatusValue>> {
+): Promise<ReadonlyMap<string, ValidatorStatusCurrent>> {
     if (keys.length === 0) {
         return new Map();
     }
@@ -388,24 +380,14 @@ async function rejectConflictingValidatorStatusRows(
 
 // Private row builders and merge rules
 //
-function dedupeValidatorStatusRows(rows: readonly ValidatorStatusInsert[]): {
-    rows: ValidatorStatusInsert[];
-    conflicts: CollectorEvent[];
-} {
-    const deduped = new Map<string, ValidatorStatusInsert>();
-    const conflicts: CollectorEvent[] = [];
-    for (const row of rows) {
-        const key = validatorStatusConflictKey(row.masterKey, row.flagLedgerIndex);
-        const existing = deduped.get(key);
-        if (existing === undefined) {
-            deduped.set(key, row);
-            continue;
-        }
-        if (existing.version !== row.version) {
-            conflicts.push(validatorStatusConflictEvent(row));
-        }
-    }
-    return { rows: Array.from(deduped.values()), conflicts };
+/** Persistence projection: a domain status transition to its `validator_status` changelog row. */
+function toValidatorStatusRow(transition: ValidatorStatusTransition): ValidatorStatusInsert {
+    return {
+        masterKey: transition.validatorMasterKey,
+        changedAt: transition.changedAt,
+        version: transition.version,
+        flagLedgerIndex: transition.flagLedgerIndex,
+    };
 }
 
 function validatorStatusConflictEvent(row: ValidatorStatusInsert): CollectorEvent {
@@ -478,32 +460,6 @@ async function quarantine(db: Db, events: readonly CollectorEvent[]): Promise<vo
 
 function validatorStatusConflictKey(masterKey: string, flagLedgerIndex: number): string {
     return `${masterKey}\0${flagLedgerIndex}`;
-}
-
-function changedValidatorStatusRows(
-    observations: readonly ValidatorStatusObservation[],
-    latestStatuses: ReadonlyMap<string, LatestValidatorStatusValue>,
-): ValidatorStatusInsert[] {
-    const memory = new Map(latestStatuses);
-    const rows: ValidatorStatusInsert[] = [];
-    // Fold in flag-ledger order (mirrors amendmentVoteTransitionRows): folding in arrival order
-    // would let a later flag ledger earlier in the batch silently drop an older change row.
-    const ordered = [...observations].sort(
-        (a, b) => ledgerIndexToNumber(a.flagLedgerIndex) - ledgerIndexToNumber(b.flagLedgerIndex),
-    );
-    for (const obs of ordered) {
-        const key = validatorMasterPublicKeyToString(obs.validatorMasterKey);
-        const next = toValidatorStatusRow(obs);
-        const previous = memory.get(key);
-        if (previous !== undefined && next.flagLedgerIndex < previous.flagLedgerIndex) {
-            continue;
-        }
-        if (previous === undefined || firstObservationOrChanged(previous.version, next.version)) {
-            rows.push(next);
-        }
-        memory.set(key, { version: next.version, flagLedgerIndex: next.flagLedgerIndex });
-    }
-    return rows;
 }
 
 // In-batch half of the "full beats partial" rule (the onConflictDoUpdate in insertValidations is the

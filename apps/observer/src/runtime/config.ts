@@ -2,9 +2,6 @@ import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { parsePublisherMasterPublicKey, Result, type PublisherMasterPublicKey } from '@vhs-plus/domain';
 import { VALIDATION_PARTITION_LEDGERS } from '@vhs-plus/postgres';
-
-// Floor for the raw validation hot window, in ledgers. See the validation below for the invariant.
-const VALIDATION_HOT_WINDOW_MIN_LEDGERS = 1024;
 import type { CrawlSeed } from '@vhs-plus/xrpl';
 import type { LogLevel } from './logger.ts';
 
@@ -38,8 +35,8 @@ export interface Config {
     streamConnectConcurrency: number; // STREAM_CONNECT_CONCURRENCY (default 25), max concurrent connect attempts
     streamHealthIntervalMs: number; // STREAM_HEALTH_INTERVAL_MS (default 30000), observer_status sample cadence
     expectedNetworkId: number | null; // NETWORK_ID (default 0 for mainnet, otherwise unset)
-    streamValidationMaxLedgerLag: number; // STREAM_VALIDATION_MAX_LEDGER_LAG (default 256), stale validation cutoff behind latest ledger stream
-    validationHotWindowLedgers: number; // VALIDATION_HOT_WINDOW_LEDGERS (default 1024), ingestion window around the corroborated tip, a multiple of the validation partition size
+    streamValidationMaxLedgerLag: number; // STREAM_VALIDATION_MAX_LEDGER_LAG (default 256), stale validation cutoff behind the agreed ledger index
+    validationHotWindowLedgers: number; // VALIDATION_HOT_WINDOW_LEDGERS (default 1024), ingestion window around the agreed ledger index, a multiple of the validation partition size
     compactionIntervalMs: number; // COMPACTION_INTERVAL_MS (default 300000)
     rollupHourlyRetentionDays: number; // ROLLUP_HOURLY_RETENTION_DAYS (default 7, floor 2 so the daily aggregation never races the prune)
     rollupDailyRetentionDays: number; // ROLLUP_DAILY_RETENTION_DAYS (default 0, 0 keeps forever)
@@ -54,6 +51,9 @@ export interface Config {
 }
 
 const DEFAULT_DATABASE_URL = 'postgres://vhs:vhs@localhost:55432/vhs_plus';
+
+// Floor for the raw validation hot window, in ledgers. See the validation in loadConfig for the invariant.
+const VALIDATION_HOT_WINDOW_MIN_LEDGERS = 1024;
 
 // A genuinely absent variable keeps its default (dev convenience). A present-but-empty or whitespace
 // value is a misconfiguration, not a request for the default, so it fails fast like the other knobs.
@@ -94,7 +94,7 @@ function parsePositiveInt(name: string, value: string | undefined, fallback: num
         return fallback;
     }
     const parsed = Number(value);
-    if (!Number.isInteger(parsed) || parsed <= 0) {
+    if (!/^\d+$/.test(value) || !Number.isInteger(parsed) || parsed <= 0) {
         throw new Error(`Invalid ${name} '${value}', expected a positive integer`);
     }
     return parsed;
@@ -105,7 +105,7 @@ function parseNonNegativeInt(name: string, value: string | undefined, fallback: 
         return fallback;
     }
     const parsed = Number(value);
-    if (!Number.isInteger(parsed) || parsed < 0) {
+    if (!/^\d+$/.test(value) || !Number.isInteger(parsed) || parsed < 0) {
         throw new Error(`Invalid ${name} '${value}', expected a non-negative integer`);
     }
     return parsed;
@@ -355,10 +355,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         256,
     );
     if (streamValidationMaxLedgerLag > validationHotWindowLedgers) {
-        // The two knobs set the near-tip lower bound independently: the converter drops a validation
-        // below tip - lag, the quorum admits one only above tip - hotWindow. A lag wider than the window
-        // lets the converter dedup and signature-verify validations the admission gate then drops as
-        // outside_hot_window, paying CPU for facts that never land. Keep the lag inside the window.
+        // The two knobs set the lower bound near the agreed ledger index independently: the converter
+        // drops a validation below agreed - lag, the quorum admits one only above agreed - hotWindow. A
+        // lag wider than the window lets the converter dedup and signature-verify validations the
+        // admission gate then drops as outside_hot_window, paying CPU for facts that never land. Keep the
+        // lag inside the window.
         throw new Error(
             `Invalid STREAM_VALIDATION_MAX_LEDGER_LAG '${streamValidationMaxLedgerLag}', must not exceed VALIDATION_HOT_WINDOW_LEDGERS '${validationHotWindowLedgers}'`,
         );

@@ -97,6 +97,7 @@ const manifestFact = (): FactForTable<'manifest'> => ({
         signingKey: signingKey(),
         domain: null,
         revoked: false,
+        manifestHex: null,
     },
 });
 

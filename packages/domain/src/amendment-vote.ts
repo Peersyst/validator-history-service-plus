@@ -51,17 +51,18 @@ export function decideAmendmentVoteTransitions(
     const pending = new Map<string, boolean>();
     const conflicts: AmendmentVoteTransition[] = [];
 
-    const push = (transition: AmendmentVoteTransition): void => {
+    const push = (transition: AmendmentVoteTransition): boolean => {
         const flagKey = transitionFlagKey(transition);
         const pendingVote = pending.get(flagKey);
         if (pendingVote !== undefined) {
             if (pendingVote !== transition.vote) {
                 conflicts.push(transition);
             }
-            return;
+            return false;
         }
         pending.set(flagKey, transition.vote);
         transitions.push(transition);
+        return true;
     };
 
     // Fold in flag-ledger order: folding in arrival order would let a later flag ledger earlier in
@@ -81,16 +82,22 @@ export function decideAmendmentVoteTransitions(
             if (previous !== undefined && flagLedgerIndex < previous.flagLedgerIndex) {
                 continue;
             }
-            if (previous === undefined || !previous.vote) {
-                push({
-                    validatorMasterKey: validatorKey,
-                    amendmentId,
-                    changedAt: obs.changedAt,
-                    vote: true,
-                    flagLedgerIndex,
-                });
+            // A previous yes needs no push: refreshing its flag ledger is not new evidence and is
+            // always accepted. Otherwise only accept the belief update when the push was emitted, so
+            // a quarantined transition never flips in-batch memory out of step with emitted history.
+            const accepted =
+                previous !== undefined && previous.vote
+                    ? true
+                    : push({
+                          validatorMasterKey: validatorKey,
+                          amendmentId,
+                          changedAt: obs.changedAt,
+                          vote: true,
+                          flagLedgerIndex,
+                      });
+            if (accepted) {
+                votes.set(amendmentId, { vote: true, flagLedgerIndex });
             }
-            votes.set(amendmentId, { vote: true, flagLedgerIndex });
         }
         for (const [amendmentId, previous] of votes) {
             if (!previous.vote || observed.has(amendmentId)) {
@@ -111,14 +118,16 @@ export function decideAmendmentVoteTransitions(
             if (flagLedgerIndex < previous.flagLedgerIndex) {
                 continue;
             }
-            push({
+            const accepted = push({
                 validatorMasterKey: validatorKey,
                 amendmentId,
                 changedAt: obs.changedAt,
                 vote: false,
                 flagLedgerIndex,
             });
-            votes.set(amendmentId, { vote: false, flagLedgerIndex });
+            if (accepted) {
+                votes.set(amendmentId, { vote: false, flagLedgerIndex });
+            }
         }
     }
     return { transitions, conflicts };
