@@ -1,5 +1,6 @@
 import type { PersistFactBatch } from '@vhs-plus/facts';
 import { sql } from 'drizzle-orm';
+import { createPostgresCompactionStore, type PostgresCompactionStore } from './compaction.ts';
 import { createPostgresCrawlStore, type PostgresCrawlStore } from './crawl.ts';
 import { createPostgresStreamStore, type PostgresStreamStore } from './stream.ts';
 import { createPostgresUnlStore, type PostgresUnlStore } from './unl.ts';
@@ -19,6 +20,7 @@ export interface ObserverStore {
     readonly crawl: PostgresCrawlStore;
     readonly streams: PostgresStreamStore;
     readonly unl: PostgresUnlStore;
+    readonly compaction: PostgresCompactionStore;
     close(): Promise<void>;
 }
 
@@ -35,6 +37,7 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
         crawl: createPostgresCrawlStore(db),
         streams: createPostgresStreamStore(db),
         unl: createPostgresUnlStore(db),
+        compaction: createPostgresCompactionStore(db),
         close,
     };
 }

@@ -15,6 +15,7 @@ import {
 import { IdentityIngestionEventReason, identityIngestionRejection, type CollectorEvent } from '@vhs-plus/facts';
 import { and, desc, inArray, isNotNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
+import { VALIDATION_PARTITION_LEDGERS, validationPartitionName, validationPartitionStart } from '../partitioning.ts';
 import { manifest, validation, validator, validatorStatus } from '../schema/index.ts';
 import { recordCollectorEvents } from './ops.ts';
 
@@ -197,6 +198,13 @@ export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<A
 export async function insertValidations(db: Db, rows: ValidationInsert[]): Promise<void> {
     const deduped = mergeValidations(rows);
     if (deduped.length === 0) return;
+    // The validation table is range-partitioned on ledger_index, so a covering partition must exist
+    // before the insert or Postgres rejects the row. Create them lazily here so the insert never
+    // fails for want of a partition.
+    await ensureValidationPartitions(
+        db,
+        deduped.map((row) => row.ledgerIndex),
+    );
     await db
         .insert(validation)
         .values(deduped)
@@ -281,6 +289,34 @@ export async function loadSigningKeyResolverSnapshot(db: Db): Promise<SigningKey
 
 // Private DB helpers
 //
+/**
+ * Create every partition covering a batch's ledger indexes, aligned to {@link VALIDATION_PARTITION_LEDGERS}.
+ * The catalog probe is the only cache: nothing is held across calls, so a process restart stays correct
+ * because {@link https://www.postgresql.org/docs/current/functions-info.html to_regclass} reads the live
+ * catalog. A typical batch spans one partition, so this is one probe and, after warm-up, zero DDL.
+ */
+async function ensureValidationPartitions(db: Db, ledgerIndexes: readonly number[]): Promise<void> {
+    const starts = new Set<number>();
+    for (const ledgerIndex of ledgerIndexes) {
+        starts.add(validationPartitionStart(ledgerIndex));
+    }
+    for (const start of starts) {
+        const name = validationPartitionName(start);
+        const probe = await db.execute(sql`select to_regclass(${`public.${name}`}) as reg`);
+        const reg = (probe.rows[0] as { reg: string | null } | undefined)?.reg;
+        if (reg != null) continue;
+        // Partition bounds must be constant expressions, so the aligned integers are inlined rather than
+        // bound as parameters. Both are safe: start is an aligned multiple from a Math.floor product and
+        // name is derived from it, never from wire data.
+        const end = start + VALIDATION_PARTITION_LEDGERS;
+        await db.execute(
+            sql.raw(
+                `create table if not exists "${name}" partition of "validation" for values from (${start}) to (${end})`,
+            ),
+        );
+    }
+}
+
 interface LatestValidatorStatusValue {
     readonly version: string;
     readonly flagLedgerIndex: number;

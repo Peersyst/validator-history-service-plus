@@ -14,6 +14,7 @@ import {
     makeStreamSessionSupersededEvent,
     makeStreamSubscribedEvent,
     makeStreamSubscribeFailedEvent,
+    makeStreamValidationRejectedEvent,
     type Fact,
     type FactForTable,
 } from '@vhs-plus/facts';
@@ -32,7 +33,12 @@ import type { Component } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/index.ts';
 import type { StreamCandidateRegistry } from './registry.ts';
-import { streamMessageToFacts, type ManifestBackfill, type SigningKeyResolver, type ValidationVerifier } from './facts.ts';
+import {
+    streamMessageToFacts,
+    type ManifestBackfill,
+    type SigningKeyResolver,
+    type ValidationVerifier,
+} from './facts.ts';
 import type { StreamHealth } from './health.ts';
 import type { StreamStore } from './store.ts';
 import type { ValidationDeduper } from './deduper.ts';
@@ -53,6 +59,7 @@ export interface StreamSupervisorDeps {
     readonly connectConcurrency: number;
     readonly expectedNetworkId: number | null;
     readonly validationMaxLedgerLag: number;
+    readonly validationHotWindowLedgers: number;
     readonly signingKeys: SigningKeyResolver;
     readonly manifestBackfill: ManifestBackfill;
     // Optional test seam. Undefined in production, where the converter falls back to real crypto.
@@ -103,6 +110,13 @@ const QUORUM_FRACTION = 0.1;
 // lying node stays visible. The report never persists and never moves the cutoff on its own, so there is
 // no collector event; an honest new tip is at most a few ledgers ahead, so this never fires normally.
 const FAR_FUTURE_LEDGER_LOG_GAP = 1024;
+
+// A validation for the current tip can legitimately arrive a few ledgers ahead of the corroborated
+// watermark: the k-th-highest quorum statistic lags the true tip by the honest close-time skew between
+// connections, so an honest validation for ledger N can land while the watermark still reads N-few. This
+// slack is the ahead-of-watermark tolerance the ingestion guard adds on top of that quorum lag, so honest
+// tip validations are ingested while an absurd far-future index is still dropped.
+const VALIDATION_AHEAD_SLACK_LEDGERS = 16;
 
 /**
  * The stream worker: owns one connection state machine per crawl-discovered candidate
@@ -472,15 +486,31 @@ export class StreamSupervisor implements Component {
                         manifestBackfill: this.deps.manifestBackfill,
                         verifyValidation: this.deps.verifyValidation,
                     });
+                    // Validation facts are the only family gated here: they land in the ledger-range
+                    // partitioned table, where an index far outside the corroborated tip would target a
+                    // partition the observer must not create. Manifest, validator_status, and
+                    // amendment_vote facts keep their own flag-ledger and identity logic and enqueue
+                    // unconditionally.
+                    let ingested = false;
                     for (const fact of facts) {
+                        if (fact.table === 'validation') {
+                            if (this.enqueueGatedValidation(node, fact, arrivalTime)) {
+                                ingested = true;
+                            }
+                            continue;
+                        }
                         this.deps.writer.enqueue(fact);
                         applyVerifiedManifestFact(fact, this.deps.signingKeys);
+                        if (fact.table !== 'collector_event') {
+                            ingested = true;
+                        }
                     }
                     // Freshness tracks ingested data, not raw arrivals: advance the per-stream
-                    // heartbeat only when the converter produced an ingested fact, so a frame filtered
-                    // by network id, dropped as stale, or rejected leaves it untouched and the
-                    // observer_status heartbeat stays distinguishable from chain staleness.
-                    if (producedIngestedFact(facts)) {
+                    // heartbeat only when an ingested fact was actually enqueued, so a frame filtered
+                    // by network id, dropped as stale, rejected, or dropped by the hot-window guard
+                    // leaves it untouched and the observer_status heartbeat stays distinguishable from
+                    // chain staleness.
+                    if (ingested) {
                         this.deps.health.markMessage(streamNameOf(result.message.type), arrivalTime);
                     }
                     return;
@@ -736,6 +766,49 @@ export class StreamSupervisor implements Component {
         return Math.min(this.deps.attemptBackoffBaseMs * 2 ** (consecutiveFailures - 1), this.deps.attemptBackoffMaxMs);
     }
 
+    /**
+     * Enqueue one validation fact only when its ledger index sits inside the hot window around the
+     * corroborated watermark: `[watermark - validationHotWindowLedgers, watermark + slack]`. The lower
+     * bound keeps the write near the live partition range; the small ahead slack tolerates an honest tip
+     * validation arriving a few ledgers before the quorum statistic catches up. A drop emits a stable
+     * diagnostic and never counts as ingested. Returns true only when the fact was enqueued. The gated
+     * fact already won the first-arrival deduper inside the converter, so a burst of relayed copies of the
+     * same validation collapses to one drop diagnostic rather than flooding the queue.
+     */
+    private enqueueGatedValidation(node: NodePublicKey, fact: FactForTable<'validation'>, arrivalTime: Date): boolean {
+        const watermark = this.latestLedgerIndex;
+        const ledgerIndex = fact.payload.ledgerIndex;
+        if (watermark === null) {
+            // Startup only, and brief: no ledger stream has corroborated a tip yet, so there is no
+            // window to place the write in. Dropping here is what keeps an absurd early index out.
+            this.enqueueDiagnostic(
+                makeStreamValidationRejectedEvent({
+                    observedAt: arrivalTime,
+                    nodePublicKey: node,
+                    reason: 'no_corroborated_tip',
+                    ledgerIndex,
+                }),
+            );
+            return false;
+        }
+        if (
+            ledgerIndex < watermark - this.deps.validationHotWindowLedgers ||
+            ledgerIndex > watermark + VALIDATION_AHEAD_SLACK_LEDGERS
+        ) {
+            this.enqueueDiagnostic(
+                makeStreamValidationRejectedEvent({
+                    observedAt: arrivalTime,
+                    nodePublicKey: node,
+                    reason: 'outside_hot_window',
+                    ledgerIndex,
+                }),
+            );
+            return false;
+        }
+        this.deps.writer.enqueue(fact);
+        return true;
+    }
+
     private enqueueDiagnostic(fact: FactForTable<'collector_event'>): void {
         try {
             this.deps.writer.enqueue(fact);
@@ -748,13 +821,6 @@ export class StreamSupervisor implements Component {
 // Unref'd so a detached close retry never holds the process open past shutdown.
 function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms).unref());
-}
-
-// An ingested fact is any product fact, not a diagnostic. Only these mean the observer actually
-// recorded something for the stream, so only these advance per-stream freshness. Every rejection or
-// backpressure diagnostic is a `collector_event`, which must not look like fresh ingestion.
-function producedIngestedFact(facts: readonly Fact[]): boolean {
-    return facts.some((fact) => fact.table !== 'collector_event');
 }
 
 function streamNameOf(type: 'validation' | 'ledger' | 'manifest'): StreamName {

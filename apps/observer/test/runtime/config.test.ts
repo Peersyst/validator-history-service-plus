@@ -29,6 +29,11 @@ describe('config', () => {
         expect(config.streamHealthIntervalMs).toBe(30000);
         expect(config.expectedNetworkId).toBe(0);
         expect(config.streamValidationMaxLedgerLag).toBe(256);
+        expect(config.validationHotWindowLedgers).toBe(1024);
+        expect(config.compactionIntervalMs).toBe(300000);
+        expect(config.rollupHourlyRetentionDays).toBe(7);
+        expect(config.rollupDailyRetentionDays).toBe(0);
+        expect(config.opsRetentionDays).toBe(90);
         expect(config.unlPublishers.map((publisher) => publisher.name)).toEqual(['Ripple', 'XRPLF']);
         expect(config.unlRefreshIntervalMs).toBe(3600000);
         expect(config.unlFetchTimeoutMs).toBe(10000);
@@ -76,6 +81,64 @@ describe('config', () => {
         expect(() => loadConfig({ STREAM_VALIDATION_MAX_LEDGER_LAG: '0' })).toThrow(
             /Invalid STREAM_VALIDATION_MAX_LEDGER_LAG/,
         );
+    });
+
+    it('parses the compaction and rollup retention config', () => {
+        const config = loadConfig({
+            VALIDATION_HOT_WINDOW_LEDGERS: '2048',
+            COMPACTION_INTERVAL_MS: '60000',
+            ROLLUP_HOURLY_RETENTION_DAYS: '30',
+            ROLLUP_DAILY_RETENTION_DAYS: '365',
+            OPS_RETENTION_DAYS: '14',
+        });
+        expect(config.validationHotWindowLedgers).toBe(2048);
+        expect(config.compactionIntervalMs).toBe(60000);
+        expect(config.rollupHourlyRetentionDays).toBe(30);
+        expect(config.rollupDailyRetentionDays).toBe(365);
+        expect(config.opsRetentionDays).toBe(14);
+    });
+
+    it('accepts VALIDATION_HOT_WINDOW_LEDGERS at the floor', () => {
+        expect(loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '1024' }).validationHotWindowLedgers).toBe(1024);
+    });
+
+    it('rejects VALIDATION_HOT_WINDOW_LEDGERS that is not a multiple of the partition size', () => {
+        expect(() => loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '1500' })).toThrow(
+            /Invalid VALIDATION_HOT_WINDOW_LEDGERS/,
+        );
+    });
+
+    it('rejects VALIDATION_HOT_WINDOW_LEDGERS below the floor, where hours would drop unrolled', () => {
+        expect(() => loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '512' })).toThrow(
+            /Invalid VALIDATION_HOT_WINDOW_LEDGERS/,
+        );
+        expect(() => loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '256' })).toThrow(
+            /Invalid VALIDATION_HOT_WINDOW_LEDGERS/,
+        );
+    });
+
+    it('rejects a non-integer VALIDATION_HOT_WINDOW_LEDGERS', () => {
+        expect(() => loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '1024.5' })).toThrow(
+            /Invalid VALIDATION_HOT_WINDOW_LEDGERS/,
+        );
+        expect(() => loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '0' })).toThrow(/Invalid VALIDATION_HOT_WINDOW_LEDGERS/);
+    });
+
+    it('rejects non-positive compaction, rollup-hourly, and ops retention values', () => {
+        expect(() => loadConfig({ COMPACTION_INTERVAL_MS: '0' })).toThrow(/Invalid COMPACTION_INTERVAL_MS/);
+        expect(() => loadConfig({ ROLLUP_HOURLY_RETENTION_DAYS: '0' })).toThrow(/Invalid ROLLUP_HOURLY_RETENTION_DAYS/);
+        expect(() => loadConfig({ ROLLUP_HOURLY_RETENTION_DAYS: '-1' })).toThrow(/Invalid ROLLUP_HOURLY_RETENTION_DAYS/);
+        expect(() => loadConfig({ ROLLUP_HOURLY_RETENTION_DAYS: '1' })).toThrow(
+            /must be at least 2 so a day is aggregated/,
+        );
+        expect(loadConfig({ ROLLUP_HOURLY_RETENTION_DAYS: '2' }).rollupHourlyRetentionDays).toBe(2);
+        expect(() => loadConfig({ OPS_RETENTION_DAYS: '-5' })).toThrow(/Invalid OPS_RETENTION_DAYS/);
+    });
+
+    it('rejects a negative or non-integer ROLLUP_DAILY_RETENTION_DAYS but accepts zero', () => {
+        expect(loadConfig({ ROLLUP_DAILY_RETENTION_DAYS: '0' }).rollupDailyRetentionDays).toBe(0);
+        expect(() => loadConfig({ ROLLUP_DAILY_RETENTION_DAYS: '-1' })).toThrow(/Invalid ROLLUP_DAILY_RETENTION_DAYS/);
+        expect(() => loadConfig({ ROLLUP_DAILY_RETENTION_DAYS: '1.5' })).toThrow(/Invalid ROLLUP_DAILY_RETENTION_DAYS/);
     });
 
     it('parses CRAWL_SEEDS into host/port pairs', () => {

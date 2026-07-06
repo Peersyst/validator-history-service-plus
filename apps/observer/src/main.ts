@@ -9,6 +9,7 @@ import { createValidationDeduper } from './workers/streams/deduper.ts';
 import { ManifestBackfillQueue } from './workers/identity/manifest.ts';
 import { SigningKeyResolverCache } from './workers/identity/signing-key.ts';
 import { createUnlTask } from './workers/unl/task.ts';
+import { createCompactionTask } from './workers/compaction/task.ts';
 import { loadConfig } from './runtime/config.ts';
 import { HealthServer, type HealthInfo } from './runtime/health.ts';
 import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
@@ -103,6 +104,7 @@ async function main(): Promise<void> {
         connectConcurrency: config.streamConnectConcurrency,
         expectedNetworkId: config.expectedNetworkId,
         validationMaxLedgerLag: config.streamValidationMaxLedgerLag,
+        validationHotWindowLedgers: config.validationHotWindowLedgers,
         signingKeys,
         manifestBackfill,
     });
@@ -145,6 +147,17 @@ async function main(): Promise<void> {
             signingKeys,
             logger,
             now: () => new Date(),
+        }),
+    );
+
+    scheduler.register(
+        createCompactionTask({
+            store: store.compaction,
+            intervalMs: config.compactionIntervalMs,
+            hotWindowLedgers: config.validationHotWindowLedgers,
+            opsRetentionDays: config.opsRetentionDays,
+            hourlyRetentionDays: config.rollupHourlyRetentionDays,
+            dailyRetentionDays: config.rollupDailyRetentionDays,
         }),
     );
 

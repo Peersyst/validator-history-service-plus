@@ -1,6 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { parsePublisherMasterPublicKey, Result, type PublisherMasterPublicKey } from '@vhs-plus/domain';
+import { VALIDATION_PARTITION_LEDGERS } from '@vhs-plus/postgres';
+
+// Floor for the raw validation hot window, in ledgers. See the validation below for the invariant.
+const VALIDATION_HOT_WINDOW_MIN_LEDGERS = 1024;
 import type { CrawlSeed } from '@vhs-plus/xrpl';
 import type { LogLevel } from './logger.ts';
 
@@ -35,6 +39,11 @@ export interface Config {
     streamHealthIntervalMs: number; // STREAM_HEALTH_INTERVAL_MS (default 30000), observer_status sample cadence
     expectedNetworkId: number | null; // NETWORK_ID (default 0 for mainnet, otherwise unset)
     streamValidationMaxLedgerLag: number; // STREAM_VALIDATION_MAX_LEDGER_LAG (default 256), stale validation cutoff behind latest ledger stream
+    validationHotWindowLedgers: number; // VALIDATION_HOT_WINDOW_LEDGERS (default 1024), ingestion window around the corroborated tip, a multiple of the validation partition size
+    compactionIntervalMs: number; // COMPACTION_INTERVAL_MS (default 300000)
+    rollupHourlyRetentionDays: number; // ROLLUP_HOURLY_RETENTION_DAYS (default 7, floor 2 so the daily aggregation never races the prune)
+    rollupDailyRetentionDays: number; // ROLLUP_DAILY_RETENTION_DAYS (default 0, 0 keeps forever)
+    opsRetentionDays: number; // OPS_RETENTION_DAYS (default 90)
     unlPublishers: readonly UnlPublisherConfig[]; // UNL_PUBLISHERS JSON, defaults to mainnet Ripple and XRPLF
     unlRefreshIntervalMs: number; // UNL_REFRESH_INTERVAL_MS (default 3600000)
     unlFetchTimeoutMs: number; // UNL_FETCH_TIMEOUT_MS (default 10000)
@@ -65,6 +74,17 @@ function parsePositiveInt(name: string, value: string | undefined, fallback: num
     const parsed = Number(value);
     if (!Number.isInteger(parsed) || parsed <= 0) {
         throw new Error(`Invalid ${name} '${value}', expected a positive integer`);
+    }
+    return parsed;
+}
+
+function parseNonNegativeInt(name: string, value: string | undefined, fallback: number): number {
+    if (value === undefined) {
+        return fallback;
+    }
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new Error(`Invalid ${name} '${value}', expected a non-negative integer`);
     }
     return parsed;
 }
@@ -288,6 +308,39 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             `Invalid STREAM_ATTEMPT_BACKOFF_MAX_MS '${streamAttemptBackoffMaxMs}', must be at least STREAM_ATTEMPT_BACKOFF_BASE_MS '${streamAttemptBackoffBaseMs}'`,
         );
     }
+    const validationHotWindowLedgers = parsePositiveInt(
+        'VALIDATION_HOT_WINDOW_LEDGERS',
+        env.VALIDATION_HOT_WINDOW_LEDGERS,
+        1024,
+    );
+    if (
+        validationHotWindowLedgers < VALIDATION_HOT_WINDOW_MIN_LEDGERS ||
+        validationHotWindowLedgers % VALIDATION_PARTITION_LEDGERS !== 0
+    ) {
+        // Two invariants guard compaction correctness. Alignment: a window that is not a multiple of the
+        // partition size would place its lower edge inside a partition, so compaction could not drop a
+        // fully-aged partition without cutting into still-hot data. Floor: hourly rollups only compact a
+        // clock hour once the retained raw span (window to 2x window) fully covers it, so the span must
+        // exceed one hour plus one partition step at the fastest plausible ledger cadence (about 3 seconds);
+        // below 1024 most hours would be dropped without ever being rolled up, silently losing history.
+        throw new Error(
+            `Invalid VALIDATION_HOT_WINDOW_LEDGERS '${validationHotWindowLedgers}', must be at least '${VALIDATION_HOT_WINDOW_MIN_LEDGERS}' and an exact multiple of VALIDATION_PARTITION_LEDGERS '${VALIDATION_PARTITION_LEDGERS}'`,
+        );
+    }
+    const rollupHourlyRetentionDays = parsePositiveInt(
+        'ROLLUP_HOURLY_RETENTION_DAYS',
+        env.ROLLUP_HOURLY_RETENTION_DAYS,
+        7,
+    );
+    if (rollupHourlyRetentionDays < 2) {
+        // The daily rollup for day D is aggregated from D's hourly rows shortly after midnight, once
+        // coverage crosses it. With a 1-day retention the prune can delete D's earliest hours minutes
+        // before that aggregation runs, silently undercounting the daily row. Two days is the floor
+        // that removes the race with the same 2x margin the partition window uses.
+        throw new Error(
+            `Invalid ROLLUP_HOURLY_RETENTION_DAYS '${rollupHourlyRetentionDays}', must be at least 2 so a day is aggregated before its hourly rows can be pruned`,
+        );
+    }
     const unlPublishers = parseUnlPublishers(env.UNL_PUBLISHERS, network);
 
     return {
@@ -323,6 +376,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             env.STREAM_VALIDATION_MAX_LEDGER_LAG,
             256,
         ),
+        validationHotWindowLedgers,
+        compactionIntervalMs: parsePositiveInt('COMPACTION_INTERVAL_MS', env.COMPACTION_INTERVAL_MS, 300000),
+        rollupHourlyRetentionDays,
+        rollupDailyRetentionDays: parseNonNegativeInt(
+            'ROLLUP_DAILY_RETENTION_DAYS',
+            env.ROLLUP_DAILY_RETENTION_DAYS,
+            0,
+        ),
+        opsRetentionDays: parsePositiveInt('OPS_RETENTION_DAYS', env.OPS_RETENTION_DAYS, 90),
         unlPublishers,
         unlRefreshIntervalMs: parsePositiveInt('UNL_REFRESH_INTERVAL_MS', env.UNL_REFRESH_INTERVAL_MS, 3600000),
         unlFetchTimeoutMs: parsePositiveInt('UNL_FETCH_TIMEOUT_MS', env.UNL_FETCH_TIMEOUT_MS, 10000),

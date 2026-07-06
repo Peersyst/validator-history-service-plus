@@ -15,8 +15,10 @@ import {
     type UnlSnapshotObservation,
     type ValidatorMasterPublicKey,
 } from '@vhs-plus/domain';
-import { eq, isNull } from 'drizzle-orm';
+import { eq, isNull, sql } from 'drizzle-orm';
 import { startTestDb, describeDb, truncateAll, expectRejectsWithCode, firstRow, type TestDb } from './support/pg.ts';
+import { validationPartitionName } from '../src/partitioning.ts';
+import type { Db } from '../src/db.ts';
 import * as validators from '../src/repositories/validators.ts';
 import * as ledgers from '../src/repositories/ledgers.ts';
 import * as amendments from '../src/repositories/amendments.ts';
@@ -179,6 +181,16 @@ function unlSnapshot(sourceUri: string): UnlSnapshotObservation {
         },
         entries: [],
     };
+}
+
+// Read the range bounds of a validation partition from the catalog, or null when it does not exist.
+// pg_get_expr renders a range partition bound as `FOR VALUES FROM ('<start>') TO ('<end>')`.
+async function validationPartitionBound(db: Db, ledgerStart: number): Promise<string | null> {
+    const name = validationPartitionName(ledgerStart);
+    const result = await db.execute(
+        sql`select pg_get_expr(c.relpartbound, c.oid) as bound from pg_class c where c.relname = ${name}`,
+    );
+    return (result.rows[0] as { bound: string | null } | undefined)?.bound ?? null;
 }
 
 describeDb('repositories', () => {
@@ -389,6 +401,80 @@ describeDb('repositories', () => {
             const row = firstRow(await h.db.select().from(validation));
             expect(row.status).toBe('full');
             expect(row.signingTime?.toISOString()).toBe('2026-01-01T00:00:02.000Z');
+        });
+
+        it('insertValidations creates the aligned partition covering the batch and lands the row', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            // Ledger 600 aligns down to the 512-wide partition starting at 512.
+            await validators.insertValidations(h.db, [
+                {
+                    validatorMasterKey: 'V1',
+                    ledgerIndex: 600,
+                    ledgerHash: 'H',
+                    status: 'full',
+                    arrivalTime: new Date('2026-01-01T00:00:01.000Z'),
+                },
+            ]);
+            expect(await validationPartitionBound(h.db, 512)).toBe("FOR VALUES FROM ('512') TO ('1024')");
+            const rows = await h.db.select().from(validation).where(eq(validation.ledgerIndex, 600));
+            expect(rows).toHaveLength(1);
+        });
+
+        it('insertValidations straddling an alignment boundary creates two partitions and lands all rows', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            // 511 falls in the [0, 512) partition, 512 opens the [512, 1024) partition.
+            await validators.insertValidations(h.db, [
+                {
+                    validatorMasterKey: 'V1',
+                    ledgerIndex: 511,
+                    ledgerHash: 'H',
+                    status: 'full',
+                    arrivalTime: new Date('2026-01-01T00:00:01.000Z'),
+                },
+                {
+                    validatorMasterKey: 'V1',
+                    ledgerIndex: 512,
+                    ledgerHash: 'H',
+                    status: 'full',
+                    arrivalTime: new Date('2026-01-01T00:00:02.000Z'),
+                },
+            ]);
+            expect(await validationPartitionBound(h.db, 0)).toBe("FOR VALUES FROM ('0') TO ('512')");
+            expect(await validationPartitionBound(h.db, 512)).toBe("FOR VALUES FROM ('512') TO ('1024')");
+            expect(await h.db.select().from(validation)).toHaveLength(2);
+        });
+
+        it('insertValidations replay across a partition boundary stays idempotent and keeps full over partial', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            const partialLow = {
+                validatorMasterKey: 'V1',
+                ledgerIndex: 500,
+                ledgerHash: 'H',
+                status: 'partial' as const,
+                arrivalTime: new Date('2026-01-01T00:00:01.000Z'),
+            };
+            const fullHigh = {
+                validatorMasterKey: 'V1',
+                ledgerIndex: 513,
+                ledgerHash: 'H',
+                status: 'full' as const,
+                signingTime: new Date('2026-01-01T00:00:02.000Z'),
+                arrivalTime: new Date('2026-01-01T00:00:02.000Z'),
+            };
+            // First write splits across [0, 512) and [512, 1024). The replay adds a full for the low
+            // ledger and a partial for the high ledger: the low row promotes, the high row holds full.
+            await validators.insertValidations(h.db, [partialLow, fullHigh]);
+            await validators.insertValidations(h.db, [
+                { ...partialLow, status: 'full', signingTime: new Date('2026-01-01T00:00:03.000Z') },
+                { ...fullHigh, status: 'partial', signingTime: null, arrivalTime: new Date('2026-01-01T00:00:09.000Z') },
+            ]);
+            const rows = await h.db.select().from(validation).orderBy(validation.ledgerIndex);
+            expect(rows.map((r) => [r.ledgerIndex, r.status])).toEqual([
+                [500, 'full'],
+                [513, 'full'],
+            ]);
+            // The high full row keeps its own signing time, unshaken by the later partial replay.
+            expect(rows[1]?.signingTime?.toISOString()).toBe('2026-01-01T00:00:02.000Z');
         });
 
         it('insertLedgers is idempotent on ledger_index for the same hash', async () => {

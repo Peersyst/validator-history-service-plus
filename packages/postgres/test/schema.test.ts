@@ -1,6 +1,13 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq, sql } from 'drizzle-orm';
-import { startTestDb, describeDb, expectRejectsWithCode, truncateAll, type TestDb } from './support/pg.ts';
+import {
+    startTestDb,
+    describeDb,
+    expectRejectsWithCode,
+    ensureValidationPartition,
+    truncateAll,
+    type TestDb,
+} from './support/pg.ts';
 import { validator, validation, negativeUnl, crawlRun } from '../src/schema/index.ts';
 
 describeDb('schema constraints', () => {
@@ -21,6 +28,7 @@ describeDb('schema constraints', () => {
     });
 
     it('rejects a validation for an unknown validator (anchor-first contract)', async () => {
+        await ensureValidationPartition(h.db, 100);
         await expectRejectsWithCode(
             h.db.insert(validation).values({
                 validatorMasterKey: 'UNKNOWN',
@@ -35,6 +43,7 @@ describeDb('schema constraints', () => {
 
     it('retains divergent validations for the same (validator, ledger_index) via ledger_hash in the PK', async () => {
         await h.db.insert(validator).values({ masterKey: 'V3', firstSeen: new Date() }).onConflictDoNothing();
+        await ensureValidationPartition(h.db, 42);
         await h.db.insert(validation).values([
             {
                 validatorMasterKey: 'V3',
@@ -57,6 +66,7 @@ describeDb('schema constraints', () => {
 
     it('accepts a validation for an unknown ledger_index (no ledger FK by design)', async () => {
         await h.db.insert(validator).values({ masterKey: 'V1', firstSeen: new Date() }).onConflictDoNothing();
+        await ensureValidationPartition(h.db, 999999);
         await h.db.insert(validation).values({
             validatorMasterKey: 'V1',
             ledgerIndex: 999999,
@@ -70,6 +80,7 @@ describeDb('schema constraints', () => {
 
     it('rejects validation statuses outside the known set', async () => {
         await h.db.insert(validator).values({ masterKey: 'V5', firstSeen: new Date() }).onConflictDoNothing();
+        await ensureValidationPartition(h.db, 100);
         await expectRejectsWithCode(
             h.db.insert(validation).values({
                 validatorMasterKey: 'V5',

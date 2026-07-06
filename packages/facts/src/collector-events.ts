@@ -243,6 +243,33 @@ export function makeStreamLedgerRejectedEvent(args: {
     };
 }
 
+/**
+ * Build the diagnostic fact for a validation the supervisor dropped at the hot-window ingestion guard,
+ * before it could reach the ledger-range-partitioned table. `subject` carries the reporting node so the
+ * source is attributable, `reason` is the stable drop cause ('no_corroborated_tip' or 'outside_hot_window'),
+ * and `ledgerIndex` records the out-of-window index. `count` stays 1 (one dropped fact) so a burst of drops
+ * groups by kind and reason under SQL aggregation, exactly like the other counted stream diagnostics.
+ */
+export function makeStreamValidationRejectedEvent(args: {
+    readonly observedAt: Date;
+    readonly nodePublicKey: NodePublicKey;
+    readonly reason: string;
+    readonly ledgerIndex: LedgerIndex | null;
+}): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        observedAt: args.observedAt,
+        payload: {
+            observedAt: args.observedAt,
+            kind: 'stream_validation_rejected',
+            subject: args.nodePublicKey,
+            reason: args.reason,
+            ledgerIndex: args.ledgerIndex,
+            count: 1,
+        },
+    };
+}
+
 function streamEvent(
     kind: string,
     observedAt: Date,

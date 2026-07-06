@@ -247,6 +247,7 @@ function harness(
         readonly reconcileIntervalMs?: number;
         readonly expectedNetworkId?: number | null;
         readonly validationMaxLedgerLag?: number;
+        readonly validationHotWindowLedgers?: number;
         readonly signingKeys?: SigningKeyResolver;
         readonly manifestBackfill?: ManifestBackfill;
         readonly verifyValidation?: ValidationVerifier;
@@ -307,6 +308,7 @@ function harness(
         connectConcurrency: 25,
         expectedNetworkId: options.expectedNetworkId ?? 0,
         validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
+        validationHotWindowLedgers: options.validationHotWindowLedgers ?? 1024,
         signingKeys: options.signingKeys ?? { resolve: () => null, applyManifest: () => {} },
         manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
         verifyValidation: options.verifyValidation ?? acceptingVerifier,
@@ -534,6 +536,87 @@ describe('stream supervisor', () => {
             expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
             expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
             expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('drops a validation with no_corroborated_tip before any ledger corroborates a tip', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = connectionFor(h.client, '203.0.113.1');
+
+            // No ledger stream message has set the watermark yet: the validation cannot be placed in a
+            // hot window, so it is dropped rather than written with an uncorroborated index.
+            connection.callbacks.onMessage(capturedValidation);
+
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(0);
+            const rejected = h.eventsOf('stream_validation_rejected');
+            expect(rejected).toHaveLength(1);
+            expect(rejected[0]).toMatchObject({
+                payload: { kind: 'stream_validation_rejected', reason: 'no_corroborated_tip', subject: 'N1' },
+            });
+            // A dropped validation is not fresh ingestion, so the validations-stream heartbeat stays null.
+            expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).validationsStreamLastMsg).toBeNull();
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('gates validation facts to the hot window around the corroborated watermark', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            // A large stale-lag isolates the new guard: the converter never pre-drops a below-window
+            // validation as stale, so the hot-window bounds are the only thing under test.
+            const h = harness({ validationMaxLedgerLag: 10_000_000, validationHotWindowLedgers: 1024 });
+            h.client.script('wss://203.0.113.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = connectionFor(h.client, '203.0.113.1');
+
+            // One connection (k = 1) sets the watermark to the tip.
+            const tip = capturedLedgerClosed.ledger_index;
+            connection.callbacks.onMessage(capturedLedgerClosed);
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+
+            const validationAt = (index: number) => ({ ...capturedValidation, ledger_index: String(index) });
+
+            // Just outside each edge: one ledger below the lower bound, one past the ahead slack.
+            connection.callbacks.onMessage(validationAt(tip - 1024 - 1));
+            connection.callbacks.onMessage(validationAt(tip + 17));
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(0);
+
+            // Exactly on each edge: the lower bound and the ahead-slack bound both ingest unchanged.
+            connection.callbacks.onMessage(validationAt(tip - 1024));
+            connection.callbacks.onMessage(validationAt(tip + 16));
+            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(2);
+
+            const rejected = h.eventsOf('stream_validation_rejected');
+            expect(rejected).toHaveLength(2);
+            expect(rejected[0]).toMatchObject({
+                payload: {
+                    kind: 'stream_validation_rejected',
+                    reason: 'outside_hot_window',
+                    subject: 'N1',
+                    ledgerIndex: tip - 1024 - 1,
+                },
+            });
+            expect(rejected[1]).toMatchObject({ payload: { reason: 'outside_hot_window', ledgerIndex: tip + 17 } });
+
+            // In-window ingestion advanced the validations-stream heartbeat.
+            expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).validationsStreamLastMsg).not.toBeNull();
 
             await h.supervisor.stop();
         } finally {
@@ -793,6 +876,9 @@ describe('stream supervisor', () => {
                 throw new Error('expected a connection');
             }
 
+            // Corroborate a tip so the matching-network validation clears the hot-window guard.
+            connection.callbacks.onMessage(capturedLedgerClosed);
+
             // A burst of validations from the wrong network: each is filtered to a rejection with no
             // validation fact, so the validations-stream heartbeat must stay null.
             const wrongNetwork = { ...capturedValidation, network_id: 21337 };
@@ -956,6 +1042,9 @@ describe('stream supervisor', () => {
                 throw new Error('expected a connection');
             }
 
+            // Corroborate a tip at the pre-flag index so the hot-window guard admits the validation.
+            connection.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: 255 });
+
             // A full pre-flag validation carrying the verified manifest blob plus a server_version
             // yields [validation, manifest, validator_status]. The last fact hits a full queue.
             const preFlagValidationWithManifest = {
@@ -1026,6 +1115,9 @@ describe('stream supervisor', () => {
             if (connection === undefined) {
                 throw new Error('expected a connection');
             }
+
+            // Corroborate a tip at the validation's ledger so the hot-window guard admits it.
+            connection.callbacks.onMessage(capturedLedgerClosed);
 
             const validationWithoutManifest = {
                 ...capturedValidation,
