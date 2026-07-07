@@ -47,6 +47,9 @@ describe('config', () => {
         expect(config.manifestRpcUrls).toEqual(['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234']);
         expect(config.manifestRpcMinIntervalMs).toBe(1000);
         expect(config.manifestRpcTimeoutMs).toBe(10000);
+        expect(config.negativeUnlRefreshIntervalMs).toBe(300000);
+        expect(config.amendmentRefreshIntervalMs).toBe(3600000);
+        expect(config.ledgerStateRpcTimeoutMs).toBe(10000);
     });
 
     it('parses comma-separated stream ports and protocols', () => {
@@ -260,7 +263,7 @@ describe('config', () => {
         ).toThrow('Invalid UNL_PUBLISHERS entry, uri must be a non-empty string');
     });
 
-    it('parses UNL publishers and manifest RPC config', () => {
+    it('parses UNL publishers, manifest RPC, and ledger state refresh config', () => {
         const config = loadConfig({
             ...baseEnv,
             UNL_PUBLISHERS: JSON.stringify([
@@ -276,6 +279,9 @@ describe('config', () => {
             MANIFEST_RPC_URLS: 'https://rpc1.example, https://rpc2.example',
             MANIFEST_RPC_MIN_INTERVAL_MS: '12',
             MANIFEST_RPC_TIMEOUT_MS: '13',
+            NEGATIVE_UNL_REFRESH_INTERVAL_MS: '14',
+            AMENDMENT_REFRESH_INTERVAL_MS: '15',
+            LEDGER_STATE_RPC_TIMEOUT_MS: '16',
         });
 
         expect(config.unlPublishers).toEqual([
@@ -287,12 +293,51 @@ describe('config', () => {
         expect(config.manifestRpcUrls).toEqual(['https://rpc1.example', 'https://rpc2.example']);
         expect(config.manifestRpcMinIntervalMs).toBe(12);
         expect(config.manifestRpcTimeoutMs).toBe(13);
+        expect(config.negativeUnlRefreshIntervalMs).toBe(14);
+        expect(config.amendmentRefreshIntervalMs).toBe(15);
+        expect(config.ledgerStateRpcTimeoutMs).toBe(16);
     });
 
     it('rejects a non-positive MANIFEST_RPC_TIMEOUT_MS', () => {
         expect(() => loadConfig({ ...baseEnv, MANIFEST_RPC_TIMEOUT_MS: '0' })).toThrow(/Invalid MANIFEST_RPC_TIMEOUT_MS/);
         expect(() => loadConfig({ ...baseEnv, MANIFEST_RPC_TIMEOUT_MS: '-1' })).toThrow(
             /Invalid MANIFEST_RPC_TIMEOUT_MS/,
+        );
+    });
+
+    it('rejects zero, negative, or junk NEGATIVE_UNL_REFRESH_INTERVAL_MS', () => {
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_REFRESH_INTERVAL_MS: '0' })).toThrow(
+            /Invalid NEGATIVE_UNL_REFRESH_INTERVAL_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_REFRESH_INTERVAL_MS: '-1' })).toThrow(
+            /Invalid NEGATIVE_UNL_REFRESH_INTERVAL_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_REFRESH_INTERVAL_MS: 'junk' })).toThrow(
+            /Invalid NEGATIVE_UNL_REFRESH_INTERVAL_MS/,
+        );
+    });
+
+    it('rejects zero, negative, or junk AMENDMENT_REFRESH_INTERVAL_MS', () => {
+        expect(() => loadConfig({ ...baseEnv, AMENDMENT_REFRESH_INTERVAL_MS: '0' })).toThrow(
+            /Invalid AMENDMENT_REFRESH_INTERVAL_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, AMENDMENT_REFRESH_INTERVAL_MS: '-1' })).toThrow(
+            /Invalid AMENDMENT_REFRESH_INTERVAL_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, AMENDMENT_REFRESH_INTERVAL_MS: 'junk' })).toThrow(
+            /Invalid AMENDMENT_REFRESH_INTERVAL_MS/,
+        );
+    });
+
+    it('rejects zero, negative, or junk LEDGER_STATE_RPC_TIMEOUT_MS', () => {
+        expect(() => loadConfig({ ...baseEnv, LEDGER_STATE_RPC_TIMEOUT_MS: '0' })).toThrow(
+            /Invalid LEDGER_STATE_RPC_TIMEOUT_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, LEDGER_STATE_RPC_TIMEOUT_MS: '-1' })).toThrow(
+            /Invalid LEDGER_STATE_RPC_TIMEOUT_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, LEDGER_STATE_RPC_TIMEOUT_MS: 'junk' })).toThrow(
+            /Invalid LEDGER_STATE_RPC_TIMEOUT_MS/,
         );
     });
 

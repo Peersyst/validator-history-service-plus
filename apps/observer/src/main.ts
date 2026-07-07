@@ -1,5 +1,6 @@
 import { createPostgresStore } from '@vhs-plus/postgres';
 import { createCrawlFetcherHandle, createXrplStreamClient } from '@vhs-plus/xrpl';
+import { createAmendmentRefreshTask } from './workers/amendments/task.ts';
 import { createCrawlTask } from './workers/crawl/task.ts';
 import { createStreamCandidateRegistry } from './workers/streams/registry.ts';
 import { createStreamHealth, createStreamHealthTask } from './workers/streams/health.ts';
@@ -9,6 +10,7 @@ import { createLedgerQuorum } from './workers/streams/ledger-quorum.ts';
 import { ManifestBackfillQueue } from './workers/identity/manifest.ts';
 import { SigningKeyResolverCache } from './workers/identity/signing-key.ts';
 import { createSigningKeySeedComponent } from './workers/identity/seed.ts';
+import { createNegativeUnlTask } from './workers/negative-unl/task.ts';
 import { createUnlTask } from './workers/unl/task.ts';
 import { createCompactionTask } from './workers/compaction/task.ts';
 import { loadConfig } from './runtime/config.ts';
@@ -136,6 +138,37 @@ async function main(): Promise<void> {
             writer,
             store: store.unl,
             signingKeys,
+            logger,
+            now: () => new Date(),
+        }),
+    );
+
+    if (config.manifestRpcUrls.length === 0) {
+        logger.warn(
+            { module: 'observer' },
+            'negative-unl and amendment refresh disabled: no MANIFEST_RPC_URLS; tasks self-disable via runOnStart',
+        );
+    }
+
+    scheduler.register(
+        createNegativeUnlTask({
+            rpcUrls: config.manifestRpcUrls,
+            intervalMs: config.negativeUnlRefreshIntervalMs,
+            timeoutMs: config.ledgerStateRpcTimeoutMs,
+            writer,
+            store: store.unl,
+            logger,
+            now: () => new Date(),
+        }),
+    );
+
+    scheduler.register(
+        createAmendmentRefreshTask({
+            rpcUrls: config.manifestRpcUrls,
+            intervalMs: config.amendmentRefreshIntervalMs,
+            timeoutMs: config.ledgerStateRpcTimeoutMs,
+            writer,
+            store: store.amendments,
             logger,
             now: () => new Date(),
         }),

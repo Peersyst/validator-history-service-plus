@@ -42,6 +42,9 @@ export interface Config {
     manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mainnet defaults to s1/s2
     manifestRpcMinIntervalMs: number; // MANIFEST_RPC_MIN_INTERVAL_MS (default 1000)
     manifestRpcTimeoutMs: number; // MANIFEST_RPC_TIMEOUT_MS (default 10000), per-request manifest RPC fetch timeout
+    negativeUnlRefreshIntervalMs: number; // NEGATIVE_UNL_REFRESH_INTERVAL_MS (default 300000)
+    amendmentRefreshIntervalMs: number; // AMENDMENT_REFRESH_INTERVAL_MS (default 3600000)
+    ledgerStateRpcTimeoutMs: number; // LEDGER_STATE_RPC_TIMEOUT_MS (default 10000), negative-unl and feature reads
     version: string; // read from package.json
 }
 
@@ -444,6 +447,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             1000,
         ),
         manifestRpcTimeoutMs: parsePositiveInt('MANIFEST_RPC_TIMEOUT_MS', env.MANIFEST_RPC_TIMEOUT_MS, 10000),
+        negativeUnlRefreshIntervalMs: parsePositiveInt(
+            'NEGATIVE_UNL_REFRESH_INTERVAL_MS',
+            env.NEGATIVE_UNL_REFRESH_INTERVAL_MS,
+            300000,
+        ),
+        amendmentRefreshIntervalMs: parsePositiveInt(
+            'AMENDMENT_REFRESH_INTERVAL_MS',
+            env.AMENDMENT_REFRESH_INTERVAL_MS,
+            3600000,
+        ),
+        ledgerStateRpcTimeoutMs: parsePositiveInt('LEDGER_STATE_RPC_TIMEOUT_MS', env.LEDGER_STATE_RPC_TIMEOUT_MS, 10000),
         version: readVersion(),
     };
 }
