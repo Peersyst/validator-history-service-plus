@@ -1,6 +1,10 @@
 import {
     amendmentIdToString,
+    decideAmendmentStatusTransitions,
     decideAmendmentVoteTransitions,
+    type AmendmentFeatureSnapshotObservation,
+    type AmendmentStatusCurrent,
+    type AmendmentStatusTransition,
     validatorMasterPublicKeyToString,
     type AmendmentVoteCurrent,
     type AmendmentVoteSetObservation,
@@ -46,6 +50,23 @@ export async function appendAmendmentStatus(db: Db, rows: AmendmentStatusInsert[
 
 // Write workflows and state transitions
 //
+/** Record one feature reply in one transaction: intern all amendments, append changed-only status rows. */
+export async function recordFeatureSnapshot(db: Db, snapshot: AmendmentFeatureSnapshotObservation): Promise<void> {
+    await db.transaction(async (tx) => {
+        const amendmentRows = snapshot.amendments.map((entry) => ({
+            amendmentId: amendmentIdToString(entry.amendmentId),
+            name: entry.name,
+        }));
+        await upsertAmendments(tx, amendmentRows);
+        const latest = await loadLatestAmendmentStatus(
+            tx,
+            amendmentRows.map((row) => row.amendmentId),
+        );
+        const transitions = decideAmendmentStatusTransitions(snapshot, latest);
+        await appendAmendmentStatus(tx, transitions.map(toAmendmentStatusRow));
+    });
+}
+
 /**
  * Apply one batch of observed amendment vote sets as a changed-only changelog. The domain decides
  * ({@link decideAmendmentVoteTransitions}): presence in an observed set is a yes, absence is a no,
@@ -89,6 +110,26 @@ export async function recordAmendmentVoteObservations(
 
 // Private DB helpers
 //
+async function loadLatestAmendmentStatus(
+    db: Db,
+    amendmentIds: readonly string[],
+): Promise<ReadonlyMap<string, AmendmentStatusCurrent>> {
+    const ids = [...new Set(amendmentIds)];
+    if (ids.length === 0) {
+        return new Map();
+    }
+    const rows = await db
+        .selectDistinctOn([amendmentStatus.amendmentId], {
+            amendmentId: amendmentStatus.amendmentId,
+            enabled: amendmentStatus.enabled,
+            supported: amendmentStatus.supported,
+        })
+        .from(amendmentStatus)
+        .where(inArray(amendmentStatus.amendmentId, ids))
+        .orderBy(amendmentStatus.amendmentId, desc(amendmentStatus.changedAt));
+    return new Map(rows.map((row) => [row.amendmentId, { enabled: row.enabled, supported: row.supported }]));
+}
+
 /**
  * Latest persisted vote per (validator, amendment) for every validator in the batch, across all
  * amendments: yes-to-no transitions are derived from amendments missing from an observed set, so
@@ -170,6 +211,15 @@ async function rejectConflictingAmendmentVoteRows(
 
 // Private row builders and merge rules
 //
+function toAmendmentStatusRow(transition: AmendmentStatusTransition): AmendmentStatusInsert {
+    return {
+        amendmentId: transition.amendmentId,
+        changedAt: transition.changedAt,
+        enabled: transition.enabled,
+        supported: transition.supported,
+    };
+}
+
 /** Persistence projection: a domain vote transition to its `amendment_vote` changelog row. */
 function toAmendmentVoteRow(transition: AmendmentVoteTransition): AmendmentVoteInsert {
     return {

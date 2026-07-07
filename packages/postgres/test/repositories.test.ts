@@ -10,7 +10,11 @@ import {
     parseValidatorSigningPublicKey,
     parseXrplServerVersion,
     Result,
+    type AmendmentFeatureObservation,
+    type AmendmentFeatureSnapshotObservation,
     type CrawlRunId,
+    type LedgerIndex,
+    type NegativeUnlSnapshotObservation,
     type PublisherMasterPublicKey,
     type UnlSnapshotObservation,
     type ValidatorMasterPublicKey,
@@ -128,6 +132,8 @@ function amendmentId(value: string) {
 
 const amendmentIdA = 'A'.repeat(64);
 const publisherIdA = `ED${'1'.repeat(64)}`;
+const validatorIdA = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
+const validatorIdB = 'nHBWa56Vr7csoFcCnEPzCCKVvnDQw3L28mATgHYQMGtbEfUjuYyB';
 
 function publisherManifestRow(seq = 1) {
     return {
@@ -166,6 +172,45 @@ function unlSnapshot(sourceUri: string): UnlSnapshotObservation {
         },
         entries: [],
     };
+}
+
+function negativeUnlSnapshot(over: Partial<NegativeUnlSnapshotObservation> = {}): NegativeUnlSnapshotObservation {
+    return {
+        ledgerIndex: ledgerIndex(200),
+        ledgerCloseTime: new Date('2026-01-01T00:01:00.000Z'),
+        observedAt: new Date('2026-01-01T00:01:01.000Z'),
+        entries: [
+            {
+                validatorMasterKey: validatorKey(validatorIdA),
+                firstLedgerSequence: ledgerIndex(100),
+            },
+        ],
+        ...over,
+    };
+}
+
+function amendmentHex(value: number): string {
+    return value.toString(16).toUpperCase().padStart(64, '0');
+}
+
+function amendmentFeature(
+    id: string,
+    over: Partial<Omit<AmendmentFeatureObservation, 'amendmentId'>> = {},
+): AmendmentFeatureObservation {
+    return {
+        amendmentId: amendmentId(id),
+        name: `Feature ${id.slice(-4)}`,
+        enabled: false,
+        supported: true,
+        ...over,
+    };
+}
+
+function featureSnapshot(
+    amendments: readonly AmendmentFeatureObservation[],
+    observedAt = new Date('2026-02-01T00:00:00.000Z'),
+): AmendmentFeatureSnapshotObservation {
+    return { observedAt, amendments };
 }
 
 // Read the range bounds of a validation partition from the catalog, or null when it does not exist.
@@ -716,6 +761,138 @@ describeDb('repositories', () => {
             const rows = await h.db.select().from(amendmentStatus).orderBy(amendmentStatus.changedAt);
             expect(rows.map((row) => row.enabled)).toEqual([false, true]);
             expect(rows.map((row) => row.supported)).toEqual([true, true]);
+        });
+
+        it('recordFeatureSnapshot interns all ids and appends one baseline status row per amendment', async () => {
+            const observedAt = new Date('2026-02-01T00:00:00.000Z');
+            const features = Array.from({ length: 36 }, (_, index) =>
+                amendmentFeature(amendmentHex(index + 1), {
+                    name: index % 3 === 0 ? null : `Feature ${index + 1}`,
+                    enabled: index % 5 === 0,
+                    supported: index % 7 !== 0,
+                }),
+            );
+
+            await amendments.recordFeatureSnapshot(h.db, featureSnapshot(features, observedAt));
+
+            expect(await h.db.select().from(amendment)).toHaveLength(36);
+            const rows = await h.db.select().from(amendmentStatus);
+            expect(rows).toHaveLength(36);
+            expect(rows.every((row) => row.changedAt.toISOString() === observedAt.toISOString())).toBe(true);
+        });
+
+        it('recordFeatureSnapshot appends zero rows for an unchanged second refresh', async () => {
+            const features = [
+                amendmentFeature(amendmentIdA, { enabled: false, supported: true }),
+                amendmentFeature(amendmentHex(2), { enabled: true, supported: false }),
+            ];
+
+            await amendments.recordFeatureSnapshot(
+                h.db,
+                featureSnapshot(features, new Date('2026-02-01T00:00:00.000Z')),
+            );
+            await amendments.recordFeatureSnapshot(
+                h.db,
+                featureSnapshot(features, new Date('2026-02-01T00:05:00.000Z')),
+            );
+
+            expect(await h.db.select().from(amendmentStatus)).toHaveLength(2);
+        });
+
+        it('recordFeatureSnapshot appends exactly one row for an enabled flip', async () => {
+            const idB = amendmentHex(2);
+            await amendments.recordFeatureSnapshot(
+                h.db,
+                featureSnapshot(
+                    [
+                        amendmentFeature(amendmentIdA, { enabled: false }),
+                        amendmentFeature(idB, { enabled: false }),
+                    ],
+                    new Date('2026-02-01T00:00:00.000Z'),
+                ),
+            );
+
+            await amendments.recordFeatureSnapshot(
+                h.db,
+                featureSnapshot(
+                    [
+                        amendmentFeature(amendmentIdA, { enabled: true }),
+                        amendmentFeature(idB, { enabled: false }),
+                    ],
+                    new Date('2026-02-01T00:05:00.000Z'),
+                ),
+            );
+
+            const rows = await h.db.select().from(amendmentStatus).orderBy(amendmentStatus.amendmentId);
+            expect(rows).toHaveLength(3);
+            expect(rows.filter((row) => row.amendmentId === amendmentIdA).map((row) => row.enabled)).toEqual([
+                false,
+                true,
+            ]);
+            expect(rows.filter((row) => row.amendmentId === idB)).toHaveLength(1);
+        });
+
+        it('recordFeatureSnapshot does not let a null-name reply clobber an existing amendment name', async () => {
+            await amendments.recordFeatureSnapshot(
+                h.db,
+                featureSnapshot([amendmentFeature(amendmentIdA, { name: 'Known Feature' })]),
+            );
+            await amendments.recordFeatureSnapshot(
+                h.db,
+                featureSnapshot(
+                    [amendmentFeature(amendmentIdA, { name: null, enabled: true })],
+                    new Date('2026-02-01T00:05:00.000Z'),
+                ),
+            );
+
+            const row = firstRow(await h.db.select().from(amendment).where(eq(amendment.amendmentId, amendmentIdA)));
+            expect(row.name).toBe('Known Feature');
+        });
+
+        it('recordFeatureSnapshot enriches a vote-interned amendment and adds its first status row', async () => {
+            await amendments.insertAmendmentIds(h.db, [amendmentIdA]);
+
+            await amendments.recordFeatureSnapshot(
+                h.db,
+                featureSnapshot([amendmentFeature(amendmentIdA, { name: 'Feature From Reply', enabled: true })]),
+            );
+
+            const amendmentRow = firstRow(
+                await h.db.select().from(amendment).where(eq(amendment.amendmentId, amendmentIdA)),
+            );
+            expect(amendmentRow.name).toBe('Feature From Reply');
+            const statusRow = firstRow(await h.db.select().from(amendmentStatus));
+            expect(statusRow.enabled).toBe(true);
+        });
+
+        it('recordFeatureSnapshot absorbs same-changedAt replay through the status primary key', async () => {
+            const observedAt = new Date('2026-02-01T00:00:00.000Z');
+            await amendments.recordFeatureSnapshot(
+                h.db,
+                featureSnapshot([amendmentFeature(amendmentIdA, { enabled: false, supported: true })], observedAt),
+            );
+            await amendments.recordFeatureSnapshot(
+                h.db,
+                featureSnapshot([amendmentFeature(amendmentIdA, { enabled: true, supported: false })], observedAt),
+            );
+
+            const rows = await h.db.select().from(amendmentStatus);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).enabled).toBe(false);
+            expect(firstRow(rows).supported).toBe(true);
+        });
+
+        it('recordFeatureSnapshot rolls back amendment upserts when status append fails', async () => {
+            await expectRejectsWithCode(
+                amendments.recordFeatureSnapshot(h.db, {
+                    observedAt: null as unknown as Date,
+                    amendments: [amendmentFeature(amendmentIdA)],
+                }),
+                '23502',
+            );
+
+            expect(await h.db.select().from(amendment)).toHaveLength(0);
+            expect(await h.db.select().from(amendmentStatus)).toHaveLength(0);
         });
 
         it('appendManifests stores a revocation manifest with a null signing key', async () => {
@@ -1672,6 +1849,149 @@ describeDb('repositories', () => {
             expect(firstRow(events).reason).toBe('manifest_conflict');
         });
 
+        it('recordNegativeUnlSnapshot first sight opens intervals and anchors unseen validators', async () => {
+            await unl.recordNegativeUnlSnapshot(
+                h.db,
+                negativeUnlSnapshot({
+                    entries: [
+                        { validatorMasterKey: validatorKey(validatorIdA), firstLedgerSequence: ledgerIndex(100) },
+                        { validatorMasterKey: validatorKey(validatorIdB), firstLedgerSequence: ledgerIndex(120) },
+                    ],
+                }),
+            );
+
+            expect(await h.db.select().from(validator)).toHaveLength(2);
+            const rows = await h.db.select().from(negativeUnl).orderBy(negativeUnl.disabledFromIndex);
+            expect(rows).toHaveLength(2);
+            expect(rows.map((row) => row.disabledFromIndex)).toEqual([100, 120]);
+            expect(rows.every((row) => row.disabledFromTime === null && row.disabledToIndex === null)).toBe(true);
+        });
+
+        it('recordNegativeUnlSnapshot is idempotent on same-snapshot replay', async () => {
+            const snapshot = negativeUnlSnapshot();
+
+            await unl.recordNegativeUnlSnapshot(h.db, snapshot);
+            await unl.recordNegativeUnlSnapshot(h.db, snapshot);
+
+            const rows = await h.db.select().from(negativeUnl);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).disabledToIndex).toBeNull();
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('recordNegativeUnlSnapshot closes an absent validator at the polled ledger and chain close time', async () => {
+            const closeTime = new Date('2026-01-01T00:02:00.000Z');
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: validatorIdA, firstSeen: new Date() }]);
+            await unl.openNegativeUnl(h.db, [{ validatorMasterKey: validatorIdA, disabledFromIndex: 100 }]);
+
+            await unl.recordNegativeUnlSnapshot(
+                h.db,
+                negativeUnlSnapshot({
+                    ledgerIndex: ledgerIndex(200),
+                    ledgerCloseTime: closeTime,
+                    entries: [],
+                }),
+            );
+
+            const row = firstRow(await h.db.select().from(negativeUnl));
+            expect(row.disabledToIndex).toBe(200);
+            expect(row.disabledToTime?.toISOString()).toBe(closeTime.toISOString());
+        });
+
+        it('recordNegativeUnlSnapshot closes every open interval when the NegativeUNL entry is missing', async () => {
+            await validators.insertValidatorIdentities(h.db, [
+                { masterKey: validatorIdA, firstSeen: new Date() },
+                { masterKey: validatorIdB, firstSeen: new Date() },
+            ]);
+            await unl.openNegativeUnl(h.db, [
+                { validatorMasterKey: validatorIdA, disabledFromIndex: 100 },
+                { validatorMasterKey: validatorIdB, disabledFromIndex: 120 },
+            ]);
+
+            await unl.recordNegativeUnlSnapshot(
+                h.db,
+                negativeUnlSnapshot({
+                    ledgerIndex: ledgerIndex(300),
+                    ledgerCloseTime: new Date('2026-01-01T00:03:00.000Z'),
+                    entries: [],
+                }),
+            );
+
+            const rows = await h.db.select().from(negativeUnl).orderBy(negativeUnl.validatorMasterKey);
+            expect(rows).toHaveLength(2);
+            expect(rows.map((row) => row.disabledToIndex)).toEqual([300, 300]);
+            expect(rows.every((row) => row.disabledToTime?.toISOString() === '2026-01-01T00:03:00.000Z')).toBe(true);
+        });
+
+        it('recordNegativeUnlSnapshot closes and reopens a gap re-entry for the same validator', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: validatorIdA, firstSeen: new Date() }]);
+            await unl.openNegativeUnl(h.db, [{ validatorMasterKey: validatorIdA, disabledFromIndex: 100 }]);
+
+            await unl.recordNegativeUnlSnapshot(
+                h.db,
+                negativeUnlSnapshot({
+                    ledgerIndex: ledgerIndex(250),
+                    entries: [
+                        { validatorMasterKey: validatorKey(validatorIdA), firstLedgerSequence: ledgerIndex(200) },
+                    ],
+                }),
+            );
+
+            const rows = await h.db.select().from(negativeUnl).orderBy(negativeUnl.disabledFromIndex);
+            expect(rows).toHaveLength(2);
+            expect(rows[0]).toMatchObject({ disabledFromIndex: 100, disabledToIndex: 200, disabledToTime: null });
+            expect(rows[1]).toMatchObject({ disabledFromIndex: 200, disabledFromTime: null, disabledToIndex: null });
+            expect(rows.filter((row) => row.disabledToIndex === null)).toHaveLength(1);
+            expect(rows.every((row) => row.disabledToIndex === null || row.disabledToIndex >= row.disabledFromIndex))
+                .toBe(true);
+        });
+
+        it('recordNegativeUnlSnapshot quarantines a conflict and leaves the interval untouched', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: validatorIdA, firstSeen: new Date() }]);
+            await unl.openNegativeUnl(h.db, [{ validatorMasterKey: validatorIdA, disabledFromIndex: 200 }]);
+
+            await unl.recordNegativeUnlSnapshot(
+                h.db,
+                negativeUnlSnapshot({
+                    observedAt: new Date('2026-01-01T00:04:00.000Z'),
+                    entries: [
+                        { validatorMasterKey: validatorKey(validatorIdA), firstLedgerSequence: ledgerIndex(100) },
+                    ],
+                }),
+            );
+
+            const interval = firstRow(await h.db.select().from(negativeUnl));
+            expect(interval.disabledFromIndex).toBe(200);
+            expect(interval.disabledToIndex).toBeNull();
+            const event = firstRow(await h.db.select().from(collectorEvent));
+            expect(event.kind).toBe('identity_ingestion_rejected');
+            expect(event.subject).toBe(validatorIdA);
+            expect(event.reason).toBe('negative_unl_conflict');
+        });
+
+        it('recordNegativeUnlSnapshot rolls back anchors, intervals, and events when a late open fails', async () => {
+            const overflowingLedgerIndex = Number('10000000000000000000') as LedgerIndex;
+
+            await expectRejectsWithCode(
+                unl.recordNegativeUnlSnapshot(
+                    h.db,
+                    negativeUnlSnapshot({
+                        entries: [
+                            {
+                                validatorMasterKey: validatorKey(validatorIdB),
+                                firstLedgerSequence: overflowingLedgerIndex,
+                            },
+                        ],
+                    }),
+                ),
+                '22003',
+            );
+
+            expect(await h.db.select().from(validator)).toHaveLength(0);
+            expect(await h.db.select().from(negativeUnl)).toHaveLength(0);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
         it('closeNegativeUnl closes the validator open interval', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await unl.openNegativeUnl(h.db, [
@@ -1685,6 +2005,21 @@ describeDb('repositories', () => {
             const rows = await h.db.select().from(negativeUnl);
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).disabledToIndex).toBe(200);
+        });
+
+        it('closeNegativeUnl accepts a null disabled_to_time for gap re-entry closes', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await unl.openNegativeUnl(h.db, [{ validatorMasterKey: 'V1', disabledFromIndex: 100 }]);
+
+            await unl.closeNegativeUnl(h.db, {
+                validatorMasterKey: 'V1',
+                disabledToIndex: 200,
+                disabledToTime: null,
+            });
+
+            const row = firstRow(await h.db.select().from(negativeUnl));
+            expect(row.disabledToIndex).toBe(200);
+            expect(row.disabledToTime).toBeNull();
         });
 
         it('openNegativeUnl is idempotent on exact replay but rejects a second open interval', async () => {
@@ -1739,7 +2074,7 @@ describeDb('repositories', () => {
                 unl.closeNegativeUnl(h.db, {
                     validatorMasterKey: 'V1',
                     disabledToIndex: 200,
-                    disabledToTime: new Date(),
+                    disabledToTime: null,
                 }),
             ).rejects.toThrow('No open NegativeUNL interval for validator V1');
         });

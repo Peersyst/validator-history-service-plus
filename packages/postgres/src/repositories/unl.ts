@@ -1,17 +1,24 @@
 import {
+    decideNegativeUnlTransitions,
     manifestSequenceToNumber,
     publisherMasterPublicKeyToString,
     publisherSigningPublicKeyToString,
     unlListSequenceToNumber,
     validatorMasterPublicKeyToString,
     type ManifestObservation,
+    type NegativeUnlConflict,
+    type NegativeUnlOpen,
+    type NegativeUnlOpenInterval,
+    type NegativeUnlSnapshotObservation,
     type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
+import { IdentityIngestionEventReason, identityIngestionRejection, type CollectorEvent } from '@vhs-plus/facts';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { PublisherManifestConflictError, UnlSequenceConflictError } from '../errors.ts';
 import { negativeUnl, publisher, publisherManifest, unlList, unlListEntry } from '../schema/index.ts';
 import { appendManifests, toManifestRow, type ManifestInsert } from './manifests.ts';
+import { recordCollectorEvents } from './ops.ts';
 import { insertValidatorIdentities, toValidatorAnchors } from './validators.ts';
 
 // Row and operation types
@@ -118,7 +125,9 @@ export async function recordPublisherUnlSnapshot(db: Db, snapshot: UnlSnapshotOb
     });
 }
 
-// Exact replays are ignored. A second open interval fails, surfacing a missed close.
+// Restart replay is absorbed by the (validator_master_key, disabled_from_index) primary key.
+// Chain semantics guarantee a genuine re-add carries a new FirstLedgerSequence, so a no-op here
+// means the same open evidence was already persisted.
 export async function openNegativeUnl(db: Db, rows: NegativeUnlInsert[]): Promise<void> {
     if (rows.length === 0) return;
     await db
@@ -130,7 +139,7 @@ export async function openNegativeUnl(db: Db, rows: NegativeUnlInsert[]): Promis
 // Closes the validator's single open interval. The one-open invariant makes from_index unnecessary.
 export async function closeNegativeUnl(
     db: Db,
-    args: Pick<NegativeUnlInsert, 'validatorMasterKey'> & { disabledToIndex: number; disabledToTime: Date },
+    args: Pick<NegativeUnlInsert, 'validatorMasterKey'> & { disabledToIndex: number; disabledToTime: Date | null },
 ): Promise<void> {
     const closed = await db
         .update(negativeUnl)
@@ -142,8 +151,46 @@ export async function closeNegativeUnl(
     }
 }
 
+/** Record one pinned NegativeUNL read in one transaction: anchor, load, decide, close-then-open, quarantine. */
+export async function recordNegativeUnlSnapshot(db: Db, snapshot: NegativeUnlSnapshotObservation): Promise<void> {
+    await db.transaction(async (tx) => {
+        await insertValidatorIdentities(
+            tx,
+            toValidatorAnchors(
+                snapshot.entries.map((entry) => ({
+                    validatorMasterKey: entry.validatorMasterKey,
+                    observedAt: snapshot.observedAt,
+                })),
+            ),
+        );
+        const open = await loadOpenNegativeUnl(tx);
+        const decision = decideNegativeUnlTransitions(snapshot, open);
+        // Close-before-open is load-bearing for gap re-entry: the same validator closes and reopens,
+        // and negative_unl_one_open rejects a second open row until the old interval is closed.
+        for (const close of decision.closes) {
+            await closeNegativeUnl(tx, close);
+        }
+        await openNegativeUnl(tx, decision.opens.map(toNegativeUnlOpenRow));
+        await recordCollectorEvents(
+            tx,
+            decision.conflicts.map((conflict) => negativeUnlConflictEvent(conflict, snapshot.observedAt)),
+        );
+    });
+}
+
 // Private DB helpers
 //
+async function loadOpenNegativeUnl(db: Db): Promise<readonly NegativeUnlOpenInterval[]> {
+    const rows = await db
+        .select({
+            validatorMasterKey: negativeUnl.validatorMasterKey,
+            disabledFromIndex: negativeUnl.disabledFromIndex,
+        })
+        .from(negativeUnl)
+        .where(isNull(negativeUnl.disabledToIndex));
+    return rows;
+}
+
 async function assertPublisherManifestReplayOrNew(db: Db, row: PublisherManifestInsert): Promise<void> {
     const existing = await db
         .select({
@@ -251,6 +298,23 @@ function toUnlListEntryRow(
                 ? null
                 : manifestSequenceToNumber(entry.validatorManifestSeq),
     };
+}
+
+function toNegativeUnlOpenRow(open: NegativeUnlOpen): NegativeUnlInsert {
+    return {
+        validatorMasterKey: open.validatorMasterKey,
+        disabledFromIndex: open.disabledFromIndex,
+        // The observer never witnesses the entry moment; FirstLedgerSequence is chain-exact.
+        disabledFromTime: null,
+    };
+}
+
+function negativeUnlConflictEvent(conflict: NegativeUnlConflict, observedAt: Date): CollectorEvent {
+    return identityIngestionRejection({
+        observedAt,
+        subject: conflict.validatorMasterKey,
+        reason: IdentityIngestionEventReason.negativeUnlConflict,
+    });
 }
 
 function toEmbeddedValidatorManifestRows(snapshot: UnlSnapshotObservation): EmbeddedValidatorManifestRow[] {
