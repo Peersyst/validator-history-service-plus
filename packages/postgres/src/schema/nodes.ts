@@ -106,7 +106,7 @@ export const nodeCoverage = pgTable(
 // by canonical node public key. `endpoint_url` is connection context only, never identity. Open
 // rows have `closed_at`, `close_reason`, and `close_code` all null. Closed rows always carry a
 // reason from the fixed vocabulary: 'close', 'error', 'observer_shutdown', 'observer_restart',
-// 'subscribe_failed', 'superseded'. The raw WebSocket close code stays a nullable diagnostic.
+// 'superseded'. The raw WebSocket close code stays a nullable diagnostic.
 export const nodeConnectionSession = pgTable(
     'node_connection_session',
     {

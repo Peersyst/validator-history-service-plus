@@ -12,7 +12,6 @@ import {
     type AmendmentId,
     type ManifestObservation,
     type ValidatorMasterPublicKey,
-    type ValidatorSigningPublicKey,
 } from '@vhs-plus/domain';
 import {
     IdentityIngestionEventReason,
@@ -34,6 +33,7 @@ import {
 } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import { resolveValidatorMasterKey } from './attribution.ts';
+import type { ManifestBackfill, SigningKeyResolver, ValidationManifestEvidence } from './identity.ts';
 import type { ValidationDeduper } from './deduper.ts';
 import { VALIDATION_AHEAD_SLACK_LEDGERS } from './ledger-quorum.ts';
 
@@ -41,24 +41,10 @@ const VALIDATION_RECEIVED_STREAM_TYPE = 'validationReceived';
 const LEDGER_CLOSED_STREAM_TYPE = 'ledgerClosed';
 const MANIFEST_RECEIVED_STREAM_TYPE = 'manifestReceived';
 
-// Read-only by design: the converter never mutates signing-key attribution, so this seam cannot
-// express a cache write. The mutation half lives in ManifestCacheSink (identity/accepted-manifest.ts)
-// and only the accept-then-warm paths hold it.
-export interface SigningKeyResolver {
-    resolve(signingKey: ValidatorSigningPublicKey): { readonly masterKey: ValidatorMasterPublicKey } | null;
-}
-
 // Injectable seam for validation signature verification: real crypto in production (the default),
 // a stub in observer tests so they need not carry signed blobs. Verification lives in packages/xrpl,
 // the layer that owns wire trust.
 export type ValidationVerifier = (raw: RawValidationMessage) => Result<VerifiedValidation, XrplValidationVerifyError>;
-
-export interface ManifestBackfill {
-    // Returns true when the key opened a NEW attempt window (not already pending, not in flight,
-    // per-key backoff window expired), false otherwise. An empty rpcUrls config still does the
-    // window bookkeeping and returns the same boolean, it just skips fetching.
-    enqueue(signingKey: ValidatorSigningPublicKey): boolean;
-}
 
 /** Convert one parsed stream message into writer facts. Rejections produce collector diagnostics. */
 export function streamMessageToFacts(args: {
@@ -66,11 +52,14 @@ export function streamMessageToFacts(args: {
     readonly arrivalTime: Date;
     readonly deduper: ValidationDeduper;
     readonly logger: Logger;
-    readonly expectedNetworkId?: number | null;
-    readonly agreedLedgerIndex?: number | null;
-    readonly validationMaxLedgerLag?: number | null;
-    readonly signingKeys?: SigningKeyResolver;
-    readonly manifestBackfill?: ManifestBackfill;
+    // null is a real runtime state (no configured network filter), not an absent argument.
+    readonly expectedNetworkId: number | null;
+    // null before the first quorum forms; every production caller passes the current agreed index.
+    readonly agreedLedgerIndex: number | null;
+    readonly validationMaxLedgerLag: number;
+    readonly signingKeys: SigningKeyResolver;
+    readonly manifestBackfill: ManifestBackfill;
+    // Optional test seam. Undefined in production, where the converter falls back to real crypto.
     readonly verifyValidation?: ValidationVerifier | undefined;
 }): readonly Fact[] {
     switch (args.message.type) {
@@ -87,18 +76,13 @@ interface ConvertContext {
     readonly arrivalTime: Date;
     readonly deduper: ValidationDeduper;
     readonly logger: Logger;
-    readonly expectedNetworkId?: number | null;
-    readonly agreedLedgerIndex?: number | null;
-    readonly validationMaxLedgerLag?: number | null;
-    readonly signingKeys?: SigningKeyResolver;
-    readonly manifestBackfill?: ManifestBackfill;
+    readonly expectedNetworkId: number | null;
+    readonly agreedLedgerIndex: number | null;
+    readonly validationMaxLedgerLag: number;
+    readonly signingKeys: SigningKeyResolver;
+    readonly manifestBackfill: ManifestBackfill;
     readonly verifyValidation?: ValidationVerifier | undefined;
 }
-
-export type ValidationManifestEvidence =
-    | { readonly kind: 'none' }
-    | { readonly kind: 'verified'; readonly manifest: ManifestObservation }
-    | { readonly kind: 'rejected'; readonly reason: string };
 
 function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): readonly Fact[] {
     if (networkMismatched(raw.networkId, ctx.expectedNetworkId)) {
@@ -414,7 +398,7 @@ function decodeValidationManifest(raw: RawValidationMessage, ctx: ConvertContext
     // evidence and adds nothing. A genuine key rotation arrives under a NEW signing key that misses the
     // cache, so it still decodes and verifies below. This keeps attached-manifest crypto off the same
     // per-window CPU budget the post-dedup validation verify protects.
-    if (ctx.signingKeys?.resolve(raw.validationPublicKey)) {
+    if (ctx.signingKeys.resolve(raw.validationPublicKey)) {
         return { kind: 'none' };
     }
     const decoded = decodeValidatorManifest(raw.manifest, { verifySignatures: true });
@@ -424,33 +408,23 @@ function decodeValidationManifest(raw: RawValidationMessage, ctx: ConvertContext
     return { kind: 'verified', manifest: { ...decoded.value, observedAt: ctx.arrivalTime } };
 }
 
-function networkMismatched(actual: number | null, expected: number | null | undefined): boolean {
-    return actual !== null && expected !== null && expected !== undefined && actual !== expected;
+function networkMismatched(actual: number | null, expected: number | null): boolean {
+    return actual !== null && expected !== null && actual !== expected;
 }
 
 function isStaleValidationLedger(
     ledgerIndex: number,
-    agreedLedgerIndex: number | null | undefined,
-    validationMaxLedgerLag: number | null | undefined,
+    agreedLedgerIndex: number | null,
+    validationMaxLedgerLag: number,
 ): boolean {
-    return (
-        agreedLedgerIndex !== null &&
-        agreedLedgerIndex !== undefined &&
-        validationMaxLedgerLag !== null &&
-        validationMaxLedgerLag !== undefined &&
-        ledgerIndex < agreedLedgerIndex - validationMaxLedgerLag
-    );
+    return agreedLedgerIndex !== null && ledgerIndex < agreedLedgerIndex - validationMaxLedgerLag;
 }
 
 // The upper-bound twin of the stale check. Shares VALIDATION_AHEAD_SLACK_LEDGERS with the supervisor's
 // admission gate so the ahead-of-quorum tolerance cannot diverge between the two. A null agreed ledger
 // index has no bound.
-function isFarFutureValidationLedger(ledgerIndex: number, agreedLedgerIndex: number | null | undefined): boolean {
-    return (
-        agreedLedgerIndex !== null &&
-        agreedLedgerIndex !== undefined &&
-        ledgerIndex > agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS
-    );
+function isFarFutureValidationLedger(ledgerIndex: number, agreedLedgerIndex: number | null): boolean {
+    return agreedLedgerIndex !== null && ledgerIndex > agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS;
 }
 
 function reject(ctx: ConvertContext, streamType: string, reason: string): Fact {

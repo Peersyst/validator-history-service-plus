@@ -34,7 +34,6 @@ export type NodeInsert = typeof node.$inferInsert;
 export type NodeVersionInsert = typeof nodeVersion.$inferInsert;
 export type NodeStateInsert = typeof nodeState.$inferInsert;
 export type NodeGeoInsert = typeof nodeGeo.$inferInsert;
-export type NodeCoverageInsert = typeof nodeCoverage.$inferInsert;
 type NodeCoverageRow = typeof nodeCoverage.$inferSelect;
 export type NodeProbeInsert = typeof nodeProbe.$inferInsert;
 export type NodeConnectionSessionInsert = typeof nodeConnectionSession.$inferInsert;
@@ -172,21 +171,7 @@ export async function recordNodeObservations(db: Db, observations: readonly Node
 
         await appendNodeVersions(tx, changedNodeVersionRows(observations, latest.versions));
         await appendNodeStates(tx, changedNodeStateRows(observations, latest.states));
-        await applyNodeCoverage(tx, observations.map(toCoverageObservation), { insertAnchors: false });
-    });
-}
-
-/**
- * Apply one crawl's coverage observations against each node's current epoch in a single transaction:
- * insert a first epoch, update the current row in place, or supersede it and open a new prune epoch.
- * The domain decides ({@link decideNodeCoverage}). This only executes the verdict. Pruning is rare,
- * so the few supersedes run one by one (each carries its own observation time), while the common
- * insert/update path is one batched upsert keyed on the `(node, epoch_start)` primary key.
- */
-export async function recordNodeCoverage(db: Db, observations: readonly NodeCoverageObservation[]): Promise<void> {
-    if (observations.length === 0) return;
-    await db.transaction(async (tx) => {
-        await applyNodeCoverage(tx, observations, { insertAnchors: true });
+        await applyNodeCoverage(tx, observations.map(toCoverageObservation));
     });
 }
 
@@ -271,15 +256,16 @@ async function loadLatestNodeChangelogs(db: Db, keys: readonly string[]): Promis
     };
 }
 
-async function applyNodeCoverage(
-    db: Db,
-    observations: readonly NodeCoverageObservation[],
-    opts: { readonly insertAnchors: boolean },
-): Promise<void> {
+/**
+ * Apply coverage observations against each node's current epoch: insert a first epoch, update the
+ * current row in place, or supersede it and open a new prune epoch. The domain decides
+ * ({@link decideNodeCoverage}). This only executes the verdict. Pruning is rare, so the few
+ * supersedes run one by one (each carries its own observation time), while the common insert/update
+ * path is one batched upsert keyed on the `(node, epoch_start)` primary key. The caller anchors the
+ * node identities before this runs.
+ */
+async function applyNodeCoverage(db: Db, observations: readonly NodeCoverageObservation[]): Promise<void> {
     if (observations.length === 0) return;
-    if (opts.insertAnchors) {
-        await insertNodeIdentities(db, toNodeAnchors(observations));
-    }
 
     const keys = [...new Set(observations.map((o) => nodePublicKeyToString(o.nodePublicKey)))];
     const currentRows = await db

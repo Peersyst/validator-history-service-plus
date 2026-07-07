@@ -1,7 +1,7 @@
 import { parseValidatorMasterPublicKey, Result, type ValidatorMasterPublicKey } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, type Fact } from '@vhs-plus/facts';
 import type { RawValidationMessage } from '@vhs-plus/xrpl';
-import type { ManifestBackfill, SigningKeyResolver, ValidationManifestEvidence } from './facts.ts';
+import type { ManifestBackfill, SigningKeyResolver, ValidationManifestEvidence } from './identity.ts';
 
 /**
  * The validator identity attribution policy: maps a validation's transient signing key to the

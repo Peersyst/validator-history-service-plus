@@ -8,13 +8,12 @@ import {
 } from '@vhs-plus/domain';
 import { request } from 'undici';
 import { asRecord, toNonEmptyStringOrNull } from './value-parsers.ts';
-import { dumpResponseBody, readBoundedResponseBody } from './response-body.ts';
+import { fetchBoundedBody, type HttpRequester } from './response-body.ts';
 import { rippleTimeToDate } from './time.ts';
+import { validatorMasterKeyFromHex, verifySafely } from './keys.ts';
 import {
     decodeValidatorManifest,
     decodeVerifiedPublisherManifest,
-    validatorMasterKeyFromHex,
-    verifySafely,
     type ManifestDecodeReason,
 } from './manifest.ts';
 
@@ -59,39 +58,35 @@ export interface FetchValidatorListOptions extends ValidatorListPublisherConfig 
     readonly timeoutMs: number;
     readonly maxBytes?: number;
     readonly acceptedAt: Date;
+    // Optional caller signal (observer shutdown) composed with the per-fetch timeout.
+    readonly signal?: AbortSignal;
 }
 
 const DEFAULT_MAX_BYTES = 1_000_000;
 
+const defaultRequester: HttpRequester = (url, options) => request(url, options);
+
 /** Fetch one HTTPS validator-list response from a configured public list site. */
 export async function fetchAndParseValidatorList(
     opts: FetchValidatorListOptions,
+    requester: HttpRequester = defaultRequester,
 ): Promise<Result<readonly ParsedUnlSnapshot[], ValidatorListError>> {
     try {
-        const response = await request(opts.uri, {
-            method: 'GET',
-            signal: AbortSignal.timeout(opts.timeoutMs),
-        });
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-            await dumpResponseBody(response.body);
-            return Result.err(new ValidatorListError('unl_fetch_failed', `HTTP ${response.statusCode}`));
+        const timeout = AbortSignal.timeout(opts.timeoutMs);
+        const signal = opts.signal === undefined ? timeout : AbortSignal.any([opts.signal, timeout]);
+        const response = await requester(opts.uri, { method: 'GET', signal });
+        const body = await fetchBoundedBody(response, opts.maxBytes ?? DEFAULT_MAX_BYTES);
+        if (body.kind === 'http_error') {
+            return Result.err(new ValidatorListError('unl_fetch_failed', `HTTP ${body.statusCode}`));
         }
-        const contentLength = response.headers['content-length'];
-        const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
-        if (typeof contentLength === 'string' && Number(contentLength) > maxBytes) {
-            await dumpResponseBody(response.body);
+        if (body.kind === 'too_large') {
             return Result.err(new ValidatorListError('unl_fetch_failed', 'validator list response is too large'));
         }
-        const body = await readBoundedResponseBody(response.body, maxBytes);
-        if (Result.isError(body)) {
-            return Result.err(
-                body.error.kind === 'too_large'
-                    ? new ValidatorListError('unl_fetch_failed', 'validator list response is too large')
-                    : new ValidatorListError('unl_fetch_failed', String(body.error.cause)),
-            );
+        if (body.kind === 'stream_error') {
+            return Result.err(new ValidatorListError('unl_fetch_failed', String(body.cause)));
         }
         return parseValidatorListResponse({
-            json: body.value.toString('utf8'),
+            json: body.body.toString('utf8'),
             publisherName: opts.name,
             sourceUri: opts.uri,
             publisherPublicKey: opts.publisherPublicKey,

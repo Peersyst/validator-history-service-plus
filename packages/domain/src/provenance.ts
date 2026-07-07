@@ -19,12 +19,3 @@ export function observationProvenanceReplaces(
 ): boolean {
     return incoming.direct || current === undefined || !current.direct;
 }
-
-/**
- * Endpoint entry point for the shared provenance rule. Both the crawl candidate set and the registry
- * merge call this one name so the candidate set cannot flap between them. Endpoints always carry a
- * currently remembered value when they are compared, so `current` is required here.
- */
-export function endpointObservationReplaces(current: ObservationProvenance, incoming: ObservationProvenance): boolean {
-    return observationProvenanceReplaces(current, incoming);
-}

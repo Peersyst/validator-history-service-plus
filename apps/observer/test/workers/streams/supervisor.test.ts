@@ -14,7 +14,8 @@ import { WriterQueueFullError } from '../../../src/writer/writer.ts';
 import { StreamSupervisor } from '../../../src/workers/streams/supervisor.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
 import { createLedgerQuorum } from '../../../src/workers/streams/ledger-quorum.ts';
-import type { ManifestBackfill, SigningKeyResolver, ValidationVerifier } from '../../../src/workers/streams/facts.ts';
+import type { ValidationVerifier } from '../../../src/workers/streams/facts.ts';
+import type { ManifestBackfill, SigningKeyResolver } from '../../../src/workers/streams/identity.ts';
 import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-manifest.ts';
 import type { StreamStore } from '../../../src/workers/streams/store.ts';
 

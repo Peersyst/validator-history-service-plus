@@ -1,15 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
-import { parsePublisherMasterPublicKey, Result, type PublisherMasterPublicKey } from '@vhs-plus/domain';
-import { VALIDATION_PARTITION_LEDGERS } from '@vhs-plus/postgres';
-import type { CrawlSeed } from '@vhs-plus/xrpl';
+import { parsePublisherMasterPublicKey, Result } from '@vhs-plus/domain';
+import { MAX_FACT_ROWS_PER_INSERT, VALIDATION_PARTITION_LEDGERS } from '@vhs-plus/postgres';
+import type { CrawlSeed, ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import type { LogLevel } from './logger.ts';
-
-export interface UnlPublisherConfig {
-    readonly name: string;
-    readonly uri: string;
-    readonly publisherPublicKey: PublisherMasterPublicKey;
-}
 
 export interface Config {
     network: string; // NETWORK (default 'mainnet')
@@ -41,12 +35,13 @@ export interface Config {
     rollupHourlyRetentionDays: number; // ROLLUP_HOURLY_RETENTION_DAYS (default 7, floor 2 so the daily aggregation never races the prune)
     rollupDailyRetentionDays: number; // ROLLUP_DAILY_RETENTION_DAYS (default 0, 0 keeps forever)
     opsRetentionDays: number; // OPS_RETENTION_DAYS (default 90)
-    unlPublishers: readonly UnlPublisherConfig[]; // UNL_PUBLISHERS JSON, defaults to mainnet Ripple and XRPLF
+    unlPublishers: readonly ValidatorListPublisherConfig[]; // UNL_PUBLISHERS JSON, defaults to mainnet Ripple and XRPLF
     unlRefreshIntervalMs: number; // UNL_REFRESH_INTERVAL_MS (default 3600000)
     unlFetchTimeoutMs: number; // UNL_FETCH_TIMEOUT_MS (default 10000)
     unlFetchConcurrency: number; // UNL_FETCH_CONCURRENCY (default 4)
     manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mainnet defaults to s1/s2
     manifestRpcMinIntervalMs: number; // MANIFEST_RPC_MIN_INTERVAL_MS (default 1000)
+    manifestRpcTimeoutMs: number; // MANIFEST_RPC_TIMEOUT_MS (default 10000), per-request manifest RPC fetch timeout
     version: string; // read from package.json
 }
 
@@ -54,17 +49,6 @@ const DEFAULT_DATABASE_URL = 'postgres://vhs:vhs@localhost:55432/vhs_plus';
 
 // Floor for the raw validation hot window, in ledgers. See the validation in loadConfig for the invariant.
 const VALIDATION_HOT_WINDOW_MIN_LEDGERS = 1024;
-
-// Ceiling for WRITER_BATCH_SIZE, in facts. The writer flushes a same-table group in batchSize chunks
-// and sends each chunk as one multi-row INSERT, so a chunk uses (columns per row) x (rows) bind
-// parameters. Postgres caps a statement at 65535 bind parameters. The widest queued fact row is
-// `manifest` at 7 columns (packages/postgres manifests schema and toManifestRow), so floor(65535 / 7)
-// = 9362 rows is the hard limit; rounded down to 9000 for margin. The writer's chunking relies on this
-// ceiling: without it an oversized batchSize makes every INSERT exceed the cap, the group requeues
-// whole and retries at the same size forever (see flushGroup in writer/writer.ts). Revisit this
-// constant if any queued fact insert row (its persistence projection in packages/postgres) gains
-// columns past 7.
-const WRITER_BATCH_SIZE_MAX = 9000;
 
 // A genuinely absent variable keeps its default (dev convenience). A present-but-empty or whitespace
 // value is a misconfiguration, not a request for the default, so it fails fast like the other knobs.
@@ -270,7 +254,7 @@ const MAINNET_UNL_PUBLISHERS = [
 
 const MAINNET_MANIFEST_RPC_URLS = ['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234'] as const;
 
-function parseUnlPublishers(value: string | undefined, network: string): readonly UnlPublisherConfig[] {
+function parseUnlPublishers(value: string | undefined, network: string): readonly ValidatorListPublisherConfig[] {
     if (value === undefined || value.trim() === '') {
         return network.toLowerCase() === 'mainnet' ? MAINNET_UNL_PUBLISHERS.map(parseUnlPublisherConfig) : [];
     }
@@ -286,7 +270,7 @@ function parseUnlPublishers(value: string | undefined, network: string): readonl
     return parsed.map(parseUnlPublisherConfig);
 }
 
-function parseUnlPublisherConfig(value: unknown): UnlPublisherConfig {
+function parseUnlPublisherConfig(value: unknown): ValidatorListPublisherConfig {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
         throw new Error('Invalid UNL_PUBLISHERS entry, expected an object');
     }
@@ -337,11 +321,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             `Invalid WRITER_BATCH_SIZE '${writerBatchSize}', must not exceed WRITER_MAX_BUFFERED_FACTS '${writerMaxBufferedFacts}'`,
         );
     }
-    if (writerBatchSize > WRITER_BATCH_SIZE_MAX) {
-        // Above the ceiling a batchSize-chunked INSERT can exceed Postgres's 65535 bind-parameter cap,
-        // so the statement fails, the group requeues whole, and it retries at the same size forever.
+    if (writerBatchSize > MAX_FACT_ROWS_PER_INSERT) {
+        // MAX_FACT_ROWS_PER_INSERT is owned by packages/postgres beside the insert projections that fix the
+        // widest fact row. Above it an oversized batch makes every chunked INSERT exceed Postgres's 65535
+        // bind-parameter cap, so the group requeues whole and retries at the same size forever (flushGroup).
         throw new Error(
-            `Invalid WRITER_BATCH_SIZE '${writerBatchSize}', must not exceed '${WRITER_BATCH_SIZE_MAX}', the Postgres bind-parameter ceiling for the widest queued fact row`,
+            `Invalid WRITER_BATCH_SIZE '${writerBatchSize}', must not exceed '${MAX_FACT_ROWS_PER_INSERT}', the Postgres bind-parameter ceiling for the widest queued fact row`,
         );
     }
     const streamAttemptBackoffBaseMs = parsePositiveInt(
@@ -458,6 +443,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             env.MANIFEST_RPC_MIN_INTERVAL_MS,
             1000,
         ),
+        manifestRpcTimeoutMs: parsePositiveInt('MANIFEST_RPC_TIMEOUT_MS', env.MANIFEST_RPC_TIMEOUT_MS, 10000),
         version: readVersion(),
     };
 }

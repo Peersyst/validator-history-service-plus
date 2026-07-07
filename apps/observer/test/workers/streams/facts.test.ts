@@ -3,9 +3,9 @@ import { Result } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, identityIngestionRejection } from '@vhs-plus/facts';
 import { parseStreamMessage, XrplValidationVerifyError, type XrplStreamMessage } from '@vhs-plus/xrpl';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
-import { streamMessageToFacts } from '../../../src/workers/streams/facts.ts';
+import { streamMessageToFacts, type ValidationVerifier } from '../../../src/workers/streams/facts.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
-import type { ManifestBackfill, SigningKeyResolver, ValidationVerifier } from '../../../src/workers/streams/facts.ts';
+import type { ManifestBackfill, SigningKeyResolver } from '../../../src/workers/streams/identity.ts';
 import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
 import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-manifest.ts';
 
@@ -132,26 +132,41 @@ function identityRejectionPayload(args: Parameters<typeof identityIngestionRejec
     });
 }
 
-function convert(
-    json: unknown,
-    deduper = createValidationDeduper(),
-    filters: {
-        readonly expectedNetworkId?: number | null;
-        readonly agreedLedgerIndex?: number | null;
-        readonly validationMaxLedgerLag?: number | null;
-        readonly signingKeys?: SigningKeyResolver;
-        readonly manifestBackfill?: ManifestBackfill;
-        readonly verifyValidation?: ValidationVerifier;
-    } = {},
-) {
+// The converter requires all five wiring inputs; production always passes them. Only expectedNetworkId
+// and agreedLedgerIndex are genuinely nullable at runtime (no configured network filter, no quorum yet).
+const nullSigningKeys: SigningKeyResolver = { resolve: () => null };
+const decliningManifestBackfill: ManifestBackfill = { enqueue: () => false };
+
+type ConvertOverrides = {
+    readonly expectedNetworkId?: number | null;
+    readonly agreedLedgerIndex?: number | null;
+    readonly validationMaxLedgerLag?: number;
+    readonly signingKeys?: SigningKeyResolver;
+    readonly manifestBackfill?: ManifestBackfill;
+    readonly verifyValidation?: ValidationVerifier;
+};
+
+// Production-like defaults so each test names only the inputs it exercises: a resolver that attributes
+// nothing, a backfill that opens no window, and a verifier that accepts (the fixtures carry no signed blob).
+function makeConvertContext(overrides: ConvertOverrides = {}) {
+    return {
+        expectedNetworkId: overrides.expectedNetworkId ?? null,
+        agreedLedgerIndex: overrides.agreedLedgerIndex ?? null,
+        validationMaxLedgerLag: overrides.validationMaxLedgerLag ?? 256,
+        signingKeys: overrides.signingKeys ?? nullSigningKeys,
+        manifestBackfill: overrides.manifestBackfill ?? decliningManifestBackfill,
+        verifyValidation: overrides.verifyValidation ?? acceptingVerifier,
+    };
+}
+
+function convert(json: unknown, deduper = createValidationDeduper(), overrides: ConvertOverrides = {}) {
     const logs = recordingLogger();
     const facts = streamMessageToFacts({
         message: parsed(json),
         arrivalTime,
         deduper,
         logger: logs.logger,
-        verifyValidation: acceptingVerifier,
-        ...filters,
+        ...makeConvertContext(overrides),
     });
     return { facts, warns: logs.warns, deduper };
 }
@@ -430,16 +445,6 @@ describe('streamMessageToFacts', () => {
         // The silent drop did not burn the dedup key: a later resolvable copy still stores the fact.
         const resolvable = convert(capturedValidation, deduper);
         expect(resolvable.facts[0]).toMatchObject({ table: 'validation' });
-    });
-
-    it('drops an unresolved validation silently when no manifest backfill is wired', () => {
-        const withoutMasterKey: Record<string, unknown> = { ...capturedValidation };
-        delete withoutMasterKey.master_key;
-
-        const { facts, warns } = convert(withoutMasterKey);
-
-        expect(facts).toEqual([]);
-        expect(warns).toEqual([]);
     });
 
     it('enqueues manifest backfill for an unresolved signing key', () => {

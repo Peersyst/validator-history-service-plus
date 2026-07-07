@@ -88,14 +88,16 @@ export function toManifestRow(o: ManifestObservation): ManifestInsert {
     };
 }
 
+// Postgres caps one statement at 65535 bind parameters, and the writer sends a same-table batch as a
+// single multi-row INSERT, so (columns per row) x (rows) must stay under that cap. The widest queued
+// fact insert row is toManifestRow at WIDEST_FACT_ROW_COLUMNS columns, so this bounds how many rows one
+// INSERT may carry. Update WIDEST_FACT_ROW_COLUMNS if any queued fact insert projection gains columns.
+const WIDEST_FACT_ROW_COLUMNS = 7;
+export const MAX_FACT_ROWS_PER_INSERT = Math.floor(65535 / WIDEST_FACT_ROW_COLUMNS);
+
 /** Persistence projection: the validator identity anchors implied by a batch of manifests. */
 export function toManifestValidatorAnchors(ms: readonly ManifestObservation[]): ValidatorInsert[] {
-    return [
-        ...keepEarliestFirstSeenByKey(
-            ms.map((m) => ({ masterKey: validatorMasterPublicKeyToString(m.masterKey), firstSeen: m.observedAt })),
-            (i) => i.masterKey,
-        ),
-    ];
+    return toValidatorAnchors(ms.map((m) => ({ validatorMasterKey: m.masterKey, observedAt: m.observedAt })));
 }
 
 // Primitive writes
@@ -105,6 +107,33 @@ export async function insertValidatorIdentities(db: Db, rows: ValidatorInsert[])
     await db.insert(validator).values(rows).onConflictDoNothing();
 }
 
+export async function insertValidations(db: Db, rows: ValidationInsert[]): Promise<void> {
+    const deduped = mergeValidations(rows);
+    if (deduped.length === 0) return;
+    // The validation table is range-partitioned on ledger_index, so a covering partition must exist
+    // before the insert or Postgres rejects the row. Create them lazily here so the insert never
+    // fails for want of a partition.
+    await ensureValidationPartitions(
+        db,
+        deduped.map((row) => row.ledgerIndex),
+    );
+    await db
+        .insert(validation)
+        .values(deduped)
+        // Persisted-row half of the "full beats partial" rule (mergeValidations is the in-batch
+        // half): promote a stored partial to full and adopt the full row's signing/arrival times.
+        .onConflictDoUpdate({
+            target: [validation.validatorMasterKey, validation.ledgerIndex, validation.ledgerHash],
+            set: {
+                status: sql`case when ${validation.status} = 'full' or excluded.status = 'full' then 'full' else ${validation.status} end`,
+                signingTime: sql`case when ${validation.status} = 'partial' and excluded.status = 'full' then excluded.signing_time else ${validation.signingTime} end`,
+                arrivalTime: sql`case when ${validation.status} = 'partial' and excluded.status = 'full' then excluded.arrival_time else ${validation.arrivalTime} end`,
+            },
+        });
+}
+
+// Write workflows and state transitions
+//
 /**
  * Append manifest changelog rows. Conflicting evidence for a persisted `(master_key, seq)` must not
  * fail the batch: the writer retries a failed group forever, so one bad row would wedge manifest
@@ -190,33 +219,6 @@ export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<A
     };
 }
 
-export async function insertValidations(db: Db, rows: ValidationInsert[]): Promise<void> {
-    const deduped = mergeValidations(rows);
-    if (deduped.length === 0) return;
-    // The validation table is range-partitioned on ledger_index, so a covering partition must exist
-    // before the insert or Postgres rejects the row. Create them lazily here so the insert never
-    // fails for want of a partition.
-    await ensureValidationPartitions(
-        db,
-        deduped.map((row) => row.ledgerIndex),
-    );
-    await db
-        .insert(validation)
-        .values(deduped)
-        // Persisted-row half of the "full beats partial" rule (mergeValidations is the in-batch
-        // half): promote a stored partial to full and adopt the full row's signing/arrival times.
-        .onConflictDoUpdate({
-            target: [validation.validatorMasterKey, validation.ledgerIndex, validation.ledgerHash],
-            set: {
-                status: sql`case when ${validation.status} = 'full' or excluded.status = 'full' then 'full' else ${validation.status} end`,
-                signingTime: sql`case when ${validation.status} = 'partial' and excluded.status = 'full' then excluded.signing_time else ${validation.signingTime} end`,
-                arrivalTime: sql`case when ${validation.status} = 'partial' and excluded.status = 'full' then excluded.arrival_time else ${validation.arrivalTime} end`,
-            },
-        });
-}
-
-// Write workflows and state transitions
-//
 export async function recordValidationObservations(
     db: Db,
     observations: readonly ValidationObservation[],
@@ -392,6 +394,11 @@ async function rejectConflictingValidatorStatusRows(
     return { rows: insertRows, conflicts };
 }
 
+async function quarantine(db: Db, events: readonly CollectorEvent[]): Promise<void> {
+    if (events.length === 0) return;
+    await recordCollectorEvents(db, events);
+}
+
 // Private row builders and merge rules
 //
 /** Persistence projection: a domain status transition to its `validator_status` changelog row. */
@@ -465,11 +472,6 @@ function foldManifestRows(rows: readonly ManifestInsert[]): { rows: ManifestInse
 
 function manifestRowKey(masterKey: string, seq: number): string {
     return `${masterKey}\0${seq}`;
-}
-
-async function quarantine(db: Db, events: readonly CollectorEvent[]): Promise<void> {
-    if (events.length === 0) return;
-    await recordCollectorEvents(db, events);
 }
 
 function validatorStatusConflictKey(masterKey: string, flagLedgerIndex: number): string {

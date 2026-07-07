@@ -1059,19 +1059,6 @@ describeDb('repositories', () => {
         const nodeKey = 'N1' as never;
         const t = (s: string): Date => new Date(`2026-03-01T00:00:${s}.000Z`);
 
-        function cov(over: Partial<Parameters<typeof nodes.recordNodeCoverage>[1][number]> = {}) {
-            return {
-                nodePublicKey: nodeKey,
-                observedAt: t('01'),
-                direct: true,
-                oldestLedger: 100,
-                newestLedger: 200,
-                ledgerRanges: 1,
-                ledgerCount: 101,
-                ...over,
-            };
-        }
-
         function obs(over: Partial<Parameters<typeof nodes.recordNodeObservations>[1][number]> = {}) {
             return {
                 publicKey: nodeKey,
@@ -1215,27 +1202,27 @@ describeDb('repositories', () => {
             ).toEqual(['full']);
         });
 
-        it('recordNodeCoverage inserts the first epoch and creates the node anchor', async () => {
-            await nodes.recordNodeCoverage(h.db, [cov()]);
+        it('recordNodeObservations inserts the first epoch and creates the node anchor', async () => {
+            await nodes.recordNodeObservations(h.db, [obs()]);
             expect(await h.db.select().from(node)).toHaveLength(1);
             const rows = await currentCoverage();
             expect(rows).toHaveLength(1);
             expect(firstRow(rows)).toMatchObject({ oldestLedger: 100, newestLedger: 200, ledgerRanges: 1 });
         });
 
-        it('recordNodeCoverage updates the current row in place on a no-prune crawl (no new row)', async () => {
-            await nodes.recordNodeCoverage(h.db, [cov()]);
-            await nodes.recordNodeCoverage(h.db, [cov({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 })]);
+        it('recordNodeObservations updates the current row in place on a no-prune crawl (no new row)', async () => {
+            await nodes.recordNodeObservations(h.db, [obs()]);
+            await nodes.recordNodeObservations(h.db, [obs({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 })]);
             const all = await h.db.select().from(nodeCoverage);
             expect(all).toHaveLength(1); // updated in place, not appended
             expect(firstRow(all)).toMatchObject({ newestLedger: 240, ledgerCount: 141, oldestLedger: 100 });
             expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
         });
 
-        it('recordNodeCoverage supersedes and opens a new epoch on a prune', async () => {
-            await nodes.recordNodeCoverage(h.db, [cov()]);
-            await nodes.recordNodeCoverage(h.db, [
-                cov({ observedAt: t('02'), oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
+        it('recordNodeObservations supersedes and opens a new epoch on a prune', async () => {
+            await nodes.recordNodeObservations(h.db, [obs()]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({ observedAt: t('02'), oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
             ]);
             const all = await h.db.select().from(nodeCoverage).orderBy(nodeCoverage.epochStart);
             expect(all).toHaveLength(2);
@@ -1246,25 +1233,25 @@ describeDb('repositories', () => {
             expect(current).toHaveLength(1); // one open row enforced by the partial unique index
         });
 
-        it('recordNodeCoverage fills a second-hand-established span on the first direct reading (no false prune)', async () => {
+        it('recordNodeObservations fills a second-hand-established span on the first direct reading (no false prune)', async () => {
             // First sighting is second-hand: the span is recorded as unknown (null), only liveness.
-            await nodes.recordNodeCoverage(h.db, [cov({ direct: false, oldestLedger: 1000, ledgerRanges: 1 })]);
+            await nodes.recordNodeObservations(h.db, [obs({ direct: false, oldestLedger: 1000, ledgerRanges: 1 })]);
             const seeded = firstRow(await currentCoverage());
             expect(seeded.oldestLedger).toBeNull();
             expect(seeded.newestLedger).toBe(200);
             // First direct reading fills the real span in place, not as a new prune epoch.
-            await nodes.recordNodeCoverage(h.db, [
-                cov({ observedAt: t('02'), oldestLedger: 32570, newestLedger: 240, ledgerCount: 141 }),
+            await nodes.recordNodeObservations(h.db, [
+                obs({ observedAt: t('02'), oldestLedger: 32570, newestLedger: 240, ledgerCount: 141 }),
             ]);
             const all = await h.db.select().from(nodeCoverage);
             expect(all).toHaveLength(1); // filled in place, no epoch boundary
             expect(firstRow(all)).toMatchObject({ oldestLedger: 32570, ledgerRanges: 1, newestLedger: 240 });
         });
 
-        it('recordNodeCoverage does not open a false prune epoch from a second-hand listing', async () => {
-            await nodes.recordNodeCoverage(h.db, [cov()]);
-            await nodes.recordNodeCoverage(h.db, [
-                cov({ observedAt: t('02'), direct: false, oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
+        it('recordNodeObservations does not open a false prune epoch from a second-hand listing', async () => {
+            await nodes.recordNodeObservations(h.db, [obs()]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({ observedAt: t('02'), direct: false, oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
             ]);
             const all = await h.db.select().from(nodeCoverage);
             expect(all).toHaveLength(1); // no new epoch
@@ -1273,11 +1260,11 @@ describeDb('repositories', () => {
             expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
         });
 
-        it('recordNodeCoverage folds duplicate in-place updates for one node in one batch', async () => {
-            await nodes.recordNodeCoverage(h.db, [cov()]);
-            await nodes.recordNodeCoverage(h.db, [
-                cov({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 }),
-                cov({ observedAt: t('03'), newestLedger: 260, ledgerCount: 161 }),
+        it('recordNodeObservations folds duplicate in-place updates for one node in one batch', async () => {
+            await nodes.recordNodeObservations(h.db, [obs()]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 }),
+                obs({ observedAt: t('03'), newestLedger: 260, ledgerCount: 161 }),
             ]);
             const all = await h.db.select().from(nodeCoverage);
             expect(all).toHaveLength(1); // both folded into the same open row
@@ -1285,10 +1272,10 @@ describeDb('repositories', () => {
             expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('03').toISOString());
         });
 
-        it('recordNodeCoverage folds duplicate first sightings of a brand-new node into one epoch', async () => {
-            await nodes.recordNodeCoverage(h.db, [
-                cov(),
-                cov({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 }),
+        it('recordNodeObservations folds duplicate first sightings of a brand-new node into one epoch', async () => {
+            await nodes.recordNodeObservations(h.db, [
+                obs(),
+                obs({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 }),
             ]);
             const all = await h.db.select().from(nodeCoverage);
             expect(all).toHaveLength(1); // the second sighting updates the epoch opened by the first
@@ -1297,11 +1284,11 @@ describeDb('repositories', () => {
             expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
         });
 
-        it('recordNodeCoverage keeps one open row when one batch prunes the same node twice', async () => {
-            await nodes.recordNodeCoverage(h.db, [cov()]);
-            await nodes.recordNodeCoverage(h.db, [
-                cov({ observedAt: t('02'), oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
-                cov({ observedAt: t('03'), oldestLedger: 180, newestLedger: 260, ledgerCount: 81 }),
+        it('recordNodeObservations keeps one open row when one batch prunes the same node twice', async () => {
+            await nodes.recordNodeObservations(h.db, [obs()]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({ observedAt: t('02'), oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
+                obs({ observedAt: t('03'), oldestLedger: 180, newestLedger: 260, ledgerCount: 81 }),
             ]);
             const all = await h.db.select().from(nodeCoverage).orderBy(nodeCoverage.epochStart);
             expect(all).toHaveLength(3);

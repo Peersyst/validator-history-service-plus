@@ -2,7 +2,7 @@ import { Result, type DecodedManifestObservation, type ValidatorSigningPublicKey
 import { fetchManifestRpc } from '@vhs-plus/xrpl';
 import type { Component } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
-import type { FactWriter } from '../../writer/index.ts';
+import type { FactWriter } from '../../writer/writer.ts';
 import type { SigningKeyResolverCache } from './signing-key.ts';
 import { enqueueFactThenWarmCache } from './accepted-manifest.ts';
 

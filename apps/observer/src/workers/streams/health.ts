@@ -1,7 +1,7 @@
 import type { ObserverStatusObservation } from '@vhs-plus/domain';
 import type { StreamName } from '@vhs-plus/xrpl';
 import type { ScheduledTask } from '../../runtime/scheduler.ts';
-import type { FactWriter } from '../../writer/index.ts';
+import type { FactWriter } from '../../writer/writer.ts';
 
 /**
  * In-memory stream freshness. The supervisor updates the connected count from its active map of

@@ -1,15 +1,34 @@
-export * from './crawl/types.ts';
-export { parseCrawlResponse } from './crawl/crawl-response.ts';
-export * from './crawl/normalize.ts';
-export * from './crawl/crawler.ts';
-export * from './crawl/fetch-crawl.ts';
-export * from './time.ts';
-export * from './manifest.ts';
-export * from './manifest-rpc.ts';
-export * from './validator-list.ts';
-export * from './streams/types.ts';
-export * from './streams/messages.ts';
-export * from './streams/validation.ts';
-export * from './streams/manifest.ts';
-export * from './streams/endpoints.ts';
-export * from './streams/client.ts';
+// The package contract is exactly the surface apps/observer imports (values, types, and error
+// classes). Intra-package helpers stay exported from their own modules for package-internal use and
+// tests, but are deliberately kept off this barrel so module internals are not part of the contract.
+export { crawl } from './crawl/crawler.ts';
+export { createCrawlFetcherHandle } from './crawl/fetch-crawl.ts';
+export { defaultNormalizeKey } from './crawl/normalize.ts';
+export type {
+    CrawlData,
+    CrawlFetcher,
+    CrawlSeed,
+    NormalizeKey,
+    RawCrawl,
+    StreamEndpointCandidate,
+} from './crawl/types.ts';
+export { rippleTimeToDate } from './time.ts';
+export { decodeValidatorManifest } from './manifest.ts';
+export { fetchManifestRpc, ManifestRpcError } from './manifest-rpc.ts';
+export { fetchAndParseValidatorList } from './validator-list.ts';
+export type { ParsedUnlSnapshot, ValidatorListPublisherConfig } from './validator-list.ts';
+export type {
+    RawLedgerClosedMessage,
+    RawManifestMessage,
+    RawValidationMessage,
+    StreamName,
+    XrplStreamMessage,
+} from './streams/types.ts';
+export { parseStreamMessage } from './streams/messages.ts';
+export { verifyValidationSignature, XrplValidationVerifyError } from './streams/validation.ts';
+export type { VerifiedValidation } from './streams/validation.ts';
+export { normalizeStreamManifest } from './streams/manifest.ts';
+export { candidateStreamUrls } from './streams/endpoints.ts';
+export type { StreamEndpointDefaults } from './streams/endpoints.ts';
+export { createXrplStreamClient, StreamSubscribeError } from './streams/client.ts';
+export type { ConnectedXrplStream, XrplStreamClient } from './streams/client.ts';

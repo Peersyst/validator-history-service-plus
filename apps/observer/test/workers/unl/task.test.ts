@@ -13,10 +13,11 @@ import {
 import { IdentityIngestionEventReason, identityIngestionRejection, type Fact } from '@vhs-plus/facts';
 import type { ParsedUnlSnapshot, ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
-import { createUnlTask, type FetchUnlSnapshots, type ManifestSink } from '../../../src/workers/unl/task.ts';
+import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-manifest.ts';
+import { createUnlTask, type FetchUnlSnapshots } from '../../../src/workers/unl/task.ts';
 import type { UnlStore, UnlStoreError } from '../../../src/workers/unl/store.ts';
+import { silentLogger } from '../../support/logger.ts';
 
-const silentLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const now = (): Date => new Date('2026-05-01T00:00:00.000Z');
 const ctx = { task: 'unl-refresh', signal: new AbortController().signal, logger: silentLogger };
 
@@ -42,9 +43,9 @@ class FetchError extends Error {
 }
 
 class StoreError extends Error {
-    readonly _tag: string;
+    readonly _tag: UnlStoreError['_tag'];
 
-    constructor(tag: string, message = tag) {
+    constructor(tag: UnlStoreError['_tag'], message = tag) {
         super(message);
         this.name = 'StoreError';
         this._tag = tag;
@@ -96,7 +97,7 @@ function recorder() {
             return result;
         },
     };
-    const signingKeys: ManifestSink = {
+    const signingKeys: ManifestCacheSink = {
         applyManifest: (manifest) => {
             manifests.push(manifest);
         },

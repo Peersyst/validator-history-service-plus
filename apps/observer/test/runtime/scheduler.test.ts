@@ -1,8 +1,6 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import pino from 'pino';
 import { Scheduler } from '../../src/runtime/scheduler.ts';
-
-const silentLogger = (): pino.Logger => pino({ level: 'silent' });
+import { silentLogger } from '../support/logger.ts';
 
 const flush = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -10,7 +8,7 @@ describe('scheduler', () => {
     it('runs task on each tick', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
-            const scheduler = new Scheduler({ logger: silentLogger() });
+            const scheduler = new Scheduler({ logger: silentLogger });
             let count = 0;
             scheduler.register({ name: 't', intervalMs: 100, run: () => void count++ });
             await scheduler.start();
@@ -26,7 +24,7 @@ describe('scheduler', () => {
     });
 
     it('runOnStart fires immediately', async () => {
-        const scheduler = new Scheduler({ logger: silentLogger() });
+        const scheduler = new Scheduler({ logger: silentLogger });
         let count = 0;
         scheduler.register({ name: 't', intervalMs: 100000, runOnStart: true, run: () => void count++ });
         await scheduler.start();
@@ -36,7 +34,7 @@ describe('scheduler', () => {
     });
 
     it('passes task context into scheduled work', async () => {
-        const logger = silentLogger();
+        const logger = silentLogger;
         const scheduler = new Scheduler({ logger });
         let seenTask: string | undefined;
         let seenAborted: boolean | undefined;
@@ -64,9 +62,7 @@ describe('scheduler', () => {
     it('aborts in-flight tasks on stop without logging cancellation as a task failure', async () => {
         let errors = 0;
         let cancellations = 0;
-        const logger = silentLogger();
-        logger.error = () => void errors++;
-        logger.debug = () => void cancellations++;
+        const logger = { ...silentLogger, error: () => void errors++, debug: () => void cancellations++ };
         const scheduler = new Scheduler({ logger });
         let resolveAbort: () => void = () => undefined;
         const aborted = new Promise<void>((resolve) => {
@@ -94,8 +90,7 @@ describe('scheduler', () => {
 
     it('isolates and logs task errors without crashing', async () => {
         let errors = 0;
-        const logger = silentLogger();
-        logger.error = () => void errors++;
+        const logger = { ...silentLogger, error: () => void errors++ };
         const scheduler = new Scheduler({ logger });
         scheduler.register({
             name: 'boom',
@@ -119,7 +114,7 @@ describe('scheduler', () => {
             const gate = new Promise<void>((resolve) => {
                 release = resolve;
             });
-            const scheduler = new Scheduler({ logger: silentLogger() });
+            const scheduler = new Scheduler({ logger: silentLogger });
             scheduler.register({
                 name: 'slow',
                 intervalMs: 100,
@@ -143,7 +138,7 @@ describe('scheduler', () => {
     });
 
     it('stop awaits a long-running in-flight run that ignores the abort signal', async () => {
-        const scheduler = new Scheduler({ logger: silentLogger() });
+        const scheduler = new Scheduler({ logger: silentLogger });
         let completed = false;
         let release!: () => void;
         const gate = new Promise<void>((resolve) => {
@@ -180,7 +175,7 @@ describe('scheduler', () => {
     });
 
     it('throws when a task is registered after start', async () => {
-        const scheduler = new Scheduler({ logger: silentLogger() });
+        const scheduler = new Scheduler({ logger: silentLogger });
         await scheduler.start();
         try {
             expect(() => scheduler.register({ name: 'late', intervalMs: 100, run: () => undefined })).toThrow(
@@ -192,7 +187,7 @@ describe('scheduler', () => {
     });
 
     it('throws when started twice without an intervening stop', async () => {
-        const scheduler = new Scheduler({ logger: silentLogger() });
+        const scheduler = new Scheduler({ logger: silentLogger });
         await scheduler.start();
         try {
             await expect(scheduler.start()).rejects.toThrow('scheduler started twice');
@@ -204,7 +199,7 @@ describe('scheduler', () => {
     it('stop halts further runs', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
-            const scheduler = new Scheduler({ logger: silentLogger() });
+            const scheduler = new Scheduler({ logger: silentLogger });
             let count = 0;
             scheduler.register({ name: 't', intervalMs: 100, run: () => void count++ });
             await scheduler.start();

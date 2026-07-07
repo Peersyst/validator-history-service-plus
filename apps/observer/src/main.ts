@@ -1,4 +1,3 @@
-import { Result } from '@vhs-plus/domain';
 import { createPostgresStore } from '@vhs-plus/postgres';
 import { createCrawlFetcherHandle, createXrplStreamClient } from '@vhs-plus/xrpl';
 import { createCrawlTask } from './workers/crawl/task.ts';
@@ -9,6 +8,7 @@ import { createValidationDeduper } from './workers/streams/deduper.ts';
 import { createLedgerQuorum } from './workers/streams/ledger-quorum.ts';
 import { ManifestBackfillQueue } from './workers/identity/manifest.ts';
 import { SigningKeyResolverCache } from './workers/identity/signing-key.ts';
+import { createSigningKeySeedComponent } from './workers/identity/seed.ts';
 import { createUnlTask } from './workers/unl/task.ts';
 import { createCompactionTask } from './workers/compaction/task.ts';
 import { loadConfig } from './runtime/config.ts';
@@ -16,7 +16,7 @@ import { HealthServer, type HealthInfo } from './runtime/health.ts';
 import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
 import { createLogger } from './runtime/logger.ts';
 import { Scheduler } from './runtime/scheduler.ts';
-import { Writer } from './writer/index.ts';
+import { Writer } from './writer/writer.ts';
 
 async function main(): Promise<void> {
     const config = loadConfig();
@@ -57,28 +57,12 @@ async function main(): Promise<void> {
     });
 
     const signingKeys = new SigningKeyResolverCache();
-    const signingKeySeed: Component = {
-        name: 'signing-key-cache-seed',
-        start: async () => {
-            const snapshot = await store.identity.loadSigningKeyResolverSnapshot();
-            if (Result.isError(snapshot)) {
-                throw snapshot.error;
-            }
-            const discarded = signingKeys.seed(snapshot.value);
-            if (discarded > 0) {
-                logger.warn(
-                    { module: 'signing-key-cache-seed', data: { discarded } },
-                    'discarded unparseable signing-key resolver snapshot rows during seed',
-                );
-            }
-        },
-        stop: async () => {},
-    };
+    const signingKeySeed = createSigningKeySeedComponent({ store: store.identity, cache: signingKeys, logger });
 
     const manifestBackfill = new ManifestBackfillQueue({
         rpcUrls: config.manifestRpcUrls,
         minIntervalMs: config.manifestRpcMinIntervalMs,
-        timeoutMs: config.unlFetchTimeoutMs,
+        timeoutMs: config.manifestRpcTimeoutMs,
         writer,
         cache: signingKeys,
         logger,

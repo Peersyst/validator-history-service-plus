@@ -1,7 +1,7 @@
 import { Agent, request, type Dispatcher } from 'undici';
 import { Result } from '@vhs-plus/domain';
 import { parseCrawlResponse } from './crawl-response.ts';
-import { hostForUrl } from './ip.ts';
+import { hostForUrl } from '../ip.ts';
 import { dumpResponseBody, readBoundedResponseBody } from '../response-body.ts';
 import type { CrawlFetcher, CrawlFetchResult } from './types.ts';
 

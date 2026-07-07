@@ -1,6 +1,6 @@
 import { Result, type ValidatorSigningPublicKey } from '@vhs-plus/domain';
 import { decode, encode } from 'ripple-binary-codec';
-import { validatorSigningKeyFromHex, verifySafely } from '../manifest.ts';
+import { validatorSigningKeyFromHex, verifySafely } from '../keys.ts';
 import { readHexField, toStringArrayOrNull } from '../value-parsers.ts';
 import type { RawValidationMessage } from './types.ts';
 

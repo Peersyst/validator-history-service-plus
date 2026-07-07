@@ -7,6 +7,58 @@ export type ResponseBodyError =
     | { readonly kind: 'too_large' }
     | { readonly kind: 'stream_error'; readonly cause: unknown };
 
+/** The subset of an HTTP response the bounded-fetch envelope needs: status, size hint, and body. */
+export interface BoundedHttpResponse {
+    readonly statusCode: number;
+    readonly headers: Record<string, string | string[] | undefined>;
+    readonly body: HttpResponseBody;
+}
+
+/**
+ * Narrow request-like seam over undici's `request`, injected so the UNL and manifest fetchers can be
+ * driven by plain fakes in tests instead of real sockets, and so a caller (observer shutdown) can
+ * cancel an in-flight fetch through the signal it passes.
+ */
+export type HttpRequester = (
+    url: string,
+    options: {
+        readonly method: 'GET' | 'POST';
+        readonly body?: string;
+        readonly headers?: Record<string, string>;
+        readonly signal: AbortSignal;
+    },
+) => Promise<BoundedHttpResponse>;
+
+/** Outcome of a bounded fetch: the buffered body, or a reason each caller maps to its own error. */
+export type BoundedBodyResult =
+    | { readonly kind: 'ok'; readonly body: Buffer }
+    | { readonly kind: 'http_error'; readonly statusCode: number }
+    | { readonly kind: 'too_large' }
+    | { readonly kind: 'stream_error'; readonly cause: unknown };
+
+/**
+ * The untrusted-fetch envelope shared by every public XRPL surface: reject a non-2xx status, reject
+ * an over-cap body announced by content-length before buffering it, then buffer within the byte
+ * bound. On every rejection the socket is drained so the connection can be reused. The reason is
+ * returned as data; each caller maps it to its own module error.
+ */
+export async function fetchBoundedBody(response: BoundedHttpResponse, maxBytes: number): Promise<BoundedBodyResult> {
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+        await dumpResponseBody(response.body);
+        return { kind: 'http_error', statusCode: response.statusCode };
+    }
+    const contentLength = response.headers['content-length'];
+    if (typeof contentLength === 'string' && Number(contentLength) > maxBytes) {
+        await dumpResponseBody(response.body);
+        return { kind: 'too_large' };
+    }
+    const body = await readBoundedResponseBody(response.body, maxBytes);
+    if (Result.isError(body)) {
+        return body.error;
+    }
+    return { kind: 'ok', body: body.value };
+}
+
 /**
  * Buffer an untrusted HTTP response body, aborting and draining the socket once it exceeds
  * maxBytes. Public XRPL surfaces are untrusted, so every fetch path must bound what it buffers.

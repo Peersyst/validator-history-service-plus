@@ -6,7 +6,7 @@ import {
 } from '@vhs-plus/domain';
 import { request } from 'undici';
 import { decodeValidatorManifest, type ManifestDecodeReason } from './manifest.ts';
-import { dumpResponseBody, readBoundedResponseBody } from './response-body.ts';
+import { fetchBoundedBody, type HttpRequester } from './response-body.ts';
 import { asRecord } from './value-parsers.ts';
 
 export type ManifestRpcReason =
@@ -29,32 +29,39 @@ export class ManifestRpcError extends Error {
 // A manifest RPC response carries one small manifest; anything near this bound is hostile.
 const MAX_RESPONSE_BYTES = 1_000_000;
 
+const defaultRequester: HttpRequester = (url, options) => request(url, options);
+
 /** Fetch and decode a public `manifest` RPC response for a master or signing key. */
-export async function fetchManifestRpc(args: {
-    readonly url: string;
-    readonly publicKey: ValidatorMasterPublicKey | ValidatorSigningPublicKey;
-    readonly timeoutMs: number;
-}): Promise<Result<DecodedManifestObservation, ManifestRpcError>> {
+export async function fetchManifestRpc(
+    args: {
+        readonly url: string;
+        readonly publicKey: ValidatorMasterPublicKey | ValidatorSigningPublicKey;
+        readonly timeoutMs: number;
+        // Optional caller signal (observer shutdown) composed with the per-fetch timeout.
+        readonly signal?: AbortSignal;
+    },
+    requester: HttpRequester = defaultRequester,
+): Promise<Result<DecodedManifestObservation, ManifestRpcError>> {
     try {
-        const response = await request(args.url, {
+        const timeout = AbortSignal.timeout(args.timeoutMs);
+        const signal = args.signal === undefined ? timeout : AbortSignal.any([args.signal, timeout]);
+        const response = await requester(args.url, {
             method: 'POST',
             body: JSON.stringify({ method: 'manifest', params: [{ public_key: args.publicKey }] }),
             headers: { 'content-type': 'application/json' },
-            signal: AbortSignal.timeout(args.timeoutMs),
+            signal,
         });
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-            await dumpResponseBody(response.body);
-            return Result.err(new ManifestRpcError('manifest_rpc_failed', `HTTP ${response.statusCode}`));
+        const body = await fetchBoundedBody(response, MAX_RESPONSE_BYTES);
+        if (body.kind === 'http_error') {
+            return Result.err(new ManifestRpcError('manifest_rpc_failed', `HTTP ${body.statusCode}`));
         }
-        const body = await readBoundedResponseBody(response.body, MAX_RESPONSE_BYTES);
-        if (Result.isError(body)) {
-            return Result.err(
-                body.error.kind === 'too_large'
-                    ? new ManifestRpcError('manifest_rpc_failed', 'manifest RPC response is too large')
-                    : new ManifestRpcError('manifest_rpc_failed', String(body.error.cause)),
-            );
+        if (body.kind === 'too_large') {
+            return Result.err(new ManifestRpcError('manifest_rpc_failed', 'manifest RPC response is too large'));
         }
-        const parsed = parseRpcJson(body.value.toString('utf8'));
+        if (body.kind === 'stream_error') {
+            return Result.err(new ManifestRpcError('manifest_rpc_failed', String(body.cause)));
+        }
+        const parsed = parseRpcJson(body.body.toString('utf8'));
         if (Result.isError(parsed)) {
             return Result.err(parsed.error);
         }

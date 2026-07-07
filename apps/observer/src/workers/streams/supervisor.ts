@@ -30,14 +30,10 @@ import {
 } from '@vhs-plus/xrpl';
 import type { Component } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
-import type { FactWriter } from '../../writer/index.ts';
+import type { FactWriter } from '../../writer/writer.ts';
 import type { StreamCandidateRegistry } from './registry.ts';
-import {
-    streamMessageToFacts,
-    type ManifestBackfill,
-    type SigningKeyResolver,
-    type ValidationVerifier,
-} from './facts.ts';
+import { streamMessageToFacts, type ValidationVerifier } from './facts.ts';
+import type { ManifestBackfill, SigningKeyResolver } from './identity.ts';
 import type { StreamHealth } from './health.ts';
 import type { StreamStore } from './store.ts';
 import type { ValidationDeduper } from './deduper.ts';

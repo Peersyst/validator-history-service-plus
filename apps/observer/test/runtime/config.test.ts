@@ -1,4 +1,5 @@
 import { describe, it, expect } from '@jest/globals';
+import { MAX_FACT_ROWS_PER_INSERT } from '@vhs-plus/postgres';
 import { loadConfig } from '../../src/runtime/config.ts';
 
 // CRAWL_SEEDS is mandatory (no network default), so cases that build a full config supply a valid seed.
@@ -45,6 +46,7 @@ describe('config', () => {
         expect(config.unlFetchConcurrency).toBe(4);
         expect(config.manifestRpcUrls).toEqual(['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234']);
         expect(config.manifestRpcMinIntervalMs).toBe(1000);
+        expect(config.manifestRpcTimeoutMs).toBe(10000);
     });
 
     it('parses comma-separated stream ports and protocols', () => {
@@ -273,6 +275,7 @@ describe('config', () => {
             UNL_FETCH_CONCURRENCY: '2',
             MANIFEST_RPC_URLS: 'https://rpc1.example, https://rpc2.example',
             MANIFEST_RPC_MIN_INTERVAL_MS: '12',
+            MANIFEST_RPC_TIMEOUT_MS: '13',
         });
 
         expect(config.unlPublishers).toEqual([
@@ -283,6 +286,14 @@ describe('config', () => {
         expect(config.unlFetchConcurrency).toBe(2);
         expect(config.manifestRpcUrls).toEqual(['https://rpc1.example', 'https://rpc2.example']);
         expect(config.manifestRpcMinIntervalMs).toBe(12);
+        expect(config.manifestRpcTimeoutMs).toBe(13);
+    });
+
+    it('rejects a non-positive MANIFEST_RPC_TIMEOUT_MS', () => {
+        expect(() => loadConfig({ ...baseEnv, MANIFEST_RPC_TIMEOUT_MS: '0' })).toThrow(/Invalid MANIFEST_RPC_TIMEOUT_MS/);
+        expect(() => loadConfig({ ...baseEnv, MANIFEST_RPC_TIMEOUT_MS: '-1' })).toThrow(
+            /Invalid MANIFEST_RPC_TIMEOUT_MS/,
+        );
     });
 
     it('defaults non-mainnet UNL and manifest RPC config to empty lists', () => {
@@ -367,13 +378,19 @@ describe('config', () => {
 
     it('throws when WRITER_BATCH_SIZE exceeds the bind-parameter ceiling, accepting it at the ceiling', () => {
         // Above the ceiling a batchSize-chunked INSERT can blow past Postgres's 65535 bind-parameter cap
-        // and the writer would retry the failing group at the same size forever. A generous buffer keeps
-        // the max-buffered check from tripping first.
-        expect(() => loadConfig({ WRITER_MAX_BUFFERED_FACTS: '20000', WRITER_BATCH_SIZE: '9001' })).toThrow(
-            /Invalid WRITER_BATCH_SIZE '9001', must not exceed '9000'/,
+        // and the writer would retry the failing group at the same size forever. The ceiling is owned by
+        // packages/postgres beside the insert projections, so assert against the exported constant. A
+        // generous buffer keeps the max-buffered check from tripping first.
+        const overCeiling = String(MAX_FACT_ROWS_PER_INSERT + 1);
+        expect(() => loadConfig({ WRITER_MAX_BUFFERED_FACTS: '70000', WRITER_BATCH_SIZE: overCeiling })).toThrow(
+            new RegExp(`Invalid WRITER_BATCH_SIZE '${overCeiling}', must not exceed '${MAX_FACT_ROWS_PER_INSERT}'`),
         );
-        const config = loadConfig({ ...baseEnv, WRITER_MAX_BUFFERED_FACTS: '20000', WRITER_BATCH_SIZE: '9000' });
-        expect(config.writerBatchSize).toBe(9000);
+        const config = loadConfig({
+            ...baseEnv,
+            WRITER_MAX_BUFFERED_FACTS: '70000',
+            WRITER_BATCH_SIZE: String(MAX_FACT_ROWS_PER_INSERT),
+        });
+        expect(config.writerBatchSize).toBe(MAX_FACT_ROWS_PER_INSERT);
     });
 
     it('throws on invalid LOG_LEVEL', () => {

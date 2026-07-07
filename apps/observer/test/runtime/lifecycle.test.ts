@@ -1,8 +1,6 @@
 import { describe, it, expect, jest, afterEach } from '@jest/globals';
-import pino from 'pino';
 import { Application, installSignalHandlers, type Component } from '../../src/runtime/lifecycle.ts';
-
-const silentLogger = (): pino.Logger => pino({ level: 'silent' });
+import { silentLogger } from '../support/logger.ts';
 
 function recordingComponent(name: string, log: string[], opts?: { failStart?: boolean }): Component {
     return {
@@ -23,7 +21,7 @@ describe('lifecycle', () => {
     it('starts in order and stops in reverse', async () => {
         const log: string[] = [];
         const app = new Application({
-            logger: silentLogger(),
+            logger: silentLogger,
             components: [recordingComponent('a', log), recordingComponent('b', log)],
         });
         await app.start();
@@ -34,7 +32,7 @@ describe('lifecycle', () => {
     it('start failure stops already-started components and rethrows', async () => {
         const log: string[] = [];
         const app = new Application({
-            logger: silentLogger(),
+            logger: silentLogger,
             components: [recordingComponent('a', log), recordingComponent('b', log, { failStart: true })],
         });
         await expect(app.start()).rejects.toThrow(/b start failed/);
@@ -55,7 +53,7 @@ describe('lifecycle', () => {
             },
         });
         const app = new Application({
-            logger: silentLogger(),
+            logger: silentLogger,
             components: [recordingComponent('a', log), throwingStop('b'), recordingComponent('c', log)],
         });
         await app.start();
@@ -67,7 +65,7 @@ describe('lifecycle', () => {
     it('stop is idempotent', async () => {
         const log: string[] = [];
         const app = new Application({
-            logger: silentLogger(),
+            logger: silentLogger,
             components: [recordingComponent('a', log)],
         });
         await app.start();
@@ -121,7 +119,7 @@ describe('installSignalHandlers', () => {
                 fakeApp(async () => {
                     stopped = true;
                 }),
-                silentLogger(),
+                silentLogger,
             );
             h.handlers.get('SIGTERM')?.('SIGTERM');
             await flush();
@@ -138,7 +136,7 @@ describe('installSignalHandlers', () => {
             // The shutdown never resolves, so shuttingDown stays true when the second signal arrives.
             installSignalHandlers(
                 fakeApp(() => new Promise<void>(() => undefined)),
-                silentLogger(),
+                silentLogger,
             );
             h.handlers.get('SIGTERM')?.('SIGTERM');
             expect(h.exitCodes).toEqual([]); // first shutdown pending, no exit yet
@@ -155,7 +153,7 @@ describe('installSignalHandlers', () => {
         try {
             installSignalHandlers(
                 fakeApp(() => new Promise<void>(() => undefined)),
-                silentLogger(),
+                silentLogger,
                 { shutdownTimeoutMs: 10_000 },
             );
             h.handlers.get('SIGTERM')?.('SIGTERM');
@@ -174,7 +172,7 @@ describe('installSignalHandlers', () => {
                 fakeApp(async () => {
                     throw new Error('stop failed');
                 }),
-                silentLogger(),
+                silentLogger,
             );
             h.handlers.get('SIGTERM')?.('SIGTERM');
             await flush();

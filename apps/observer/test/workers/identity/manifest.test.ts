@@ -13,17 +13,11 @@ import type { Logger } from '../../../src/runtime/logger.ts';
 import { ManifestBackfillQueue, type ManifestFetcher } from '../../../src/workers/identity/manifest.ts';
 import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
 import { WriterQueueFullError } from '../../../src/writer/writer.ts';
+import { silentLogger } from '../../support/logger.ts';
 
 const masterKeyValue = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
 const signingKeyValue = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc';
 const secondSigningKeyValue = 'n94a894ARPe5RdcaRgdMBB9gG9ukS5mqsd7q2oNmC1NKqtZqEJnb';
-
-const logger: Logger = {
-    debug() {},
-    info() {},
-    warn() {},
-    error() {},
-};
 
 function signingKey(): ValidatorSigningPublicKey {
     const parsed = parseValidatorSigningPublicKey(signingKeyValue);
@@ -79,7 +73,7 @@ function createQueue(args: {
         timeoutMs: 10,
         writer: { enqueue: (fact) => facts.push(fact) },
         cache,
-        logger,
+        logger: silentLogger,
         now: args.now,
         fetchManifest: args.fetchManifest,
     });

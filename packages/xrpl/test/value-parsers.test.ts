@@ -2,7 +2,6 @@ import { describe, expect, it } from '@jest/globals';
 import {
     asRecord,
     readHexField,
-    toIntOrNull,
     toNonEmptyStringOrNull,
     toNumberOrNull,
     toStringArrayOrNull,
@@ -118,28 +117,5 @@ describe('toNumberOrNull', () => {
         expect(toNumberOrNull(undefined)).toBeNull();
         expect(toNumberOrNull({})).toBeNull();
         expect(toNumberOrNull(['1'])).toBeNull();
-    });
-});
-
-describe('toIntOrNull', () => {
-    it('truncates a fractional number toward zero', () => {
-        expect(toIntOrNull(7.9)).toBe(7);
-        expect(toIntOrNull('-2.9')).toBe(-2);
-    });
-
-    it('passes an integer through unchanged', () => {
-        expect(toIntOrNull(42)).toBe(42);
-        expect(toIntOrNull(-3)).toBe(-3);
-    });
-
-    it('coerces a numeric string', () => {
-        expect(toIntOrNull('15')).toBe(15);
-    });
-
-    it('rejects non-finite and non-numeric values', () => {
-        expect(toIntOrNull('Infinity')).toBeNull();
-        expect(toIntOrNull(NaN)).toBeNull();
-        expect(toIntOrNull('abc')).toBeNull();
-        expect(toIntOrNull(null)).toBeNull();
     });
 });

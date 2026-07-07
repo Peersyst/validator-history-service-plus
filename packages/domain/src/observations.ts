@@ -167,13 +167,7 @@ export interface ObserverStatusObservation {
  * Fixed observer-owned close reasons for a node connection session. The raw WebSocket close code
  * stays a separate nullable diagnostic and never gates behavior.
  */
-export type NodeConnectionCloseReason =
-    | 'close'
-    | 'error'
-    | 'observer_shutdown'
-    | 'observer_restart'
-    | 'subscribe_failed'
-    | 'superseded';
+export type NodeConnectionCloseReason = 'close' | 'error' | 'observer_shutdown' | 'observer_restart' | 'superseded';
 
 /** The open side of one node connection session interval. `endpointUrl` is connection context, not identity. */
 export interface NodeConnectionSessionStart {

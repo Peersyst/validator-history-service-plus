@@ -1,9 +1,7 @@
 import { describe, it, expect } from '@jest/globals';
-import pino from 'pino';
 import type { ErrorLogFields, Logger } from '../../src/runtime/logger.ts';
 import { HealthServer, type HealthInfo } from '../../src/runtime/health.ts';
-
-const silentLogger = (): pino.Logger => pino({ level: 'silent' });
+import { silentLogger } from '../support/logger.ts';
 
 function capturingLogger(): { logger: Logger; errors: ErrorLogFields[] } {
     const errors: ErrorLogFields[] = [];
@@ -27,7 +25,7 @@ const info = (): HealthInfo => ({
 
 describe('health-server', () => {
     it('GET /healthz returns 200 with the health body, unknown path 404, and stop closes', async () => {
-        const server = new HealthServer({ logger: silentLogger(), port: 0, info });
+        const server = new HealthServer({ logger: silentLogger, port: 0, info });
         await server.start();
         const base = `http://127.0.0.1:${server.port}`;
 

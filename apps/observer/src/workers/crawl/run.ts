@@ -9,7 +9,7 @@ import { makeCrawlIncompleteEvent } from '@vhs-plus/facts';
 import { crawl, type CrawlData, type CrawlFetcher, type CrawlSeed, type NormalizeKey } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { TaskContext } from '../../runtime/scheduler.ts';
-import type { FactWriter } from '../../writer/index.ts';
+import type { FactWriter } from '../../writer/writer.ts';
 import type { CrawlStore } from './store.ts';
 
 export type SuccessfulCrawlHandler = (data: CrawlData) => void | Promise<void>;

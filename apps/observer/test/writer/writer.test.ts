@@ -6,12 +6,10 @@ import {
     parseValidatorMasterPublicKey,
     Result,
 } from '@vhs-plus/domain';
-import type { Fact, FactBatch, FactForTable } from '@vhs-plus/facts';
-import pino from 'pino';
+import type { Fact, FactBatch, FactForTable, PersistFactBatch } from '@vhs-plus/facts';
 import type { Logger } from '../../src/runtime/logger.ts';
-import { Writer, WriterQueueFullError, type PersistFactBatch } from '../../src/writer/writer.ts';
-
-const silentLogger = (): pino.Logger => pino({ level: 'silent' });
+import { Writer, WriterQueueFullError } from '../../src/writer/writer.ts';
+import { silentLogger } from '../support/logger.ts';
 
 const flush = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -165,7 +163,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -187,7 +185,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -202,7 +200,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 2,
             flushIntervalMs: 1000,
@@ -224,7 +222,7 @@ describe('writer', () => {
             const { persistFactBatch, calls } = recordingPersistFactBatch();
             const writer = new Writer({
                 persistFactBatch,
-                logger: silentLogger(),
+                logger: silentLogger,
                 maxBufferedFacts: 100,
                 batchSize: 100,
                 flushIntervalMs: 100,
@@ -246,7 +244,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 3,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -269,7 +267,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 1,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -296,7 +294,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch('collector_event');
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 1,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -344,7 +342,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 100,
             flushIntervalMs: 100000,
@@ -432,7 +430,7 @@ describe('writer', () => {
         };
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 2,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -470,7 +468,7 @@ describe('writer', () => {
         };
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -525,7 +523,7 @@ describe('writer', () => {
         };
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 3,
             batchSize: 3,
             flushIntervalMs: 1000,
@@ -549,7 +547,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 2,
             flushIntervalMs: 1000,
@@ -591,7 +589,7 @@ describe('writer', () => {
         };
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 2,
             flushIntervalMs: 1000,
@@ -628,7 +626,7 @@ describe('writer', () => {
         };
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 2,
             flushIntervalMs: 1000,
@@ -698,7 +696,7 @@ describe('writer', () => {
         })();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: cap,
             batchSize: 100000, // above cap: one chunk per group, so the whole batch fails and requeues at once
             flushIntervalMs: 1000,
@@ -765,7 +763,7 @@ describe('writer', () => {
         };
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 100,
             flushIntervalMs: 1000,

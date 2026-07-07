@@ -26,8 +26,11 @@
         "ws": "^8.21.0"
     },
     "devDependencies": {
+        "@jest/globals": "^30.4.1",
         "@types/ws": "^8.18.1",
-        "@vhs-plus/tsconfig": "workspace:*"
+        "@vhs-plus/tsconfig": "workspace:*",
+        "jest": "^30.4.2",
+        "ts-jest": "^29.4.11"
     },
     "version": "0.0.0"
 }

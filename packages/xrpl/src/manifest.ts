@@ -2,8 +2,6 @@ import {
     MANIFEST_REVOCATION_SEQUENCE,
     parseManifestSequence,
     parsePublisherSigningPublicKey,
-    parseValidatorMasterPublicKey,
-    parseValidatorSigningPublicKey,
     Result,
     type DecodedManifestObservation,
     type ManifestSequence,
@@ -11,13 +9,10 @@ import {
     type PublisherMasterPublicKey,
 } from '@vhs-plus/domain';
 import { decode, encode } from 'ripple-binary-codec';
-import { encodeNodePublic } from 'ripple-address-codec';
-import { verify } from 'ripple-keypairs';
+import { validatorMasterKeyFromHex, validatorSigningKeyFromHex, verifySafely } from './keys.ts';
 import { readHexField } from './value-parsers.ts';
 
 const MANIFEST_SIGNING_PREFIX_HEX = '4D414E00';
-const VALIDATOR_PUBLIC_KEY_HEX_BYTES = 33;
-const VALIDATOR_PUBLIC_KEY_HEX_LENGTH = VALIDATOR_PUBLIC_KEY_HEX_BYTES * 2;
 
 export type ManifestDecodeReason =
     | 'invalid_manifest_blob'
@@ -75,13 +70,13 @@ export function decodeValidatorManifest(
 
     const master = validatorMasterKeyFromHex(fields.value.publicKeyHex);
     if (Result.isError(master)) {
-        return Result.err(master.error);
+        return Result.err(new XrplManifestDecodeError(master.error.reason, master.error.message));
     }
     let signingKey = null;
     if (fields.value.signingKeyHex !== null) {
         const signing = validatorSigningKeyFromHex(fields.value.signingKeyHex);
         if (Result.isError(signing)) {
-            return Result.err(signing.error);
+            return Result.err(new XrplManifestDecodeError(signing.error.reason, signing.error.message));
         }
         signingKey = signing.value;
     }
@@ -132,51 +127,6 @@ export function decodeVerifiedPublisherManifest(args: {
         revoked: fields.value.revoked,
         manifestHex: fields.value.manifestHex,
     });
-}
-
-/** Convert validator-list hex public key bytes to a canonical validator master key. */
-export function validatorMasterKeyFromHex(hexPublicKey: string) {
-    const bytes = validatorPublicKeyBytesFromHex(hexPublicKey);
-    if (Result.isError(bytes)) {
-        return Result.err(bytes.error);
-    }
-    try {
-        const base58 = encodeNodePublic(bytes.value);
-        const parsed = parseValidatorMasterPublicKey(base58);
-        if (Result.isError(parsed)) {
-            return Result.err(new XrplManifestDecodeError('invalid_public_key', parsed.error.message));
-        }
-        return Result.ok(parsed.value);
-    } catch (cause: unknown) {
-        return Result.err(new XrplManifestDecodeError('invalid_public_key', String(cause)));
-    }
-}
-
-/** Convert validator-list hex public key bytes to a canonical validator signing key. */
-export function validatorSigningKeyFromHex(hexPublicKey: string) {
-    const bytes = validatorPublicKeyBytesFromHex(hexPublicKey);
-    if (Result.isError(bytes)) {
-        return Result.err(bytes.error);
-    }
-    try {
-        const base58 = encodeNodePublic(bytes.value);
-        const parsed = parseValidatorSigningPublicKey(base58);
-        if (Result.isError(parsed)) {
-            return Result.err(new XrplManifestDecodeError('invalid_public_key', parsed.error.message));
-        }
-        return Result.ok(parsed.value);
-    } catch (cause: unknown) {
-        return Result.err(new XrplManifestDecodeError('invalid_public_key', String(cause)));
-    }
-}
-
-function validatorPublicKeyBytesFromHex(hexPublicKey: string): Result<Buffer, XrplManifestDecodeError> {
-    if (!new RegExp(`^[0-9A-Fa-f]{${VALIDATOR_PUBLIC_KEY_HEX_LENGTH}}$`).test(hexPublicKey)) {
-        return Result.err(
-            new XrplManifestDecodeError('invalid_public_key', 'validator public key must be exactly 66 hex characters'),
-        );
-    }
-    return Result.ok(Buffer.from(hexPublicKey, 'hex'));
 }
 
 function decodeManifestFields(serializedManifest: string): Result<DecodedManifestFields, XrplManifestDecodeError> {
@@ -257,15 +207,6 @@ function verifyDecodedManifestFields(fields: DecodedManifestFields): Result<void
         );
     }
     return Result.ok();
-}
-
-/** `ripple-keypairs.verify` throws on malformed signatures or keys; remote data must map to false. */
-export function verifySafely(messageHex: string, signatureHex: string, publicKeyHex: string): boolean {
-    try {
-        return verify(messageHex, signatureHex, publicKeyHex);
-    } catch {
-        return false;
-    }
 }
 
 function serializedManifestToHex(serializedManifest: string): Result<string, XrplManifestDecodeError> {

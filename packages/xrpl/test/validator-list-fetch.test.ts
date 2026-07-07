@@ -1,13 +1,8 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it, jest } from '@jest/globals';
+import { describe, expect, it } from '@jest/globals';
 import { parsePublisherMasterPublicKey, Result } from '@vhs-plus/domain';
-import type { Dispatcher } from 'undici';
-
-const request = jest.fn<(url: string, options?: unknown) => Promise<Dispatcher.ResponseData>>();
-
-jest.unstable_mockModule('undici', () => ({ request }));
-
-const { fetchAndParseValidatorList } = await import('../src/validator-list.ts');
+import { fetchAndParseValidatorList } from '../src/validator-list.ts';
+import type { BoundedHttpResponse, HttpRequester, HttpResponseBody } from '../src/response-body.ts';
 
 const publisherPublicKey = (() => {
     const parsed = parsePublisherMasterPublicKey('ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734');
@@ -17,6 +12,8 @@ const publisherPublicKey = (() => {
     return parsed.value;
 })();
 
+// Minimal stand-in for an undici response body: a paused EventEmitter that pumps its chunks once the
+// reader resumes it, and records the drain (`dump`) calls the bounded-fetch path makes on rejection.
 class FakeBody extends EventEmitter {
     dumpCalls = 0;
     dumpStartedAfterChunks: number | null = null;
@@ -73,31 +70,34 @@ class FakeBody extends EventEmitter {
     }
 }
 
-function mockValidatorListResponse(args: {
+function responseFor(args: {
     readonly body: FakeBody;
     readonly contentLength?: string;
     readonly statusCode?: number;
-}) {
-    request.mockResolvedValueOnce({
+}): BoundedHttpResponse {
+    return {
         statusCode: args.statusCode ?? 200,
-        statusText: 'OK',
         headers: args.contentLength === undefined ? {} : { 'content-length': args.contentLength },
-        body: args.body as unknown as Dispatcher.ResponseData['body'],
-        trailers: {},
-        opaque: null,
-        context: {},
-    });
+        body: args.body as unknown as HttpResponseBody,
+    };
 }
 
-async function fetchList(maxBytes: number) {
-    return fetchAndParseValidatorList({
-        name: null,
-        uri: 'https://example.test/validators.json',
-        publisherPublicKey,
-        timeoutMs: 1000,
-        maxBytes,
-        acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
-    });
+function requesterReturning(response: BoundedHttpResponse): HttpRequester {
+    return async () => response;
+}
+
+async function fetchList(maxBytes: number, requester: HttpRequester) {
+    return fetchAndParseValidatorList(
+        {
+            name: null,
+            uri: 'https://example.test/validators.json',
+            publisherPublicKey,
+            timeoutMs: 1000,
+            maxBytes,
+            acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+        },
+        requester,
+    );
 }
 
 function expectTooLarge(result: Awaited<ReturnType<typeof fetchList>>) {
@@ -111,9 +111,7 @@ function expectTooLarge(result: Awaited<ReturnType<typeof fetchList>>) {
 describe('fetchAndParseValidatorList body bounds', () => {
     it('dumps a response whose content-length is above the byte limit', async () => {
         const body = new FakeBody([Buffer.from('{"too":"large"}')]);
-        mockValidatorListResponse({ body, contentLength: '17' });
-
-        const result = await fetchList(16);
+        const result = await fetchList(16, requesterReturning(responseFor({ body, contentLength: '17' })));
 
         expectTooLarge(result);
         expect(body.dumpCalls).toBe(1);
@@ -123,9 +121,7 @@ describe('fetchAndParseValidatorList body bounds', () => {
     it('rejects a response without content-length before buffering the whole oversized body', async () => {
         const chunks = Array.from({ length: 50 }, () => Buffer.alloc(4));
         const body = new FakeBody(chunks);
-        mockValidatorListResponse({ body });
-
-        const result = await fetchList(4);
+        const result = await fetchList(4, requesterReturning(responseFor({ body })));
 
         expectTooLarge(result);
         expect(body.dumpCalls).toBe(1);
@@ -134,11 +130,49 @@ describe('fetchAndParseValidatorList body bounds', () => {
 
     it('keeps the too-large error when cleanup after overflow fails', async () => {
         const body = new FakeBody([Buffer.alloc(4), Buffer.alloc(4)], { dumpError: new Error('cleanup failed') });
-        mockValidatorListResponse({ body });
-
-        const result = await fetchList(4);
+        const result = await fetchList(4, requesterReturning(responseFor({ body })));
 
         expectTooLarge(result);
         expect(body.dumpCalls).toBe(1);
+    });
+
+    it('maps a non-2xx status to a fetch failure carrying the status code', async () => {
+        const body = new FakeBody([]);
+        const result = await fetchList(16, requesterReturning(responseFor({ body, statusCode: 503 })));
+
+        expect(Result.isError(result)).toBe(true);
+        if (Result.isError(result)) {
+            expect(result.error.reason).toBe('unl_fetch_failed');
+            expect(result.error.message).toBe('HTTP 503');
+        }
+        // The non-2xx body is drained rather than parsed.
+        expect(body.dumpCalls).toBe(1);
+    });
+
+    it('composes the caller signal with the per-fetch timeout so shutdown can cancel the request', async () => {
+        const controller = new AbortController();
+        let captured: AbortSignal | undefined;
+        const requester: HttpRequester = async (_url, options) => {
+            captured = options.signal;
+            return responseFor({ body: new FakeBody([]), statusCode: 503 });
+        };
+
+        await fetchAndParseValidatorList(
+            {
+                name: null,
+                uri: 'https://example.test/validators.json',
+                publisherPublicKey,
+                timeoutMs: 1000,
+                acceptedAt: new Date('2026-07-02T00:00:00.000Z'),
+                signal: controller.signal,
+            },
+            requester,
+        );
+
+        expect(captured).toBeInstanceOf(AbortSignal);
+        expect(captured?.aborted).toBe(false);
+        // Aborting the caller signal aborts the composite the request was given.
+        controller.abort();
+        expect(captured?.aborted).toBe(true);
     });
 });

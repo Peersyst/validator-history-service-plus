@@ -1,13 +1,7 @@
-import type { ManifestSequence, NodePublicKey, ValidatorSigningPublicKey } from '@vhs-plus/domain';
+import type { ManifestSequence, ValidatorSigningPublicKey } from '@vhs-plus/domain';
 
 /** The public XRPL streams this observer subscribes to. */
 export type StreamName = 'ledger' | 'validations' | 'manifests';
-
-/** One WebSocket endpoint resolved for a node. The URL is connection context, never node identity. */
-export interface StreamEndpoint {
-    readonly nodePublicKey: NodePublicKey;
-    readonly url: string;
-}
 
 /**
  * One `validationReceived` stream payload, structurally parsed from wire fields. Two values leave
@@ -36,15 +30,15 @@ export interface RawValidationMessage {
     readonly networkId: number | null;
 }
 
-/** One `ledgerClosed` stream payload. Fee and reserve fields are parsed but ignored here. */
+/**
+ * One `ledgerClosed` stream payload. Fee and reserve parameters are deliberately not carried; the
+ * observer records ledger close facts, not the chain's economic parameters.
+ */
 export interface RawLedgerClosedMessage {
     readonly ledgerIndex: number;
     readonly ledgerHash: string;
     readonly ledgerTime: number;
     readonly txnCount: number;
-    readonly feeBase: number | null;
-    readonly reserveBase: number | null;
-    readonly reserveInc: number | null;
     readonly networkId: number | null;
 }
 

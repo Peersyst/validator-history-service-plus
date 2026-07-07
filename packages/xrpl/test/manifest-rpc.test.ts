@@ -1,11 +1,12 @@
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from '@jest/globals';
 import { Result, type ValidatorMasterPublicKey } from '@vhs-plus/domain';
-import { validatorMasterKeyFromHex } from '../src/manifest.ts';
+import { validatorMasterKeyFromHex } from '../src/keys.ts';
 import { fetchManifestRpc } from '../src/manifest-rpc.ts';
+import type { BoundedHttpResponse, HttpRequester, HttpResponseBody } from '../src/response-body.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const rippleList = JSON.parse(readFileSync(join(here, 'fixtures/ripple-vl.json'), 'utf8')) as {
@@ -14,11 +15,6 @@ const rippleList = JSON.parse(readFileSync(join(here, 'fixtures/ripple-vl.json')
 
 interface ValidatorListBlob {
     readonly validators: readonly { readonly validation_public_key: string; readonly manifest: string }[];
-}
-
-interface TestServer {
-    readonly url: string;
-    close(): Promise<void>;
 }
 
 function rippleValidators(): ValidatorListBlob['validators'] {
@@ -39,57 +35,104 @@ function aRequestedKey(): ValidatorMasterPublicKey {
     return key.value;
 }
 
-async function startRpcServer(body: unknown, statusCode: number = 200): Promise<TestServer> {
-    const server = createServer((request, response) => {
-        request.resume();
-        response.writeHead(statusCode, { 'content-type': 'application/json' });
-        response.end(JSON.stringify(body));
-    });
-    await new Promise<void>((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(0, '127.0.0.1', () => {
-            server.off('error', reject);
-            resolve();
-        });
-    });
-    const address = server.address();
-    if (address === null || typeof address === 'string') {
-        throw new Error('test server did not bind to TCP');
+// Minimal stand-in for an undici response body: a paused EventEmitter that pumps its single chunk
+// once the reader resumes it, and drains via `dump` when the bounded-fetch path rejects.
+class FakeBody extends EventEmitter {
+    dumpCalls = 0;
+    private emitted = false;
+    private paused = true;
+
+    constructor(private readonly chunk: Buffer | null) {
+        super();
     }
+
+    resume(): this {
+        this.paused = false;
+        void this.pump();
+        return this;
+    }
+
+    pause(): this {
+        this.paused = true;
+        return this;
+    }
+
+    async dump(): Promise<void> {
+        this.dumpCalls += 1;
+    }
+
+    private async pump(): Promise<void> {
+        if (this.emitted || this.paused) {
+            return;
+        }
+        this.emitted = true;
+        if (this.chunk !== null) {
+            this.emit('data', this.chunk);
+            await Promise.resolve();
+        }
+        this.emit('end');
+    }
+}
+
+function responseFor(args: {
+    readonly body: unknown;
+    readonly statusCode?: number;
+    readonly contentLength?: string;
+}): BoundedHttpResponse {
+    const chunk = args.body === undefined ? null : Buffer.from(JSON.stringify(args.body), 'utf8');
     return {
-        url: `http://127.0.0.1:${address.port}`,
-        close: () =>
-            new Promise<void>((resolve, reject) => {
-                server.close((error) => {
-                    if (error) {
-                        reject(error);
-                        return;
-                    }
-                    resolve();
-                });
-            }),
+        statusCode: args.statusCode ?? 200,
+        headers: args.contentLength === undefined ? {} : { 'content-length': args.contentLength },
+        body: new FakeBody(chunk) as unknown as HttpResponseBody,
     };
 }
 
+function requesterReturning(response: BoundedHttpResponse): HttpRequester {
+    return async () => response;
+}
+
 describe('fetchManifestRpc', () => {
-    it('rejects a response body above the byte bound without buffering it whole', async () => {
+    it('rejects a streamed body above the byte bound without buffering it whole', async () => {
         // Just over the 1_000_000-byte cap: valid JSON, but hostile in size for a one-manifest RPC.
         const oversized = { result: { manifest: 'A'.repeat(1_000_001) } };
-        const server = await startRpcServer(oversized);
-        try {
-            const result = await fetchManifestRpc({
-                url: server.url,
-                publicKey: aRequestedKey(),
-                timeoutMs: 5000,
-            });
+        const result = await fetchManifestRpc(
+            { url: 'http://rpc.test', publicKey: aRequestedKey(), timeoutMs: 5000 },
+            requesterReturning(responseFor({ body: oversized })),
+        );
 
-            expect(Result.isError(result)).toBe(true);
-            if (Result.isError(result)) {
-                expect(result.error.reason).toBe('manifest_rpc_failed');
-                expect(result.error.message).toBe('manifest RPC response is too large');
-            }
-        } finally {
-            await server.close();
+        expect(Result.isError(result)).toBe(true);
+        if (Result.isError(result)) {
+            expect(result.error.reason).toBe('manifest_rpc_failed');
+            expect(result.error.message).toBe('manifest RPC response is too large');
+        }
+    });
+
+    it('rejects an over-cap body announced by content-length before buffering it', async () => {
+        // A tiny body, but a content-length header claiming it exceeds the cap: the precheck must
+        // reject it up front. Without the precheck the small body would parse and fail elsewhere.
+        const response = responseFor({ body: { result: {} }, contentLength: '1000001' });
+        const result = await fetchManifestRpc(
+            { url: 'http://rpc.test', publicKey: aRequestedKey(), timeoutMs: 5000 },
+            requesterReturning(response),
+        );
+
+        expect(Result.isError(result)).toBe(true);
+        if (Result.isError(result)) {
+            expect(result.error.reason).toBe('manifest_rpc_failed');
+            expect(result.error.message).toBe('manifest RPC response is too large');
+        }
+    });
+
+    it('maps a non-2xx status to an rpc failure carrying the status code', async () => {
+        const result = await fetchManifestRpc(
+            { url: 'http://rpc.test', publicKey: aRequestedKey(), timeoutMs: 5000 },
+            requesterReturning(responseFor({ body: { error: 'boom' }, statusCode: 500 })),
+        );
+
+        expect(Result.isError(result)).toBe(true);
+        if (Result.isError(result)) {
+            expect(result.error.reason).toBe('manifest_rpc_failed');
+            expect(result.error.message).toBe('HTTP 500');
         }
     });
 
@@ -103,65 +146,47 @@ describe('fetchManifestRpc', () => {
         if (Result.isError(requestedMasterKey)) {
             throw requestedMasterKey.error;
         }
-        const server = await startRpcServer({ result: { manifest: entry.manifest } });
-        try {
-            const result = await fetchManifestRpc({
-                url: server.url,
-                publicKey: requestedMasterKey.value,
-                timeoutMs: 1000,
-            });
+        const result = await fetchManifestRpc(
+            { url: 'http://rpc.test', publicKey: requestedMasterKey.value, timeoutMs: 1000 },
+            requesterReturning(responseFor({ body: { result: { manifest: entry.manifest } } })),
+        );
 
-            expect(Result.isError(result)).toBe(false);
-            if (!Result.isError(result)) {
-                // The decoded manifest keys on the same validator master key that was requested.
-                expect(result.value.masterKey).toBe(requestedMasterKey.value);
-                // Fixture entries are live, non-revocation manifests, so signing evidence is present.
-                expect(result.value.signingKey).not.toBeNull();
-                expect(result.value.revoked).toBe(false);
-                // manifestHex is the canonical hex re-encoding used downstream as identity evidence.
-                expect(result.value.manifestHex).not.toBeNull();
-                expect(result.value.manifestHex.length).toBeGreaterThan(0);
-            }
-        } finally {
-            await server.close();
+        expect(Result.isError(result)).toBe(false);
+        if (!Result.isError(result)) {
+            // The decoded manifest keys on the same validator master key that was requested.
+            expect(result.value.masterKey).toBe(requestedMasterKey.value);
+            // Fixture entries are live, non-revocation manifests, so signing evidence is present.
+            expect(result.value.signingKey).not.toBeNull();
+            expect(result.value.revoked).toBe(false);
+            // manifestHex is the canonical hex re-encoding used downstream as identity evidence.
+            expect(result.value.manifestHex).not.toBeNull();
+            expect(result.value.manifestHex.length).toBeGreaterThan(0);
         }
     });
 
     it('rejects a response whose result carries no manifest field', async () => {
-        const server = await startRpcServer({ result: {} });
-        try {
-            const result = await fetchManifestRpc({
-                url: server.url,
-                publicKey: aRequestedKey(),
-                timeoutMs: 1000,
-            });
+        const result = await fetchManifestRpc(
+            { url: 'http://rpc.test', publicKey: aRequestedKey(), timeoutMs: 1000 },
+            requesterReturning(responseFor({ body: { result: {} } })),
+        );
 
-            expect(Result.isError(result)).toBe(true);
-            if (Result.isError(result)) {
-                expect(result.error.reason).toBe('manifest_rpc_not_found');
-            }
-        } finally {
-            await server.close();
+        expect(Result.isError(result)).toBe(true);
+        if (Result.isError(result)) {
+            expect(result.error.reason).toBe('manifest_rpc_not_found');
         }
     });
 
     it('rejects a body that is not a JSON object', async () => {
-        // startRpcServer JSON-stringifies whatever it gets, so a plain string serializes to a JSON
-        // string that parses back to a non-object and hits the "RPC response must be an object" branch.
-        const server = await startRpcServer('not-an-object');
-        try {
-            const result = await fetchManifestRpc({
-                url: server.url,
-                publicKey: aRequestedKey(),
-                timeoutMs: 1000,
-            });
+        // A plain string serializes to a JSON string that parses back to a non-object and hits the
+        // "RPC response must be an object" branch.
+        const result = await fetchManifestRpc(
+            { url: 'http://rpc.test', publicKey: aRequestedKey(), timeoutMs: 1000 },
+            requesterReturning(responseFor({ body: 'not-an-object' })),
+        );
 
-            expect(Result.isError(result)).toBe(true);
-            if (Result.isError(result)) {
-                expect(result.error.reason).toBe('manifest_rpc_invalid');
-            }
-        } finally {
-            await server.close();
+        expect(Result.isError(result)).toBe(true);
+        if (Result.isError(result)) {
+            expect(result.error.reason).toBe('manifest_rpc_invalid');
         }
     });
 
@@ -176,20 +201,33 @@ describe('fetchManifestRpc', () => {
         if (Result.isError(requestedMasterKey)) {
             throw requestedMasterKey.error;
         }
-        const server = await startRpcServer({ result: { manifest: manifestEntry.manifest } });
-        try {
-            const result = await fetchManifestRpc({
-                url: server.url,
-                publicKey: requestedMasterKey.value,
-                timeoutMs: 1000,
-            });
+        const result = await fetchManifestRpc(
+            { url: 'http://rpc.test', publicKey: requestedMasterKey.value, timeoutMs: 1000 },
+            requesterReturning(responseFor({ body: { result: { manifest: manifestEntry.manifest } } })),
+        );
 
-            expect(Result.isError(result)).toBe(true);
-            if (Result.isError(result)) {
-                expect(result.error.reason).toBe('manifest_rpc_key_mismatch');
-            }
-        } finally {
-            await server.close();
+        expect(Result.isError(result)).toBe(true);
+        if (Result.isError(result)) {
+            expect(result.error.reason).toBe('manifest_rpc_key_mismatch');
         }
+    });
+
+    it('composes the caller signal with the per-fetch timeout so shutdown can cancel the request', async () => {
+        const controller = new AbortController();
+        let captured: AbortSignal | undefined;
+        const requester: HttpRequester = async (_url, options) => {
+            captured = options.signal;
+            return responseFor({ body: { error: 'boom' }, statusCode: 500 });
+        };
+
+        await fetchManifestRpc(
+            { url: 'http://rpc.test', publicKey: aRequestedKey(), timeoutMs: 1000, signal: controller.signal },
+            requester,
+        );
+
+        expect(captured).toBeInstanceOf(AbortSignal);
+        expect(captured?.aborted).toBe(false);
+        controller.abort();
+        expect(captured?.aborted).toBe(true);
     });
 });

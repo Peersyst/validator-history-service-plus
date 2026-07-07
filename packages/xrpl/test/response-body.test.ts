@@ -1,7 +1,12 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from '@jest/globals';
 import { Result } from '@vhs-plus/domain';
-import { readBoundedResponseBody, type HttpResponseBody } from '../src/response-body.ts';
+import {
+    fetchBoundedBody,
+    readBoundedResponseBody,
+    type BoundedHttpResponse,
+    type HttpResponseBody,
+} from '../src/response-body.ts';
 
 // Minimal stand-in for an undici response body: an EventEmitter that also records the flow-control
 // and drain calls readBoundedResponseBody makes. Events are emitted by the test after the reader has
@@ -86,5 +91,71 @@ describe('readBoundedResponseBody', () => {
             throw new Error('expected stream_error to win');
         }
         expect(result.error).toEqual({ kind: 'stream_error', cause });
+    });
+});
+
+function responseWith(args: {
+    readonly statusCode: number;
+    readonly headers?: Record<string, string>;
+    readonly body: FakeBody;
+}): BoundedHttpResponse {
+    return {
+        statusCode: args.statusCode,
+        headers: args.headers ?? {},
+        body: asBody(args.body),
+    };
+}
+
+describe('fetchBoundedBody', () => {
+    it('buffers a within-bound 2xx body and returns it', async () => {
+        const body = new FakeBody();
+        const pending = fetchBoundedBody(responseWith({ statusCode: 200, body }), 16);
+        body.emit('data', Buffer.from('hi'));
+        body.emit('end');
+
+        const result = await pending;
+        expect(result).toEqual({ kind: 'ok', body: Buffer.from('hi') });
+    });
+
+    it('reports a non-2xx status and drains the body without reading it', async () => {
+        const body = new FakeBody();
+        const result = await fetchBoundedBody(responseWith({ statusCode: 503, body }), 16);
+
+        expect(result).toEqual({ kind: 'http_error', statusCode: 503 });
+        expect(body.dumpCount).toBe(1);
+        // A non-2xx body is drained, never resumed for buffering.
+        expect(body.resumed).toBe(false);
+    });
+
+    it('rejects an over-cap body announced by content-length before buffering it', async () => {
+        const body = new FakeBody();
+        const result = await fetchBoundedBody(
+            responseWith({ statusCode: 200, headers: { 'content-length': '100' }, body }),
+            16,
+        );
+
+        expect(result).toEqual({ kind: 'too_large' });
+        expect(body.dumpCount).toBe(1);
+        expect(body.resumed).toBe(false);
+    });
+
+    it('rejects a streamed body that exceeds the byte bound', async () => {
+        const body = new FakeBody();
+        const pending = fetchBoundedBody(responseWith({ statusCode: 200, body }), 8);
+        body.emit('data', Buffer.alloc(9, 1));
+
+        const result = await pending;
+        expect(result).toEqual({ kind: 'too_large' });
+        expect(body.dumpCount).toBe(1);
+    });
+
+    it('surfaces a stream error with its cause', async () => {
+        const body = new FakeBody();
+        const pending = fetchBoundedBody(responseWith({ statusCode: 200, body }), 16);
+        const cause = new Error('socket hang up');
+        body.emit('error', cause);
+
+        const result = await pending;
+        expect(result).toEqual({ kind: 'stream_error', cause });
     });
 });

@@ -160,9 +160,6 @@ describe('parseStreamMessage', () => {
             ledgerHash: 'D382A045346FC1BA91E0D7DECFA5B0FA5D6B7B024BEAC2F64931C57014E4F01E',
             ledgerTime: 836253971,
             txnCount: 31,
-            feeBase: 10,
-            reserveBase: 1000000,
-            reserveInc: 200000,
             networkId: 0,
         });
     });

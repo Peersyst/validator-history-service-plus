@@ -10,8 +10,6 @@ import {
 import type { Component } from '../runtime/lifecycle.ts';
 import type { Logger } from '../runtime/logger.ts';
 
-export type { PersistFactBatch };
-
 export interface FactWriter {
     enqueue(fact: Fact): void;
 }

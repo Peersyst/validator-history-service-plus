@@ -1,9 +1,10 @@
-import { Result, type ManifestObservation, type UnlSnapshotObservation } from '@vhs-plus/domain';
+import { Result, type UnlSnapshotObservation } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, makeIdentityIngestionRejectedEvent } from '@vhs-plus/facts';
 import { fetchAndParseValidatorList, type ParsedUnlSnapshot, type ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
-import type { FactWriter } from '../../writer/index.ts';
+import type { FactWriter } from '../../writer/writer.ts';
+import type { ManifestCacheSink } from '../identity/accepted-manifest.ts';
 import type { UnlStore, UnlStoreError } from './store.ts';
 
 export type UnlFetchError = Error & { readonly reason: string };
@@ -17,10 +18,6 @@ export type FetchUnlSnapshots = (
     opts: FetchUnlSnapshotsOptions,
 ) => Promise<Result<readonly ParsedUnlSnapshot[], UnlFetchError>>;
 
-export interface ManifestSink {
-    applyManifest(manifest: ManifestObservation): void;
-}
-
 export interface UnlTaskDeps {
     readonly publishers: readonly ValidatorListPublisherConfig[];
     readonly intervalMs: number;
@@ -28,7 +25,7 @@ export interface UnlTaskDeps {
     readonly concurrency: number;
     readonly writer: FactWriter;
     readonly store: UnlStore;
-    readonly signingKeys: ManifestSink;
+    readonly signingKeys: ManifestCacheSink;
     readonly logger: Logger;
     readonly now: () => Date;
     readonly fetchUnlSnapshots?: FetchUnlSnapshots;

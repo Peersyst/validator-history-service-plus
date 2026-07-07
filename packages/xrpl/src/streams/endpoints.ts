@@ -1,4 +1,4 @@
-import { hostForUrl, isPublicIp } from '../crawl/ip.ts';
+import { hostForUrl, isPublicIp } from '../ip.ts';
 
 /** Protocol and port fanout used to probe one candidate IP for a usable WebSocket endpoint. */
 export interface StreamEndpointDefaults {

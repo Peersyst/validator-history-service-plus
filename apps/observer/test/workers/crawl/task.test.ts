@@ -5,8 +5,8 @@ import type { CrawlFetcher, RawCrawl } from '@vhs-plus/xrpl';
 import { createCrawlTask } from '../../../src/workers/crawl/task.ts';
 import type { CrawlStore } from '../../../src/workers/crawl/store.ts';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
+import { silentLogger } from '../../support/logger.ts';
 
-const silentLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const now = (): Date => new Date('2026-05-01T00:00:00.000Z');
 const ctx = { task: 'crawler', signal: new AbortController().signal, logger: silentLogger };
 const crawlId = (): CrawlRunId => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { isPublicIp, toIPv4Address } from '../../src/crawl/ip.ts';
+import { isPublicIp, toIPv4Address } from '../src/ip.ts';
 
 describe('toIPv4Address', () => {
     it('strips the IPv6-mapped IPv4 prefix', () => {

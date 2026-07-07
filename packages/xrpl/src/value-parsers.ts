@@ -58,11 +58,6 @@ export function toNumberOrNull(value: unknown): number | null {
     return null;
 }
 
-export function toIntOrNull(value: unknown): number | null {
-    const n = toNumberOrNull(value);
-    return n === null ? null : Math.trunc(n);
-}
-
 /**
  * Coerce to a non-negative safe integer, rejecting fractional, negative, and unsafe magnitudes.
  * Ledger indexes and manifest sequences are counts that must never silently truncate or lose

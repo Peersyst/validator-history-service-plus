@@ -11,17 +11,6 @@ export interface CollectorEvent {
     readonly count?: number | null;
 }
 
-/** Diagnostic events the writer itself emits. `kind` stays an open set at the DB. */
-export const WriterEvent = {
-    kind: 'writer_backpressure',
-    reason: 'buffer_over_capacity',
-} as const;
-
-/** Diagnostic the writer emits when one table's flush has failed enough consecutive times to be stalled. */
-export const WriterFlushStalledEvent = {
-    kind: 'writer_flush_stalled',
-} as const;
-
 /**
  * Stable collector-event reasons owned by the observer and persistence layers: store conflicts,
  * off-cadence flag signals, unresolved signing keys, and similar observer-internal outcomes.
@@ -55,9 +44,9 @@ export function makeBackpressureEvent(args: { observedAt: Date; dropped: number 
         table: 'collector_event',
         payload: {
             observedAt: args.observedAt,
-            kind: WriterEvent.kind,
+            kind: 'writer_backpressure',
             subject: 'sample',
-            reason: WriterEvent.reason,
+            reason: 'buffer_over_capacity',
             count: args.dropped,
         },
     };
@@ -78,7 +67,7 @@ export function makeWriterFlushStalledEvent(args: {
         table: 'collector_event',
         payload: {
             observedAt: args.observedAt,
-            kind: WriterFlushStalledEvent.kind,
+            kind: 'writer_flush_stalled',
             subject: args.table,
             count: args.consecutiveFailures,
         },
@@ -87,11 +76,11 @@ export function makeWriterFlushStalledEvent(args: {
 
 /**
  * Build the diagnostic payload emitted when identity ingestion rejects or quarantines evidence.
- * `reason` is an open string on purpose, like `kind`: each reason vocabulary is owned by its
- * producing layer (the xrpl closed unions for wire-parse failures, this package's
- * `IdentityIngestionEventReason` for observer and persistence outcomes), and the DB column is an
- * open set. The producer's string is forwarded verbatim so a rename there stays compiler-checked
- * at its source instead of drifting from a second registry here.
+ * `reason` is an open string on purpose, like `kind`, and the DB column stays an open set. Closed
+ * wire-parse unions stay in packages/xrpl and flow through verbatim, so a rename there cannot
+ * silently diverge from a mirror here. Observer and persistence reasons are pooled in
+ * `IdentityIngestionEventReason` because facts is the one contract layer both depend on, and some
+ * (e.g. `unlSequenceConflict`) genuinely straddle the observer/postgres seam.
  */
 export function identityIngestionRejection(args: {
     readonly observedAt: Date;
@@ -251,8 +240,8 @@ export function makeStreamLedgerRejectedEvent(args: {
  * Build the diagnostic fact for a validation the supervisor dropped at the hot-window ingestion guard,
  * before it could reach the ledger-range-partitioned table. `subject` carries the reporting node so the
  * source is attributable, `reason` is the stable drop cause owned by the quorum's admission gate (see
- * ledger-quorum in the observer, per this file's rule that reason vocabularies stay with their producer),
- * and `ledgerIndex` records the out-of-window index. `count` stays 1 (one dropped fact) so a burst of drops
+ * ledger-quorum in the observer, an observer vocabulary carried through the open `reason` field per this
+ * file's rule), and `ledgerIndex` records the out-of-window index. `count` stays 1 (one dropped fact) so a burst of drops
  * groups by kind and reason under SQL aggregation, exactly like the other counted stream diagnostics.
  */
 export function makeStreamValidationRejectedEvent(args: {

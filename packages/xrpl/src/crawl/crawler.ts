@@ -1,6 +1,6 @@
-import { endpointObservationReplaces } from '@vhs-plus/domain';
+import { observationProvenanceReplaces } from '@vhs-plus/domain';
 import type { CrawlIncompleteReason, CrawlResult, NodeObservation, NodePublicKey } from '@vhs-plus/domain';
-import { isPublicIp, toIPv4Address } from './ip.ts';
+import { isPublicIp, toIPv4Address } from '../ip.ts';
 import { ledgerInRange, parseCompleteLedgers } from './ledger-range.ts';
 import { createSemaphore } from './semaphore.ts';
 import type {
@@ -38,7 +38,7 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
         const existing = streamCandidates.get(key);
         if (
             existing !== undefined &&
-            !endpointObservationReplaces({ direct: existing.source === 'direct' }, { direct: source === 'direct' })
+            !observationProvenanceReplaces({ direct: existing.source === 'direct' }, { direct: source === 'direct' })
         ) {
             return;
         }

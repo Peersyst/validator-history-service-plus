@@ -23,7 +23,7 @@ export function createStreamCandidateRegistry(): StreamCandidateRegistry {
         /**
          * Merge one successful crawl snapshot into the registry. Seam contract: the snapshot carries at
          * most one candidate per node key. The crawler owns that guarantee: `recordCandidate` already
-         * folds observations to one preferred IP per node key through `endpointObservationReplaces`
+         * folds observations to one preferred IP per node key through `observationProvenanceReplaces`
          * (direct beats listed, latest wins), so the preference verdict has a single owner upstream and
          * must not be re-applied here. Re-folding would duplicate that policy silently, and a producer
          * that stopped deduplicating would be absorbed instead of noticed, so a duplicate key is a
