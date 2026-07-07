@@ -1,11 +1,23 @@
 // Domain-only rules for node coverage history observations. Callers provide the current coverage
 // row and this module returns the verdict: insert the first epoch, refresh coverage in place, or
 // open a new prune epoch. The store owns coverage state, and IO stays at that boundary.
-import type { NodeCoverageObservation } from './observations.ts';
+import type { NodePublicKey } from './values/node-public-key.ts';
 
-/** A changelog row is appended on the first observed value or when the value changes. */
-export function firstObservationOrChanged(prev: string | undefined, next: string): boolean {
-    return prev === undefined || prev !== next;
+/**
+ * One node's ledger coverage at one crawl. Unlike the changelogs this is not a queued fact: it goes
+ * through the store facade, which reads the node's current coverage row and updates it in place or
+ * opens a new prune epoch (see {@link decideNodeCoverage}). `direct` lets the store keep a stale
+ * lister from opening a false prune epoch. Coverage fields are null when the source did not report
+ * `complete_ledgers`.
+ */
+export interface NodeCoverageObservation {
+    readonly nodePublicKey: NodePublicKey;
+    readonly observedAt: Date;
+    readonly direct: boolean;
+    readonly oldestLedger: number | null;
+    readonly newestLedger: number | null;
+    readonly ledgerRanges: number | null;
+    readonly ledgerCount: number | null;
 }
 
 /** The current coverage row fields the prune decision needs. */
@@ -55,6 +67,15 @@ export type NodeCoverageDecision =
  * - current span unknown -> fill it in place (unknown to known is not a prune).
  * - both spans known and `oldest`/`ranges` differ -> open a new prune epoch.
  * - otherwise -> update the current row's `newest`/`count`/`last_seen` in place.
+ *
+ * Forward-only is a within-epoch rule. The `update` branch never moves `newest`/`count` backward,
+ * because a stale lister must not pull a live epoch's liveness backward. Opening a prune epoch is the
+ * one exemption: the new epoch takes the observation's whole span, `newest`/`count` included, as
+ * authoritative. Only a direct reading reaches this branch (`qualified` above gates it), so the node
+ * itself just reported its own prune state, and a second-hand lister can never open an epoch. Taking
+ * that first-hand span as-is is the observer-relative truth for a fresh epoch, so the branch
+ * deliberately does not reuse `advanceCoverage`: its non-advancing arm would pair the superseded
+ * epoch's `newest`/`count` with the new epoch's `oldest`/`ranges`, an internally inconsistent row.
  */
 export function decideNodeCoverage(
     current: NodeCoverageCurrent | undefined,

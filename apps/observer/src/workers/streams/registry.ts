@@ -20,23 +20,31 @@ export function createStreamCandidateRegistry(): StreamCandidateRegistry {
     const entries = new Map<string, { candidate: StreamEndpointCandidate; misses: number }>();
 
     return {
+        /**
+         * Merge one successful crawl snapshot into the registry. Seam contract: the snapshot carries at
+         * most one candidate per node key. The crawler owns that guarantee: `recordCandidate` already
+         * folds observations to one preferred IP per node key through `observationProvenanceReplaces`
+         * (direct beats listed, latest wins), so the preference verdict has a single owner upstream and
+         * must not be re-applied here. Re-folding would duplicate that policy silently, and a producer
+         * that stopped deduplicating would be absorbed instead of noticed, so a duplicate key is a
+         * broken contract we fail loudly on. Each present key resets its miss counter and takes the
+         * snapshot's value outright (the newest sighting wins). Absent keys age out after
+         * MAX_CONSECUTIVE_MISSES so a partial crawl does not evict the slice it failed to list.
+         */
         applyCrawlSnapshot(candidates) {
-            // Dedupe the incoming snapshot by node key: a direct crawl IP wins over a listed IP,
-            // and the latest sighting wins within the same source strength.
-            const incoming = new Map<string, StreamEndpointCandidate>();
+            const present = new Set<string>();
             for (const candidate of candidates) {
-                const existing = incoming.get(candidate.nodePublicKey);
-                if (existing !== undefined && existing.source === 'direct' && candidate.source === 'listed') {
-                    continue;
+                if (present.has(candidate.nodePublicKey)) {
+                    throw new Error(
+                        `duplicate stream candidate for node key ${candidate.nodePublicKey}: ` +
+                            'the crawl producer must fold to one candidate per node key before applying a snapshot',
+                    );
                 }
-                incoming.set(candidate.nodePublicKey, candidate);
-            }
-
-            for (const [key, candidate] of incoming) {
-                entries.set(key, { candidate, misses: 0 });
+                present.add(candidate.nodePublicKey);
+                entries.set(candidate.nodePublicKey, { candidate, misses: 0 });
             }
             for (const [key, entry] of entries) {
-                if (incoming.has(key)) {
+                if (present.has(key)) {
                     continue;
                 }
                 entry.misses += 1;

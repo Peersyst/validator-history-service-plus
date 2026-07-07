@@ -1,17 +1,31 @@
 import { describe, it, expect } from '@jest/globals';
 import {
     isCrawlIncompleteResult,
+    parseAmendmentId,
     parseLedgerHash,
     parseLedgerIndex,
+    parseManifestSequence,
     parseNodePublicKey,
-    parseValidatorPublicKey,
+    parseValidatorMasterPublicKey,
+    parseValidatorSigningPublicKey,
+    parseXrplServerVersion,
     Result,
 } from '@vhs-plus/domain';
 import {
+    identityIngestionRejection,
     makeBackpressureEvent,
     makeCrawlIncompleteEvent,
+    makeIdentityIngestionRejectedEvent,
     makeStreamConnectFailedEvent,
+    makeStreamDisconnectedEvent,
+    makeStreamLedgerRejectedEvent,
     makeStreamMessageRejectedEvent,
+    makeStreamReconnectScheduledEvent,
+    makeStreamSessionSupersededEvent,
+    makeStreamSubscribeFailedEvent,
+    makeStreamSubscribedEvent,
+    makeStreamValidationRejectedEvent,
+    makeWriterFlushStalledEvent,
     shapeByTable,
     type FactForTable,
 } from '../src/index.ts';
@@ -35,7 +49,7 @@ function ledgerHash(value: string) {
 }
 
 function validatorKey(value: string) {
-    const result = parseValidatorPublicKey(value);
+    const result = parseValidatorMasterPublicKey(value);
     if (Result.isError(result)) {
         throw result.error;
     }
@@ -50,26 +64,58 @@ function nodeKey(value: string) {
     return result.value;
 }
 
+function signingKey(value: string) {
+    const result = parseValidatorSigningPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function manifestSeq(value: number) {
+    const result = parseManifestSequence(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function amendmentId(value: string) {
+    const result = parseAmendmentId(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function serverVersion(value: string) {
+    const result = parseXrplServerVersion(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
 // Captured from the public validations stream of a real node.
 const capturedMasterKey = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
+const capturedSigningKey = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc';
 
 describe('fact', () => {
     it('fact envelope is constructible and carries its fields', () => {
         const fact: FactForTable<'validation'> = {
             table: 'validation',
-            observedAt: new Date('2026-06-25T00:00:00.000Z'),
             payload: {
                 validatorMasterKey: validatorKey(capturedMasterKey),
                 ledgerIndex: ledgerIndex(42),
                 ledgerHash: ledgerHash(canonicalLedgerHash),
                 status: 'full',
+                signingTime: null,
                 arrivalTime: new Date('2026-06-25T00:00:01.000Z'),
             },
         };
 
         expect(fact.table).toBe('validation');
         expect(shapeByTable[fact.table]).toBe('sample');
-        expect(fact.observedAt.toISOString()).toBe('2026-06-25T00:00:00.000Z');
         expect(fact.payload.ledgerIndex).toBe(42);
     });
 
@@ -77,9 +123,9 @@ describe('fact', () => {
         expect(shapeByTable).toEqual({
             ledger: 'sample',
             validation: 'sample',
-            node_version: 'changelog',
-            node_state: 'changelog',
             manifest: 'changelog',
+            validator_status: 'changelog',
+            amendment_vote: 'changelog',
             observer_status: 'sample',
             collector_event: 'sample',
         });
@@ -98,6 +144,21 @@ describe('fact', () => {
             subject: 'sample',
             reason: 'buffer_over_capacity',
             count: 7,
+        });
+    });
+
+    it('builds writer flush stalled events keyed by table with the failure streak', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+
+        const fact = makeWriterFlushStalledEvent({ observedAt, table: 'validation', consecutiveFailures: 5 });
+
+        expect(fact.table).toBe('collector_event');
+        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'writer_flush_stalled',
+            subject: 'validation',
+            count: 5,
         });
     });
 
@@ -122,17 +183,30 @@ describe('fact', () => {
         });
     });
 
+    it('builds identity ingestion rejection payloads and facts', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const payload = identityIngestionRejection({ observedAt, subject: capturedMasterKey, reason: 'test_reason' });
+        const fact = makeIdentityIngestionRejectedEvent({
+            observedAt,
+            subject: capturedMasterKey,
+            reason: 'test_reason',
+        });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toEqual(payload);
+    });
+
     it('manifest facts are changelog-shaped envelopes narrowed by their table', () => {
         const fact: FactForTable<'manifest'> = {
             table: 'manifest',
-            observedAt: new Date('2026-06-25T00:00:00.000Z'),
             payload: {
                 masterKey: validatorKey(capturedMasterKey),
-                seq: 4,
+                seq: manifestSeq(4),
                 observedAt: new Date('2026-06-25T00:00:00.000Z'),
-                signingKey: null,
+                signingKey: signingKey(capturedSigningKey),
                 domain: 'example.com',
                 revoked: false,
+                manifestHex: null,
             },
         };
 
@@ -141,11 +215,36 @@ describe('fact', () => {
         expect(fact.payload.seq).toBe(4);
     });
 
+    it('validator status and amendment vote facts are changelog-shaped', () => {
+        const observedAt = new Date('2026-06-25T00:00:00.000Z');
+        const flagLedgerIndex = ledgerIndex(256);
+        const statusFact: FactForTable<'validator_status'> = {
+            table: 'validator_status',
+            payload: {
+                validatorMasterKey: validatorKey(capturedMasterKey),
+                changedAt: observedAt,
+                version: serverVersion('1745990418282389504'),
+                flagLedgerIndex,
+            },
+        };
+        const voteFact: FactForTable<'amendment_vote'> = {
+            table: 'amendment_vote',
+            payload: {
+                validatorMasterKey: validatorKey(capturedMasterKey),
+                amendmentIds: [amendmentId('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')],
+                changedAt: observedAt,
+                flagLedgerIndex,
+            },
+        };
+
+        expect(shapeByTable[statusFact.table]).toBe('changelog');
+        expect(shapeByTable[voteFact.table]).toBe('changelog');
+    });
+
     it('observer status facts are sample-shaped envelopes narrowed by their table', () => {
         const observedAt = new Date('2026-06-25T00:00:00.000Z');
         const fact: FactForTable<'observer_status'> = {
             table: 'observer_status',
-            observedAt,
             payload: {
                 observedAt,
                 connectedNodes: 0,
@@ -181,6 +280,86 @@ describe('fact', () => {
         });
     });
 
+    it('builds aggregate stream subscribe failure events keyed by node public key', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamSubscribeFailedEvent({
+            observedAt,
+            nodePublicKey: key,
+            reason: 'subscribe_timeout',
+            attemptedUrls: 4,
+        });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_subscribe_failed',
+            subject: key,
+            reason: 'subscribe_timeout',
+            count: 4,
+        });
+    });
+
+    it('builds stream disconnected events keyed by node public key with a close reason', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamDisconnectedEvent({ observedAt, nodePublicKey: key, reason: 'socket_closed' });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_disconnected',
+            subject: key,
+            reason: 'socket_closed',
+        });
+    });
+
+    it('builds stream reconnect scheduled events keyed by node public key with the retry count', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamReconnectScheduledEvent({ observedAt, nodePublicKey: key, retryCount: 3 });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_reconnect_scheduled',
+            subject: key,
+            count: 3,
+        });
+    });
+
+    it('builds stream subscribed events keyed by node public key', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamSubscribedEvent({ observedAt, nodePublicKey: key });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_subscribed',
+            subject: key,
+        });
+    });
+
+    it('builds stream session superseded events keyed by node public key with the superseded reason', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamSessionSupersededEvent({ observedAt, nodePublicKey: key });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_session_superseded',
+            subject: key,
+            reason: 'superseded',
+        });
+    });
+
     it('builds stream message rejection events with a stable unknown subject fallback', () => {
         const observedAt = new Date('2026-06-26T00:00:00.000Z');
 
@@ -192,5 +371,57 @@ describe('fact', () => {
             subject: 'unknown',
             reason: 'invalid_json_shape',
         });
+    });
+
+    it('builds stream ledger rejection events under their own kind keyed by node public key', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamLedgerRejectedEvent({
+            observedAt,
+            nodePublicKey: key,
+            reason: 'invalid_ledger_index',
+            ledgerIndex: null,
+        });
+
+        expect(fact.table).toBe('collector_event');
+        // Distinct kind from makeStreamMessageRejectedEvent: subject here is the node key, not a stream
+        // type, so a shared kind would mix vocabularies under a group-by (kind, reason).
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'stream_ledger_rejected',
+            subject: key,
+            reason: 'invalid_ledger_index',
+        });
+        // The index was itself the reason for rejection, so it is carried through as null.
+        expect(fact.payload.ledgerIndex).toBeNull();
+    });
+
+    it('forwards a present ledger index on stream ledger rejection events', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamLedgerRejectedEvent({
+            observedAt,
+            nodePublicKey: key,
+            reason: 'invalid_ledger_index',
+            ledgerIndex: ledgerIndex(9001),
+        });
+
+        expect(fact.payload.ledgerIndex).toBe(9001);
+    });
+
+    it('counts each stream validation rejection as one so bursts group by kind and reason', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const key = nodeKey(Buffer.from(new Uint8Array(33).fill(2)).toString('base64'));
+
+        const fact = makeStreamValidationRejectedEvent({
+            observedAt,
+            nodePublicKey: key,
+            reason: 'outside_hot_window',
+            ledgerIndex: ledgerIndex(9001),
+        });
+
+        expect(fact.payload.count).toBe(1);
     });
 });

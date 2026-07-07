@@ -1,5 +1,10 @@
 export { createPostgresStore, type CreatePostgresStoreOptions, type ObserverStore } from './store/store.ts';
-export { type PostgresCrawlStore } from './store/crawl.ts';
-export { type PostgresStreamStore } from './store/stream.ts';
-export { type OpenedNodeConnectionSession } from './repositories/nodes.ts';
-export { CrawlRunNotOpenError, PostgresOperationFailedError, type ObserverStoreError } from './errors.ts';
+export { VALIDATION_PARTITION_LEDGERS } from './partitioning.ts';
+export { MAX_FACT_ROWS_PER_INSERT } from './fact-persistence.ts';
+export {
+    CrawlRunNotOpenError,
+    PostgresOperationFailedError,
+    PublisherManifestConflictError,
+    UnlSequenceConflictError,
+    type ObserverStoreError,
+} from './errors.ts';

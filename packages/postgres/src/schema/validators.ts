@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { pgTable, text, bigint, timestamp, primaryKey, index, check } from 'drizzle-orm/pg-core';
+import { pgTable, text, bigint, timestamp, primaryKey, index, check, uniqueIndex } from 'drizzle-orm/pg-core';
 
 // Thin identity anchor. first_seen is write-once. last_seen is derived from observations.
 export const validator = pgTable('validator', {
@@ -36,6 +36,11 @@ export const validatorStatus = pgTable(
             .references(() => validator.masterKey),
         changedAt: timestamp('changed_at', { withTimezone: true }).notNull(),
         version: text('version').notNull(),
+        flagLedgerIndex: bigint('flag_ledger_index', { mode: 'number' }).notNull(),
     },
-    (t) => [primaryKey({ columns: [t.masterKey, t.changedAt] })],
+    (t) => [
+        primaryKey({ columns: [t.masterKey, t.changedAt] }),
+        uniqueIndex('validator_status_one_per_flag').on(t.masterKey, t.flagLedgerIndex),
+        index('validator_status_flag_idx').on(t.flagLedgerIndex),
+    ],
 );

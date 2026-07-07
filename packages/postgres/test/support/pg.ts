@@ -5,6 +5,7 @@ import { sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { createDb, type Db } from '../../src/db.ts';
+import { validationPartitionDdl, validationPartitionStart } from '../../src/partitioning.ts';
 
 const migrationsFolder = fileURLToPath(new URL('../../migrations', import.meta.url));
 
@@ -74,8 +75,17 @@ export function firstRow<T>(rows: readonly T[]): T {
     return row;
 }
 
+// Create the validation range partition covering a ledger index. Tests that insert into the
+// partitioned validation table directly (bypassing insertValidations, which creates partitions
+// lazily) need the covering partition to exist first, or tuple routing rejects the row.
+export async function ensureValidationPartition(db: Db, ledgerIndex: number): Promise<void> {
+    const start = validationPartitionStart(ledgerIndex);
+    await db.execute(sql.raw(validationPartitionDdl(start)));
+}
+
 export async function truncateAll(db: Db): Promise<void> {
     await db.execute(sql`TRUNCATE TABLE
+        validation_rollup_hourly, validation_rollup_daily,
         validation, validator_status, validator,
         amendment_vote, amendment_status, manifest, amendment,
         node_geo, node_version, node_state, node_coverage, node_probe, node_connection_session, node,

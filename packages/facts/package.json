@@ -21,7 +21,10 @@
         "@vhs-plus/domain": "workspace:*"
     },
     "devDependencies": {
-        "@vhs-plus/tsconfig": "workspace:*"
+        "@jest/globals": "^30.4.1",
+        "@vhs-plus/tsconfig": "workspace:*",
+        "jest": "^30.4.2",
+        "ts-jest": "^29.4.11"
     },
     "version": "0.0.0"
 }

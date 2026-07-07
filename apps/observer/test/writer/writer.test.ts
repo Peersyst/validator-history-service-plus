@@ -1,11 +1,15 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { parseLedgerHash, parseLedgerIndex, parseValidatorPublicKey, Result } from '@vhs-plus/domain';
-import type { Fact, FactBatch, FactForTable } from '@vhs-plus/facts';
-import pino from 'pino';
+import {
+    parseLedgerHash,
+    parseLedgerIndex,
+    parseManifestSequence,
+    parseValidatorMasterPublicKey,
+    Result,
+} from '@vhs-plus/domain';
+import type { Fact, FactBatch, FactForTable, PersistFactBatch } from '@vhs-plus/facts';
 import type { Logger } from '../../src/runtime/logger.ts';
-import { Writer, WriterQueueFullError, type PersistFactBatch } from '../../src/writer/writer.ts';
-
-const silentLogger = (): pino.Logger => pino({ level: 'silent' });
+import { Writer, WriterQueueFullError } from '../../src/writer/writer.ts';
+import { silentLogger } from '../support/logger.ts';
 
 const flush = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -28,9 +32,17 @@ function ledgerHash(id: number) {
     return result.value;
 }
 
+function manifestSeq(value: number) {
+    const result = parseManifestSequence(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
 // Captured from the public validations stream of a real node.
 const validatorMasterKey = (() => {
-    const result = parseValidatorPublicKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
+    const result = parseValidatorMasterPublicKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
     if (Result.isError(result)) {
         throw result.error;
     }
@@ -54,13 +66,13 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
         case 'collector_event':
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
-        case 'node_version':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
-            break;
-        case 'node_state':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
-            break;
         case 'manifest':
+            calls.push({ table: batch.table, facts: [...batch.facts] });
+            break;
+        case 'validator_status':
+            calls.push({ table: batch.table, facts: [...batch.facts] });
+            break;
+        case 'amendment_vote':
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
         case 'observer_status':
@@ -112,7 +124,6 @@ function recordingLogger(): { logger: Logger; errorCount: () => number } {
 
 const ledgerFact = (id: number): FactForTable<'ledger'> => ({
     table: 'ledger',
-    observedAt,
     payload: {
         ledgerIndex: ledgerIndex(id),
         closeTime: observedAt,
@@ -123,12 +134,12 @@ const ledgerFact = (id: number): FactForTable<'ledger'> => ({
 
 const validationFact = (id: number): FactForTable<'validation'> => ({
     table: 'validation',
-    observedAt,
     payload: {
         validatorMasterKey,
         ledgerIndex: ledgerIndex(id),
         ledgerHash: ledgerHash(id),
         status: 'full',
+        signingTime: null,
         arrivalTime: observedAt,
     },
 });
@@ -136,14 +147,14 @@ const validationFact = (id: number): FactForTable<'validation'> => ({
 // Manifest is a changelog table in shapeByTable, so these facts exercise the never-drop path.
 const manifestFact = (seq: number): FactForTable<'manifest'> => ({
     table: 'manifest',
-    observedAt,
     payload: {
         masterKey: validatorMasterKey,
-        seq,
+        seq: manifestSeq(seq),
         observedAt,
         signingKey: null,
         domain: null,
         revoked: false,
+        manifestHex: null,
     },
 });
 
@@ -152,7 +163,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -174,7 +185,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -189,7 +200,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 2,
             flushIntervalMs: 1000,
@@ -211,7 +222,7 @@ describe('writer', () => {
             const { persistFactBatch, calls } = recordingPersistFactBatch();
             const writer = new Writer({
                 persistFactBatch,
-                logger: silentLogger(),
+                logger: silentLogger,
                 maxBufferedFacts: 100,
                 batchSize: 100,
                 flushIntervalMs: 100,
@@ -233,7 +244,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 3,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -256,7 +267,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 1,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -283,7 +294,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch('collector_event');
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 1,
             batchSize: 100,
             flushIntervalMs: 1000,
@@ -331,7 +342,7 @@ describe('writer', () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 100,
             batchSize: 100,
             flushIntervalMs: 100000,
@@ -398,6 +409,100 @@ describe('writer', () => {
         expect(retried.facts.map((f) => f.payload.ledgerIndex)).toEqual([1]);
     });
 
+    it('drops (never throws) a sample enqueued while the queue is saturated over capacity by changelog facts', async () => {
+        // Drive the queue past capacity with changelog-only facts through the real requeue path (a failed
+        // in-flight flush prepends its batch on top of facts enqueued meanwhile), not by hacking internals.
+        let releaseGate: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            releaseGate = resolve;
+        });
+        let firstManifest = true;
+        const calls: RecordedCall[] = [];
+        const persistFactBatch: PersistFactBatch = async (batch) => {
+            recordBatch(calls, batch);
+            if (batch.table === 'manifest') {
+                if (firstManifest) {
+                    firstManifest = false;
+                    await gate;
+                }
+                throw new Error('persist failed for manifest');
+            }
+        };
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger,
+            maxBufferedFacts: 2,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            now: fixedClock(),
+        });
+
+        writer.enqueue(manifestFact(1));
+        writer.enqueue(manifestFact(2));
+        const firstFlush = writer.flush(); // in-flight, gated inside the failing manifest persist
+        writer.enqueue(manifestFact(3));
+        writer.enqueue(manifestFact(4));
+        releaseGate();
+        await firstFlush; // requeue leaves 4 changelog facts, over capacity 2, with nothing evictable
+
+        // A changelog fact would still throw here, but a sample must not: it is dropped and counted instead.
+        expect(() => writer.enqueue(validationFact(9))).not.toThrow();
+        await writer.flush();
+
+        const backpressure = findCall(calls, 'collector_event')?.facts[0];
+        if (backpressure?.table !== 'collector_event') {
+            throw new Error('expected a backpressure collector_event fact');
+        }
+        expect(backpressure.payload.kind).toBe('writer_backpressure');
+        expect(backpressure.payload.count).toBe(1);
+    });
+
+    it('escalates a stalled table once per streak and re-escalates after a success resets it', async () => {
+        let validationShouldFail = true;
+        const calls: RecordedCall[] = [];
+        const persistFactBatch: PersistFactBatch = async (batch) => {
+            recordBatch(calls, batch);
+            if (batch.table === 'validation' && validationShouldFail) {
+                throw new Error('persist failed for validation');
+            }
+        };
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            now: fixedClock(),
+        });
+
+        const stalledEvents = () =>
+            calls
+                .filter((c): c is RecordedCallFor<'collector_event'> => c.table === 'collector_event')
+                .flatMap((c) => c.facts)
+                .filter((f) => f.payload.kind === 'writer_flush_stalled');
+
+        writer.enqueue(validationFact(1));
+        // Five failing flushes reach the escalation threshold; a sixth delivers the queued diagnostic.
+        for (let i = 0; i < 6; i++) {
+            await writer.flush();
+        }
+
+        expect(stalledEvents()).toHaveLength(1);
+        expect(stalledEvents()[0]?.payload.subject).toBe('validation');
+        expect(stalledEvents()[0]?.payload.count).toBe(5);
+
+        // One success resets the streak, so a fresh run of failures escalates again (proving no latch).
+        validationShouldFail = false;
+        await writer.flush();
+        validationShouldFail = true;
+        writer.enqueue(validationFact(2));
+        for (let i = 0; i < 6; i++) {
+            await writer.flush();
+        }
+
+        expect(stalledEvents()).toHaveLength(2);
+    });
+
     it('reapplies sample capacity when a failed in-flight batch is requeued', async () => {
         let release: () => void = () => undefined;
         const gate = new Promise<void>((resolve) => {
@@ -418,7 +523,7 @@ describe('writer', () => {
         };
         const writer = new Writer({
             persistFactBatch,
-            logger: silentLogger(),
+            logger: silentLogger,
             maxBufferedFacts: 3,
             batchSize: 3,
             flushIntervalMs: 1000,
@@ -436,5 +541,257 @@ describe('writer', () => {
         await writer.flush();
 
         expect(validationBatchSizes).toEqual([3, 3]);
+    });
+
+    it('splits a group larger than batchSize into multiple bounded persist calls, order preserved', async () => {
+        const { persistFactBatch, calls } = recordingPersistFactBatch();
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 2,
+            flushIntervalMs: 1000,
+        });
+
+        for (let i = 1; i <= 5; i++) {
+            writer.enqueue(validationFact(i));
+        }
+        // batchSize 2 auto-flushes mid-enqueue and grabs the first pair; drain the rest with repeated flushes.
+        for (let i = 0; i < 4; i++) {
+            await writer.flush();
+        }
+
+        const validationCalls = calls.filter(
+            (c): c is RecordedCallFor<'validation'> => c.table === 'validation',
+        );
+        // Every persisted chunk respects the batchSize bound.
+        expect(validationCalls.every((c) => c.facts.length <= 2)).toBe(true);
+        // At least one chunk carries more than one fact, proving real chunking rather than one-fact-at-a-time.
+        expect(validationCalls.some((c) => c.facts.length > 1)).toBe(true);
+        // Concatenated chunks preserve enqueue order with nothing lost or duplicated.
+        expect(validationCalls.flatMap((c) => c.facts.map((f) => f.payload.ledgerIndex))).toEqual([1, 2, 3, 4, 5]);
+    });
+
+    it('requeues the failed chunk and unsent remainder, retrying without re-persisting committed chunks', async () => {
+        let failSecondChunk = true;
+        const validationChunks: number[][] = [];
+        const persistFactBatch: PersistFactBatch = async (batch) => {
+            if (batch.table !== 'validation') {
+                return;
+            }
+            const ids = batch.facts.map((f) => Number(f.payload.ledgerIndex));
+            // Fail only the first attempt of the second chunk ([3, 4]); the committed first chunk must not resend.
+            if (failSecondChunk && ids.includes(3)) {
+                failSecondChunk = false;
+                throw new Error('persist failed for validation');
+            }
+            validationChunks.push([...ids]);
+        };
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 2,
+            flushIntervalMs: 1000,
+        });
+
+        for (let i = 1; i <= 5; i++) {
+            writer.enqueue(validationFact(i));
+        }
+        for (let i = 0; i < 5; i++) {
+            await writer.flush();
+        }
+
+        // [1, 2] committed once, [3, 4] re-attempted after its failure, [5] last; nothing lost or duplicated.
+        expect(validationChunks).toEqual([[1, 2], [3, 4], [5]]);
+    });
+
+    it('increments the failure streak once per flush even when a group splits into many chunks, and resets on success', async () => {
+        let hold: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            hold = resolve;
+        });
+        let gated = true;
+        let failValidation = true;
+        const calls: RecordedCall[] = [];
+        const persistFactBatch: PersistFactBatch = async (batch) => {
+            recordBatch(calls, batch);
+            if (batch.table === 'validation' && gated) {
+                gated = false;
+                await gate; // pin the first auto-flush so all four facts land in one requeued group
+            }
+            if (batch.table === 'validation' && failValidation) {
+                throw new Error('persist failed for validation');
+            }
+        };
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 2,
+            flushIntervalMs: 1000,
+            now: fixedClock(),
+        });
+
+        const stalledEvents = () =>
+            calls
+                .filter((c): c is RecordedCallFor<'collector_event'> => c.table === 'collector_event')
+                .flatMap((c) => c.facts)
+                .filter((f) => f.payload.kind === 'writer_flush_stalled');
+
+        for (let i = 1; i <= 4; i++) {
+            writer.enqueue(validationFact(i));
+        }
+        hold();
+        await writer.flush(); // settle the gated flush: [1, 2] fails, requeues, queue = [1, 2, 3, 4], streak = 1
+
+        // Group of 4 splits into two chunks per flush; each failing flush increments the streak by exactly one.
+        await writer.flush(); // streak 2
+        await writer.flush(); // streak 3
+        await writer.flush(); // streak 4
+        expect(stalledEvents()).toHaveLength(0); // a per-chunk increment would have escalated by now
+        await writer.flush(); // streak 5 -> escalate, enqueues the diagnostic
+        await writer.flush(); // delivers the queued writer_flush_stalled event
+
+        expect(stalledEvents()).toHaveLength(1);
+        expect(stalledEvents()[0]?.payload.subject).toBe('validation');
+        expect(stalledEvents()[0]?.payload.count).toBe(5);
+
+        // One success clears the streak, so a fresh run of failures must escalate again (no latch).
+        failValidation = false;
+        await writer.flush();
+        failValidation = true;
+        writer.enqueue(validationFact(99));
+        for (let i = 0; i < 6; i++) {
+            await writer.flush();
+        }
+
+        expect(stalledEvents()).toHaveLength(2);
+    });
+
+    it('compacts thousands of requeued facts in one pass: oldest samples dropped, changelog kept, count exact', async () => {
+        const cap = 1000;
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let gated = true;
+        let failValidation = true;
+        const { persistFactBatch, calls } = ((): {
+            persistFactBatch: PersistFactBatch;
+            calls: RecordedCall[];
+        } => {
+            const recorded: RecordedCall[] = [];
+            const fn: PersistFactBatch = async (batch) => {
+                if (batch.table === 'validation' && gated) {
+                    gated = false;
+                    await gate; // hold the in-flight flush so the meanwhile-enqueued batch is present at requeue
+                }
+                if (batch.table === 'validation' && failValidation) {
+                    throw new Error('persist failed for validation');
+                }
+                recordBatch(recorded, batch); // record only committed batches, so calls reflect what survived
+            };
+            return { persistFactBatch: fn, calls: recorded };
+        })();
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger,
+            maxBufferedFacts: cap,
+            batchSize: 100000, // above cap: one chunk per group, so the whole batch fails and requeues at once
+            flushIntervalMs: 1000,
+            now: fixedClock(),
+        });
+
+        // First batch fills the queue with sample facts, then a gated in-flight flush grabs them all.
+        for (let i = 1; i <= cap; i++) {
+            writer.enqueue(validationFact(i));
+        }
+        const firstFlush = writer.flush();
+
+        // Meanwhile, enqueue a fresh capacity worth: a few changelog manifests plus newer validations.
+        for (let s = 1; s <= 5; s++) {
+            writer.enqueue(manifestFact(s));
+        }
+        for (let i = cap + 1; i <= cap + (cap - 5); i++) {
+            writer.enqueue(validationFact(i));
+        }
+
+        release();
+        await firstFlush; // requeue prepends 1000 failed validations onto 1000 queued facts, overflowing by 1000
+
+        // Let the assertion flush persist what survived compaction.
+        failValidation = false;
+        await writer.flush();
+
+        const backpressure = calls
+            .filter((c): c is RecordedCallFor<'collector_event'> => c.table === 'collector_event')
+            .flatMap((c) => c.facts)
+            .find((f) => f.payload.kind === 'writer_backpressure');
+        // Exactly the 1000 overflow facts were dropped, all oldest samples.
+        expect(backpressure?.payload.count).toBe(cap);
+
+        const persistedValidations = calls
+            .filter((c): c is RecordedCallFor<'validation'> => c.table === 'validation')
+            .flatMap((c) => c.facts.map((f) => Number(f.payload.ledgerIndex)));
+        // The 1000 oldest samples (indices 1..1000) were dropped; the newer batch survives.
+        expect(persistedValidations).not.toContain(1);
+        expect(persistedValidations).not.toContain(cap);
+        expect(persistedValidations).toContain(cap + 1);
+        expect(persistedValidations.length).toBe(cap - 5);
+
+        const persistedManifests = calls
+            .filter((c): c is RecordedCallFor<'manifest'> => c.table === 'manifest')
+            .flatMap((c) => c.facts.map((f) => f.payload.seq));
+        // Every changelog fact is preserved through compaction.
+        expect(persistedManifests).toEqual([1, 2, 3, 4, 5]);
+    });
+
+    it('coalesces concurrent flush callers onto one in-flight drain, then drains facts enqueued meanwhile', async () => {
+        let releaseGate: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            releaseGate = resolve;
+        });
+        let gated = true;
+        const calls: RecordedCall[] = [];
+        const persistFactBatch: PersistFactBatch = async (batch) => {
+            if (batch.table === 'validation' && gated) {
+                gated = false;
+                await gate; // pin the first drain in flight so concurrent flush() calls must coalesce
+            }
+            recordBatch(calls, batch);
+        };
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+        });
+
+        writer.enqueue(validationFact(1));
+        const firstFlush = writer.flush(); // starts the gated in-flight drain of fact 1
+        const secondFlush = writer.flush();
+        // The second caller shares the single in-flight drain rather than starting a competing one.
+        expect(secondFlush).toBe(firstFlush);
+
+        // A fact enqueued while the drain is gated belongs to a later flush, not the in-flight batch.
+        writer.enqueue(validationFact(2));
+
+        releaseGate();
+        await firstFlush;
+        await secondFlush;
+
+        const persistedIndices = () =>
+            calls
+                .filter((c): c is RecordedCallFor<'validation'> => c.table === 'validation')
+                .flatMap((c) => c.facts.map((f) => f.payload.ledgerIndex));
+
+        // Coalescing means fact 1 was persisted exactly once; fact 2 was not part of that drain.
+        expect(persistedIndices()).toEqual([1]);
+
+        // A subsequent flush drains what was enqueued while the single in-flight drain was running.
+        await writer.flush();
+        expect(persistedIndices()).toEqual([1, 2]);
     });
 });

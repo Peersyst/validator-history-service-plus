@@ -13,8 +13,6 @@ import { crawlRun } from '../schema/index.ts';
 
 // Row and operation types
 //
-export type CrawlRunInsert = typeof crawlRun.$inferInsert;
-
 /** Result returned when closing a crawl_run by id. */
 export type FinishCrawlRunResult = Result<void, CrawlRunNotOpenError>;
 

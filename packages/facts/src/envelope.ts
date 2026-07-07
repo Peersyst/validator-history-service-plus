@@ -1,10 +1,10 @@
 import type {
+    AmendmentVoteSetObservation,
     LedgerClose,
     ManifestObservation,
-    NodeStateObservation,
-    NodeVersionObservation,
     ObserverStatusObservation,
     ValidationObservation,
+    ValidatorStatusObservation,
 } from '@vhs-plus/domain';
 import type { CollectorEvent } from './collector-events.ts';
 
@@ -25,9 +25,9 @@ export type FactShape = 'sample' | 'changelog';
 type FactPayloadByTable = {
     readonly ledger: LedgerClose;
     readonly validation: ValidationObservation;
-    readonly node_version: NodeVersionObservation;
-    readonly node_state: NodeStateObservation;
     readonly manifest: ManifestObservation;
+    readonly validator_status: ValidatorStatusObservation;
+    readonly amendment_vote: AmendmentVoteSetObservation;
     readonly observer_status: ObserverStatusObservation;
     readonly collector_event: CollectorEvent;
 };
@@ -42,16 +42,15 @@ export type FactTable = keyof FactPayloadByTable;
 export const shapeByTable: Record<FactTable, FactShape> = {
     ledger: 'sample',
     validation: 'sample',
-    node_version: 'changelog',
-    node_state: 'changelog',
     manifest: 'changelog',
+    validator_status: 'changelog',
+    amendment_vote: 'changelog',
     observer_status: 'sample',
     collector_event: 'sample',
 };
 
 type FactEnvelope<Table extends FactTable, Payload> = {
     readonly table: Table;
-    readonly observedAt: Date;
     readonly payload: Payload;
 };
 

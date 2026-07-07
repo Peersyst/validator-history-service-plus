@@ -2,14 +2,49 @@
  * Primitive value parsers for raw JSON bodies returned by rippled endpoints.
  * rippled emits numeric metrics as strings and omits absent fields, so callers narrow
  * unknown values into typed-or-null here before building domain-facing records.
+ * The same narrowing also serves records decoded from the XRPL binary codec, not only raw JSON bodies.
  */
 
 export function asRecord(value: unknown): Record<string, unknown> | null {
-    return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : null;
 }
 
 export function toStringOrNull(value: unknown): string | null {
     return typeof value === 'string' ? value : null;
+}
+
+/** Narrow to a non-empty string, rejecting empty strings and non-strings alike. */
+export function toNonEmptyStringOrNull(value: unknown): string | null {
+    return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/**
+ * Read a codec field as canonical upper-hex or null. rippled's binary codec renders blob fields as
+ * hex strings; a field that is absent, non-string, non-hex, or odd-length byte count returns null so
+ * downstream signature and identity checks reject it uniformly rather than trusting a partial value.
+ */
+export function readHexField(decoded: Record<string, unknown>, field: string): string | null {
+    const value = decoded[field];
+    if (typeof value !== 'string') {
+        return null;
+    }
+    const normalized = value.toUpperCase();
+    return /^[0-9A-F]+$/.test(normalized) && normalized.length % 2 === 0 ? normalized : null;
+}
+
+/**
+ * Narrow to a readonly string array or null. A non-string entry invalidates the whole array (null),
+ * it is never silently filtered out, so callers reject a partially-typed array rather than trusting
+ * a subset of it.
+ */
+export function toStringArrayOrNull(value: unknown): readonly string[] | null {
+    if (!Array.isArray(value)) {
+        return null;
+    }
+    const strings = value.filter((entry): entry is string => typeof entry === 'string');
+    return strings.length === value.length ? strings : null;
 }
 
 export function toNumberOrNull(value: unknown): number | null {
@@ -23,9 +58,15 @@ export function toNumberOrNull(value: unknown): number | null {
     return null;
 }
 
-export function toIntOrNull(value: unknown): number | null {
+/**
+ * Coerce to a non-negative safe integer, rejecting fractional, negative, and unsafe magnitudes.
+ * Ledger indexes and manifest sequences are counts that must never silently truncate or lose
+ * precision, so a value that is not an exact non-negative safe integer returns null and the
+ * downstream null handling rejects it uniformly.
+ */
+export function toUintOrNull(value: unknown): number | null {
     const n = toNumberOrNull(value);
-    return n === null ? null : Math.trunc(n);
+    return n !== null && Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
 export function toPortOrNull(value: unknown): number | null {

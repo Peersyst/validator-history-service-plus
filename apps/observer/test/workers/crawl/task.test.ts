@@ -5,8 +5,8 @@ import type { CrawlFetcher, RawCrawl } from '@vhs-plus/xrpl';
 import { createCrawlTask } from '../../../src/workers/crawl/task.ts';
 import type { CrawlStore } from '../../../src/workers/crawl/store.ts';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
+import { silentLogger } from '../../support/logger.ts';
 
-const silentLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const now = (): Date => new Date('2026-05-01T00:00:00.000Z');
 const ctx = { task: 'crawler', signal: new AbortController().signal, logger: silentLogger };
 const crawlId = (): CrawlRunId => {
@@ -37,9 +37,6 @@ function server(publicKey: string) {
         publicKey,
         completeLedgers: '100-200',
         serverState: 'full',
-        ioLatencyMs: 1,
-        loadFactorServer: 1,
-        uptimeS: 10,
         version: '2.0.0',
     };
 }
@@ -99,7 +96,7 @@ describe('createCrawlTask', () => {
                 ...baseDeps(r, async () => ({ ok: false, reason: 'error' })),
                 seeds: [],
             }),
-        ).toThrow(/CRAWL_SEEDS/);
+        ).toThrow(/crawl task requires at least one seed/);
     });
 
     it('starts a crawl, records node observations, and ends with success', async () => {
@@ -143,12 +140,10 @@ describe('createCrawlTask', () => {
                     peers: [
                         {
                             publicKey: 'P',
-                            type: 'out',
-                            ip: '203.0.113.7',
+                            ip: '45.55.10.7',
                             port: null,
                             completeLedgers: '100-200',
                             version: '2.0.0',
-                            uptimeS: 5,
                         },
                     ],
                 },
@@ -163,7 +158,7 @@ describe('createCrawlTask', () => {
         // Node observations were persisted and the successful crawl data was handed over.
         expect(r.observations).toHaveLength(1);
         expect(snapshots).toHaveLength(1);
-        expect(snapshots[0]).toEqual([{ nodePublicKey: 'P', ip: '203.0.113.7', source: 'listed' }]);
+        expect(snapshots[0]).toEqual([{ nodePublicKey: 'P', ip: '45.55.10.7', source: 'listed' }]);
     });
 
     it('does not call the successful-crawl handler after a failed or timed-out crawl', async () => {
@@ -180,6 +175,69 @@ describe('createCrawlTask', () => {
 
         expect(r.calls).toEqual(['start', 'end:timeout']);
         expect(successfulCrawls).toHaveLength(0);
+    });
+
+    it('keeps a successful crawl closed as success when the snapshot handler throws', async () => {
+        const r = recorder();
+        const logs = recordingLogger();
+        const endArgs: Array<{ readonly result: string; readonly nodesDiscovered: number }> = [];
+        r.store.endCrawl = async (args) => {
+            r.calls.push(`end:${args.result}`);
+            endArgs.push({ result: args.result, nodesDiscovered: args.nodesDiscovered });
+            return Result.ok();
+        };
+        const task = createCrawlTask({
+            ...baseDeps(r, seedGraph),
+            logger: logs.logger,
+            onSuccessfulCrawl: () => {
+                throw new Error('registry update failed');
+            },
+        });
+
+        // A failing in-memory snapshot must not reject the task nor corrupt the closed run.
+        await expect(task.run(ctx)).resolves.toBeUndefined();
+
+        expect(r.calls).toEqual(['start', 'end:success']);
+        expect(endArgs).toEqual([{ result: 'success', nodesDiscovered: 1 }]);
+        expect(logs.errors).toHaveLength(1);
+        expect(logs.errors[0]).toMatchObject({ module: 'crawler' });
+        expect(logs.errors[0]?.err).toBeInstanceOf(Error);
+    });
+
+    it('never applies the snapshot on error or interrupted crawls', async () => {
+        const rError = recorder();
+        const errorCalls: unknown[] = [];
+        const errorTask = createCrawlTask({
+            ...baseDeps(rError, async () => {
+                throw new Error('crawl failed');
+            }),
+            onSuccessfulCrawl: (data) => {
+                errorCalls.push(data);
+            },
+        });
+
+        await expect(errorTask.run(ctx)).rejects.toThrow('crawl failed');
+        expect(rError.calls).toEqual(['start', 'end:error']);
+        expect(errorCalls).toHaveLength(0);
+
+        const rInterrupted = recorder();
+        const interruptedCalls: unknown[] = [];
+        const controller = new AbortController();
+        controller.abort();
+        const interruptedTask = createCrawlTask({
+            ...baseDeps(rInterrupted, async () => {
+                throw new Error('aborted');
+            }),
+            onSuccessfulCrawl: (data) => {
+                interruptedCalls.push(data);
+            },
+        });
+
+        await expect(
+            interruptedTask.run({ task: 'crawler', signal: controller.signal, logger: silentLogger }),
+        ).rejects.toThrow('aborted');
+        expect(rInterrupted.calls).toEqual(['start', 'end:interrupted']);
+        expect(interruptedCalls).toHaveLength(0);
     });
 
     it('enqueues a collector_event on a non-success crawl', async () => {

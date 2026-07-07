@@ -32,10 +32,20 @@ export class Scheduler implements Component {
     }
 
     register(task: ScheduledTask): void {
+        // Registration is a wiring-time act. Timers are only created in start(), so a task
+        // registered afterward would never tick. Fail fast rather than run silently dead.
+        if (this.running) {
+            throw new Error(`scheduler task '${task.name}' registered after start`);
+        }
         this.tasks.push({ task });
     }
 
     async start(): Promise<void> {
+        // Symmetric twin of the register() guard: a second start() would overwrite each state.timer
+        // without clearing the first interval, leaving orphan timers ticking forever. Fail fast.
+        if (this.running) {
+            throw new Error('scheduler started twice');
+        }
         this.running = true;
         for (const state of this.tasks) {
             if (state.task.runOnStart) {

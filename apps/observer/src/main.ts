@@ -5,12 +5,18 @@ import { createStreamCandidateRegistry } from './workers/streams/registry.ts';
 import { createStreamHealth, createStreamHealthTask } from './workers/streams/health.ts';
 import { StreamSupervisor } from './workers/streams/supervisor.ts';
 import { createValidationDeduper } from './workers/streams/deduper.ts';
+import { createLedgerQuorum } from './workers/streams/ledger-quorum.ts';
+import { ManifestBackfillQueue } from './workers/identity/manifest.ts';
+import { SigningKeyResolverCache } from './workers/identity/signing-key.ts';
+import { createSigningKeySeedComponent } from './workers/identity/seed.ts';
+import { createUnlTask } from './workers/unl/task.ts';
+import { createCompactionTask } from './workers/compaction/task.ts';
 import { loadConfig } from './runtime/config.ts';
 import { HealthServer, type HealthInfo } from './runtime/health.ts';
 import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
 import { createLogger } from './runtime/logger.ts';
 import { Scheduler } from './runtime/scheduler.ts';
-import { Writer } from './writer/index.ts';
+import { Writer } from './writer/writer.ts';
 
 async function main(): Promise<void> {
     const config = loadConfig();
@@ -50,6 +56,19 @@ async function main(): Promise<void> {
         flushIntervalMs: config.writerFlushIntervalMs,
     });
 
+    const signingKeys = new SigningKeyResolverCache();
+    const signingKeySeed = createSigningKeySeedComponent({ store: store.identity, cache: signingKeys, logger });
+
+    const manifestBackfill = new ManifestBackfillQueue({
+        rpcUrls: config.manifestRpcUrls,
+        minIntervalMs: config.manifestRpcMinIntervalMs,
+        timeoutMs: config.manifestRpcTimeoutMs,
+        writer,
+        cache: signingKeys,
+        logger,
+        now: () => new Date(),
+    });
+
     const crawlFetcher = createCrawlFetcherHandle({ timeoutMs: config.crawlTimeoutMs });
     const crawlComponent: Component = {
         name: 'xrpl-crawl-http',
@@ -67,6 +86,7 @@ async function main(): Promise<void> {
         client: streamClient,
         health: streamHealth,
         deduper: createValidationDeduper(),
+        ledgerQuorum: createLedgerQuorum({ hotWindowLedgers: config.validationHotWindowLedgers }),
         logger,
         now: () => new Date(),
         endpointDefaults: { protocols: config.streamWsProtocols, ports: config.streamWsPorts },
@@ -74,6 +94,10 @@ async function main(): Promise<void> {
         attemptBackoffMaxMs: config.streamAttemptBackoffMaxMs,
         reconcileIntervalMs: config.streamReconcileIntervalMs,
         connectConcurrency: config.streamConnectConcurrency,
+        expectedNetworkId: config.expectedNetworkId,
+        validationMaxLedgerLag: config.streamValidationMaxLedgerLag,
+        signingKeys,
+        manifestBackfill,
     });
 
     const scheduler = new Scheduler({ logger });
@@ -104,6 +128,31 @@ async function main(): Promise<void> {
     );
 
     scheduler.register(
+        createUnlTask({
+            publishers: config.unlPublishers,
+            intervalMs: config.unlRefreshIntervalMs,
+            timeoutMs: config.unlFetchTimeoutMs,
+            concurrency: config.unlFetchConcurrency,
+            writer,
+            store: store.unl,
+            signingKeys,
+            logger,
+            now: () => new Date(),
+        }),
+    );
+
+    scheduler.register(
+        createCompactionTask({
+            store: store.compaction,
+            intervalMs: config.compactionIntervalMs,
+            hotWindowLedgers: config.validationHotWindowLedgers,
+            opsRetentionDays: config.opsRetentionDays,
+            hourlyRetentionDays: config.rollupHourlyRetentionDays,
+            dailyRetentionDays: config.rollupDailyRetentionDays,
+        }),
+    );
+
+    scheduler.register(
         createStreamHealthTask({
             writer,
             health: streamHealth,
@@ -121,10 +170,19 @@ async function main(): Promise<void> {
 
     const health = new HealthServer({ logger, port: config.healthPort, info });
 
-    // Components start in this order and stop in reverse: the store is registered first so it closes last, letting the writer flush everything before Postgres shuts down. The stream supervisor stops after the scheduler (no new ticks) and before the writer drains its final stream facts.
+    // Components start in this order and stop in reverse: the store is registered first so it closes last, letting the writer flush everything before Postgres shuts down. The signing-key cache is seeded before stream subscription, and scheduler stops before direct UNL writes can race shutdown.
     const app = new Application({
         logger,
-        components: [storeComponent, writer, crawlComponent, streamSupervisor, scheduler, health],
+        components: [
+            storeComponent,
+            writer,
+            crawlComponent,
+            manifestBackfill,
+            signingKeySeed,
+            streamSupervisor,
+            scheduler,
+            health,
+        ],
     });
 
     try {

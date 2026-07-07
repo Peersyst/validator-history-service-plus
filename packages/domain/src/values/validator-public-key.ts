@@ -1,11 +1,15 @@
 import { Result, TaggedError } from 'better-result';
 import { decodeNodePublic, encodeNodePublic } from 'ripple-address-codec';
 import { describeType, type Parsed } from './parse.ts';
+import { isValidPublicKeyPrefix } from './public-key-bytes.ts';
 
-/** A canonical base58 XRPL validator public key that has passed {@link parseValidatorPublicKey}. */
-export type ValidatorPublicKey = Parsed<string, 'ValidatorPublicKey'>;
+/** A canonical base58 XRPL validator master public key. This is the durable validator identity. */
+export type ValidatorMasterPublicKey = Parsed<string, 'ValidatorMasterPublicKey'>;
 
-export type InvalidValidatorPublicKeyReason = 'not_string' | 'undecodable';
+/** A canonical base58 XRPL validator signing public key. This is resolution evidence, not identity. */
+export type ValidatorSigningPublicKey = Parsed<string, 'ValidatorSigningPublicKey'>;
+
+export type InvalidValidatorPublicKeyReason = 'not_string' | 'undecodable' | 'invalid_key_prefix';
 
 const InvalidValidatorPublicKeyErrorBase = TaggedError('InvalidValidatorPublicKey')<{
     message: string;
@@ -13,7 +17,7 @@ const InvalidValidatorPublicKeyErrorBase = TaggedError('InvalidValidatorPublicKe
     actualType: string;
 }>();
 
-/** Tagged error describing why a value is not a validator public key (the `err` variant of {@link parseValidatorPublicKey}). */
+/** Tagged error describing why a value is not a validator master or signing public key. */
 export class InvalidValidatorPublicKeyError extends InvalidValidatorPublicKeyErrorBase {
     constructor(args: { reason: InvalidValidatorPublicKeyReason; actualType: string }) {
         super({ message: 'Validator public key must be canonical base58 validator public bytes', ...args });
@@ -21,33 +25,59 @@ export class InvalidValidatorPublicKeyError extends InvalidValidatorPublicKeyErr
     }
 }
 
-/**
- * Parse a boundary validator public key into the canonical base58 form. XRPL streams carry
- * validator master and signing keys as base58 with the node-public token type, so the codec
- * decode + re-encode is the source of canonical-key truth. Captured stream payloads show no
- * base64 form, so there is no base64 fallback.
- *
- * This intentionally duplicates the codec mechanics of `NodePublicKey`: both keys share the same
- * base58 token type, but they represent different identities (a validator vs a peer node), so
- * they are kept as separate values and must never be merged into one key type.
- */
-export function parseValidatorPublicKey(input: unknown): Result<ValidatorPublicKey, InvalidValidatorPublicKeyError> {
+/** Parse a durable validator master key. Only this type may anchor validator rows. */
+export function parseValidatorMasterPublicKey(
+    input: unknown,
+): Result<ValidatorMasterPublicKey, InvalidValidatorPublicKeyError> {
+    const canonical = parseCanonicalNodePublic(input);
+    if (Result.isError(canonical)) {
+        return Result.err(canonical.error);
+    }
+    return Result.ok(canonical.value as ValidatorMasterPublicKey);
+}
+
+/** Parse a validator signing key. Signing keys must be resolved through manifests before persistence. */
+export function parseValidatorSigningPublicKey(
+    input: unknown,
+): Result<ValidatorSigningPublicKey, InvalidValidatorPublicKeyError> {
+    const canonical = parseCanonicalNodePublic(input);
+    if (Result.isError(canonical)) {
+        return Result.err(canonical.error);
+    }
+    return Result.ok(canonical.value as ValidatorSigningPublicKey);
+}
+
+/** Project a validator master key to its primitive persistence representation. */
+export function validatorMasterPublicKeyToString(key: ValidatorMasterPublicKey): string {
+    return key;
+}
+
+/** Project a validator signing key to its primitive persistence representation. */
+export function validatorSigningPublicKeyToString(key: ValidatorSigningPublicKey): string {
+    return key;
+}
+
+function parseCanonicalNodePublic(input: unknown): Result<string, InvalidValidatorPublicKeyError> {
+    // XRPL streams carry validator master and signing keys as base58 with the node-public token type.
+    // Captured stream payloads show no base64 form, so there is no base64 fallback.
     if (typeof input !== 'string') {
         return Result.err(
             new InvalidValidatorPublicKeyError({ reason: 'not_string', actualType: describeType(input) }),
         );
     }
     try {
-        // Decode validates the checksum/prefix, re-encode normalizes.
-        return Result.ok(encodeNodePublic(decodeNodePublic(input)) as ValidatorPublicKey);
+        // Decode validates the checksum/token, re-encode normalizes. The codec does not check the
+        // key algorithm, so the ed25519/secp256k1 prefix byte is validated here.
+        const decoded = decodeNodePublic(input);
+        if (!isValidPublicKeyPrefix(decoded[0])) {
+            return Result.err(
+                new InvalidValidatorPublicKeyError({ reason: 'invalid_key_prefix', actualType: describeType(input) }),
+            );
+        }
+        return Result.ok(encodeNodePublic(decoded));
     } catch {
         return Result.err(
             new InvalidValidatorPublicKeyError({ reason: 'undecodable', actualType: describeType(input) }),
         );
     }
-}
-
-/** Project a validator public key to its primitive persistence representation. */
-export function validatorPublicKeyToString(key: ValidatorPublicKey): string {
-    return key;
 }

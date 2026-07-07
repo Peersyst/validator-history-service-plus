@@ -19,12 +19,18 @@
     },
     "dependencies": {
         "@vhs-plus/domain": "workspace:*",
+        "ripple-address-codec": "^5.0.1",
+        "ripple-binary-codec": "^2.8.0",
+        "ripple-keypairs": "^3.0.0",
         "undici": "^7.0.0",
         "ws": "^8.21.0"
     },
     "devDependencies": {
+        "@jest/globals": "^30.4.1",
         "@types/ws": "^8.18.1",
-        "@vhs-plus/tsconfig": "workspace:*"
+        "@vhs-plus/tsconfig": "workspace:*",
+        "jest": "^30.4.2",
+        "ts-jest": "^29.4.11"
     },
     "version": "0.0.0"
 }

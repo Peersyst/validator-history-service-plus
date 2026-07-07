@@ -9,7 +9,7 @@ import { makeCrawlIncompleteEvent } from '@vhs-plus/facts';
 import { crawl, type CrawlData, type CrawlFetcher, type CrawlSeed, type NormalizeKey } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { TaskContext } from '../../runtime/scheduler.ts';
-import type { FactWriter } from '../../writer/index.ts';
+import type { FactWriter } from '../../writer/writer.ts';
 import type { CrawlStore } from './store.ts';
 
 export type SuccessfulCrawlHandler = (data: CrawlData) => void | Promise<void>;
@@ -73,6 +73,17 @@ export async function runCrawl(deps: RunCrawlDeps, ctx: TaskContext): Promise<vo
         },
         'crawl finished',
     );
+
+    // Apply the in-memory stream-candidate snapshot only after the run is closed with its true
+    // result. This is an in-memory registry update, so a failure here is a concern for the next
+    // reconcile, not a crawl failure -> log it and do not rethrow so the crawl_run record stays truthful.
+    if (data.result === 'success') {
+        try {
+            await deps.onSuccessfulCrawl?.(data);
+        } catch (error: unknown) {
+            deps.logger.error({ module: 'crawler', err: error }, 'failed to apply successful crawl snapshot');
+        }
+    }
 }
 
 async function runCrawlWork(deps: RunCrawlDeps, ctx: TaskContext, crawlId: CrawlRunId): Promise<CrawlData> {
@@ -89,10 +100,6 @@ async function runCrawlWork(deps: RunCrawlDeps, ctx: TaskContext, crawlId: Crawl
         const recorded = await deps.store.recordNodeObservations(data.observations);
         if (Result.isError(recorded)) {
             throw recorded.error;
-        }
-
-        if (data.result === 'success') {
-            await deps.onSuccessfulCrawl?.(data);
         }
 
         if (isCrawlIncompleteResult(data.result)) {

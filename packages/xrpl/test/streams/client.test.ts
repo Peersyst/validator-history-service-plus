@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import type WebSocket from 'ws';
 import { createXrplStreamClient, StreamSubscribeError, type ConnectedXrplStream } from '../../src/streams/client.ts';
 import { buildSubscribeMessage, SUBSCRIBE_ID } from '../../src/streams/subscribe.ts';
@@ -69,6 +69,10 @@ async function subscribe(socket: FakeWebSocket, promise: Promise<ConnectedXrplSt
 }
 
 describe('createXrplStreamClient', () => {
+    afterEach(() => {
+        jest.useRealTimers();
+    });
+
     it('sends the subscribe command as soon as the socket opens', async () => {
         const { promise, socket } = connectWithFake();
 
@@ -155,6 +159,72 @@ describe('createXrplStreamClient', () => {
         socket.emit('open');
 
         await expect(promise).rejects.toThrow(StreamSubscribeError);
+        expect(socket.terminated).toBe(1);
+    });
+
+    it('spends one connect budget across a slow handshake and a slow subscribe, settling once (not ~2x)', async () => {
+        jest.useFakeTimers();
+        const { promise, socket, callbacks } = connectWithFake({ connectTimeoutMs: 100 });
+        let outcome: Error | undefined;
+        promise.catch((error: Error) => {
+            outcome = error;
+        });
+
+        // Slow handshake: open arrives 40ms into the shared budget.
+        await jest.advanceTimersByTimeAsync(40);
+        socket.emit('open');
+
+        // Slow subscribe: the acknowledgement never comes. The leftover 60ms is all the subscribe phase
+        // gets. The additive-timeout bug would arm a fresh 100ms timer here and not settle until t=140.
+        await jest.advanceTimersByTimeAsync(59);
+        expect(outcome).toBeUndefined();
+
+        await jest.advanceTimersByTimeAsync(1);
+        expect(outcome).toBeInstanceOf(StreamSubscribeError);
+        expect(socket.terminated).toBe(1);
+        expect(callbacks.subscribed).toBe(0);
+    });
+
+    it('settles as rejected on an error frame and ignores a success frame that immediately follows', async () => {
+        const { promise, socket, callbacks } = connectWithFake();
+
+        socket.emit('open');
+        socket.emit('message', JSON.stringify({ id: SUBSCRIBE_ID, type: 'response', status: 'error' }));
+        socket.emit('message', JSON.stringify(subscribeSuccessResponse));
+
+        await expect(promise).rejects.toThrow(StreamSubscribeError);
+        expect(callbacks.subscribed).toBe(0);
+        expect(socket.terminated).toBe(1);
+    });
+
+    it('does not fire onSubscribed when a success frame arrives after the subscribe timeout', async () => {
+        jest.useFakeTimers();
+        const { promise, socket, callbacks } = connectWithFake({ connectTimeoutMs: 20 });
+        let outcome: Error | undefined;
+        promise.catch((error: Error) => {
+            outcome = error;
+        });
+
+        socket.emit('open');
+        await jest.advanceTimersByTimeAsync(20);
+        socket.emit('message', JSON.stringify(subscribeSuccessResponse));
+        await jest.advanceTimersByTimeAsync(0);
+
+        expect(outcome).toBeInstanceOf(StreamSubscribeError);
+        expect(callbacks.subscribed).toBe(0);
+        expect(socket.terminated).toBe(1);
+    });
+
+    it('does not fire onSubscribed when a success frame arrives after an external abort', async () => {
+        const controller = new AbortController();
+        const { promise, socket, callbacks } = connectWithFake({ signal: controller.signal });
+
+        socket.emit('open');
+        controller.abort();
+        socket.emit('message', JSON.stringify(subscribeSuccessResponse));
+
+        await expect(promise).rejects.toThrow('stream connect aborted');
+        expect(callbacks.subscribed).toBe(0);
         expect(socket.terminated).toBe(1);
     });
 

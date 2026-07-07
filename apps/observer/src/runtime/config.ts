@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
-import type { CrawlSeed } from '@vhs-plus/xrpl';
+import { parsePublisherMasterPublicKey, Result } from '@vhs-plus/domain';
+import { MAX_FACT_ROWS_PER_INSERT, VALIDATION_PARTITION_LEDGERS } from '@vhs-plus/postgres';
+import type { CrawlSeed, ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import type { LogLevel } from './logger.ts';
 
 export interface Config {
@@ -26,10 +28,52 @@ export interface Config {
     streamReconcileIntervalMs: number; // STREAM_RECONCILE_INTERVAL_MS (default 60000)
     streamConnectConcurrency: number; // STREAM_CONNECT_CONCURRENCY (default 25), max concurrent connect attempts
     streamHealthIntervalMs: number; // STREAM_HEALTH_INTERVAL_MS (default 30000), observer_status sample cadence
+    expectedNetworkId: number | null; // NETWORK_ID (default 0 for mainnet, otherwise unset)
+    streamValidationMaxLedgerLag: number; // STREAM_VALIDATION_MAX_LEDGER_LAG (default 256), stale validation cutoff behind the agreed ledger index
+    validationHotWindowLedgers: number; // VALIDATION_HOT_WINDOW_LEDGERS (default 1024), ingestion window around the agreed ledger index, a multiple of the validation partition size
+    compactionIntervalMs: number; // COMPACTION_INTERVAL_MS (default 300000)
+    rollupHourlyRetentionDays: number; // ROLLUP_HOURLY_RETENTION_DAYS (default 7, floor 2 so the daily aggregation never races the prune)
+    rollupDailyRetentionDays: number; // ROLLUP_DAILY_RETENTION_DAYS (default 0, 0 keeps forever)
+    opsRetentionDays: number; // OPS_RETENTION_DAYS (default 90)
+    unlPublishers: readonly ValidatorListPublisherConfig[]; // UNL_PUBLISHERS JSON, defaults to mainnet Ripple and XRPLF
+    unlRefreshIntervalMs: number; // UNL_REFRESH_INTERVAL_MS (default 3600000)
+    unlFetchTimeoutMs: number; // UNL_FETCH_TIMEOUT_MS (default 10000)
+    unlFetchConcurrency: number; // UNL_FETCH_CONCURRENCY (default 4)
+    manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mainnet defaults to s1/s2
+    manifestRpcMinIntervalMs: number; // MANIFEST_RPC_MIN_INTERVAL_MS (default 1000)
+    manifestRpcTimeoutMs: number; // MANIFEST_RPC_TIMEOUT_MS (default 10000), per-request manifest RPC fetch timeout
     version: string; // read from package.json
 }
 
 const DEFAULT_DATABASE_URL = 'postgres://vhs:vhs@localhost:55432/vhs_plus';
+
+// Floor for the raw validation hot window, in ledgers. See the validation in loadConfig for the invariant.
+const VALIDATION_HOT_WINDOW_MIN_LEDGERS = 1024;
+
+// A genuinely absent variable keeps its default (dev convenience). A present-but-empty or whitespace
+// value is a misconfiguration, not a request for the default, so it fails fast like the other knobs.
+function parseNetwork(value: string | undefined): string {
+    if (value === undefined) {
+        return 'mainnet';
+    }
+    const trimmed = value.trim();
+    if (trimmed === '') {
+        throw new Error(`Invalid NETWORK '${value}', expected a non-empty string`);
+    }
+    // Return the trimmed value so accidental padding (for example ' mainnet' copied from an env file)
+    // still matches the mainnet default checks for network id, UNL publishers, and manifest RPC urls.
+    return trimmed;
+}
+
+function parseDatabaseUrl(value: string | undefined): string {
+    if (value === undefined) {
+        return DEFAULT_DATABASE_URL;
+    }
+    if (value.trim() === '') {
+        throw new Error(`Invalid DATABASE_URL '${value}', expected a non-empty connection string`);
+    }
+    return value;
+}
 
 const LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error'];
 
@@ -48,10 +92,48 @@ function parsePositiveInt(name: string, value: string | undefined, fallback: num
         return fallback;
     }
     const parsed = Number(value);
-    if (!Number.isInteger(parsed) || parsed <= 0) {
+    if (!/^\d+$/.test(value) || !Number.isInteger(parsed) || parsed <= 0) {
         throw new Error(`Invalid ${name} '${value}', expected a positive integer`);
     }
     return parsed;
+}
+
+function parseNonNegativeInt(name: string, value: string | undefined, fallback: number): number {
+    if (value === undefined) {
+        return fallback;
+    }
+    const parsed = Number(value);
+    if (!/^\d+$/.test(value) || !Number.isInteger(parsed) || parsed < 0) {
+        throw new Error(`Invalid ${name} '${value}', expected a non-negative integer`);
+    }
+    return parsed;
+}
+
+function parsePort(name: string, value: string | undefined, fallback: number): number {
+    if (value === undefined) {
+        return fallback;
+    }
+    const port = Number(value);
+    if (!/^\d+$/.test(value) || port < 1 || port > 65535) {
+        throw new Error(`Invalid ${name} '${value}', expected an integer between 1 and 65535`);
+    }
+    return port;
+}
+
+function parseOptionalNonNegativeInt(name: string, value: string | undefined, fallback: number | null): number | null {
+    const trimmed = value?.trim();
+    if (trimmed === undefined || trimmed === '') {
+        return fallback;
+    }
+    const parsed = Number(trimmed);
+    if (!/^\d+$/.test(trimmed) || !Number.isInteger(parsed)) {
+        throw new Error(`Invalid ${name} '${value}', expected a non-negative integer`);
+    }
+    return parsed;
+}
+
+function defaultNetworkId(network: string): number | null {
+    return network.toLowerCase() === 'mainnet' ? 0 : null;
 }
 
 function parseCrawlSeedPort(entry: string, portText: string): number {
@@ -101,15 +183,24 @@ function parseCrawlSeed(entry: string): CrawlSeed {
     return { host, port: parseCrawlSeedPort(entry, entry.slice(firstColon + 1)) };
 }
 
+// Seeds have no network default: unlike UNL publishers and manifest RPC urls, there is no mainnet
+// fallback list, and the crawler is wired unconditionally, so at least one seed is mandatory. An
+// absent, blank, or comma-only value resolves to zero seeds and fails fast like the other knobs.
 function parseCrawlSeeds(value: string | undefined): CrawlSeed[] {
-    if (value === undefined || value.trim() === '') {
-        return [];
+    const seeds =
+        value === undefined
+            ? []
+            : value
+                  .split(',')
+                  .map((entry) => entry.trim())
+                  .filter((entry) => entry !== '')
+                  .map(parseCrawlSeed);
+    if (seeds.length === 0) {
+        throw new Error(
+            `Invalid CRAWL_SEEDS '${value ?? ''}', expected at least one comma-separated host[:port] or [ipv6][:port]`,
+        );
     }
-    return value
-        .split(',')
-        .map((entry) => entry.trim())
-        .filter((entry) => entry !== '')
-        .map(parseCrawlSeed);
+    return seeds;
 }
 
 const DEFAULT_STREAM_WS_PORTS: readonly number[] = [443, 80, 6005, 6006, 51233, 51234];
@@ -148,6 +239,69 @@ function parseStreamWsProtocols(value: string | undefined): readonly ('wss' | 'w
         });
 }
 
+const MAINNET_UNL_PUBLISHERS = [
+    {
+        name: 'Ripple',
+        uri: 'https://vl.ripple.com',
+        publisherPublicKey: 'ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734',
+    },
+    {
+        name: 'XRPLF',
+        uri: 'https://unl.xrplf.org',
+        publisherPublicKey: 'ED42AEC58B701EEBB77356FFFEC26F83C1F0407263530F068C7C73D392C7E06FD1',
+    },
+] as const;
+
+const MAINNET_MANIFEST_RPC_URLS = ['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234'] as const;
+
+function parseUnlPublishers(value: string | undefined, network: string): readonly ValidatorListPublisherConfig[] {
+    if (value === undefined || value.trim() === '') {
+        return network.toLowerCase() === 'mainnet' ? MAINNET_UNL_PUBLISHERS.map(parseUnlPublisherConfig) : [];
+    }
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(value);
+    } catch {
+        throw new Error(`Invalid UNL_PUBLISHERS '${value}', expected a JSON array`);
+    }
+    if (!Array.isArray(parsed)) {
+        throw new Error(`Invalid UNL_PUBLISHERS '${value}', expected a JSON array`);
+    }
+    return parsed.map(parseUnlPublisherConfig);
+}
+
+function parseUnlPublisherConfig(value: unknown): ValidatorListPublisherConfig {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        throw new Error('Invalid UNL_PUBLISHERS entry, expected an object');
+    }
+    const record = value as Record<string, unknown>;
+    if (typeof record.name !== 'string' || record.name.trim() === '') {
+        throw new Error('Invalid UNL_PUBLISHERS entry, name must be a non-empty string');
+    }
+    if (typeof record.uri !== 'string' || record.uri.trim() === '') {
+        throw new Error('Invalid UNL_PUBLISHERS entry, uri must be a non-empty string');
+    }
+    const publisherPublicKey = parsePublisherMasterPublicKey(record.publisherPublicKey);
+    if (Result.isError(publisherPublicKey)) {
+        throw new Error(`Invalid UNL_PUBLISHERS entry, publisherPublicKey ${publisherPublicKey.error.reason}`);
+    }
+    return { name: record.name, uri: record.uri, publisherPublicKey: publisherPublicKey.value };
+}
+
+function parseCsvUrls(value: string | undefined, fallback: readonly string[]): readonly string[] {
+    if (value === undefined || value.trim() === '') {
+        return fallback;
+    }
+    return value
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== '');
+}
+
+function defaultManifestRpcUrls(network: string): readonly string[] {
+    return network.toLowerCase() === 'mainnet' ? MAINNET_MANIFEST_RPC_URLS : [];
+}
+
 function readVersion(): string {
     const pkgUrl = new URL('../../package.json', import.meta.url);
     const raw: unknown = JSON.parse(readFileSync(pkgUrl, 'utf8'));
@@ -158,12 +312,21 @@ function readVersion(): string {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+    const network = parseNetwork(env.NETWORK);
     const writerMaxBufferedFacts = parsePositiveInt('WRITER_MAX_BUFFERED_FACTS', env.WRITER_MAX_BUFFERED_FACTS, 100000);
     const writerBatchSize = parsePositiveInt('WRITER_BATCH_SIZE', env.WRITER_BATCH_SIZE, 1000);
     if (writerBatchSize > writerMaxBufferedFacts) {
         // Otherwise the size-triggered flush never fires: drops keep the queue pinned below batchSize.
         throw new Error(
             `Invalid WRITER_BATCH_SIZE '${writerBatchSize}', must not exceed WRITER_MAX_BUFFERED_FACTS '${writerMaxBufferedFacts}'`,
+        );
+    }
+    if (writerBatchSize > MAX_FACT_ROWS_PER_INSERT) {
+        // MAX_FACT_ROWS_PER_INSERT is owned by packages/postgres, derived from the queued fact schema
+        // beside the fact-batch routing. Above it an oversized batch makes every chunked INSERT exceed Postgres's 65535
+        // bind-parameter cap, so the group requeues whole and retries at the same size forever (flushGroup).
+        throw new Error(
+            `Invalid WRITER_BATCH_SIZE '${writerBatchSize}', must not exceed '${MAX_FACT_ROWS_PER_INSERT}', the Postgres bind-parameter ceiling for the widest queued fact row`,
         );
     }
     const streamAttemptBackoffBaseMs = parsePositiveInt(
@@ -182,13 +345,63 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             `Invalid STREAM_ATTEMPT_BACKOFF_MAX_MS '${streamAttemptBackoffMaxMs}', must be at least STREAM_ATTEMPT_BACKOFF_BASE_MS '${streamAttemptBackoffBaseMs}'`,
         );
     }
+    const validationHotWindowLedgers = parsePositiveInt(
+        'VALIDATION_HOT_WINDOW_LEDGERS',
+        env.VALIDATION_HOT_WINDOW_LEDGERS,
+        1024,
+    );
+    if (
+        validationHotWindowLedgers < VALIDATION_HOT_WINDOW_MIN_LEDGERS ||
+        validationHotWindowLedgers % VALIDATION_PARTITION_LEDGERS !== 0
+    ) {
+        // Two invariants guard compaction correctness. Alignment: a window that is not a multiple of the
+        // partition size would place its lower edge inside a partition, so compaction could not drop a
+        // fully-aged partition without cutting into still-hot data. Floor: hourly rollups only compact a
+        // clock hour once the retained raw span (window to 2x window) fully covers it, so the span must
+        // exceed one hour plus one partition step at the fastest plausible ledger cadence (about 3 seconds);
+        // below 1024 most hours would be dropped without ever being rolled up, silently losing history.
+        throw new Error(
+            `Invalid VALIDATION_HOT_WINDOW_LEDGERS '${validationHotWindowLedgers}', must be at least '${VALIDATION_HOT_WINDOW_MIN_LEDGERS}' and an exact multiple of VALIDATION_PARTITION_LEDGERS '${VALIDATION_PARTITION_LEDGERS}'`,
+        );
+    }
+    const streamValidationMaxLedgerLag = parsePositiveInt(
+        'STREAM_VALIDATION_MAX_LEDGER_LAG',
+        env.STREAM_VALIDATION_MAX_LEDGER_LAG,
+        256,
+    );
+    if (streamValidationMaxLedgerLag > validationHotWindowLedgers) {
+        // The two knobs set the lower bound near the agreed ledger index independently: the converter
+        // drops a validation below agreed - lag, the quorum admits one only above agreed - hotWindow. A
+        // lag wider than the window lets the converter dedup and signature-verify validations the
+        // admission gate then drops as outside_hot_window, paying CPU for facts that never land. Keep the
+        // lag inside the window.
+        throw new Error(
+            `Invalid STREAM_VALIDATION_MAX_LEDGER_LAG '${streamValidationMaxLedgerLag}', must not exceed VALIDATION_HOT_WINDOW_LEDGERS '${validationHotWindowLedgers}'`,
+        );
+    }
+    const rollupHourlyRetentionDays = parsePositiveInt(
+        'ROLLUP_HOURLY_RETENTION_DAYS',
+        env.ROLLUP_HOURLY_RETENTION_DAYS,
+        7,
+    );
+    if (rollupHourlyRetentionDays < 2) {
+        // The daily rollup for day D is aggregated from D's hourly rows shortly after midnight, once
+        // coverage crosses it. With a 1-day retention the prune can delete D's earliest hours minutes
+        // before that aggregation runs, silently undercounting the daily row. Two days is the floor
+        // that removes the race with the same 2x margin the partition window uses.
+        throw new Error(
+            `Invalid ROLLUP_HOURLY_RETENTION_DAYS '${rollupHourlyRetentionDays}', must be at least 2 so a day is aggregated before its hourly rows can be pruned`,
+        );
+    }
+    const unlPublishers = parseUnlPublishers(env.UNL_PUBLISHERS, network);
+
     return {
-        network: env.NETWORK ?? 'mainnet',
+        network,
         nodeEnv: env.NODE_ENV ?? 'development',
         logLevel: parseLogLevel(env.LOG_LEVEL),
-        healthPort: parsePositiveInt('HEALTH_PORT', env.HEALTH_PORT, 8080),
+        healthPort: parsePort('HEALTH_PORT', env.HEALTH_PORT, 8080),
         heartbeatIntervalMs: parsePositiveInt('HEARTBEAT_INTERVAL_MS', env.HEARTBEAT_INTERVAL_MS, 30000),
-        databaseUrl: env.DATABASE_URL || DEFAULT_DATABASE_URL,
+        databaseUrl: parseDatabaseUrl(env.DATABASE_URL),
         writerMaxBufferedFacts,
         writerBatchSize,
         writerFlushIntervalMs: parsePositiveInt('WRITER_FLUSH_INTERVAL_MS', env.WRITER_FLUSH_INTERVAL_MS, 1000),
@@ -209,6 +422,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         ),
         streamConnectConcurrency: parsePositiveInt('STREAM_CONNECT_CONCURRENCY', env.STREAM_CONNECT_CONCURRENCY, 25),
         streamHealthIntervalMs: parsePositiveInt('STREAM_HEALTH_INTERVAL_MS', env.STREAM_HEALTH_INTERVAL_MS, 30000),
+        expectedNetworkId: parseOptionalNonNegativeInt('NETWORK_ID', env.NETWORK_ID, defaultNetworkId(network)),
+        streamValidationMaxLedgerLag,
+        validationHotWindowLedgers,
+        compactionIntervalMs: parsePositiveInt('COMPACTION_INTERVAL_MS', env.COMPACTION_INTERVAL_MS, 300000),
+        rollupHourlyRetentionDays,
+        rollupDailyRetentionDays: parseNonNegativeInt(
+            'ROLLUP_DAILY_RETENTION_DAYS',
+            env.ROLLUP_DAILY_RETENTION_DAYS,
+            0,
+        ),
+        opsRetentionDays: parsePositiveInt('OPS_RETENTION_DAYS', env.OPS_RETENTION_DAYS, 90),
+        unlPublishers,
+        unlRefreshIntervalMs: parsePositiveInt('UNL_REFRESH_INTERVAL_MS', env.UNL_REFRESH_INTERVAL_MS, 3600000),
+        unlFetchTimeoutMs: parsePositiveInt('UNL_FETCH_TIMEOUT_MS', env.UNL_FETCH_TIMEOUT_MS, 10000),
+        unlFetchConcurrency: parsePositiveInt('UNL_FETCH_CONCURRENCY', env.UNL_FETCH_CONCURRENCY, 4),
+        manifestRpcUrls: parseCsvUrls(env.MANIFEST_RPC_URLS, defaultManifestRpcUrls(network)),
+        manifestRpcMinIntervalMs: parsePositiveInt(
+            'MANIFEST_RPC_MIN_INTERVAL_MS',
+            env.MANIFEST_RPC_MIN_INTERVAL_MS,
+            1000,
+        ),
+        manifestRpcTimeoutMs: parsePositiveInt('MANIFEST_RPC_TIMEOUT_MS', env.MANIFEST_RPC_TIMEOUT_MS, 10000),
         version: readVersion(),
     };
 }

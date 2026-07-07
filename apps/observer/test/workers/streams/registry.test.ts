@@ -12,16 +12,21 @@ function candidate(
 }
 
 describe('stream candidate registry', () => {
-    it('keeps one candidate per node: direct wins over listed, latest sighting wins otherwise', () => {
+    it('throws on a duplicate node key in one snapshot: the crawl producer owns the per-node fold', () => {
         const registry = createStreamCandidateRegistry();
 
-        registry.applyCrawlSnapshot([
-            candidate('N1', '203.0.113.2', 'listed'),
-            candidate('N1', '203.0.113.1', 'direct'),
-            candidate('N1', '203.0.113.3', 'listed'), // must not downgrade the direct sighting
-            candidate('N2', '203.0.113.4', 'listed'),
-            candidate('N2', '203.0.113.5', 'listed'), // same strength: latest wins
-        ]);
+        expect(() =>
+            registry.applyCrawlSnapshot([
+                candidate('N1', '203.0.113.1', 'direct'),
+                candidate('N1', '203.0.113.2', 'listed'), // producer must have folded this away already
+            ]),
+        ).toThrow(/duplicate stream candidate for node key N1/);
+    });
+
+    it('stores one candidate per node key from a deduplicated snapshot', () => {
+        const registry = createStreamCandidateRegistry();
+
+        registry.applyCrawlSnapshot([candidate('N1', '203.0.113.1', 'direct'), candidate('N2', '203.0.113.5', 'listed')]);
 
         const byKey = new Map(registry.snapshot().map((c) => [c.nodePublicKey as string, c]));
         expect(byKey.size).toBe(2);

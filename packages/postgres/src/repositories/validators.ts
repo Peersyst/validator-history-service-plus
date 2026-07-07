@@ -1,70 +1,63 @@
 import {
+    decideValidatorStatusTransitions,
     keepEarliestFirstSeenByKey,
     ledgerHashToString,
     ledgerIndexToNumber,
-    validatorPublicKeyToString,
-    type ManifestObservation,
+    validatorMasterPublicKeyToString,
     type ValidationObservation,
+    type ValidatorMasterPublicKey,
+    type ValidatorStatusCurrent,
+    type ValidatorStatusObservation,
+    type ValidatorStatusTransition,
 } from '@vhs-plus/domain';
-import { sql } from 'drizzle-orm';
+import { IdentityIngestionEventReason, identityIngestionRejection, type CollectorEvent } from '@vhs-plus/facts';
+import { and, desc, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { manifest, validation, validator, validatorStatus } from '../schema/index.ts';
+import { validationPartitionDdl, validationPartitionName, validationPartitionStart } from '../partitioning.ts';
+import { validation, validator, validatorStatus } from '../schema/index.ts';
+import { recordCollectorEvents } from './ops.ts';
 
 // Row and operation types
 //
 export type ValidatorInsert = typeof validator.$inferInsert;
 export type ValidationInsert = typeof validation.$inferInsert;
 export type ValidatorStatusInsert = typeof validatorStatus.$inferInsert;
-export type ManifestInsert = typeof manifest.$inferInsert;
 
 // Persistence projections
 //
 /** Persistence projection: a domain validation observation to its `validation` insert row. */
 export function toValidationRow(v: ValidationObservation): ValidationInsert {
     return {
-        validatorMasterKey: v.validatorMasterKey,
+        validatorMasterKey: validatorMasterPublicKeyToString(v.validatorMasterKey),
         ledgerIndex: ledgerIndexToNumber(v.ledgerIndex),
         ledgerHash: ledgerHashToString(v.ledgerHash),
         status: v.status,
-        signingTime: v.signingTime ?? null,
+        signingTime: v.signingTime,
         arrivalTime: v.arrivalTime,
     };
 }
 
 /**
- * Persistence projection: the validator identity anchors implied by a batch of validations. The
- * rule that a key's anchor time is its earliest observation lives in the domain
- * ({@link keepEarliestFirstSeenByKey}). This projects those identity anchors to `validator` insert rows.
+ * Persistence projection: validator identity anchors implied by observations. The rule that a key's
+ * anchor time is its earliest observation lives in the domain ({@link keepEarliestFirstSeenByKey}).
  */
-export function toValidatorAnchors(vs: readonly ValidationObservation[]): ValidatorInsert[] {
+export function toValidatorAnchors(
+    observations: readonly { readonly validatorMasterKey: ValidatorMasterPublicKey; readonly observedAt: Date }[],
+): ValidatorInsert[] {
     return [
         ...keepEarliestFirstSeenByKey(
-            vs.map((v) => ({ masterKey: v.validatorMasterKey, firstSeen: v.arrivalTime })),
+            observations.map((o) => ({
+                masterKey: validatorMasterPublicKeyToString(o.validatorMasterKey),
+                firstSeen: o.observedAt,
+            })),
             (i) => i.masterKey,
         ),
     ];
 }
 
-/** Persistence projection: a domain manifest observation to its `manifest` changelog row. */
-export function toManifestRow(o: ManifestObservation): ManifestInsert {
-    return {
-        masterKey: validatorPublicKeyToString(o.masterKey),
-        seq: o.seq,
-        observedAt: o.observedAt,
-        signingKey: o.signingKey === null ? null : validatorPublicKeyToString(o.signingKey),
-        domain: o.domain,
-        revoked: o.revoked,
-    };
-}
-
-/** Persistence projection: the validator identity anchors implied by a batch of manifests. */
-export function toManifestValidatorAnchors(ms: readonly ManifestObservation[]): ValidatorInsert[] {
-    return [
-        ...keepEarliestFirstSeenByKey(
-            ms.map((m) => ({ masterKey: validatorPublicKeyToString(m.masterKey), firstSeen: m.observedAt })),
-            (i) => i.masterKey,
-        ),
-    ];
+/** Persistence projection: the validator identity anchors implied by a batch of validations. */
+export function toValidationValidatorAnchors(vs: readonly ValidationObservation[]): ValidatorInsert[] {
+    return toValidatorAnchors(vs.map((v) => ({ validatorMasterKey: v.validatorMasterKey, observedAt: v.arrivalTime })));
 }
 
 // Primitive writes
@@ -74,19 +67,16 @@ export async function insertValidatorIdentities(db: Db, rows: ValidatorInsert[])
     await db.insert(validator).values(rows).onConflictDoNothing();
 }
 
-export async function appendValidatorStatus(db: Db, rows: ValidatorStatusInsert[]): Promise<void> {
-    if (rows.length === 0) return;
-    await db.insert(validatorStatus).values(rows).onConflictDoNothing();
-}
-
-export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<void> {
-    if (rows.length === 0) return;
-    await db.insert(manifest).values(rows).onConflictDoNothing();
-}
-
 export async function insertValidations(db: Db, rows: ValidationInsert[]): Promise<void> {
     const deduped = mergeValidations(rows);
     if (deduped.length === 0) return;
+    // The validation table is range-partitioned on ledger_index, so a covering partition must exist
+    // before the insert or Postgres rejects the row. Create them lazily here so the insert never
+    // fails for want of a partition.
+    await ensureValidationPartitions(
+        db,
+        deduped.map((row) => row.ledgerIndex),
+    );
     await db
         .insert(validation)
         .values(deduped)
@@ -110,26 +100,164 @@ export async function recordValidationObservations(
 ): Promise<void> {
     if (observations.length === 0) return;
     await db.transaction(async (tx) => {
-        await insertValidatorIdentities(tx, toValidatorAnchors(observations));
+        await insertValidatorIdentities(tx, toValidationValidatorAnchors(observations));
         await insertValidations(tx, observations.map(toValidationRow));
     });
 }
 
 /**
- * Apply one batch of stream manifests: anchor validator identities, then append the manifest
- * changelog rows. Replay stays idempotent on the `(master_key, seq)` primary key, and revocation
- * manifests store `signing_key = null` with `revoked = true`.
+ * Apply one batch of validator status observations as a changed-only changelog. The domain decides
+ * ({@link decideValidatorStatusTransitions}): observations fold in flag-ledger order, stale flag
+ * signals are fenced, only first-or-changed versions become transitions, and same-flag contradictory
+ * versions come back as conflicts. This only executes the verdict. Conflicting evidence is quarantined
+ * as a collector event instead of failing the batch: the writer retries a failed group forever, so a
+ * thrown conflict would wedge validator-status persistence.
  */
-export async function recordManifestObservations(db: Db, observations: readonly ManifestObservation[]): Promise<void> {
+export async function recordValidatorStatusObservations(
+    db: Db,
+    observations: readonly ValidatorStatusObservation[],
+): Promise<void> {
     if (observations.length === 0) return;
     await db.transaction(async (tx) => {
-        await insertValidatorIdentities(tx, toManifestValidatorAnchors(observations));
-        await appendManifests(tx, observations.map(toManifestRow));
+        await insertValidatorIdentities(
+            tx,
+            toValidatorAnchors(
+                observations.map((o) => ({ validatorMasterKey: o.validatorMasterKey, observedAt: o.changedAt })),
+            ),
+        );
+        const keys = [...new Set(observations.map((o) => validatorMasterPublicKeyToString(o.validatorMasterKey)))];
+        const latest = await loadLatestValidatorStatuses(tx, keys);
+        const decision = decideValidatorStatusTransitions(observations, latest);
+        const checked = await rejectConflictingValidatorStatusRows(tx, decision.transitions.map(toValidatorStatusRow));
+        if (checked.rows.length > 0) {
+            // The precheck quarantines observed contradictions; this targetless backstop covers both the
+            // (master_key, changed_at) primary key and the validator_status_one_per_flag unique index, so the
+            // insert itself can never throw on a conflict and wedge the writer's forever-retrying group.
+            // First observation wins on any conflict, matching this table's first-evidence-wins semantics.
+            await tx.insert(validatorStatus).values(checked.rows).onConflictDoNothing();
+        }
+        const conflicts = [
+            ...decision.conflicts.map(toValidatorStatusRow).map(validatorStatusConflictEvent),
+            ...checked.conflicts,
+        ];
+        if (conflicts.length > 0) {
+            await recordCollectorEvents(tx, conflicts);
+        }
     });
+}
+
+// Private DB helpers
+//
+/**
+ * Create every partition covering a batch's ledger indexes, aligned to {@link VALIDATION_PARTITION_LEDGERS}.
+ * The catalog probe is the only cache: nothing is held across calls, so a process restart stays correct
+ * because {@link https://www.postgresql.org/docs/current/functions-info.html to_regclass} reads the live
+ * catalog. A typical batch spans one partition, so this is one probe and, after warm-up, zero DDL.
+ */
+async function ensureValidationPartitions(db: Db, ledgerIndexes: readonly number[]): Promise<void> {
+    const starts = new Set<number>();
+    for (const ledgerIndex of ledgerIndexes) {
+        starts.add(validationPartitionStart(ledgerIndex));
+    }
+    for (const start of starts) {
+        const name = validationPartitionName(start);
+        const probe = await db.execute(sql`select to_regclass(${`public.${name}`}) as reg`);
+        const reg = (probe.rows[0] as { reg: string | null } | undefined)?.reg;
+        if (reg != null) continue;
+        await db.execute(sql.raw(validationPartitionDdl(start)));
+    }
+}
+
+async function loadLatestValidatorStatuses(
+    db: Db,
+    keys: readonly string[],
+): Promise<ReadonlyMap<string, ValidatorStatusCurrent>> {
+    if (keys.length === 0) {
+        return new Map();
+    }
+    const rows = await db
+        .selectDistinctOn([validatorStatus.masterKey], {
+            key: validatorStatus.masterKey,
+            version: validatorStatus.version,
+            flagLedgerIndex: validatorStatus.flagLedgerIndex,
+        })
+        .from(validatorStatus)
+        .where(inArray(validatorStatus.masterKey, keys))
+        .orderBy(validatorStatus.masterKey, desc(validatorStatus.flagLedgerIndex));
+    return new Map(rows.map((row) => [row.key, { version: row.version, flagLedgerIndex: row.flagLedgerIndex }]));
+}
+
+/**
+ * Observability backstop for same-flag contradictions the domain fold could not see: batch replays
+ * across calls and concurrent-writer races. The domain owns the same-flag first-evidence-wins verdict
+ * (it quarantines against persisted evidence too, since it owns batch memory); this only converts what
+ * arrives too late for the fold into quarantine events instead of letting the insert throw.
+ */
+async function rejectConflictingValidatorStatusRows(
+    db: Db,
+    rows: readonly ValidatorStatusInsert[],
+): Promise<{ rows: ValidatorStatusInsert[]; conflicts: CollectorEvent[] }> {
+    if (rows.length === 0) {
+        return { rows: [], conflicts: [] };
+    }
+    const masterKeys = [...new Set(rows.map((row) => row.masterKey))];
+    const flagLedgerIndexes = [...new Set(rows.map((row) => row.flagLedgerIndex))];
+    const existingRows = await db
+        .select({
+            masterKey: validatorStatus.masterKey,
+            version: validatorStatus.version,
+            flagLedgerIndex: validatorStatus.flagLedgerIndex,
+        })
+        .from(validatorStatus)
+        .where(
+            and(
+                inArray(validatorStatus.masterKey, masterKeys),
+                inArray(validatorStatus.flagLedgerIndex, flagLedgerIndexes),
+            ),
+        );
+    const existing = new Map(
+        existingRows.map((row) => [validatorStatusConflictKey(row.masterKey, row.flagLedgerIndex), row.version]),
+    );
+    const insertRows: ValidatorStatusInsert[] = [];
+    const conflicts: CollectorEvent[] = [];
+    for (const row of rows) {
+        const key = validatorStatusConflictKey(row.masterKey, row.flagLedgerIndex);
+        const existingVersion = existing.get(key);
+        if (existingVersion === undefined) {
+            insertRows.push(row);
+            continue;
+        }
+        if (existingVersion !== row.version) {
+            conflicts.push(validatorStatusConflictEvent(row));
+        }
+    }
+    return { rows: insertRows, conflicts };
 }
 
 // Private row builders and merge rules
 //
+/** Persistence projection: a domain status transition to its `validator_status` changelog row. */
+function toValidatorStatusRow(transition: ValidatorStatusTransition): ValidatorStatusInsert {
+    return {
+        masterKey: transition.validatorMasterKey,
+        changedAt: transition.changedAt,
+        version: transition.version,
+        flagLedgerIndex: transition.flagLedgerIndex,
+    };
+}
+
+function validatorStatusConflictEvent(row: ValidatorStatusInsert): CollectorEvent {
+    return identityIngestionRejection({
+        observedAt: row.changedAt,
+        subject: `${row.masterKey}#${row.flagLedgerIndex}`,
+        reason: IdentityIngestionEventReason.validatorStatusConflict,
+    });
+}
+
+function validatorStatusConflictKey(masterKey: string, flagLedgerIndex: number): string {
+    return `${masterKey}\0${flagLedgerIndex}`;
+}
+
 // In-batch half of the "full beats partial" rule (the onConflictDoUpdate in insertValidations is the
 // persisted-row half). TS is the source of truth. In-batch fold and persisted-row merge are two
 // scopes of one rule. The rule must remain a commutative, idempotent fold so two-stage application

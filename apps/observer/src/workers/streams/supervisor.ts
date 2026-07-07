@@ -7,7 +7,6 @@ import {
 import {
     makeStreamConnectFailedEvent,
     makeStreamDisconnectedEvent,
-    makeStreamMessageRejectedEvent,
     makeStreamReconnectScheduledEvent,
     makeStreamSessionSupersededEvent,
     makeStreamSubscribedEvent,
@@ -16,22 +15,24 @@ import {
 } from '@vhs-plus/facts';
 import {
     candidateStreamUrls,
-    parseStreamMessage,
     StreamSubscribeError,
     type ConnectedXrplStream,
     type StreamEndpointCandidate,
     type StreamEndpointDefaults,
-    type StreamName,
     type XrplStreamClient,
 } from '@vhs-plus/xrpl';
 import type { Component } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
-import type { FactWriter } from '../../writer/index.ts';
+import type { FactWriter } from '../../writer/writer.ts';
 import type { StreamCandidateRegistry } from './registry.ts';
-import { streamMessageToFacts } from './facts.ts';
+import type { ValidationVerifier } from './facts.ts';
+import { createMessageDispatch, type MessageDispatch } from './dispatch.ts';
+import type { ManifestBackfill, SigningKeyResolver } from './identity.ts';
 import type { StreamHealth } from './health.ts';
 import type { StreamStore } from './store.ts';
 import type { ValidationDeduper } from './deduper.ts';
+import type { LedgerQuorum } from './ledger-quorum.ts';
+import type { ManifestCacheSink } from '../identity/accepted-manifest.ts';
 
 export interface StreamSupervisorDeps {
     readonly writer: FactWriter;
@@ -40,6 +41,7 @@ export interface StreamSupervisorDeps {
     readonly client: XrplStreamClient;
     readonly health: StreamHealth;
     readonly deduper: ValidationDeduper;
+    readonly ledgerQuorum: LedgerQuorum;
     readonly logger: Logger;
     readonly now: () => Date;
     readonly endpointDefaults: StreamEndpointDefaults;
@@ -47,6 +49,14 @@ export interface StreamSupervisorDeps {
     readonly attemptBackoffMaxMs: number;
     readonly reconcileIntervalMs: number;
     readonly connectConcurrency: number;
+    readonly expectedNetworkId: number | null;
+    readonly validationMaxLedgerLag: number;
+    // Intersection on purpose: forwarded whole to the message dispatcher, which hands the read half to
+    // the converter and the write half to enqueueFactThenWarmCache, so neither side sees more than it owns.
+    readonly signingKeys: SigningKeyResolver & ManifestCacheSink;
+    readonly manifestBackfill: ManifestBackfill;
+    // Optional test seam. Undefined in production, where the converter falls back to real crypto.
+    readonly verifyValidation?: ValidationVerifier;
 }
 
 interface ActiveSession {
@@ -91,13 +101,15 @@ const STABLE_SESSION_MS = 60_000;
 export class StreamSupervisor implements Component {
     readonly name = 'stream-supervisor';
     private readonly deps: StreamSupervisorDeps;
-    private readonly entries = new Map<string, CandidateEntry>();
+    private readonly messageDispatch: MessageDispatch;
+    private readonly entries = new Map<NodePublicKey, CandidateEntry>();
     private readonly attempts = new Set<Promise<void>>();
     private timer?: NodeJS.Timeout | undefined;
     private running = false;
 
     constructor(deps: StreamSupervisorDeps) {
         this.deps = deps;
+        this.messageDispatch = createMessageDispatch(deps);
     }
 
     async start(): Promise<void> {
@@ -133,6 +145,7 @@ export class StreamSupervisor implements Component {
             }
             entry.state = { kind: 'idle' };
         }
+        this.deps.ledgerQuorum.clear();
         this.deps.health.setConnectedNodes(0);
         await Promise.all([...this.attempts]);
 
@@ -157,7 +170,7 @@ export class StreamSupervisor implements Component {
             return;
         }
         const snapshot = this.deps.candidates.snapshot();
-        const byKey = new Map(snapshot.map((c) => [c.nodePublicKey as string, c]));
+        const byKey = new Map(snapshot.map((c) => [c.nodePublicKey, c]));
 
         // A candidate that left the registry stops pending attempts and cooldown state, but an
         // already-open subscribed session stays open.
@@ -169,10 +182,11 @@ export class StreamSupervisor implements Component {
                 entry.state.abort.abort();
             }
             this.entries.delete(key);
+            this.deps.ledgerQuorum.evict(key);
         }
 
         for (const candidate of snapshot) {
-            const key = candidate.nodePublicKey as string;
+            const key = candidate.nodePublicKey;
             const entry = this.entries.get(key);
             if (entry === undefined) {
                 this.entries.set(key, { candidate, state: { kind: 'idle' }, lastGoodUrl: null });
@@ -336,7 +350,7 @@ export class StreamSupervisor implements Component {
                         );
                         return;
                     }
-                    this.dispatchMessage(node, json);
+                    this.messageDispatch.dispatch(node, json, this.deps.now());
                 },
                 onClose: (event) => {
                     if (session !== undefined) {
@@ -416,51 +430,6 @@ export class StreamSupervisor implements Component {
         }
     }
 
-    /** The dispatch callback never throws: a throwing handler drops one message, not the socket. */
-    private dispatchMessage(node: NodePublicKey, json: unknown): void {
-        try {
-            const arrivalTime = this.deps.now();
-            const result = parseStreamMessage(json);
-            switch (result.kind) {
-                case 'message': {
-                    this.deps.health.markMessage(streamNameOf(result.message.type), arrivalTime);
-                    const facts = streamMessageToFacts({
-                        message: result.message,
-                        arrivalTime,
-                        deduper: this.deps.deduper,
-                        logger: this.deps.logger,
-                    });
-                    for (const fact of facts) {
-                        this.deps.writer.enqueue(fact);
-                    }
-                    return;
-                }
-                case 'rejected': {
-                    this.deps.logger.warn(
-                        { module: 'streams', data: { node, reason: result.reason, streamType: result.streamType } },
-                        'stream message rejected',
-                    );
-                    this.deps.writer.enqueue(
-                        makeStreamMessageRejectedEvent({
-                            observedAt: arrivalTime,
-                            streamType: result.streamType ?? null,
-                            reason: result.reason,
-                        }),
-                    );
-                    return;
-                }
-                case 'subscribe-success':
-                case 'ignored':
-                    return;
-            }
-        } catch (error: unknown) {
-            this.deps.logger.error(
-                { module: 'streams', err: error, data: { node } },
-                'stream message dispatch failed, message dropped',
-            );
-        }
-    }
-
     /**
      * Close the interval, emit diagnostics, and cool down. A stable session cools down from base
      * so a brief drop recovers fast; a short-lived one escalates so a flapper keeps backing off.
@@ -478,6 +447,9 @@ export class StreamSupervisor implements Component {
             }
 
             session.stream.close();
+            // The connection is torn down: drop its ledger report so a stale far-future value cannot
+            // keep corroborating the agreed ledger index after the node stops reporting.
+            this.deps.ledgerQuorum.evict(node);
             const nowMs = this.deps.now().getTime();
             if (this.running && this.deps.candidates.snapshot().some((c) => c.nodePublicKey === node)) {
                 const stable = nowMs - entry.state.connectedAtMs >= STABLE_SESSION_MS;
@@ -563,27 +535,15 @@ export class StreamSupervisor implements Component {
         return Math.min(this.deps.attemptBackoffBaseMs * 2 ** (consecutiveFailures - 1), this.deps.attemptBackoffMaxMs);
     }
 
+    // Collector events are sample facts, and the writer's sample contract is drop-oldest under
+    // pressure, never throw. The helper is not a guard: it names the call site as diagnostic
+    // emission so product-fact dispatch and telemetry stay visually distinct.
     private enqueueDiagnostic(fact: FactForTable<'collector_event'>): void {
-        try {
-            this.deps.writer.enqueue(fact);
-        } catch (error: unknown) {
-            this.deps.logger.error({ module: 'streams', err: error }, 'failed to enqueue stream diagnostic');
-        }
+        this.deps.writer.enqueue(fact);
     }
 }
 
 // Unref'd so a detached close retry never holds the process open past shutdown.
 function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms).unref());
-}
-
-function streamNameOf(type: 'validation' | 'ledger' | 'manifest'): StreamName {
-    switch (type) {
-        case 'validation':
-            return 'validations';
-        case 'ledger':
-            return 'ledger';
-        case 'manifest':
-            return 'manifests';
-    }
 }

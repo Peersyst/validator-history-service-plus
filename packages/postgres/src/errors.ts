@@ -1,5 +1,33 @@
 import type { CrawlRunId } from '@vhs-plus/domain';
 
+/** Expected failure when a caller tries to record conflicting evidence for one publisher UNL sequence. */
+export class UnlSequenceConflictError extends Error {
+    readonly _tag = 'UnlSequenceConflict' as const;
+    readonly publisherId: string;
+    readonly listSequence: number;
+
+    constructor(args: { readonly publisherId: string; readonly listSequence: number }) {
+        super(`Conflicting UNL list for ${args.publisherId} sequence ${args.listSequence}`);
+        this.name = 'UnlSequenceConflictError';
+        this.publisherId = args.publisherId;
+        this.listSequence = args.listSequence;
+    }
+}
+
+/** Expected failure when a caller tries to record conflicting evidence for one publisher manifest sequence. */
+export class PublisherManifestConflictError extends Error {
+    readonly _tag = 'PublisherManifestConflict' as const;
+    readonly publisherId: string;
+    readonly seq: number;
+
+    constructor(args: { readonly publisherId: string; readonly seq: number }) {
+        super(`Conflicting publisher manifest for ${args.publisherId} sequence ${args.seq}`);
+        this.name = 'PublisherManifestConflictError';
+        this.publisherId = args.publisherId;
+        this.seq = args.seq;
+    }
+}
+
 /** Expected failure when a caller tries to close a crawl run that is missing or no longer open. */
 export class CrawlRunNotOpenError extends Error {
     readonly _tag = 'CrawlRunNotOpen' as const;
@@ -25,4 +53,8 @@ export class PostgresOperationFailedError extends Error {
 }
 
 /** Tagged expected failures returned by ObserverStore lifecycle methods. */
-export type ObserverStoreError = CrawlRunNotOpenError | PostgresOperationFailedError;
+export type ObserverStoreError =
+    | CrawlRunNotOpenError
+    | UnlSequenceConflictError
+    | PublisherManifestConflictError
+    | PostgresOperationFailedError;

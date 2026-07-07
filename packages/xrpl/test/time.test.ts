@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { rippleTimeToDate } from '../../src/streams/time.ts';
+import { rippleTimeToDate } from '../src/time.ts';
 
 describe('rippleTimeToDate', () => {
     it('pins the Ripple epoch to 2000-01-01T00:00:00Z', () => {

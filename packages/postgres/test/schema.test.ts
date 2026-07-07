@@ -1,7 +1,29 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq, sql } from 'drizzle-orm';
-import { startTestDb, describeDb, expectRejectsWithCode, truncateAll, type TestDb } from './support/pg.ts';
-import { validator, validation, negativeUnl, crawlRun } from '../src/schema/index.ts';
+import {
+    startTestDb,
+    describeDb,
+    expectRejectsWithCode,
+    ensureValidationPartition,
+    truncateAll,
+    type TestDb,
+} from './support/pg.ts';
+import {
+    validator,
+    validatorStatus,
+    validation,
+    validationRollupHourly,
+    negativeUnl,
+    crawlRun,
+    manifest,
+    publisher,
+    publisherManifest,
+    unlList,
+    amendment,
+    amendmentVote,
+    node,
+    nodeCoverage,
+} from '../src/schema/index.ts';
 
 describeDb('schema constraints', () => {
     let h: TestDb;
@@ -15,12 +37,27 @@ describeDb('schema constraints', () => {
         await truncateAll(h.db);
     });
 
+    // A 66-char upper-hex publisher id satisfying publisher_id_upper_hex, reused as the FK parent for
+    // the unl_list constraint cases below.
+    const PUBLISHER_ID = 'A'.repeat(66);
+
+    // unl_list carries a FK to publisher and a composite FK to publisher_manifest, so both parents must
+    // exist for a row to reach (and fail) the CHECK constraints under test rather than a FK violation.
+    async function seedPublisherAndManifest(): Promise<void> {
+        await h.db.insert(publisher).values({ publisherId: PUBLISHER_ID }).onConflictDoNothing();
+        await h.db
+            .insert(publisherManifest)
+            .values({ publisherId: PUBLISHER_ID, seq: 1, observedAt: new Date(), manifestHex: 'hex' })
+            .onConflictDoNothing();
+    }
+
     it('applies migrations: an empty table is queryable', async () => {
         const rows = await h.db.select().from(validator);
         expect(rows).toEqual([]);
     });
 
     it('rejects a validation for an unknown validator (anchor-first contract)', async () => {
+        await ensureValidationPartition(h.db, 100);
         await expectRejectsWithCode(
             h.db.insert(validation).values({
                 validatorMasterKey: 'UNKNOWN',
@@ -35,6 +72,7 @@ describeDb('schema constraints', () => {
 
     it('retains divergent validations for the same (validator, ledger_index) via ledger_hash in the PK', async () => {
         await h.db.insert(validator).values({ masterKey: 'V3', firstSeen: new Date() }).onConflictDoNothing();
+        await ensureValidationPartition(h.db, 42);
         await h.db.insert(validation).values([
             {
                 validatorMasterKey: 'V3',
@@ -57,6 +95,7 @@ describeDb('schema constraints', () => {
 
     it('accepts a validation for an unknown ledger_index (no ledger FK by design)', async () => {
         await h.db.insert(validator).values({ masterKey: 'V1', firstSeen: new Date() }).onConflictDoNothing();
+        await ensureValidationPartition(h.db, 999999);
         await h.db.insert(validation).values({
             validatorMasterKey: 'V1',
             ledgerIndex: 999999,
@@ -70,6 +109,7 @@ describeDb('schema constraints', () => {
 
     it('rejects validation statuses outside the known set', async () => {
         await h.db.insert(validator).values({ masterKey: 'V5', firstSeen: new Date() }).onConflictDoNothing();
+        await ensureValidationPartition(h.db, 100);
         await expectRejectsWithCode(
             h.db.insert(validation).values({
                 validatorMasterKey: 'V5',
@@ -79,6 +119,33 @@ describeDb('schema constraints', () => {
                 arrivalTime: new Date(),
             }),
             '23514',
+        );
+    });
+
+    it('rejects a validation_rollup_hourly row with a negative count (validation_rollup_hourly_counts_nonneg)', async () => {
+        // Rollup rows carry a FK to validator(master_key), so the anchor must exist for the row to
+        // reach the CHECK rather than fail on the FK. Rollup tables are not partitioned, so no
+        // partition setup is needed. Every count is notNull, so all 12 are supplied and only one is
+        // driven negative to trip the backstop.
+        await h.db.insert(validator).values({ masterKey: 'V9', firstSeen: new Date() }).onConflictDoNothing();
+        await expectRejectsWithCode(
+            h.db.insert(validationRollupHourly).values({
+                validatorMasterKey: 'V9',
+                hourStart: new Date('2026-04-01T00:00:00.000Z'),
+                signedFull: -1,
+                signedPartial: 0,
+                divergent: 0,
+                ledgersObserved: 0,
+                arrLt500ms: 0,
+                arrLt1s: 0,
+                arrLt2s: 0,
+                arrLt4s: 0,
+                arrLt8s: 0,
+                arrLt30s: 0,
+                arrGte30s: 0,
+                arrUnknown: 0,
+            }),
+            '23514', // check_violation (validation_rollup_hourly_counts_nonneg)
         );
     });
 
@@ -126,11 +193,182 @@ describeDb('schema constraints', () => {
         );
     });
 
+    it('rejects a second validator_status for the same (master_key, flag_ledger_index)', async () => {
+        await h.db.insert(validator).values({ masterKey: 'V7', firstSeen: new Date() }).onConflictDoNothing();
+        await h.db.insert(validatorStatus).values({
+            masterKey: 'V7',
+            changedAt: new Date('2026-04-01T00:00:00.000Z'),
+            version: '2.0.0',
+            flagLedgerIndex: 100,
+        });
+        await expectRejectsWithCode(
+            h.db.insert(validatorStatus).values({
+                masterKey: 'V7',
+                changedAt: new Date('2026-04-01T00:01:00.000Z'),
+                version: '2.1.0',
+                flagLedgerIndex: 100,
+            }),
+            '23505', // unique_violation (validator_status_one_per_flag)
+        );
+    });
+
+    it('rejects a second amendment_vote for the same (validator_master_key, amendment_id, flag_ledger_index)', async () => {
+        const amendmentId = 'A'.repeat(64);
+        await h.db.insert(validator).values({ masterKey: 'V8', firstSeen: new Date() }).onConflictDoNothing();
+        await h.db.insert(amendment).values({ amendmentId }).onConflictDoNothing();
+        await h.db.insert(amendmentVote).values({
+            validatorMasterKey: 'V8',
+            amendmentId,
+            changedAt: new Date('2026-04-01T00:00:00.000Z'),
+            vote: true,
+            flagLedgerIndex: 100,
+        });
+        await expectRejectsWithCode(
+            h.db.insert(amendmentVote).values({
+                validatorMasterKey: 'V8',
+                amendmentId,
+                changedAt: new Date('2026-04-01T00:01:00.000Z'),
+                vote: false,
+                flagLedgerIndex: 100,
+            }),
+            '23505', // unique_violation (amendment_vote_one_per_flag)
+        );
+    });
+
     it('rejects a backwards negative_unl interval (disabled_to < disabled_from)', async () => {
         await h.db.insert(validator).values({ masterKey: 'V4', firstSeen: new Date() }).onConflictDoNothing();
         await expectRejectsWithCode(
             h.db.insert(negativeUnl).values({ validatorMasterKey: 'V4', disabledFromIndex: 300, disabledToIndex: 200 }),
             '23514', // check_violation (negative_unl_interval_order)
         );
+    });
+
+    it('rejects a revocation manifest that still carries a signing key (manifest_revoked_shape)', async () => {
+        await h.db.insert(validator).values({ masterKey: 'V6', firstSeen: new Date() }).onConflictDoNothing();
+        await expectRejectsWithCode(
+            h.db.insert(manifest).values({
+                masterKey: 'V6',
+                seq: 1,
+                observedAt: new Date(),
+                signingKey: 'SIGNING_KEY',
+                revoked: true,
+            }),
+            '23514', // check_violation (manifest_revoked_shape)
+        );
+    });
+
+    it('rejects a publisher id that is not 66 upper-hex chars (publisher_id_upper_hex)', async () => {
+        await expectRejectsWithCode(
+            h.db.insert(publisher).values({ publisherId: 'ed0123' }),
+            '23514', // check_violation (publisher_id_upper_hex): lowercase and too short
+        );
+    });
+
+    it('rejects a revocation publisher manifest that still carries a signing key (publisher_manifest_revoked_shape)', async () => {
+        await h.db.insert(publisher).values({ publisherId: PUBLISHER_ID }).onConflictDoNothing();
+        await expectRejectsWithCode(
+            h.db.insert(publisherManifest).values({
+                publisherId: PUBLISHER_ID,
+                seq: 1,
+                observedAt: new Date(),
+                signingKey: 'SIGNING_KEY',
+                revoked: true,
+                manifestHex: 'publisher-manifest-hex',
+            }),
+            '23514', // check_violation (publisher_manifest_revoked_shape)
+        );
+    });
+
+    it('rejects an unl_list version outside the supported set (unl_list_version_check)', async () => {
+        await seedPublisherAndManifest();
+        await expectRejectsWithCode(
+            h.db.insert(unlList).values({
+                publisherId: PUBLISHER_ID,
+                listSequence: 1,
+                version: 3,
+                sourceUri: 'https://example.test/unl',
+                expirationTime: new Date('2027-01-01T00:00:00.000Z'),
+                acceptedAt: new Date(),
+                blob: 'blob',
+                blobSha256: 'A'.repeat(64),
+                signature: 'sig',
+                publisherManifestSeq: 1,
+            }),
+            '23514', // check_violation (unl_list_version_check)
+        );
+    });
+
+    it('rejects an unl_list whose expiration is not after its effective time (unl_list_expiration_after_effective)', async () => {
+        await seedPublisherAndManifest();
+        await expectRejectsWithCode(
+            h.db.insert(unlList).values({
+                publisherId: PUBLISHER_ID,
+                listSequence: 1,
+                version: 1,
+                sourceUri: 'https://example.test/unl',
+                effectiveTime: new Date('2027-01-01T00:00:00.000Z'),
+                expirationTime: new Date('2026-01-01T00:00:00.000Z'),
+                acceptedAt: new Date(),
+                blob: 'blob',
+                blobSha256: 'A'.repeat(64),
+                signature: 'sig',
+                publisherManifestSeq: 1,
+            }),
+            '23514', // check_violation (unl_list_expiration_after_effective)
+        );
+    });
+
+    it('rejects a node_coverage row superseded before its epoch start (node_coverage_superseded_order)', async () => {
+        await h.db.insert(node).values({ publicKey: 'N1', firstSeen: new Date() }).onConflictDoNothing();
+        await expectRejectsWithCode(
+            h.db.insert(nodeCoverage).values({
+                nodePublicKey: 'N1',
+                epochStart: new Date('2026-04-01T00:10:00.000Z'),
+                lastSeenAt: new Date('2026-04-01T00:10:00.000Z'),
+                supersededAt: new Date('2026-04-01T00:00:00.000Z'),
+            }),
+            '23514', // check_violation (node_coverage_superseded_order)
+        );
+    });
+
+    it('rejects a node_coverage row with oldest_ledger set but ledger_ranges null (node_coverage_span_shape)', async () => {
+        await h.db.insert(node).values({ publicKey: 'N2', firstSeen: new Date() }).onConflictDoNothing();
+        await expectRejectsWithCode(
+            h.db.insert(nodeCoverage).values({
+                nodePublicKey: 'N2',
+                epochStart: new Date('2026-04-01T00:00:00.000Z'),
+                oldestLedger: 100,
+                ledgerRanges: null,
+                lastSeenAt: new Date('2026-04-01T00:00:00.000Z'),
+            }),
+            '23514', // check_violation (node_coverage_span_shape)
+        );
+    });
+
+    it('accepts a node_coverage row with a full span and a later supersede', async () => {
+        await h.db.insert(node).values({ publicKey: 'N3', firstSeen: new Date() }).onConflictDoNothing();
+        await h.db.insert(nodeCoverage).values({
+            nodePublicKey: 'N3',
+            epochStart: new Date('2026-04-01T00:00:00.000Z'),
+            oldestLedger: 100,
+            ledgerRanges: 3,
+            newestLedger: 500,
+            ledgerCount: 400,
+            lastSeenAt: new Date('2026-04-01T00:05:00.000Z'),
+            supersededAt: new Date('2026-04-01T00:10:00.000Z'),
+        });
+        const rows = await h.db.select().from(nodeCoverage).where(eq(nodeCoverage.nodePublicKey, 'N3'));
+        expect(rows).toHaveLength(1);
+    });
+
+    it('accepts a node_coverage row with a fully-null span (unknown coverage)', async () => {
+        await h.db.insert(node).values({ publicKey: 'N4', firstSeen: new Date() }).onConflictDoNothing();
+        await h.db.insert(nodeCoverage).values({
+            nodePublicKey: 'N4',
+            epochStart: new Date('2026-04-01T00:00:00.000Z'),
+            lastSeenAt: new Date('2026-04-01T00:00:00.000Z'),
+        });
+        const rows = await h.db.select().from(nodeCoverage).where(eq(nodeCoverage.nodePublicKey, 'N4'));
+        expect(rows).toHaveLength(1);
     });
 });

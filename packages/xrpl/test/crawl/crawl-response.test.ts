@@ -2,7 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 import { parseCrawlPeer, parseCrawlResponse, parseCrawlServer } from '../../src/crawl/crawl-response.ts';
 
 describe('parseCrawlResponse', () => {
-    it('parses the server block and active peers, coercing string metrics', () => {
+    it('parses the server block and active peers, ignoring unparsed metric keys', () => {
         const json = {
             server: {
                 pubkey_node: 'nServer',
@@ -32,20 +32,15 @@ describe('parseCrawlResponse', () => {
             publicKey: 'nServer',
             completeLedgers: '100-200',
             serverState: 'full',
-            ioLatencyMs: 7,
-            loadFactorServer: 1.5,
-            uptimeS: 3600,
             version: '2.0.0',
         });
         expect(parsed?.peers).toHaveLength(1);
         expect(parsed?.peers[0]).toEqual({
             publicKey: 'pPeer',
-            type: 'out',
             ip: '10.0.0.1',
             port: 51235,
             completeLedgers: '150-200',
             version: '2.0.0',
-            uptimeS: 10,
         });
     });
 
@@ -65,10 +60,30 @@ describe('parseCrawlResponse', () => {
         expect(parseCrawlResponse('nope')).toBeNull();
         expect(parseCrawlResponse(null)).toBeNull();
     });
+
+    it('returns null for a malformed root that is not a JSON object', () => {
+        expect(parseCrawlResponse(42)).toBeNull();
+        expect(parseCrawlResponse(['not', 'a', 'record'])).toBeNull();
+        expect(parseCrawlResponse(undefined)).toBeNull();
+    });
+
+    it('returns null when overlay.active is present but not an array', () => {
+        // A non-array active (string, object, null) is not a usable overlay, so the crawl is dropped.
+        expect(parseCrawlResponse({ server: { pubkey_node: 'n' }, overlay: { active: 'peers' } })).toBeNull();
+        expect(parseCrawlResponse({ server: { pubkey_node: 'n' }, overlay: { active: { 0: {} } } })).toBeNull();
+        expect(parseCrawlResponse({ server: { pubkey_node: 'n' }, overlay: { active: null } })).toBeNull();
+    });
+
+    it('returns null when the server block parses to no usable node (missing pubkey_node)', () => {
+        // overlay.active is a valid array, but the server block has no string pubkey_node, so
+        // parseCrawlServer returns null and the whole crawl is treated as unusable.
+        expect(parseCrawlResponse({ server: {}, overlay: { active: [] } })).toBeNull();
+        expect(parseCrawlResponse({ server: { pubkey_node: 123 }, overlay: { active: [] } })).toBeNull();
+    });
 });
 
 describe('parseCrawlServer', () => {
-    it('maps fields and coerces string metrics, stripping the version prefix', () => {
+    it('maps fields, stripping the version prefix, ignoring unparsed metric keys', () => {
         expect(
             parseCrawlServer({
                 pubkey_node: 'nServer',
@@ -83,9 +98,6 @@ describe('parseCrawlServer', () => {
             publicKey: 'nServer',
             completeLedgers: '100-200',
             serverState: 'full',
-            ioLatencyMs: 7,
-            loadFactorServer: 1.5,
-            uptimeS: 3600,
             version: '2.0.0',
         });
     });
@@ -95,9 +107,6 @@ describe('parseCrawlServer', () => {
             publicKey: 'n',
             completeLedgers: null,
             serverState: null,
-            ioLatencyMs: null,
-            loadFactorServer: null,
-            uptimeS: null,
             version: null,
         });
     });
@@ -109,7 +118,7 @@ describe('parseCrawlServer', () => {
 });
 
 describe('parseCrawlPeer', () => {
-    it('maps fields and coerces string metrics, stripping the version prefix', () => {
+    it('maps fields, stripping the version prefix, ignoring unparsed metric keys', () => {
         expect(
             parseCrawlPeer({
                 public_key: 'pPeer',
@@ -122,12 +131,10 @@ describe('parseCrawlPeer', () => {
             }),
         ).toEqual({
             publicKey: 'pPeer',
-            type: 'out',
             ip: '10.0.0.1',
             port: 51235,
             completeLedgers: '150-200',
             version: '2.0.0-rc1',
-            uptimeS: 10,
         });
     });
 
@@ -141,12 +148,10 @@ describe('parseCrawlPeer', () => {
     it('defaults absent optional fields to null', () => {
         expect(parseCrawlPeer({ public_key: 'p' })).toEqual({
             publicKey: 'p',
-            type: null,
             ip: null,
             port: null,
             completeLedgers: null,
             version: null,
-            uptimeS: null,
         });
     });
 

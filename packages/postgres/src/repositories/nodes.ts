@@ -4,6 +4,7 @@ import {
     keepEarliestFirstSeenByKey,
     nodeConnectionSessionIdToNumber,
     nodePublicKeyToString,
+    observationProvenanceReplaces,
     parseNodeConnectionSessionId,
     Result,
     type NodeConnectionCloseReason,
@@ -13,8 +14,7 @@ import {
     type NodeCoverageEpoch,
     type NodeCoverageObservation,
     type NodeObservation,
-    type NodeStateObservation,
-    type NodeVersionObservation,
+    type NodePublicKey,
 } from '@vhs-plus/domain';
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
@@ -34,7 +34,6 @@ export type NodeInsert = typeof node.$inferInsert;
 export type NodeVersionInsert = typeof nodeVersion.$inferInsert;
 export type NodeStateInsert = typeof nodeState.$inferInsert;
 export type NodeGeoInsert = typeof nodeGeo.$inferInsert;
-export type NodeCoverageInsert = typeof nodeCoverage.$inferInsert;
 type NodeCoverageRow = typeof nodeCoverage.$inferSelect;
 export type NodeProbeInsert = typeof nodeProbe.$inferInsert;
 export type NodeConnectionSessionInsert = typeof nodeConnectionSession.$inferInsert;
@@ -47,20 +46,6 @@ export interface OpenedNodeConnectionSession {
 
 // Persistence projections
 //
-/** Persistence projection: a domain version observation to its `node_version` changelog row. */
-export function toNodeVersionRow(o: NodeVersionObservation): NodeVersionInsert {
-    return { nodePublicKey: nodePublicKeyToString(o.nodePublicKey), changedAt: o.observedAt, version: o.version };
-}
-
-/** Persistence projection: a domain state observation to its `node_state` changelog row. */
-export function toNodeStateRow(o: NodeStateObservation): NodeStateInsert {
-    return {
-        nodePublicKey: nodePublicKeyToString(o.nodePublicKey),
-        changedAt: o.observedAt,
-        serverState: o.serverState,
-    };
-}
-
 /**
  * Persistence projection: the node identity anchors implied by a batch of node observations. Any
  * observation type that carries a key and a time qualifies. The earliest-first-seen rule lives in
@@ -68,7 +53,7 @@ export function toNodeStateRow(o: NodeStateObservation): NodeStateInsert {
  */
 export function toNodeAnchors(
     observations: readonly {
-        readonly nodePublicKey: NodeVersionObservation['nodePublicKey'];
+        readonly nodePublicKey: NodePublicKey;
         readonly observedAt: Date;
     }[],
 ): NodeInsert[] {
@@ -139,7 +124,7 @@ export async function insertNodeConnectionSession(
 export async function closeNodeConnectionSession(db: Db, close: NodeConnectionSessionClose): Promise<void> {
     await db
         .update(nodeConnectionSession)
-        .set({ closedAt: close.closedAt, closeReason: close.reason, closeCode: close.closeCode ?? null })
+        .set({ closedAt: close.closedAt, closeReason: close.reason, closeCode: close.closeCode })
         .where(
             and(
                 eq(nodeConnectionSession.sessionId, nodeConnectionSessionIdToNumber(close.sessionId)),
@@ -168,28 +153,6 @@ export async function closeOpenNodeConnectionSessions(
 
 // Write workflows and state transitions
 //
-export async function recordNodeVersionObservations(
-    db: Db,
-    observations: readonly NodeVersionObservation[],
-): Promise<void> {
-    if (observations.length === 0) return;
-    await db.transaction(async (tx) => {
-        await insertNodeIdentities(tx, toNodeAnchors(observations));
-        await appendNodeVersions(tx, observations.map(toNodeVersionRow));
-    });
-}
-
-export async function recordNodeStateObservations(
-    db: Db,
-    observations: readonly NodeStateObservation[],
-): Promise<void> {
-    if (observations.length === 0) return;
-    await db.transaction(async (tx) => {
-        await insertNodeIdentities(tx, toNodeAnchors(observations));
-        await appendNodeStates(tx, observations.map(toNodeStateRow));
-    });
-}
-
 /**
  * Apply one crawl's node observations as one node-coverage write. Version and state changelog rows
  * are appended only when they differ from the latest persisted value, while ledger coverage is
@@ -208,21 +171,7 @@ export async function recordNodeObservations(db: Db, observations: readonly Node
 
         await appendNodeVersions(tx, changedNodeVersionRows(observations, latest.versions));
         await appendNodeStates(tx, changedNodeStateRows(observations, latest.states));
-        await applyNodeCoverage(tx, observations.map(toCoverageObservation), { insertAnchors: false });
-    });
-}
-
-/**
- * Apply one crawl's coverage observations against each node's current epoch in a single transaction:
- * insert a first epoch, update the current row in place, or supersede it and open a new prune epoch.
- * The domain decides ({@link decideNodeCoverage}). This only executes the verdict. Pruning is rare,
- * so the few supersedes run one by one (each carries its own observation time), while the common
- * insert/update path is one batched upsert keyed on the `(node, epoch_start)` primary key.
- */
-export async function recordNodeCoverage(db: Db, observations: readonly NodeCoverageObservation[]): Promise<void> {
-    if (observations.length === 0) return;
-    await db.transaction(async (tx) => {
-        await applyNodeCoverage(tx, observations, { insertAnchors: true });
+        await applyNodeCoverage(tx, observations.map(toCoverageObservation));
     });
 }
 
@@ -269,8 +218,14 @@ export async function openNodeConnectionSession(
 
 // Private DB helpers
 //
+/** The latest persisted version per node carries its provenance so a listing cannot downgrade it. */
+interface LatestNodeVersion {
+    readonly version: string;
+    readonly direct: boolean;
+}
+
 interface LatestNodeChangelogValues {
-    readonly versions: ReadonlyMap<string, string>;
+    readonly versions: ReadonlyMap<string, LatestNodeVersion>;
     readonly states: ReadonlyMap<string, string>;
 }
 
@@ -279,7 +234,11 @@ async function loadLatestNodeChangelogs(db: Db, keys: readonly string[]): Promis
         return { versions: new Map(), states: new Map() };
     }
     const versionRows = await db
-        .selectDistinctOn([nodeVersion.nodePublicKey], { key: nodeVersion.nodePublicKey, version: nodeVersion.version })
+        .selectDistinctOn([nodeVersion.nodePublicKey], {
+            key: nodeVersion.nodePublicKey,
+            version: nodeVersion.version,
+            direct: nodeVersion.direct,
+        })
         .from(nodeVersion)
         .where(inArray(nodeVersion.nodePublicKey, keys))
         .orderBy(nodeVersion.nodePublicKey, desc(nodeVersion.changedAt));
@@ -292,20 +251,21 @@ async function loadLatestNodeChangelogs(db: Db, keys: readonly string[]): Promis
         .where(inArray(nodeState.nodePublicKey, keys))
         .orderBy(nodeState.nodePublicKey, desc(nodeState.changedAt));
     return {
-        versions: new Map(versionRows.map((r) => [r.key, r.version])),
+        versions: new Map(versionRows.map((r) => [r.key, { version: r.version, direct: r.direct }])),
         states: new Map(stateRows.map((r) => [r.key, r.serverState])),
     };
 }
 
-async function applyNodeCoverage(
-    db: Db,
-    observations: readonly NodeCoverageObservation[],
-    opts: { readonly insertAnchors: boolean },
-): Promise<void> {
+/**
+ * Apply coverage observations against each node's current epoch: insert a first epoch, update the
+ * current row in place, or supersede it and open a new prune epoch. The domain decides
+ * ({@link decideNodeCoverage}). This only executes the verdict. Pruning is rare, so the few
+ * supersedes run one by one (each carries its own observation time), while the common insert/update
+ * path is one batched upsert keyed on the `(node, epoch_start)` primary key. The caller anchors the
+ * node identities before this runs.
+ */
+async function applyNodeCoverage(db: Db, observations: readonly NodeCoverageObservation[]): Promise<void> {
     if (observations.length === 0) return;
-    if (opts.insertAnchors) {
-        await insertNodeIdentities(db, toNodeAnchors(observations));
-    }
 
     const keys = [...new Set(observations.map((o) => nodePublicKeyToString(o.nodePublicKey)))];
     const currentRows = await db
@@ -388,7 +348,7 @@ async function applyNodeCoverage(
 //
 function changedNodeVersionRows(
     observations: readonly NodeObservation[],
-    latestVersions: ReadonlyMap<string, string>,
+    latestVersions: ReadonlyMap<string, LatestNodeVersion>,
 ): NodeVersionInsert[] {
     const memory = new Map(latestVersions);
     const rows: NodeVersionInsert[] = [];
@@ -397,12 +357,27 @@ function changedNodeVersionRows(
             continue;
         }
         const key = nodePublicKeyToString(obs.publicKey);
-        if (firstObservationOrChanged(memory.get(key), obs.version)) {
-            rows.push({ nodePublicKey: key, changedAt: obs.observedAt, version: obs.version });
+        // Only fold in a write the rule accepts. When a listing is rejected, the current direct
+        // value stays authoritative in memory, so a later observation in this batch still compares
+        // against it (never against the rejected listing).
+        if (!nodeVersionChanges(memory.get(key), obs.version, obs.direct)) {
+            continue;
         }
-        memory.set(key, obs.version);
+        rows.push({ nodePublicKey: key, changedAt: obs.observedAt, version: obs.version, direct: obs.direct });
+        memory.set(key, { version: obs.version, direct: obs.direct });
     }
     return rows;
+}
+
+/**
+ * Version provenance rule: the changelog-append gate ({@link firstObservationOrChanged}) composed
+ * with the shared direct-beats-listed verdict ({@link observationProvenanceReplaces}), so a stale
+ * peer listing never overwrites a directly observed version (a false downgrade). A node seen
+ * directly and then only in listings therefore freezes its version at the last directly observed
+ * value until it is reached directly again (see DOCS 5.1 and 6.5).
+ */
+function nodeVersionChanges(current: LatestNodeVersion | undefined, version: string, direct: boolean): boolean {
+    return firstObservationOrChanged(current?.version, version) && observationProvenanceReplaces(current, { direct });
 }
 
 function changedNodeStateRows(

@@ -18,11 +18,15 @@ Repository files use the same section order. Skip empty sections. Put a bare `//
     - Multi-step transactions, snapshots, lifecycle transitions, and public orchestration functions.
     - Usually named `recordX`, `insertXSnapshot`, `openX`, `closeX`, `finishX`, or `reapX`.
 
-5. `// Private DB helpers`
+5. `// Public reads`
+    - Exported snapshot reads that seed app caches at boot and decide no writes.
+    - Usually named `loadXSnapshot`.
+
+6. `// Private DB helpers`
     - Private reads and private workflow executors used by public write workflows.
     - Usually named `loadX` or `applyX`.
 
-6. `// Private row builders and merge rules`
+7. `// Private row builders and merge rules`
     - In-batch dedupe and fold rules.
     - Private row builders and changelog diffing helpers.
     - Usually named `mergeX`, `changedXRows`, `toX`, or `xRow`.
@@ -38,7 +42,7 @@ Keep exported functions above private helpers so the public repository surface i
 - `upsertX`: metadata or dimension write that fills missing values or updates allowed columns.
 - `recordX`: public write workflow that may read, diff, insert anchors, and write facts in one transaction.
 - `applyX`: private implementation of a write workflow.
-- `loadX`: private read used to decide writes.
+- `loadX`: private read used to decide writes. A `loadXSnapshot` variant may be exported as a public boot-time read that decides no writes.
 - `mergeX`: private in-batch dedupe or fold rule, paired with the DB conflict rule when needed.
 - `changedXRows`: private changelog diffing helper.
 

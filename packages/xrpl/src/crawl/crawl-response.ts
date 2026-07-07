@@ -1,12 +1,11 @@
-import { asRecord, toIntOrNull, toNumberOrNull, toPortOrNull, toStringOrNull } from '../value-parsers.ts';
+import { asRecord, toPortOrNull, toStringOrNull } from '../value-parsers.ts';
 import type { CrawlPeer, CrawlServer, RawCrawl } from './types.ts';
 import { normalizeVersion } from './version.ts';
 
 /**
  * Parse the `server` block of a `/crawl` body into this observer's own node facts. Returns null when
- * `pubkey_node` is absent or not a string, which the caller treats as "no usable crawl". Numeric
- * metrics arrive as strings from rippled and are coerced here, and the build version is stripped of
- * its software-name prefix (rippled-/xrpld-) onto the bare version number.
+ * `pubkey_node` is absent or not a string, which the caller treats as "no usable crawl". The build
+ * version is stripped of its software-name prefix (rippled-/xrpld-) onto the bare version number.
  */
 export function parseCrawlServer(server: Record<string, unknown>): CrawlServer | null {
     const publicKey = toStringOrNull(server.pubkey_node);
@@ -17,9 +16,6 @@ export function parseCrawlServer(server: Record<string, unknown>): CrawlServer |
         publicKey,
         completeLedgers: toStringOrNull(server.complete_ledgers),
         serverState: toStringOrNull(server.server_state),
-        ioLatencyMs: toIntOrNull(server.io_latency_ms),
-        loadFactorServer: toNumberOrNull(server.load_factor_server),
-        uptimeS: toIntOrNull(server.uptime),
         version: normalizeVersion(toStringOrNull(server.build_version)),
     };
 }
@@ -36,12 +32,10 @@ export function parseCrawlPeer(entry: unknown): CrawlPeer | null {
     }
     return {
         publicKey,
-        type: toStringOrNull(peer.type),
         ip: toStringOrNull(peer.ip),
         port: toPortOrNull(peer.port),
         completeLedgers: toStringOrNull(peer.complete_ledgers),
         version: normalizeVersion(toStringOrNull(peer.version)),
-        uptimeS: toIntOrNull(peer.uptime),
     };
 }
 
