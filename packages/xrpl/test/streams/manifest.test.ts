@@ -1,12 +1,15 @@
 import { describe, expect, it } from '@jest/globals';
-import { Result } from '@vhs-plus/domain';
+import { Result, type ManifestSequence } from '@vhs-plus/domain';
 import { normalizeStreamManifest } from '../../src/streams/manifest.ts';
+
+// The wire parser brands seq; construct branded fixtures without re-running the domain parser here.
+const manifestSeq = (n: number): ManifestSequence => n as ManifestSequence;
 
 describe('normalizeStreamManifest', () => {
     it('maps fields directly and keeps domain verification out of scope', () => {
         const result = normalizeStreamManifest({
             masterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
-            seq: 2,
+            seq: manifestSeq(2),
             signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
             domain: 'example.com',
             manifest: null,
@@ -29,7 +32,7 @@ describe('normalizeStreamManifest', () => {
     it('marks the max sequence as a revocation and stores no signing key', () => {
         const result = normalizeStreamManifest({
             masterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
-            seq: 4294967295,
+            seq: manifestSeq(4294967295),
             signingKey: null,
             domain: null,
             manifest: null,
@@ -46,7 +49,7 @@ describe('normalizeStreamManifest', () => {
     it('fails a non-revocation manifest that carries no signing key', () => {
         const result = normalizeStreamManifest({
             masterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
-            seq: 3,
+            seq: manifestSeq(3),
             signingKey: null,
             domain: null,
             manifest: null,

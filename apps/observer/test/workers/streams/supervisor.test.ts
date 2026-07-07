@@ -15,21 +15,33 @@ import { StreamSupervisor } from '../../../src/workers/streams/supervisor.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
 import { createLedgerQuorum } from '../../../src/workers/streams/ledger-quorum.ts';
 import type { ManifestBackfill, SigningKeyResolver, ValidationVerifier } from '../../../src/workers/streams/facts.ts';
+import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-manifest.ts';
 import type { StreamStore } from '../../../src/workers/streams/store.ts';
 
 // These supervisor tests craft synthetic validations with edited keys and ledger indices, which have
-// no matching signed blob, so they stub verification. The stub accepts the envelope as an honest
-// signed blob would decode; real crypto is exercised in packages/xrpl.
-const acceptingVerifier: ValidationVerifier = (raw) =>
-    Result.ok({
-        signingPublicKey: raw.validationPublicKey,
-        ledgerIndex: raw.ledgerIndex,
-        ledgerHash: raw.ledgerHash.toUpperCase(),
-        full: raw.full,
-        signingTime: raw.signingTime,
-        amendments: raw.amendments,
-        serverVersion: raw.serverVersion,
-    });
+// no matching signed blob, so they stub verification. A real verifier decodes signingTime, amendments,
+// and serverVersion from the signed blob; the raw envelope no longer carries those echoes, so the stub
+// synthesizes the decoded values directly. signingTime is the captured fixture's signing time; the flag
+// signals default to an omitted (null) signed set and are overridden per test. Real crypto is exercised
+// in packages/xrpl.
+const CAPTURED_SIGNING_TIME = 836253972;
+
+function acceptingVerifierWith(
+    signed: { readonly amendments?: readonly string[] | null; readonly serverVersion?: string | null } = {},
+): ValidationVerifier {
+    return (raw) =>
+        Result.ok({
+            signingPublicKey: raw.validationPublicKey,
+            ledgerIndex: raw.ledgerIndex,
+            ledgerHash: raw.ledgerHash.toUpperCase(),
+            full: raw.full,
+            signingTime: CAPTURED_SIGNING_TIME,
+            amendments: signed.amendments ?? null,
+            serverVersion: signed.serverVersion ?? null,
+        });
+}
+
+const acceptingVerifier: ValidationVerifier = acceptingVerifierWith();
 
 // Captured from a real public XRPL node (wss://xrplcluster.com, 2026-07-01).
 const capturedLedgerClosed = {
@@ -251,7 +263,7 @@ function harness(
         readonly expectedNetworkId?: number | null;
         readonly validationMaxLedgerLag?: number;
         readonly validationHotWindowLedgers?: number;
-        readonly signingKeys?: SigningKeyResolver;
+        readonly signingKeys?: SigningKeyResolver & ManifestCacheSink;
         readonly manifestBackfill?: ManifestBackfill;
         readonly verifyValidation?: ValidationVerifier;
         readonly onAcceptedFact?: (fact: Fact) => void;
@@ -576,11 +588,14 @@ describe('stream supervisor', () => {
         }
     });
 
-    it('gates validation facts to the hot window around the corroborated watermark', async () => {
+    it('exercises the outside_hot_window backstop with a production-illegal lag that bypasses the converter pre-filter', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
-            // A large stale-lag isolates the new guard: the converter never pre-drops a below-window
-            // validation as stale, so the hot-window bounds are the only thing under test.
+            // This lag > hotWindow config is ILLEGAL in production: config.ts rejects it at startup because
+            // it requires lag <= hotWindow. It is used here intentionally, and only here, to reach the
+            // gate's outside_hot_window backstop verdict, which the converter's stale pre-filter always
+            // shadows under any legal config. The large stale-lag stops the converter pre-dropping a
+            // below-window validation as stale, so the hot-window bounds are the only thing under test.
             const h = harness({ validationMaxLedgerLag: 10_000_000, validationHotWindowLedgers: 1024 });
             h.client.script('wss://45.55.10.1:443', 'ok');
             h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
@@ -975,7 +990,7 @@ describe('stream supervisor', () => {
         try {
             let rejectedManifestEnqueue = false;
             const appliedAfterRejected: ManifestObservation[] = [];
-            const signingKeys: SigningKeyResolver = {
+            const signingKeys: SigningKeyResolver & ManifestCacheSink = {
                 resolve: () => null,
                 applyManifest: (manifest) => {
                     if (rejectedManifestEnqueue) {
@@ -1022,7 +1037,7 @@ describe('stream supervisor', () => {
         try {
             let acceptedManifestPayload: ManifestObservation | null = null;
             const appliedAfterAccepted: ManifestObservation[] = [];
-            const signingKeys: SigningKeyResolver = {
+            const signingKeys: SigningKeyResolver & ManifestCacheSink = {
                 resolve: () => null,
                 applyManifest: (manifest) => {
                     if (acceptedManifestPayload !== null) {
@@ -1064,13 +1079,18 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const applied: ManifestObservation[] = [];
-            const signingKeys: SigningKeyResolver = {
+            const signingKeys: SigningKeyResolver & ManifestCacheSink = {
                 resolve: () => null,
                 applyManifest: (manifest) => {
                     applied.push(manifest);
                 },
             };
-            const h = harness({ signingKeys });
+            // The signed blob decodes the server version the fixture declares, so the pre-flag full
+            // validation yields a validator_status fact.
+            const h = harness({
+                signingKeys,
+                verifyValidation: acceptingVerifierWith({ serverVersion: '1745990418282389504' }),
+            });
             h.client.script('wss://45.55.10.1:443', 'ok');
             h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
 
@@ -1129,7 +1149,7 @@ describe('stream supervisor', () => {
         try {
             let acceptedManifestPayload: ManifestObservation | null = null;
             const appliedAfterAccepted: ManifestObservation[] = [];
-            const signingKeys: SigningKeyResolver = {
+            const signingKeys: SigningKeyResolver & ManifestCacheSink = {
                 resolve: () => null,
                 applyManifest: (manifest) => {
                     if (acceptedManifestPayload !== null) {
@@ -1186,7 +1206,7 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const applied: ManifestObservation[] = [];
-            const signingKeys: SigningKeyResolver = {
+            const signingKeys: SigningKeyResolver & ManifestCacheSink = {
                 resolve: () => null,
                 applyManifest: (manifest) => {
                     applied.push(manifest);
@@ -1608,6 +1628,113 @@ describe('stream supervisor', () => {
             expect(h.health.connectedNodes()).toBe(0);
             expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: 1006 }]);
             expect(h.eventsOf('stream_disconnected')).toHaveLength(1);
+
+            // The candidate reconnects after the base backoff instead of going dark.
+            await h.tick(1100);
+            expect(h.store.opens).toHaveLength(2);
+            expect(h.health.connectedNodes()).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('an onError on an active session disconnects with reason error, a null-close-code write, and cools down', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.health.connectedNodes()).toBe(1);
+
+            // A socket error, not a clean close: the disconnect reason is 'error' and carries no close code.
+            h.client.connections[0]?.callbacks.onError(new Error('socket blew up'));
+            await h.settle();
+
+            expect(h.health.connectedNodes()).toBe(0);
+            const disconnected = h.eventsOf('stream_disconnected');
+            expect(disconnected).toHaveLength(1);
+            expect(disconnected[0]).toMatchObject({ payload: { subject: 'N1', reason: 'error' } });
+            // Exactly one close write, with a null close code because an error carries none.
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'error', closeCode: null }]);
+            // Cooldown was entered: a reconnect is scheduled and the node redials after the base backoff.
+            expect(h.eventsOf('stream_reconnect_scheduled')).toHaveLength(1);
+            await h.tick(1100);
+            expect(h.store.opens).toHaveLength(2);
+            expect(h.health.connectedNodes()).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('handles only the first of a close and a following error on the same socket', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) {
+                throw new Error('expected a connection');
+            }
+
+            // Close then error fire for one dying socket. Only the first is handled: the error lands on a
+            // no-longer-active entry and returns early, so nothing double-fires.
+            connection.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            connection.callbacks.onError(new Error('socket blew up'));
+            await h.settle();
+
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: 1006 }]);
+            expect(h.eventsOf('stream_disconnected')).toHaveLength(1);
+            expect(h.eventsOf('stream_disconnected')[0]).toMatchObject({
+                payload: { subject: 'N1', reason: 'close_code_1006' },
+            });
+            // One consecutive-failure increment: a single reconnect scheduled with retry count 1.
+            expect(h.eventsOf('stream_reconnect_scheduled')).toHaveLength(1);
+            expect(h.eventsOf('stream_reconnect_scheduled')[0]).toMatchObject({ payload: { count: 1 } });
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('replays a pre-activation onError as a disconnect once the session open resolves', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+            h.store.holdOpens();
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) {
+                throw new Error('expected a connection');
+            }
+
+            // The socket errors while openConnectionSession is still awaiting: no session to close yet, so
+            // the error is remembered and replayed as a disconnect after activation resolves.
+            connection.callbacks.onError(new Error('socket blew up'));
+            h.store.releaseOpens();
+            await h.settle();
+
+            expect(h.health.connectedNodes()).toBe(0);
+            // The replayed disconnect carries the remembered 'error' reason and its null close code.
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'error', closeCode: null }]);
+            const disconnected = h.eventsOf('stream_disconnected');
+            expect(disconnected).toHaveLength(1);
+            expect(disconnected[0]).toMatchObject({ payload: { subject: 'N1', reason: 'error' } });
 
             // The candidate reconnects after the base backoff instead of going dark.
             await h.tick(1100);

@@ -7,23 +7,32 @@ import { streamMessageToFacts } from '../../../src/workers/streams/facts.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
 import type { ManifestBackfill, SigningKeyResolver, ValidationVerifier } from '../../../src/workers/streams/facts.ts';
 import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
+import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-manifest.ts';
 
 // The captured validations in this suite carry no signed `data` blob, so verification is stubbed.
-// The accepting stub echoes the envelope as an honest signed blob would decode; real crypto is
-// exercised in packages/xrpl. A forged copy is simulated by an injected rejecting verifier.
-const acceptingVerifier: ValidationVerifier = (raw) =>
-    Result.ok({
-        signingPublicKey: raw.validationPublicKey,
-        ledgerIndex: raw.ledgerIndex,
-        ledgerHash: raw.ledgerHash.toUpperCase(),
-        full: raw.full,
-        signingTime: raw.signingTime,
-        // An honest signed blob's decoded Amendments equals the envelope array (rippled derives both
-        // from the same source and omits the field when the vote set is empty), so the stub echoes it.
-        amendments: raw.amendments,
-        // An honest signed blob's decoded ServerVersion equals the envelope echo, so the stub echoes it.
-        serverVersion: raw.serverVersion,
-    });
+// A real verifier decodes signingTime, amendments, and serverVersion from the signed STValidation blob;
+// the raw envelope deliberately no longer carries those relayer-editable echoes, so the stub synthesizes
+// the decoded values directly. signingTime is the captured fixture's signing time; amendments and
+// serverVersion default to an omitted (null) signed set and are overridden per test to model exactly what
+// the validator signed, independent of any envelope echo. Real crypto is exercised in packages/xrpl.
+const CAPTURED_SIGNING_TIME = 836253972;
+
+function acceptingVerifierWith(
+    signed: { readonly amendments?: readonly string[] | null; readonly serverVersion?: string | null } = {},
+): ValidationVerifier {
+    return (raw) =>
+        Result.ok({
+            signingPublicKey: raw.validationPublicKey,
+            ledgerIndex: raw.ledgerIndex,
+            ledgerHash: raw.ledgerHash.toUpperCase(),
+            full: raw.full,
+            signingTime: CAPTURED_SIGNING_TIME,
+            amendments: signed.amendments ?? null,
+            serverVersion: signed.serverVersion ?? null,
+        });
+}
+
+const acceptingVerifier: ValidationVerifier = acceptingVerifierWith();
 
 const rejectingVerifier: ValidationVerifier = () =>
     Result.err(new XrplValidationVerifyError('signature_invalid', 'stubbed forgery'));
@@ -319,6 +328,75 @@ describe('streamMessageToFacts', () => {
         expect(second.warns).toEqual([]);
     });
 
+    it('skips the attached-manifest decode when the signing-key cache already resolves the validation', () => {
+        // A relayed copy carries a manifest for a signing key the cache already attributes from
+        // previously accepted evidence. The decode (up to two ~2.5ms signature verifies) is redundant and
+        // must be short-circuited. The manifest here is tampered: if the decoder ran it would emit a
+        // signature_verification_failed reject, so its ABSENCE proves the verify was skipped.
+        const relayedReplay = {
+            ...capturedValidation,
+            master_key: signedManifestFixture.masterKey,
+            validation_public_key: signedManifestFixture.signingKey,
+            manifest: tamperManifestSignature(signedManifestFixture.manifest),
+        };
+        const signingKeys = new SigningKeyResolverCache();
+        signingKeys.seed([
+            {
+                signingKey: signedManifestFixture.signingKey,
+                masterKey: signedManifestFixture.masterKey,
+                seq: 1,
+            },
+        ]);
+
+        const { facts, warns } = convert(relayedReplay, createValidationDeduper(), { signingKeys });
+
+        // Only the validation fact: no manifest fact and no reject diagnostic, so the tampered blob was
+        // never decoded or verified.
+        expect(facts.map((f) => f.table)).toEqual(['validation']);
+        expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: signedManifestFixture.masterKey },
+        });
+        expect(warns).toEqual([]);
+    });
+
+    it('still decodes and emits an attached manifest whose signing key the cache does not resolve', () => {
+        // A real key rotation arrives under a NEW signing key that misses the cache (here the cache
+        // resolves only an unrelated signing key), so the attached manifest is still decoded, verified,
+        // and emitted: the short-circuit must not suppress genuinely new identity evidence.
+        const rotation = {
+            ...capturedValidation,
+            master_key: signedManifestFixture.masterKey,
+            validation_public_key: signedManifestFixture.signingKey,
+            manifest: signedManifestFixture.manifest,
+        };
+        const signingKeys = new SigningKeyResolverCache();
+        signingKeys.seed([
+            {
+                signingKey: capturedValidation.validation_public_key,
+                masterKey: capturedValidation.master_key,
+                seq: 2,
+            },
+        ]);
+
+        const { facts, warns } = convert(rotation, createValidationDeduper(), { signingKeys });
+
+        expect(facts.map((f) => f.table)).toEqual(['validation', 'manifest']);
+        expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: signedManifestFixture.masterKey },
+        });
+        expect(facts[1]).toMatchObject({
+            table: 'manifest',
+            payload: {
+                masterKey: signedManifestFixture.masterKey,
+                signingKey: signedManifestFixture.signingKey,
+                manifestHex: expect.any(String),
+            },
+        });
+        expect(warns).toEqual([]);
+    });
+
     it('rejects an unresolved validation once per backoff window when enqueue opens a new window', () => {
         const withoutMasterKey: Record<string, unknown> = { ...capturedValidation };
         delete withoutMasterKey.master_key;
@@ -554,6 +632,32 @@ describe('streamMessageToFacts', () => {
         });
     });
 
+    it('resolves through the signing-key cache and cleanly accepts when the wire master_key is malformed', () => {
+        // The seeded cache resolves the signing key, so verified evidence attributes the validation. The
+        // malformed wire master_key cannot be parsed, so the mismatch check finds nothing to compare and
+        // the accept stays clean: attribution uses the cache master, with no mismatch diagnostic and no
+        // rejection. A cold cache would instead reject this same blob as invalid_master_key.
+        const malformedClaim = { ...capturedValidation, master_key: 'not-a-key' };
+        const signingKeys = new SigningKeyResolverCache();
+        signingKeys.seed([
+            {
+                signingKey: capturedValidation.validation_public_key,
+                masterKey: capturedValidation.master_key,
+                seq: 2,
+            },
+        ]);
+
+        const { facts, warns } = convert(malformedClaim, createValidationDeduper(), { signingKeys });
+
+        expect(facts).toHaveLength(1);
+        expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: capturedValidation.master_key },
+        });
+        expect(facts.some((f) => f.table === 'collector_event')).toBe(false);
+        expect(warns).toHaveLength(0);
+    });
+
     it('records a first-seen validation when signing-key attribution disagrees with the claimed master', () => {
         const claimedMasterKey = signedManifestFixture.masterKey;
         const mismatchedValidation = { ...capturedValidation, master_key: claimedMasterKey };
@@ -712,7 +816,7 @@ describe('streamMessageToFacts', () => {
 
     it('converts a verified signed manifest blob into a changelog fact and leaves attribution to the supervisor', () => {
         const applied: unknown[] = [];
-        const signingKeys: SigningKeyResolver = {
+        const signingKeys: SigningKeyResolver & ManifestCacheSink = {
             resolve: () => null,
             applyManifest: (manifest) => applied.push(manifest),
         };
@@ -749,7 +853,7 @@ describe('streamMessageToFacts', () => {
 
     it('rejects a tampered signed manifest blob without applying attribution', () => {
         const applied: unknown[] = [];
-        const signingKeys: SigningKeyResolver = {
+        const signingKeys: SigningKeyResolver & ManifestCacheSink = {
             resolve: () => null,
             applyManifest: (manifest) => applied.push(manifest),
         };
@@ -782,7 +886,7 @@ describe('streamMessageToFacts', () => {
 
     it('stores a verified manifest under its verified master and flags a divergent wire master_key', () => {
         const applied: unknown[] = [];
-        const signingKeys: SigningKeyResolver = {
+        const signingKeys: SigningKeyResolver & ManifestCacheSink = {
             resolve: () => null,
             applyManifest: (manifest) => applied.push(manifest),
         };
@@ -824,7 +928,7 @@ describe('streamMessageToFacts', () => {
 
     it('converts a blobless normalized manifest into a changelog fact without applying attribution', () => {
         const applied: unknown[] = [];
-        const signingKeys: SigningKeyResolver = {
+        const signingKeys: SigningKeyResolver & ManifestCacheSink = {
             resolve: () => null,
             applyManifest: (manifest) => applied.push(manifest),
         };
@@ -873,22 +977,6 @@ describe('streamMessageToFacts', () => {
         expect(warns).toHaveLength(1);
     });
 
-    it('rejects a blobless manifest with an out-of-range sequence', () => {
-        const { facts, warns } = convert({ ...documentedShapeManifest, seq: 0x100000000 });
-
-        expect(facts).toEqual([
-            expect.objectContaining({
-                table: 'collector_event',
-                payload: expect.objectContaining({
-                    kind: 'stream_message_rejected',
-                    subject: 'manifestReceived',
-                    reason: 'invalid_seq',
-                }),
-            }),
-        ]);
-        expect(warns).toHaveLength(1);
-    });
-
     it('emits validator status and amendment yes-vote facts from full pre-flag validations', () => {
         const withBallot = {
             ...capturedValidation,
@@ -901,7 +989,13 @@ describe('streamMessageToFacts', () => {
             server_version: '1745990418282389504',
         };
 
-        const { facts } = convert(withBallot);
+        // The signed blob decodes the same vote set and version the fixture declares.
+        const { facts } = convert(withBallot, createValidationDeduper(), {
+            verifyValidation: acceptingVerifierWith({
+                amendments: withBallot.amendments,
+                serverVersion: withBallot.server_version,
+            }),
+        });
 
         expect(facts.map((f) => f.table)).toEqual(['validation', 'validator_status', 'amendment_vote']);
         expect(facts[1]).toMatchObject({
@@ -969,7 +1063,9 @@ describe('streamMessageToFacts', () => {
             server_version: 'not-a-decimal',
         };
 
-        const { facts } = convert(withInvalidVersion);
+        const { facts } = convert(withInvalidVersion, createValidationDeduper(), {
+            verifyValidation: acceptingVerifierWith({ serverVersion: withInvalidVersion.server_version }),
+        });
 
         // The invalid version is discarded but the base validation is stored, and a full pre-flag
         // validation with no Amendments still emits its empty vote set.
@@ -995,7 +1091,12 @@ describe('streamMessageToFacts', () => {
             server_version: '1745990418282389504',
         };
 
-        const { facts } = convert(withInvalidAmendment);
+        const { facts } = convert(withInvalidAmendment, createValidationDeduper(), {
+            verifyValidation: acceptingVerifierWith({
+                amendments: withInvalidAmendment.amendments,
+                serverVersion: withInvalidAmendment.server_version,
+            }),
+        });
 
         expect(facts.map((f) => f.table)).toEqual(['validation', 'validator_status', 'collector_event']);
         expect(facts.some((f) => f.table === 'amendment_vote')).toBe(false);
@@ -1016,7 +1117,13 @@ describe('streamMessageToFacts', () => {
             server_version: '1745990418282389504',
         };
 
-        const { facts } = convert(withBallot);
+        // The signed blob carries a vote set and version on a non-pre-flag validation: off-cadence.
+        const { facts } = convert(withBallot, createValidationDeduper(), {
+            verifyValidation: acceptingVerifierWith({
+                amendments: withBallot.amendments,
+                serverVersion: withBallot.server_version,
+            }),
+        });
 
         expect(facts.map((f) => f.table)).toEqual(['validation', 'collector_event']);
         expect(facts[1]).toMatchObject({
@@ -1028,33 +1135,19 @@ describe('streamMessageToFacts', () => {
         });
     });
 
-    // A verifier that decodes a server version diverging from the envelope echo, proving the status fact
-    // is built from the signed blob, not the relayer-editable JSON.
-    const serverVersionVerifier =
-        (serverVersion: string | null): ValidationVerifier =>
-        (raw) =>
-            Result.ok({
-                signingPublicKey: raw.validationPublicKey,
-                ledgerIndex: raw.ledgerIndex,
-                ledgerHash: raw.ledgerHash.toUpperCase(),
-                full: raw.full,
-                signingTime: raw.signingTime,
-                amendments: raw.amendments,
-                serverVersion,
-            });
-
     it('builds validator status from the verified server version, ignoring a divergent envelope echo', () => {
         const verifiedVersion = '1745990418282389504';
         const withForgedEcho = {
             ...capturedValidation,
             full: true,
             ledger_index: '255',
-            // A relayer echo that disagrees with the signed blob: it must never reach the fact.
+            // A relayer echo that disagrees with the signed blob: it is now dropped at the parser as a
+            // tolerated-unknown wire key and never reaches raw, and the status fact is built from the blob.
             server_version: '999999999999999999',
         };
 
         const { facts } = convert(withForgedEcho, createValidationDeduper(), {
-            verifyValidation: serverVersionVerifier(verifiedVersion),
+            verifyValidation: acceptingVerifierWith({ serverVersion: verifiedVersion }),
         });
 
         expect(facts.map((f) => f.table)).toEqual(['validation', 'validator_status', 'amendment_vote']);
@@ -1073,7 +1166,7 @@ describe('streamMessageToFacts', () => {
         };
 
         const { facts } = convert(withEchoOnly, createValidationDeduper(), {
-            verifyValidation: serverVersionVerifier(null),
+            verifyValidation: acceptingVerifierWith({ serverVersion: null }),
         });
 
         // Pre-flag full validation with no verified version: the empty vote set still lands, but no
@@ -1092,7 +1185,7 @@ describe('streamMessageToFacts', () => {
         };
 
         const { facts } = convert(nonPreFlagWithEcho, createValidationDeduper(), {
-            verifyValidation: serverVersionVerifier(null),
+            verifyValidation: acceptingVerifierWith({ serverVersion: null }),
         });
 
         expect(facts.map((f) => f.table)).toEqual(['validation']);

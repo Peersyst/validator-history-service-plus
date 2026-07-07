@@ -69,6 +69,32 @@ describe('SigningKeyResolverCache', () => {
         expect(cache.resolve(secondSigningKey)?.masterKey).toBe(masterKeyTwoValue);
     });
 
+    it('counts discarded rows and still resolves the valid row when a corrupt row is present', () => {
+        const cache = new SigningKeyResolverCache();
+        const validSigningKey = signingKey(signingKeyOneValue);
+
+        const discarded = cache.seed([
+            { signingKey: signingKeyOneValue, masterKey: masterKeyValue, seq: 1 },
+            { signingKey: 'not-a-key', masterKey: masterKeyTwoValue, seq: 2 },
+        ]);
+
+        expect(discarded).toBe(1);
+        expect(cache.resolve(validSigningKey)?.masterKey).toBe(masterKeyValue);
+        // The corrupt signing key left its master's fence cold, so nothing resolves to it.
+        expect(cache.resolve(signingKey(signingKeyTwoValue))).toBeNull();
+    });
+
+    it('reports zero discards when every seeded row parses', () => {
+        const cache = new SigningKeyResolverCache();
+
+        const discarded = cache.seed([
+            { signingKey: signingKeyOneValue, masterKey: masterKeyValue, seq: 1 },
+            { signingKey: signingKeyTwoValue, masterKey: masterKeyTwoValue, seq: 2 },
+        ]);
+
+        expect(discarded).toBe(0);
+    });
+
     it('evicts the previous signing key when a newer manifest rotates it', () => {
         const cache = new SigningKeyResolverCache();
         const oldSigningKey = signingKey(signingKeyOneValue);

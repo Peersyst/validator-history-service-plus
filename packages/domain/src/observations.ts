@@ -10,13 +10,12 @@ import type { XrplServerVersion } from './values/xrpl-server-version.ts';
 
 export type ValidationStatus = 'full' | 'partial';
 
-/** One observed ledger close. `forkDetected` flags that a conflicting hash was seen for this index. */
+/** One observed ledger close. */
 export interface LedgerClose {
     readonly ledgerIndex: LedgerIndex;
     readonly closeTime: Date;
     readonly ledgerHash: LedgerHash;
     readonly txnCount: number;
-    readonly forkDetected?: boolean;
 }
 
 /** One validation the observer saw a validator publish for a ledger. `full` carries a signing time. `partial` may not. */
@@ -25,7 +24,7 @@ export interface ValidationObservation {
     readonly ledgerIndex: LedgerIndex;
     readonly ledgerHash: LedgerHash;
     readonly status: ValidationStatus;
-    readonly signingTime?: Date | null;
+    readonly signingTime: Date | null;
     readonly arrivalTime: Date;
 }
 
@@ -188,5 +187,5 @@ export interface NodeConnectionSessionClose {
     readonly sessionId: NodeConnectionSessionId;
     readonly closedAt: Date;
     readonly reason: NodeConnectionCloseReason;
-    readonly closeCode?: number | null;
+    readonly closeCode: number | null;
 }

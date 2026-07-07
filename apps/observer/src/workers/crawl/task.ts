@@ -14,11 +14,12 @@ export interface CrawlTaskDeps extends Omit<RunCrawlDeps, 'normalizeKey' | 'now'
 }
 
 /**
- * Build the scheduled crawl task. Fails fast if no seeds are configured.
+ * Build the scheduled crawl task. Runtime config owns seed mandatoriness (see parseCrawlSeeds); this
+ * guard is a programmer-error backstop for direct callers, so it stays free of env-var vocabulary.
  */
 export function createCrawlTask(deps: CrawlTaskDeps): ScheduledTask {
     if (deps.seeds.length === 0) {
-        throw new Error('CRAWL_SEEDS is required to run the crawler');
+        throw new Error('crawl task requires at least one seed');
     }
     const { intervalMs, normalizeKey: configuredNormalizeKey, now: configuredNow, ...runDeps } = deps;
     const now = configuredNow ?? (() => new Date());

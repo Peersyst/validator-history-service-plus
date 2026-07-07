@@ -141,6 +141,7 @@ const validationFact = (id: number): FactForTable<'validation'> => ({
         ledgerIndex: ledgerIndex(id),
         ledgerHash: ledgerHash(id),
         status: 'full',
+        signingTime: null,
         arrivalTime: observedAt,
     },
 });
@@ -746,5 +747,53 @@ describe('writer', () => {
             .flatMap((c) => c.facts.map((f) => f.payload.seq));
         // Every changelog fact is preserved through compaction.
         expect(persistedManifests).toEqual([1, 2, 3, 4, 5]);
+    });
+
+    it('coalesces concurrent flush callers onto one in-flight drain, then drains facts enqueued meanwhile', async () => {
+        let releaseGate: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            releaseGate = resolve;
+        });
+        let gated = true;
+        const calls: RecordedCall[] = [];
+        const persistFactBatch: PersistFactBatch = async (batch) => {
+            if (batch.table === 'validation' && gated) {
+                gated = false;
+                await gate; // pin the first drain in flight so concurrent flush() calls must coalesce
+            }
+            recordBatch(calls, batch);
+        };
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger(),
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+        });
+
+        writer.enqueue(validationFact(1));
+        const firstFlush = writer.flush(); // starts the gated in-flight drain of fact 1
+        const secondFlush = writer.flush();
+        // The second caller shares the single in-flight drain rather than starting a competing one.
+        expect(secondFlush).toBe(firstFlush);
+
+        // A fact enqueued while the drain is gated belongs to a later flush, not the in-flight batch.
+        writer.enqueue(validationFact(2));
+
+        releaseGate();
+        await firstFlush;
+        await secondFlush;
+
+        const persistedIndices = () =>
+            calls
+                .filter((c): c is RecordedCallFor<'validation'> => c.table === 'validation')
+                .flatMap((c) => c.facts.map((f) => f.payload.ledgerIndex));
+
+        // Coalescing means fact 1 was persisted exactly once; fact 2 was not part of that drain.
+        expect(persistedIndices()).toEqual([1]);
+
+        // A subsequent flush drains what was enqueued while the single in-flight drain was running.
+        await writer.flush();
+        expect(persistedIndices()).toEqual([1, 2]);
     });
 });

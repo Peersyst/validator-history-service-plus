@@ -41,6 +41,11 @@ export class Scheduler implements Component {
     }
 
     async start(): Promise<void> {
+        // Symmetric twin of the register() guard: a second start() would overwrite each state.timer
+        // without clearing the first interval, leaving orphan timers ticking forever. Fail fast.
+        if (this.running) {
+            throw new Error('scheduler started twice');
+        }
         this.running = true;
         for (const state of this.tasks) {
             if (state.task.runOnStart) {

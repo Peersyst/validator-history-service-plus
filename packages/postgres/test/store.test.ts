@@ -24,6 +24,7 @@ import {
     nodeConnectionSession,
     nodeState,
     nodeVersion,
+    publisherManifest,
     unlList,
     validation,
     validator,
@@ -221,6 +222,7 @@ describeDb('observer store', () => {
                     ledgerIndex: ledgerIndex(11),
                     ledgerHash: ledgerHash('B'.repeat(64)),
                     status: 'full',
+                    signingTime: null,
                     arrivalTime: new Date('2026-01-01T00:00:03.000Z'),
                 }),
                 validationFact({
@@ -228,6 +230,7 @@ describeDb('observer store', () => {
                     ledgerIndex: ledgerIndex(10),
                     ledgerHash: ledgerHash('A'.repeat(64)),
                     status: 'full',
+                    signingTime: null,
                     arrivalTime: new Date('2026-01-01T00:00:02.000Z'),
                 }),
             ],
@@ -279,7 +282,7 @@ describeDb('observer store', () => {
             ],
         });
 
-        const snapshot = await store.unl.loadSigningKeyResolverSnapshot();
+        const snapshot = await store.identity.loadSigningKeyResolverSnapshot();
         if (Result.isError(snapshot)) {
             throw snapshot.error;
         }
@@ -304,7 +307,7 @@ describeDb('observer store', () => {
             ],
         });
 
-        const snapshot = await store.unl.loadSigningKeyResolverSnapshot();
+        const snapshot = await store.identity.loadSigningKeyResolverSnapshot();
         if (Result.isError(snapshot)) {
             throw snapshot.error;
         }
@@ -339,7 +342,7 @@ describeDb('observer store', () => {
             ],
         });
 
-        const snapshot = await store.unl.loadSigningKeyResolverSnapshot();
+        const snapshot = await store.identity.loadSigningKeyResolverSnapshot();
         if (Result.isError(snapshot)) {
             throw snapshot.error;
         }
@@ -382,6 +385,31 @@ describeDb('observer store', () => {
         expect(firstRow(rows).signature).toBe('ABCD');
     });
 
+    it('unl store maps divergent same-sequence publisher manifest evidence to a tagged PublisherManifestConflict result', async () => {
+        const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
+        if (Result.isError(first)) {
+            throw first.error;
+        }
+
+        // Same publisher and manifest sequence, but divergent manifest bytes: appendPublisherManifests
+        // runs before the list-row write, so the store facade must surface this as the tagged
+        // PublisherManifestConflict (not a generic PostgresOperationFailed), which the observer maps to
+        // the publisher_manifest_conflict collector event.
+        const base = unlSnapshot();
+        const conflict = await store.unl.recordPublisherUnlSnapshot(
+            unlSnapshot({ publisherManifest: { ...base.publisherManifest, manifestHex: 'DIVERGENT' } }),
+        );
+        expect(Result.isError(conflict)).toBe(true);
+        if (!Result.isError(conflict)) {
+            throw new Error('expected a publisher manifest conflict');
+        }
+        expect(conflict.error).toMatchObject({ _tag: 'PublisherManifestConflict', seq: 1 });
+        // The conflicting write rolled back, leaving the first snapshot's manifest bytes intact.
+        const rows = await h.db.select().from(publisherManifest);
+        expect(rows).toHaveLength(1);
+        expect(firstRow(rows).manifestHex).toBe('publisher-manifest-1');
+    });
+
     it('rolls back validator anchors when a validation cannot be written', async () => {
         await expectRejectsWithCode(
             store.persistFactBatch({
@@ -392,6 +420,7 @@ describeDb('observer store', () => {
                         ledgerIndex: ledgerIndex(10),
                         ledgerHash: null as unknown as LedgerHash,
                         status: 'full',
+                        signingTime: null,
                         arrivalTime: new Date('2026-01-01T00:00:02.000Z'),
                     }),
                 ],

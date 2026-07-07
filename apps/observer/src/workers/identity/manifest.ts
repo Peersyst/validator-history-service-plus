@@ -49,6 +49,12 @@ export class ManifestBackfillQueue implements Component {
     private current?: Promise<void> | undefined;
     private running = false;
     private inFlight = false;
+    // Completion instant of the most recent fetch. The rate limit is a promise to upstream RPCs, not an
+    // internal batching detail, so the spacing between fetches must survive the queue draining empty:
+    // without a durable record, a sustained drip of one key at a time (the adversarial flood of one
+    // unique signing key per relayed validation, and cold-cache startup) would refill an empty queue and
+    // fetch back-to-back with zero spacing.
+    private lastFetchCompletedAtMs?: number | undefined;
 
     constructor(opts: ManifestBackfillQueueOptions) {
         this.opts = opts;
@@ -105,10 +111,24 @@ export class ManifestBackfillQueue implements Component {
         if (!this.running || this.timer !== undefined || this.inFlight) {
             return;
         }
+        // Floor every scheduling path at the inter-fetch spacing measured from the last fetch's
+        // completion. The zero-delay enqueue and start paths must not bypass the rate limit just because
+        // the queue emptied between keys; the in-drain path already asks for minIntervalMs, and since the
+        // spacing can never exceed it right after a fetch, the max leaves that path unchanged.
         this.timer = setTimeout(() => {
             this.timer = undefined;
             this.current = this.runOnce();
-        }, delayMs);
+        }, Math.max(delayMs, this.spacingDelayMs()));
+    }
+
+    // Remaining wait before another fetch is allowed to start, given when the last one finished. Zero
+    // before any fetch has completed, so cold startup fetches its first key immediately.
+    private spacingDelayMs(): number {
+        if (this.lastFetchCompletedAtMs === undefined) {
+            return 0;
+        }
+        const elapsedMs = this.opts.now().getTime() - this.lastFetchCompletedAtMs;
+        return Math.max(0, this.opts.minIntervalMs - elapsedMs);
     }
 
     private async runOnce(): Promise<void> {
@@ -133,6 +153,9 @@ export class ManifestBackfillQueue implements Component {
         } finally {
             this.inFlightKeys.delete(key);
             this.inFlight = false;
+            // Record completion so the spacing outlives an empty queue: the next fetch is bounded from
+            // here whether it is chained by the in-drain reschedule or triggered by a later enqueue.
+            this.lastFetchCompletedAtMs = this.opts.now().getTime();
             if (this.pending.length > 0) {
                 this.schedule(this.opts.minIntervalMs);
             }
@@ -143,7 +166,7 @@ export class ManifestBackfillQueue implements Component {
         for (const url of this.opts.rpcUrls) {
             const result = await this.fetchManifest({
                 url,
-                publicKey: signingKey as string,
+                publicKey: signingKey,
                 timeoutMs: this.opts.timeoutMs,
             });
             if (!Result.isError(result)) {

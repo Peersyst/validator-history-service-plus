@@ -44,9 +44,14 @@ export interface LedgerQuorum {
      */
     admitLedgerFact(ledgerIndex: number): boolean;
     /**
-     * Decide whether a validation's ledger index sits inside the hot window around the agreed ledger
-     * index. `'no_agreed_ledger_index'` before any quorum forms, `'outside_hot_window'` outside
-     * `[agreed - hotWindowLedgers, agreed + slack]`, `'admitted'` otherwise.
+     * Partition-protection backstop for validation admission, not the admission owner. The converter's
+     * stale and far-future pre-filters (see facts.ts) already decide admission in production, off the same
+     * agreed index this gate reads, so the gate exists as defense in depth: it guarantees no validation
+     * outside the hot window can ever reach the ledger-range partitioned table and target a partition the
+     * observer must not create. `'no_agreed_ledger_index'` before any quorum forms (reachable, brief at
+     * startup), `'outside_hot_window'` outside `[agreed - hotWindowLedgers, agreed + slack]` (reachable
+     * only if the converter pre-filter regresses or the config invariant lag <= hotWindow changes),
+     * `'admitted'` otherwise.
      */
     admitValidation(ledgerIndex: number): 'admitted' | 'no_agreed_ledger_index' | 'outside_hot_window';
     /**
@@ -115,6 +120,9 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
                 ledgerIndex < agreedLedgerIndex - hotWindowLedgers ||
                 ledgerIndex > agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS
             ) {
+                // Backstop verdict: unreachable under any legal config. The converter pre-filter already
+                // dropped anything below agreed - lag (config pins lag <= hotWindow) or above agreed +
+                // slack, so this fires only if that pre-filter regresses or the config invariant changes.
                 return 'outside_hot_window';
             }
             return 'admitted';

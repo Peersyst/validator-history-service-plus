@@ -47,7 +47,7 @@ export function toValidationRow(v: ValidationObservation): ValidationInsert {
         ledgerIndex: ledgerIndexToNumber(v.ledgerIndex),
         ledgerHash: ledgerHashToString(v.ledgerHash),
         status: v.status,
-        signingTime: v.signingTime ?? null,
+        signingTime: v.signingTime,
         arrivalTime: v.arrivalTime,
     };
 }
@@ -131,16 +131,24 @@ export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<A
                 // Verified beats unverified: when the persisted row is a blobless relayed claim and
                 // the incoming row was decoded from a signature-verified blob, the incoming evidence
                 // is authoritative; otherwise only an exact replay may coalesce in the blob hex.
-                // observed_at follows the same two-branch rule as its sibling fields: a supersede
-                // adopts the verified evidence's sighting (the quarantined claim's timestamp leaves
-                // with the claim), and a replay keeps the earliest sighting via least(...) so the
-                // final row is order-independent across batches, matching foldManifestRows.
+                // observed_at needs a stricter supersede guard than its sibling fields. The sibling
+                // fields can key their supersede on nullity alone because a pure replay leaves their
+                // values identical either way, but observed_at genuinely differs: a supersede adopts
+                // the verified evidence's sighting (the quarantined claim's timestamp leaves with the
+                // claim) only when the identity fields actually diverge, while a replay (matching
+                // fields, incoming blob just coalescing in) keeps the earliest sighting via least(...).
+                // That extra divergence check makes the final row order-independent across batches,
+                // matching the replay-vs-supersede split in foldManifestRows.
                 set: {
                     signingKey: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.signing_key else ${manifest.signingKey} end`,
                     domain: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.domain else ${manifest.domain} end`,
                     revoked: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.revoked else ${manifest.revoked} end`,
                     manifestHex: sql`coalesce(${manifest.manifestHex}, excluded.manifest_hex)`,
-                    observedAt: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.observed_at else least(${manifest.observedAt}, excluded.observed_at) end`,
+                    observedAt: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null
+                        and (${manifest.signingKey} is distinct from excluded.signing_key
+                            or ${manifest.domain} is distinct from excluded.domain
+                            or ${manifest.revoked} <> excluded.revoked)
+                        then excluded.observed_at else least(${manifest.observedAt}, excluded.observed_at) end`,
                 },
                 setWhere: sql`(${manifest.signingKey} is not distinct from excluded.signing_key
                     and ${manifest.domain} is not distinct from excluded.domain
@@ -274,10 +282,13 @@ export async function recordManifestObservations(db: Db, observations: readonly 
     });
 }
 
+// Public reads
+//
 /**
  * Load the latest signature-verified manifest row per master for app cache warm-up, including
  * revoked or signing-key-less rows. Those still carry a seq fence: dropping them would let a
- * replayed older manifest re-poison attribution for a revoked master after a restart.
+ * replayed older manifest re-poison attribution for a revoked master after a restart. This is a
+ * public snapshot read that seeds a boot-time cache and decides no writes.
  */
 export async function loadSigningKeyResolverSnapshot(db: Db): Promise<SigningKeyResolverSnapshotRow[]> {
     const latestByMaster = await db

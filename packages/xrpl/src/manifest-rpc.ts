@@ -1,4 +1,9 @@
-import { Result, type DecodedManifestObservation } from '@vhs-plus/domain';
+import {
+    Result,
+    type DecodedManifestObservation,
+    type ValidatorMasterPublicKey,
+    type ValidatorSigningPublicKey,
+} from '@vhs-plus/domain';
 import { request } from 'undici';
 import { decodeValidatorManifest, type ManifestDecodeReason } from './manifest.ts';
 import { dumpResponseBody, readBoundedResponseBody } from './response-body.ts';
@@ -27,7 +32,7 @@ const MAX_RESPONSE_BYTES = 1_000_000;
 /** Fetch and decode a public `manifest` RPC response for a master or signing key. */
 export async function fetchManifestRpc(args: {
     readonly url: string;
-    readonly publicKey: string;
+    readonly publicKey: ValidatorMasterPublicKey | ValidatorSigningPublicKey;
     readonly timeoutMs: number;
 }): Promise<Result<DecodedManifestObservation, ManifestRpcError>> {
     try {
@@ -72,7 +77,10 @@ export async function fetchManifestRpc(args: {
     }
 }
 
-function manifestMatchesRequestedKey(publicKey: string, manifest: DecodedManifestObservation): boolean {
+function manifestMatchesRequestedKey(
+    publicKey: ValidatorMasterPublicKey | ValidatorSigningPublicKey,
+    manifest: DecodedManifestObservation,
+): boolean {
     return publicKey === manifest.masterKey || publicKey === manifest.signingKey;
 }
 

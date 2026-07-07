@@ -55,16 +55,30 @@ const DEFAULT_DATABASE_URL = 'postgres://vhs:vhs@localhost:55432/vhs_plus';
 // Floor for the raw validation hot window, in ledgers. See the validation in loadConfig for the invariant.
 const VALIDATION_HOT_WINDOW_MIN_LEDGERS = 1024;
 
+// Ceiling for WRITER_BATCH_SIZE, in facts. The writer flushes a same-table group in batchSize chunks
+// and sends each chunk as one multi-row INSERT, so a chunk uses (columns per row) x (rows) bind
+// parameters. Postgres caps a statement at 65535 bind parameters. The widest queued fact row is
+// `manifest` at 7 columns (packages/postgres manifests schema and toManifestRow), so floor(65535 / 7)
+// = 9362 rows is the hard limit; rounded down to 9000 for margin. The writer's chunking relies on this
+// ceiling: without it an oversized batchSize makes every INSERT exceed the cap, the group requeues
+// whole and retries at the same size forever (see flushGroup in writer/writer.ts). Revisit this
+// constant if any queued fact insert row (its persistence projection in packages/postgres) gains
+// columns past 7.
+const WRITER_BATCH_SIZE_MAX = 9000;
+
 // A genuinely absent variable keeps its default (dev convenience). A present-but-empty or whitespace
 // value is a misconfiguration, not a request for the default, so it fails fast like the other knobs.
 function parseNetwork(value: string | undefined): string {
     if (value === undefined) {
         return 'mainnet';
     }
-    if (value.trim() === '') {
+    const trimmed = value.trim();
+    if (trimmed === '') {
         throw new Error(`Invalid NETWORK '${value}', expected a non-empty string`);
     }
-    return value;
+    // Return the trimmed value so accidental padding (for example ' mainnet' copied from an env file)
+    // still matches the mainnet default checks for network id, UNL publishers, and manifest RPC urls.
+    return trimmed;
 }
 
 function parseDatabaseUrl(value: string | undefined): string {
@@ -185,15 +199,24 @@ function parseCrawlSeed(entry: string): CrawlSeed {
     return { host, port: parseCrawlSeedPort(entry, entry.slice(firstColon + 1)) };
 }
 
+// Seeds have no network default: unlike UNL publishers and manifest RPC urls, there is no mainnet
+// fallback list, and the crawler is wired unconditionally, so at least one seed is mandatory. An
+// absent, blank, or comma-only value resolves to zero seeds and fails fast like the other knobs.
 function parseCrawlSeeds(value: string | undefined): CrawlSeed[] {
-    if (value === undefined || value.trim() === '') {
-        return [];
+    const seeds =
+        value === undefined
+            ? []
+            : value
+                  .split(',')
+                  .map((entry) => entry.trim())
+                  .filter((entry) => entry !== '')
+                  .map(parseCrawlSeed);
+    if (seeds.length === 0) {
+        throw new Error(
+            `Invalid CRAWL_SEEDS '${value ?? ''}', expected at least one comma-separated host[:port] or [ipv6][:port]`,
+        );
     }
-    return value
-        .split(',')
-        .map((entry) => entry.trim())
-        .filter((entry) => entry !== '')
-        .map(parseCrawlSeed);
+    return seeds;
 }
 
 const DEFAULT_STREAM_WS_PORTS: readonly number[] = [443, 80, 6005, 6006, 51233, 51234];
@@ -312,6 +335,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         // Otherwise the size-triggered flush never fires: drops keep the queue pinned below batchSize.
         throw new Error(
             `Invalid WRITER_BATCH_SIZE '${writerBatchSize}', must not exceed WRITER_MAX_BUFFERED_FACTS '${writerMaxBufferedFacts}'`,
+        );
+    }
+    if (writerBatchSize > WRITER_BATCH_SIZE_MAX) {
+        // Above the ceiling a batchSize-chunked INSERT can exceed Postgres's 65535 bind-parameter cap,
+        // so the statement fails, the group requeues whole, and it retries at the same size forever.
+        throw new Error(
+            `Invalid WRITER_BATCH_SIZE '${writerBatchSize}', must not exceed '${WRITER_BATCH_SIZE_MAX}', the Postgres bind-parameter ceiling for the widest queued fact row`,
         );
     }
     const streamAttemptBackoffBaseMs = parsePositiveInt(

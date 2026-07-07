@@ -17,15 +17,16 @@ describe('parseStreamMessage', () => {
             throw new Error(`expected a validation message, got ${result.kind}`);
         }
 
+        // The fixture carries the full captured wire shape (signing_time, flags, cookie, and the other
+        // signed-data echoes), but the parsed message deliberately drops those relayer-editable echoes:
+        // they are authoritative only from the verified blob. The extra input keys are tolerated unknowns,
+        // pinning that unknown wire fields do not error.
         expect(result.message.raw).toMatchObject({
             validationPublicKey: 'n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT',
             masterKey: 'nHDaW3sopBasd3CDwLEm1D4NaKQbD7eHEuMxznCY9zp1WeC6U1N2',
             ledgerIndex: 105308228,
             ledgerHash: '2FCCC91FB2D10501CD2571EBE745F8F5756E09F69CDB0B0DB00A65AA8445AD0F',
             full: true,
-            signingTime: 836253971,
-            flags: 2147483649,
-            cookie: '1300921187252457562',
             manifest: null,
             networkId: 0,
         });
@@ -100,6 +101,24 @@ describe('parseStreamMessage', () => {
         }
     });
 
+    it('rejects a manifest seq above the UInt32 bound at the wire parser, not the fact converter', () => {
+        for (const bad of [4294967296, 2 ** 40]) {
+            expect(parseStreamMessage({ ...documentedShapeManifest, seq: bad })).toEqual({
+                kind: 'rejected',
+                reason: 'invalid_seq',
+                streamType: 'manifestReceived',
+            });
+        }
+    });
+
+    it('accepts and brands a manifest seq at the UInt32 maximum', () => {
+        const result = parseStreamMessage({ ...documentedShapeManifest, seq: 4294967295 });
+        if (result.kind !== 'message' || result.message.type !== 'manifest') {
+            throw new Error(`expected a manifest message, got ${result.kind}`);
+        }
+        expect(result.message.raw.seq).toBe(4294967295);
+    });
+
     it('rejects a validation missing its ledger_hash with a stable reason', () => {
         const withoutHash: Record<string, unknown> = { ...fullValidation };
         delete withoutHash.ledger_hash;
@@ -170,8 +189,13 @@ describe('parseStreamMessage', () => {
         expect(revocation.message.raw.signingKey).toBeNull();
     });
 
-    it('recognizes the captured subscribe acknowledgement separately from stream messages', () => {
-        expect(parseStreamMessage(subscribeSuccessResponse)).toEqual({ kind: 'subscribe-success' });
+    it('discards every response frame as ignored, leaving ack recognition to the client', () => {
+        // The captured subscribe ack (id 1, status success) belongs to the client's pre-subscribe
+        // handshake, so the dispatcher discards it wholesale rather than classifying it separately.
+        expect(parseStreamMessage(subscribeSuccessResponse)).toEqual({ kind: 'ignored' });
+        // A success response carrying a non-subscribe id: the old id-less sniffing misread it as an
+        // ack, the single owner now discards it as an ignored response frame.
+        expect(parseStreamMessage({ type: 'response', status: 'success', id: 9 })).toEqual({ kind: 'ignored' });
     });
 
     it('ignores irrelevant non-stream messages instead of rejecting them', () => {

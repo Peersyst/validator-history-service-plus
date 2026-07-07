@@ -4,7 +4,6 @@ import {
     parseAmendmentId,
     parseLedgerHash,
     parseLedgerIndex,
-    parseManifestSequence,
     parseValidatorMasterPublicKey,
     parseValidatorSigningPublicKey,
     parseXrplServerVersion,
@@ -42,9 +41,11 @@ const VALIDATION_RECEIVED_STREAM_TYPE = 'validationReceived';
 const LEDGER_CLOSED_STREAM_TYPE = 'ledgerClosed';
 const MANIFEST_RECEIVED_STREAM_TYPE = 'manifestReceived';
 
+// Read-only by design: the converter never mutates signing-key attribution, so this seam cannot
+// express a cache write. The mutation half lives in ManifestCacheSink (identity/accepted-manifest.ts)
+// and only the accept-then-warm paths hold it.
 export interface SigningKeyResolver {
     resolve(signingKey: ValidatorSigningPublicKey): { readonly masterKey: ValidatorMasterPublicKey } | null;
-    applyManifest(manifest: ManifestObservation): void;
 }
 
 // Injectable seam for validation signature verification: real crypto in production (the default),
@@ -122,12 +123,16 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         );
         return [];
     }
-    // Cheap pre-filter protecting the deduper, not the admission owner. The supervisor's admitValidation
-    // gate stays the admission gate with node-attributed diagnostics; this only stops an index far above
-    // the agreed ledger index from claiming a dedup slot that the quorum-anchored prune could never
-    // reclaim, so a hostile node cannot poison dedup memory with far-future indexes before that gate
-    // later drops the fact. A null agreed index keeps current behavior (no upper bound), mirroring the
-    // stale check.
+    // This far-future cut and the stale cut above ARE the validation admission decision in production.
+    // Both run first, in this same synchronous tick, off the same agreed ledger index the supervisor's
+    // admitValidation gate reads later, and config pins validationMaxLedgerLag <= hotWindow (see
+    // config.ts), so the converter's admitted window always sits at or inside the gate's: every index the
+    // gate would reject as outside_hot_window is already dropped here (with a debug log, no diagnostic
+    // fact). The gate is a partition-protection backstop, not the admission owner (see admitValidation).
+    // This far-future twin also keeps the deduper honest: it stops an index far above the agreed ledger
+    // index from claiming a dedup slot the quorum-anchored prune could never reclaim, so a hostile node
+    // cannot poison dedup memory with far-future indexes. A null agreed index keeps current behavior (no
+    // upper bound), mirroring the stale check.
     if (isFarFutureValidationLedger(ledgerIndex.value, ctx.agreedLedgerIndex)) {
         ctx.logger.debug(
             {
@@ -190,7 +195,9 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     // ~130 verifies (~0.35s). To keep the forged-first-arrival guarantee, a copy that wins the dedup
     // slot but fails verification is evicted, so an honest copy of the same validation can still land.
     // Processing is synchronous per message, so the evict-and-reject completes before any later copy
-    // is handled: a forgery never masks the honest copy's arrival timing.
+    // is handled: a forgery never masks the honest copy's arrival timing. Attached manifests get the
+    // same budget protection ahead of this point: decodeValidationManifest short-circuits its decode on
+    // an O(1) signing-key cache hit, so relayed copies do not re-pay the manifest signature verifies.
     const verify = ctx.verifyValidation ?? verifyValidationSignature;
     const verified = verify(raw);
     if (Result.isError(verified)) {
@@ -381,13 +388,11 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
         }
         signingKey = parsed.value;
     }
-    const seq = parseManifestSequence(normalized.value.sequence);
-    if (Result.isError(seq)) {
-        return [reject(ctx, MANIFEST_RECEIVED_STREAM_TYPE, 'invalid_seq')];
-    }
+    // seq arrives branded from the wire parser (the single owner of the UInt32 rule and the invalid_seq
+    // rejection), so it is used directly with no converter-side re-parse.
     manifestObservation = {
         masterKey: masterKey.value,
-        seq: seq.value,
+        seq: normalized.value.sequence,
         observedAt: ctx.arrivalTime,
         signingKey,
         domain: normalized.value.domain,
@@ -399,6 +404,17 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
 
 function decodeValidationManifest(raw: RawValidationMessage, ctx: ConvertContext): ValidationManifestEvidence {
     if (raw.manifest === null) {
+        return { kind: 'none' };
+    }
+    // O(1) short-circuit ahead of the decode, which runs up to two ~2.5ms signature verifies (see
+    // decodeValidatorManifest in packages/xrpl) on EVERY relayed copy that carries a manifest. When the
+    // signing-key cache already attributes this validation's signing key, that mapping was warmed only
+    // from a signature-verified manifest the write path already accepted, and a signing key belongs to
+    // one master, so an attached manifest for the same signing key is at best a replay of accepted
+    // evidence and adds nothing. A genuine key rotation arrives under a NEW signing key that misses the
+    // cache, so it still decodes and verifies below. This keeps attached-manifest crypto off the same
+    // per-window CPU budget the post-dedup validation verify protects.
+    if (ctx.signingKeys?.resolve(raw.validationPublicKey)) {
         return { kind: 'none' };
     }
     const decoded = decodeValidatorManifest(raw.manifest, { verifySignatures: true });

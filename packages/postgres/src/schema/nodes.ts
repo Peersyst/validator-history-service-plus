@@ -90,6 +90,15 @@ export const nodeCoverage = pgTable(
         uniqueIndex('node_coverage_one_current')
             .on(t.nodePublicKey)
             .where(sql`${t.supersededAt} is null`),
+        // A row is only ever superseded by a later observation, so a supersede that predates its own
+        // epoch fails loudly here, the same interval backstop `node_connection_session` uses.
+        check('node_coverage_superseded_order', sql`${t.supersededAt} is null or ${t.supersededAt} >= ${t.epochStart}`),
+        // The epoch span is set as a unit: `decideNodeCoverage` only writes `oldest_ledger` and
+        // `ledger_ranges` together (both from a direct, complete reading) or leaves both null until
+        // one arrives, so one-set-one-null is an impossible span. `newest_ledger`/`ledger_count` are
+        // deliberately left out: they are liveness carried straight from the observation with
+        // independent nullability, so a node reporting one without the other is a legitimate shape.
+        check('node_coverage_span_shape', sql`(${t.oldestLedger} is null) = (${t.ledgerRanges} is null)`),
     ],
 );
 

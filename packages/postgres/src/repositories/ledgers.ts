@@ -16,7 +16,6 @@ export function toLedgerRow(c: LedgerClose): LedgerInsert {
         ledgerHash: ledgerHashToString(c.ledgerHash),
         closeTime: c.closeTime,
         txnCount: c.txnCount,
-        forkDetected: c.forkDetected ?? false,
     };
 }
 

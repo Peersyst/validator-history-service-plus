@@ -8,7 +8,6 @@ export * from './manifest.ts';
 export * from './manifest-rpc.ts';
 export * from './validator-list.ts';
 export * from './streams/types.ts';
-export * from './streams/subscribe.ts';
 export * from './streams/messages.ts';
 export * from './streams/validation.ts';
 export * from './streams/manifest.ts';

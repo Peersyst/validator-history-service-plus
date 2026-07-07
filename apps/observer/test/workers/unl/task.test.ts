@@ -320,6 +320,22 @@ describe('createUnlTask', () => {
         ]);
     });
 
+    it('classifies a publisher manifest conflict as the same permanent sequence conflict', async () => {
+        const r = recorder();
+        r.failStore(new StoreError('PublisherManifestConflict'));
+        const task = createUnlTask(baseDeps(r, async () => Result.ok([parsed(unlSnapshot())])));
+
+        await task.run(ctx);
+
+        // A divergent publisher manifest for one sequence is permanent, so it maps to unlSequenceConflict,
+        // never the transient unlStoreFailed that reads as a retryable DB failure.
+        expect(r.facts).toEqual([
+            expect.objectContaining({
+                payload: expect.objectContaining({ reason: IdentityIngestionEventReason.unlSequenceConflict }),
+            }),
+        ]);
+    });
+
     it('warms the signing-key cache after a snapshot is stored', async () => {
         const r = recorder();
         const snapshot = snapshotWithManifest();

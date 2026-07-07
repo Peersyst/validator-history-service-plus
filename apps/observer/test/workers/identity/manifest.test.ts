@@ -324,6 +324,72 @@ describe('ManifestBackfillQueue', () => {
         await queue.stop();
     });
 
+    it('holds the min interval spacing across an emptied queue so a later key cannot fetch back-to-back', async () => {
+        jest.useFakeTimers();
+        const minIntervalMs = 5_000;
+        let nowMs = 0;
+        const fetched: string[] = [];
+        const fetchManifest: ManifestFetcher = async (args) => {
+            fetched.push(args.publicKey);
+            return Result.err(new ManifestRpcError('manifest_rpc_failed', 'boom'));
+        };
+        const { queue } = createQueue({
+            fetchManifest,
+            now: () => new Date(nowMs),
+            minIntervalMs,
+            rpcUrls: ['https://s1.example.test'],
+        });
+
+        await queue.start();
+        // The first key drains fully and empties the queue: its fetch completes at now = 0.
+        expect(queue.enqueue(signingKey())).toBe(true);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(fetched).toEqual([signingKeyValue]);
+
+        // A second, distinct key arrives inside the interval (2_000ms of 5_000ms elapsed). The rate
+        // limit is a promise to the RPC pool, so it must not fetch until the interval has passed since
+        // the first fetch completed: 3_000ms of spacing remain.
+        nowMs = 2_000;
+        expect(queue.enqueue(secondSigningKey())).toBe(true);
+        await jest.advanceTimersByTimeAsync(2_999);
+        expect(fetched).toEqual([signingKeyValue]);
+
+        // Crossing the boundary releases exactly one spaced fetch.
+        await jest.advanceTimersByTimeAsync(1);
+        expect(fetched).toEqual([signingKeyValue, secondSigningKeyValue]);
+        await queue.stop();
+    });
+
+    it('fetches a later key immediately when the min interval has already elapsed since the last fetch', async () => {
+        jest.useFakeTimers();
+        const minIntervalMs = 5_000;
+        let nowMs = 0;
+        const fetched: string[] = [];
+        const fetchManifest: ManifestFetcher = async (args) => {
+            fetched.push(args.publicKey);
+            return Result.err(new ManifestRpcError('manifest_rpc_failed', 'boom'));
+        };
+        const { queue } = createQueue({
+            fetchManifest,
+            now: () => new Date(nowMs),
+            minIntervalMs,
+            rpcUrls: ['https://s1.example.test'],
+        });
+
+        await queue.start();
+        expect(queue.enqueue(signingKey())).toBe(true);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(fetched).toEqual([signingKeyValue]);
+
+        // The interval has fully elapsed since the first fetch completed, so the spacing floor is zero:
+        // the second key must fetch without a gratuitous wait.
+        nowMs = minIntervalMs + 1;
+        expect(queue.enqueue(secondSigningKey())).toBe(true);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(fetched).toEqual([signingKeyValue, secondSigningKeyValue]);
+        await queue.stop();
+    });
+
     it('rejects new keys once the pending cap is reached, without burning a backoff window on the rejected key', async () => {
         jest.useFakeTimers();
         const fetchManifest: ManifestFetcher = async () =>

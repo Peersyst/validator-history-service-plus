@@ -31,10 +31,18 @@ export class SigningKeyResolverCache {
     private readonly bySigningKey = new Map<string, SigningKeyResolution>();
     private readonly latestByMasterKey = new Map<string, LatestManifestState>();
 
-    seed(rows: readonly SigningKeyResolverSnapshotRow[]): void {
+    /**
+     * Warms the resolver from a persisted snapshot. Rows whose master or signing key fail canonical
+     * parsing cannot fence a seq and are skipped, then counted into the returned discard total. The
+     * module stays logger-free, so the caller decides how to surface a non-zero discard count: a
+     * corrupt historical row must be visible but must not boot-loop the process by throwing.
+     */
+    seed(rows: readonly SigningKeyResolverSnapshotRow[]): number {
+        let discarded = 0;
         for (const row of rows) {
             const masterKey = parseValidatorMasterPublicKey(row.masterKey);
             if (Result.isError(masterKey)) {
+                discarded += 1;
                 continue;
             }
             if (row.signingKey === null) {
@@ -46,10 +54,12 @@ export class SigningKeyResolverCache {
             }
             const signingKey = parseValidatorSigningPublicKey(row.signingKey);
             if (Result.isError(signingKey)) {
+                discarded += 1;
                 continue;
             }
             this.applyLatest(masterKey.value, signingKey.value, row.seq);
         }
+        return discarded;
     }
 
     applyManifest(manifest: ManifestObservation): void {

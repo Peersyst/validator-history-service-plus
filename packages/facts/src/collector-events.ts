@@ -1,5 +1,5 @@
 import type { CrawlIncompleteReason, LedgerIndex, NodePublicKey } from '@vhs-plus/domain';
-import type { FactForTable } from './envelope.ts';
+import type { FactForTable, FactTable } from './envelope.ts';
 
 /** Diagnostic event a collector (or the writer itself) records so ingestion health is queryable. */
 export interface CollectorEvent {
@@ -71,7 +71,7 @@ export function makeBackpressureEvent(args: { observedAt: Date; dropped: number 
  */
 export function makeWriterFlushStalledEvent(args: {
     observedAt: Date;
-    table: string;
+    table: FactTable;
     consecutiveFailures: number;
 }): FactForTable<'collector_event'> {
     return {
@@ -250,7 +250,8 @@ export function makeStreamLedgerRejectedEvent(args: {
 /**
  * Build the diagnostic fact for a validation the supervisor dropped at the hot-window ingestion guard,
  * before it could reach the ledger-range-partitioned table. `subject` carries the reporting node so the
- * source is attributable, `reason` is the stable drop cause ('no_agreed_ledger_index' or 'outside_hot_window'),
+ * source is attributable, `reason` is the stable drop cause owned by the quorum's admission gate (see
+ * ledger-quorum in the observer, per this file's rule that reason vocabularies stay with their producer),
  * and `ledgerIndex` records the out-of-window index. `count` stays 1 (one dropped fact) so a burst of drops
  * groups by kind and reason under SQL aggregation, exactly like the other counted stream diagnostics.
  */

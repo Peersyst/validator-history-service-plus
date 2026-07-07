@@ -125,7 +125,7 @@ export async function insertNodeConnectionSession(
 export async function closeNodeConnectionSession(db: Db, close: NodeConnectionSessionClose): Promise<void> {
     await db
         .update(nodeConnectionSession)
-        .set({ closedAt: close.closedAt, closeReason: close.reason, closeCode: close.closeCode ?? null })
+        .set({ closedAt: close.closedAt, closeReason: close.reason, closeCode: close.closeCode })
         .where(
             and(
                 eq(nodeConnectionSession.sessionId, nodeConnectionSessionIdToNumber(close.sessionId)),

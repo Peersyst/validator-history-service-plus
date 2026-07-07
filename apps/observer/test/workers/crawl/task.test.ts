@@ -37,9 +37,6 @@ function server(publicKey: string) {
         publicKey,
         completeLedgers: '100-200',
         serverState: 'full',
-        ioLatencyMs: 1,
-        loadFactorServer: 1,
-        uptimeS: 10,
         version: '2.0.0',
     };
 }
@@ -99,7 +96,7 @@ describe('createCrawlTask', () => {
                 ...baseDeps(r, async () => ({ ok: false, reason: 'error' })),
                 seeds: [],
             }),
-        ).toThrow(/CRAWL_SEEDS/);
+        ).toThrow(/crawl task requires at least one seed/);
     });
 
     it('starts a crawl, records node observations, and ends with success', async () => {
@@ -143,12 +140,10 @@ describe('createCrawlTask', () => {
                     peers: [
                         {
                             publicKey: 'P',
-                            type: 'out',
                             ip: '45.55.10.7',
                             port: null,
                             completeLedgers: '100-200',
                             version: '2.0.0',
-                            uptimeS: 5,
                         },
                     ],
                 },

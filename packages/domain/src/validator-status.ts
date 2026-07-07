@@ -1,6 +1,11 @@
 // Domain-only rule for validator status transitions. Callers provide the latest persisted status per
 // validator and this module returns the verdict: changed-only transition rows to append and same-flag
 // contradictions to surface. Persistence mechanics stay with the caller.
+//
+// Deliberate twin: amendment-vote.ts shares this fold machinery (flag-ledger sort, pending map,
+// same-flag quarantine without flipping memory) with a different payload. The duplication is chosen
+// over a generic helper for readability, so any structural change here must be mirrored there. The
+// two already diverged once, do not let it happen silently again.
 import { firstObservationOrChanged } from './changelog.ts';
 import type { ValidatorStatusObservation } from './observations.ts';
 import { ledgerIndexToNumber } from './values/ledger-index.ts';

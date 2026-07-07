@@ -194,6 +194,16 @@ describe('verifyValidationSignature', () => {
         }
     });
 
+    it('rejects a valid blob whose envelope ledger index was edited by a relayer', () => {
+        // ledger_index is the field the pipeline keys dedup and facts on, so a relayer shifting it
+        // (fixture index plus one, kept as the decimal-string wire shape) must be caught as drift.
+        const verified = verifyValidationSignature(rawFrom({ ...fullValidation, ledger_index: '105308229' }));
+        expect(Result.isError(verified)).toBe(true);
+        if (Result.isError(verified)) {
+            expect(verified.error.reason).toBe('field_mismatch');
+        }
+    });
+
     it('rejects a valid blob whose envelope full flag disagrees with the signed flag', () => {
         const verified = verifyValidationSignature({ ...rawFrom(fullValidation), full: false });
         expect(Result.isError(verified)).toBe(true);

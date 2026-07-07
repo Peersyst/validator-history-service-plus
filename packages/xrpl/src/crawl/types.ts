@@ -5,21 +5,16 @@ export interface CrawlServer {
     readonly publicKey: string;
     readonly completeLedgers: string | null;
     readonly serverState: string | null;
-    readonly ioLatencyMs: number | null;
-    readonly loadFactorServer: number | null;
-    readonly uptimeS: number | null;
     readonly version: string | null;
 }
 
 /** One peer listed in a crawled node's `overlay.active`. Raw key (base64 or base58). */
 export interface CrawlPeer {
     readonly publicKey: string;
-    readonly type: string | null;
     readonly ip: string | null;
     readonly port: number | null;
     readonly completeLedgers: string | null;
     readonly version: string | null;
-    readonly uptimeS: number | null;
 }
 
 /** One parsed `/crawl` response. */

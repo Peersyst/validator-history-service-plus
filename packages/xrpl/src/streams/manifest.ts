@@ -1,11 +1,12 @@
 import { MANIFEST_REVOCATION_SEQUENCE, Result } from '@vhs-plus/domain';
+import type { ManifestSequence } from '@vhs-plus/domain';
 import type { RawManifestMessage } from './types.ts';
 
 /** A stream manifest reduced to the fields needed by stream fact conversion. */
 export interface NormalizedStreamManifest {
     readonly masterKey: string;
     readonly signingKey: string | null;
-    readonly sequence: number;
+    readonly sequence: ManifestSequence;
     readonly domain: string | null;
     readonly revoked: boolean;
     readonly manifest: string | null;

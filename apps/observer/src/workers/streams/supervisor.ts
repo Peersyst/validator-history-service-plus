@@ -42,7 +42,7 @@ import type { StreamHealth } from './health.ts';
 import type { StreamStore } from './store.ts';
 import type { ValidationDeduper } from './deduper.ts';
 import type { LedgerQuorum } from './ledger-quorum.ts';
-import { enqueueFactThenWarmCache } from '../identity/accepted-manifest.ts';
+import { enqueueFactThenWarmCache, type ManifestCacheSink } from '../identity/accepted-manifest.ts';
 
 export interface StreamSupervisorDeps {
     readonly writer: FactWriter;
@@ -61,7 +61,9 @@ export interface StreamSupervisorDeps {
     readonly connectConcurrency: number;
     readonly expectedNetworkId: number | null;
     readonly validationMaxLedgerLag: number;
-    readonly signingKeys: SigningKeyResolver;
+    // Intersection on purpose: the supervisor forwards the read half to the converter and the write
+    // half to enqueueFactThenWarmCache, so neither side sees more capability than it owns.
+    readonly signingKeys: SigningKeyResolver & ManifestCacheSink;
     readonly manifestBackfill: ManifestBackfill;
     // Optional test seam. Undefined in production, where the converter falls back to real crypto.
     readonly verifyValidation?: ValidationVerifier;
@@ -497,7 +499,7 @@ export class StreamSupervisor implements Component {
                         { module: 'streams', data: { node, reason: result.reason, streamType: result.streamType } },
                         'stream message rejected',
                     );
-                    this.deps.writer.enqueue(
+                    this.enqueueDiagnostic(
                         makeStreamMessageRejectedEvent({
                             observedAt: arrivalTime,
                             streamType: result.streamType ?? null,
@@ -506,7 +508,6 @@ export class StreamSupervisor implements Component {
                     );
                     return;
                 }
-                case 'subscribe-success':
                 case 'ignored':
                     return;
             }
@@ -740,12 +741,11 @@ export class StreamSupervisor implements Component {
         return false;
     }
 
+    // Collector events are sample facts, and the writer's sample contract is drop-oldest under
+    // pressure, never throw. The helper is not a guard: it names the call site as diagnostic
+    // emission so product-fact dispatch and telemetry stay visually distinct.
     private enqueueDiagnostic(fact: FactForTable<'collector_event'>): void {
-        try {
-            this.deps.writer.enqueue(fact);
-        } catch (error: unknown) {
-            this.deps.logger.error({ module: 'streams', err: error }, 'failed to enqueue stream diagnostic');
-        }
+        this.deps.writer.enqueue(fact);
     }
 }
 

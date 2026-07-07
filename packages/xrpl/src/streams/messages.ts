@@ -1,5 +1,5 @@
-import { parseValidatorSigningPublicKey, Result } from '@vhs-plus/domain';
-import { asRecord, toNumberOrNull, toStringArrayOrNull, toStringOrNull, toUintOrNull } from '../value-parsers.ts';
+import { parseManifestSequence, parseValidatorSigningPublicKey, Result } from '@vhs-plus/domain';
+import { asRecord, toNumberOrNull, toStringOrNull, toUintOrNull } from '../value-parsers.ts';
 import type { XrplStreamMessage } from './types.ts';
 
 /** Envelope type for any WebSocket command response, success or error, not a stream message. */
@@ -9,14 +9,14 @@ const MANIFEST_MESSAGE_TYPE = 'manifestReceived';
 const LEDGER_MESSAGE_TYPE = 'ledgerClosed';
 
 /**
- * Outcome of structurally parsing one WebSocket frame. Subscribe acknowledgements are transport
- * concerns and never reach the fact dispatcher. Irrelevant non-stream messages are ignored, not
- * errors. Malformed stream payloads carry a stable rejection reason so the app can record a
- * diagnostic event.
+ * Outcome of structurally parsing one WebSocket frame. Response frames belong to the pre-subscribe
+ * handshake the client owns: it matches the acknowledgement by request id (isSubscribeSuccess), and
+ * the ack is consumed before dispatch begins, so the dispatcher discards every response frame
+ * wholesale as ignored. Other irrelevant non-stream messages are ignored too, not errors. Malformed
+ * stream payloads carry a stable rejection reason so the app can record a diagnostic event.
  */
 export type ParseStreamMessageResult =
     | { readonly kind: 'message'; readonly message: XrplStreamMessage }
-    | { readonly kind: 'subscribe-success' }
     | { readonly kind: 'ignored' }
     | { readonly kind: 'rejected'; readonly reason: string; readonly streamType?: string | null };
 
@@ -49,7 +49,7 @@ export function parseStreamMessage(json: unknown): ParseStreamMessageResult {
     }
     switch (record.type) {
         case RESPONSE_MESSAGE_TYPE:
-            return record.status === 'success' ? { kind: 'subscribe-success' } : { kind: 'ignored' };
+            return { kind: 'ignored' };
         case VALIDATION_MESSAGE_TYPE:
             return parseValidationMessage(record);
         case MANIFEST_MESSAGE_TYPE:
@@ -95,14 +95,6 @@ function parseValidationMessage(record: Record<string, unknown>): ParseStreamMes
                 ledgerIndex,
                 ledgerHash,
                 full: record.full === true,
-                signingTime: toNumberOrNull(record.signing_time),
-                serverVersion: toStringOrNull(record.server_version),
-                amendments: toStringArrayOrNull(record.amendments),
-                flags: toNumberOrNull(record.flags),
-                baseFee: toNumberOrNull(record.base_fee),
-                reserveBase: toNumberOrNull(record.reserve_base),
-                reserveInc: toNumberOrNull(record.reserve_inc),
-                cookie: toStringOrNull(record.cookie),
                 manifest: toStringOrNull(record.manifest),
                 // The serialized signed STValidation blob. Honest rippled always includes it on the
                 // validations stream; the fact converter verifies it before trusting the message.
@@ -164,10 +156,11 @@ function parseManifestMessage(record: Record<string, unknown>): ParseStreamMessa
     if (masterKey === null) {
         return rejected('missing_master_key', MANIFEST_MESSAGE_TYPE);
     }
-    // A manifest sequence is a non-negative safe integer: reject fractional, negative, or unsafe
-    // values here rather than passing an imprecise seq to the manifest fact converter.
-    const seq = toUintOrNull(record.seq);
-    if (seq === null) {
+    // Brand seq through the domain parser so the UInt32 manifest-sequence rule has one owner and the
+    // wire parser is the single source of the invalid_seq rejection. Fractional, negative, unsafe, or
+    // above-UInt32 values never reach the manifest fact converter.
+    const seq = parseManifestSequence(record.seq);
+    if (Result.isError(seq)) {
         return rejected('invalid_seq', MANIFEST_MESSAGE_TYPE);
     }
 
@@ -177,7 +170,7 @@ function parseManifestMessage(record: Record<string, unknown>): ParseStreamMessa
             type: 'manifest',
             raw: {
                 masterKey,
-                seq,
+                seq: seq.value,
                 signingKey: toStringOrNull(record.signing_key),
                 domain: toStringOrNull(record.domain),
                 manifest: toStringOrNull(record.manifest),

@@ -68,6 +68,7 @@ const validationFact = (): FactForTable<'validation'> => ({
         ledgerIndex: ledgerIndex(10),
         ledgerHash: ledgerHash(canonicalLedgerHash),
         status: 'full',
+        signingTime: null,
         arrivalTime: observedAt,
     },
 });

@@ -11,9 +11,6 @@ function server(publicKey: string, completeLedgers: string, extra: Partial<RawCr
         publicKey,
         completeLedgers,
         serverState: 'full',
-        ioLatencyMs: 1,
-        loadFactorServer: 1,
-        uptimeS: 10,
         version: '2.0.0',
         ...extra,
     };
@@ -27,30 +24,24 @@ const graph: Record<string, RawCrawl> = {
         peers: [
             {
                 publicKey: 'A',
-                type: 'out',
                 ip: '45.55.10.1',
                 port: 51235,
                 completeLedgers: '150-200',
                 version: '2.0.0',
-                uptimeS: 5,
             },
             {
                 publicKey: 'B',
-                type: 'in',
                 ip: null,
                 port: null,
                 completeLedgers: '100-200',
                 version: '1.9.0',
-                uptimeS: 9,
             },
             {
                 publicKey: 'C',
-                type: 'out',
                 ip: '45.55.10.3',
                 port: 51235,
                 completeLedgers: '100000-200000',
                 version: '2.0.0',
-                uptimeS: 1,
             },
         ],
     },
@@ -59,21 +50,17 @@ const graph: Record<string, RawCrawl> = {
         peers: [
             {
                 publicKey: 'S',
-                type: 'in',
                 ip: '45.55.10.9',
                 port: 51235,
                 completeLedgers: '100-200',
                 version: '2.0.0',
-                uptimeS: 5,
             },
             {
                 publicKey: 'E',
-                type: 'out',
                 ip: '45.55.10.5',
                 port: 51235,
                 completeLedgers: '150-200',
                 version: '2.0.0',
-                uptimeS: 5,
             },
         ],
     },
@@ -140,12 +127,10 @@ describe('crawl', () => {
                 peers: [
                     {
                         publicKey: 'X',
-                        type: 'out',
                         ip: '192.168.1.50',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
-                        uptimeS: 5,
                     },
                 ],
             },
@@ -176,21 +161,17 @@ describe('crawl', () => {
                 peers: [
                     {
                         publicKey: 'P',
-                        type: 'in',
                         ip: null,
                         port: null,
                         completeLedgers: '100-200',
                         version: '1.0.0',
-                        uptimeS: 1,
                     },
                     {
                         publicKey: 'A',
-                        type: 'out',
                         ip: '45.55.10.1',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
-                        uptimeS: 5,
                     },
                 ],
             },
@@ -199,12 +180,10 @@ describe('crawl', () => {
                 peers: [
                     {
                         publicKey: 'P',
-                        type: 'out',
                         ip: '45.55.10.7',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
-                        uptimeS: 5,
                     },
                 ],
             },
@@ -227,21 +206,17 @@ describe('crawl', () => {
                 peers: [
                     {
                         publicKey: 'P',
-                        type: 'out',
                         ip: '45.55.10.9',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '1.0.0',
-                        uptimeS: 5,
                     },
                     {
                         publicKey: 'A',
-                        type: 'out',
                         ip: '45.55.10.1',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
-                        uptimeS: 5,
                     },
                 ],
             },
@@ -250,12 +225,10 @@ describe('crawl', () => {
                 peers: [
                     {
                         publicKey: 'P',
-                        type: 'out',
                         ip: '45.55.10.7',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
-                        uptimeS: 5,
                     },
                 ],
             },
@@ -333,12 +306,10 @@ describe('stream candidates', () => {
             { ip: '::ffff:10.0.0.7', publicKey: 'X5' },
         ].map(({ ip, publicKey }) => ({
             publicKey,
-            type: 'out',
             ip,
             port: null,
             completeLedgers: '150-200',
             version: '2.0.0',
-            uptimeS: 5,
         }));
         const data = await crawl(
             [{ host: 'seed', port: 51235 }],
@@ -368,12 +339,10 @@ describe('stream candidates', () => {
                         peers: [
                             {
                                 publicKey: 'P',
-                                type: 'out',
                                 ip: '::ffff:45.55.10.77',
                                 port: null,
                                 completeLedgers: '150-200',
                                 version: '2.0.0',
-                                uptimeS: 5,
                             },
                         ],
                     },
@@ -396,12 +365,10 @@ describe('stream candidates', () => {
                         peers: [
                             {
                                 publicKey: 'P',
-                                type: 'out',
                                 ip: '0:0:0:0:0:FFFF:45.55.10.77',
                                 port: null,
                                 completeLedgers: '150-200',
                                 version: '2.0.0',
-                                uptimeS: 5,
                             },
                         ],
                     },
@@ -421,21 +388,17 @@ describe('stream candidates', () => {
                 peers: [
                     {
                         publicKey: 'A',
-                        type: 'out',
                         ip: '45.55.10.1',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
-                        uptimeS: 5,
                     },
                     {
                         publicKey: 'L',
-                        type: 'in',
                         ip: '45.55.10.10',
                         port: null,
                         completeLedgers: '150-200',
                         version: '2.0.0',
-                        uptimeS: 5,
                     },
                 ],
             },
@@ -444,21 +407,17 @@ describe('stream candidates', () => {
                 peers: [
                     {
                         publicKey: 'L',
-                        type: 'in',
                         ip: '45.55.10.11',
                         port: null,
                         completeLedgers: '150-200',
                         version: '2.0.0',
-                        uptimeS: 5,
                     },
                     {
                         publicKey: 'E',
-                        type: 'out',
                         ip: '45.55.10.5',
                         port: 51235,
                         completeLedgers: '150-200',
                         version: '2.0.0',
-                        uptimeS: 5,
                     },
                 ],
             },
@@ -467,12 +426,10 @@ describe('stream candidates', () => {
                 peers: [
                     {
                         publicKey: 'A',
-                        type: 'in',
                         ip: '45.55.10.99',
                         port: null,
                         completeLedgers: '150-200',
                         version: '2.0.0',
-                        uptimeS: 5,
                     },
                 ],
             },

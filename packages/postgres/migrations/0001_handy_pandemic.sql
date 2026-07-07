@@ -1,0 +1,2 @@
+ALTER TABLE "node_coverage" ADD CONSTRAINT "node_coverage_superseded_order" CHECK ("node_coverage"."superseded_at" is null or "node_coverage"."superseded_at" >= "node_coverage"."epoch_start");--> statement-breakpoint
+ALTER TABLE "node_coverage" ADD CONSTRAINT "node_coverage_span_shape" CHECK (("node_coverage"."oldest_ledger" is null) = ("node_coverage"."ledger_ranges" is null));

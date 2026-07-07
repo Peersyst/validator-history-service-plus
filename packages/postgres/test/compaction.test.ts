@@ -530,11 +530,75 @@ describeDb('validation compaction', () => {
             partitionsDropped: 0,
             partitionsSkippedOnLock: 0,
             recomputeSkipped: false,
+            dropsWithheldNoCoverage: false,
         });
 
         // Raw is untouched: nothing was rolled up or dropped.
         expect(await db.select().from(validation)).toHaveLength(1);
         expect(await hourlyRows(db)).toHaveLength(0);
+    });
+
+    it('withholds drops when no ledger row anchors the oldest partition, then drops once it recovers', async () => {
+        const db = h.db;
+        await seedValidator(db, 'VAL_A');
+
+        // p0 [0,512): validations kept arriving but the ledger-close stream was down, so no ledger row
+        // dates any index in [0,512). oldest_min cannot be anchored, so coverage is null.
+        await seedValidation(db, {
+            masterKey: 'VAL_A',
+            ledgerIndex: 100,
+            ledgerHash: 'h100',
+            status: 'full',
+            arrivalTime: '2026-03-01T01:00:00.300Z',
+        });
+        await seedValidation(db, {
+            masterKey: 'VAL_A',
+            ledgerIndex: 200,
+            ledgerHash: 'h200',
+            status: 'full',
+            arrivalTime: '2026-03-01T01:30:00.300Z',
+        });
+        // Complete partitions p512 and p1024 carry normal ledger coverage, plus active p1536. keepCount is
+        // 2, so without the guard dropExpiredPartitions would drop the oldest p0.
+        await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
+        await seedValidation(db, {
+            masterKey: 'VAL_A',
+            ledgerIndex: 600,
+            ledgerHash: 'h600',
+            status: 'full',
+            arrivalTime: '2026-03-01T02:00:00.300Z',
+        });
+        await seedLedger(db, 1024, '2026-03-01T03:00:00.000Z', 'h1024');
+        await seedValidation(db, {
+            masterKey: 'VAL_A',
+            ledgerIndex: 1024,
+            ledgerHash: 'h1024',
+            status: 'full',
+            arrivalTime: '2026-03-01T03:00:00.300Z',
+        });
+        await seedLedger(db, 1536, '2026-03-01T05:00:00.000Z', 'h1536');
+        await ensureValidationPartition(db, 1536);
+
+        // Coverage is null: aggregation is skipped and the drop is withheld, so p0 and its raw survive.
+        const withheld = await runValidationCompaction(db, { hotWindowLedgers: 512 });
+        expect(withheld.dropsWithheldNoCoverage).toBe(true);
+        expect(withheld.recomputeSkipped).toBe(false);
+        expect(withheld.hoursRecomputed).toBe(0);
+        expect(withheld.partitionsDropped).toBe(0);
+        expect(await partitionNames(db)).toContain('validation_p0');
+        expect(await hourlyRows(db)).toHaveLength(0);
+
+        // The ledger-close stream recovers: the missing ledger rows for p0's range arrive.
+        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
+        await seedLedger(db, 200, '2026-03-01T01:30:00.000Z', 'h200');
+
+        // Coverage is anchored again: hour 01:00 rolls up over p0's raw before the now-permitted drop.
+        const recovered = await runValidationCompaction(db, { hotWindowLedgers: 512 });
+        expect(recovered.dropsWithheldNoCoverage).toBe(false);
+        expect(recovered.hoursRecomputed).toBeGreaterThan(0);
+        expect(recovered.partitionsDropped).toBe(1);
+        expect(await partitionNames(db)).not.toContain('validation_p0');
+        expect(findHour(await hourlyRows(db), 'VAL_A', '2026-03-01T01:00:00.000Z')?.signedFull).toBe(2);
     });
 });
 

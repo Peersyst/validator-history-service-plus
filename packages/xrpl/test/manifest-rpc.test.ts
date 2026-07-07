@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from '@jest/globals';
-import { Result } from '@vhs-plus/domain';
+import { Result, type ValidatorMasterPublicKey } from '@vhs-plus/domain';
 import { validatorMasterKeyFromHex } from '../src/manifest.ts';
 import { fetchManifestRpc } from '../src/manifest-rpc.ts';
 
@@ -24,6 +24,19 @@ interface TestServer {
 function rippleValidators(): ValidatorListBlob['validators'] {
     const blob = JSON.parse(Buffer.from(rippleList.blob, 'base64').toString('utf8')) as ValidatorListBlob;
     return blob.validators;
+}
+
+// A canonical branded master key for cases whose outcome is fixed before the requested-key check runs.
+function aRequestedKey(): ValidatorMasterPublicKey {
+    const entry = rippleValidators()[0];
+    if (entry === undefined) {
+        throw new Error('fixture needs at least one validator');
+    }
+    const key = validatorMasterKeyFromHex(entry.validation_public_key);
+    if (Result.isError(key)) {
+        throw key.error;
+    }
+    return key.value;
 }
 
 async function startRpcServer(body: unknown, statusCode: number = 200): Promise<TestServer> {
@@ -66,7 +79,7 @@ describe('fetchManifestRpc', () => {
         try {
             const result = await fetchManifestRpc({
                 url: server.url,
-                publicKey: 'irrelevant',
+                publicKey: aRequestedKey(),
                 timeoutMs: 5000,
             });
 
@@ -119,7 +132,7 @@ describe('fetchManifestRpc', () => {
         try {
             const result = await fetchManifestRpc({
                 url: server.url,
-                publicKey: 'irrelevant',
+                publicKey: aRequestedKey(),
                 timeoutMs: 1000,
             });
 
@@ -139,7 +152,7 @@ describe('fetchManifestRpc', () => {
         try {
             const result = await fetchManifestRpc({
                 url: server.url,
-                publicKey: 'irrelevant',
+                publicKey: aRequestedKey(),
                 timeoutMs: 1000,
             });
 

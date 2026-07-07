@@ -191,6 +191,16 @@ describe('scheduler', () => {
         }
     });
 
+    it('throws when started twice without an intervening stop', async () => {
+        const scheduler = new Scheduler({ logger: silentLogger() });
+        await scheduler.start();
+        try {
+            await expect(scheduler.start()).rejects.toThrow('scheduler started twice');
+        } finally {
+            await scheduler.stop();
+        }
+    });
+
     it('stop halts further runs', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {

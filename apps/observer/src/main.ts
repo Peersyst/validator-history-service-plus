@@ -60,11 +60,17 @@ async function main(): Promise<void> {
     const signingKeySeed: Component = {
         name: 'signing-key-cache-seed',
         start: async () => {
-            const snapshot = await store.unl.loadSigningKeyResolverSnapshot();
+            const snapshot = await store.identity.loadSigningKeyResolverSnapshot();
             if (Result.isError(snapshot)) {
                 throw snapshot.error;
             }
-            signingKeys.seed(snapshot.value);
+            const discarded = signingKeys.seed(snapshot.value);
+            if (discarded > 0) {
+                logger.warn(
+                    { module: 'signing-key-cache-seed', data: { discarded } },
+                    'discarded unparseable signing-key resolver snapshot rows during seed',
+                );
+            }
         },
         stop: async () => {},
     };

@@ -10,6 +10,7 @@ import {
 } from './support/pg.ts';
 import {
     validator,
+    validatorStatus,
     validation,
     negativeUnl,
     crawlRun,
@@ -17,6 +18,10 @@ import {
     publisher,
     publisherManifest,
     unlList,
+    amendment,
+    amendmentVote,
+    node,
+    nodeCoverage,
 } from '../src/schema/index.ts';
 
 describeDb('schema constraints', () => {
@@ -160,6 +165,48 @@ describeDb('schema constraints', () => {
         );
     });
 
+    it('rejects a second validator_status for the same (master_key, flag_ledger_index)', async () => {
+        await h.db.insert(validator).values({ masterKey: 'V7', firstSeen: new Date() }).onConflictDoNothing();
+        await h.db.insert(validatorStatus).values({
+            masterKey: 'V7',
+            changedAt: new Date('2026-04-01T00:00:00.000Z'),
+            version: '2.0.0',
+            flagLedgerIndex: 100,
+        });
+        await expectRejectsWithCode(
+            h.db.insert(validatorStatus).values({
+                masterKey: 'V7',
+                changedAt: new Date('2026-04-01T00:01:00.000Z'),
+                version: '2.1.0',
+                flagLedgerIndex: 100,
+            }),
+            '23505', // unique_violation (validator_status_one_per_flag)
+        );
+    });
+
+    it('rejects a second amendment_vote for the same (validator_master_key, amendment_id, flag_ledger_index)', async () => {
+        const amendmentId = 'A'.repeat(64);
+        await h.db.insert(validator).values({ masterKey: 'V8', firstSeen: new Date() }).onConflictDoNothing();
+        await h.db.insert(amendment).values({ amendmentId }).onConflictDoNothing();
+        await h.db.insert(amendmentVote).values({
+            validatorMasterKey: 'V8',
+            amendmentId,
+            changedAt: new Date('2026-04-01T00:00:00.000Z'),
+            vote: true,
+            flagLedgerIndex: 100,
+        });
+        await expectRejectsWithCode(
+            h.db.insert(amendmentVote).values({
+                validatorMasterKey: 'V8',
+                amendmentId,
+                changedAt: new Date('2026-04-01T00:01:00.000Z'),
+                vote: false,
+                flagLedgerIndex: 100,
+            }),
+            '23505', // unique_violation (amendment_vote_one_per_flag)
+        );
+    });
+
     it('rejects a backwards negative_unl interval (disabled_to < disabled_from)', async () => {
         await h.db.insert(validator).values({ masterKey: 'V4', firstSeen: new Date() }).onConflictDoNothing();
         await expectRejectsWithCode(
@@ -241,5 +288,59 @@ describeDb('schema constraints', () => {
             }),
             '23514', // check_violation (unl_list_expiration_after_effective)
         );
+    });
+
+    it('rejects a node_coverage row superseded before its epoch start (node_coverage_superseded_order)', async () => {
+        await h.db.insert(node).values({ publicKey: 'N1', firstSeen: new Date() }).onConflictDoNothing();
+        await expectRejectsWithCode(
+            h.db.insert(nodeCoverage).values({
+                nodePublicKey: 'N1',
+                epochStart: new Date('2026-04-01T00:10:00.000Z'),
+                lastSeenAt: new Date('2026-04-01T00:10:00.000Z'),
+                supersededAt: new Date('2026-04-01T00:00:00.000Z'),
+            }),
+            '23514', // check_violation (node_coverage_superseded_order)
+        );
+    });
+
+    it('rejects a node_coverage row with oldest_ledger set but ledger_ranges null (node_coverage_span_shape)', async () => {
+        await h.db.insert(node).values({ publicKey: 'N2', firstSeen: new Date() }).onConflictDoNothing();
+        await expectRejectsWithCode(
+            h.db.insert(nodeCoverage).values({
+                nodePublicKey: 'N2',
+                epochStart: new Date('2026-04-01T00:00:00.000Z'),
+                oldestLedger: 100,
+                ledgerRanges: null,
+                lastSeenAt: new Date('2026-04-01T00:00:00.000Z'),
+            }),
+            '23514', // check_violation (node_coverage_span_shape)
+        );
+    });
+
+    it('accepts a node_coverage row with a full span and a later supersede', async () => {
+        await h.db.insert(node).values({ publicKey: 'N3', firstSeen: new Date() }).onConflictDoNothing();
+        await h.db.insert(nodeCoverage).values({
+            nodePublicKey: 'N3',
+            epochStart: new Date('2026-04-01T00:00:00.000Z'),
+            oldestLedger: 100,
+            ledgerRanges: 3,
+            newestLedger: 500,
+            ledgerCount: 400,
+            lastSeenAt: new Date('2026-04-01T00:05:00.000Z'),
+            supersededAt: new Date('2026-04-01T00:10:00.000Z'),
+        });
+        const rows = await h.db.select().from(nodeCoverage).where(eq(nodeCoverage.nodePublicKey, 'N3'));
+        expect(rows).toHaveLength(1);
+    });
+
+    it('accepts a node_coverage row with a fully-null span (unknown coverage)', async () => {
+        await h.db.insert(node).values({ publicKey: 'N4', firstSeen: new Date() }).onConflictDoNothing();
+        await h.db.insert(nodeCoverage).values({
+            nodePublicKey: 'N4',
+            epochStart: new Date('2026-04-01T00:00:00.000Z'),
+            lastSeenAt: new Date('2026-04-01T00:00:00.000Z'),
+        });
+        const rows = await h.db.select().from(nodeCoverage).where(eq(nodeCoverage.nodePublicKey, 'N4'));
+        expect(rows).toHaveLength(1);
     });
 });

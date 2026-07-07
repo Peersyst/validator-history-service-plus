@@ -951,6 +951,81 @@ describeDb('repositories', () => {
             expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
         });
 
+        it('appendManifests keeps the earliest observed_at for a blobless-then-verified replay whether folded or split', async () => {
+            const t1 = new Date('2026-01-01T00:00:00.000Z');
+            const t2 = new Date('2026-01-02T00:00:00.000Z');
+            const claim = { masterKey: 'V1', seq: 1, observedAt: t1, signingKey: 'SK', revoked: false, manifestHex: null };
+            const verified = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt: t2,
+                signingKey: 'SK',
+                revoked: false,
+                manifestHex: 'AB',
+            };
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+
+            // One batch: the fold classifies matching-field evidence as a replay and keeps the earliest sighting.
+            await validators.appendManifests(h.db, [claim, verified]);
+            const oneBatch = await h.db.select().from(manifest);
+            expect(oneBatch).toHaveLength(1);
+            expect(firstRow(oneBatch).manifestHex).toBe('AB');
+            expect(firstRow(oneBatch).observedAt).toEqual(t1);
+
+            // Split across two calls: the persisted-row upsert must reach the same final row (t1, not t2).
+            await truncateAll(h.db);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+            await validators.appendManifests(h.db, [claim]);
+            await validators.appendManifests(h.db, [verified]);
+            const split = await h.db.select().from(manifest);
+            expect(split).toHaveLength(1);
+            expect(firstRow(split).manifestHex).toBe('AB');
+            expect(firstRow(split).observedAt).toEqual(t1);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('appendManifests adopts the verified observed_at for a diverging supersede whether folded or split', async () => {
+            const t1 = new Date('2026-01-01T00:00:00.000Z');
+            const t2 = new Date('2026-01-02T00:00:00.000Z');
+            const claim = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt: t1,
+                signingKey: 'FORGED',
+                domain: 'forged.example',
+                revoked: false,
+                manifestHex: null,
+            };
+            const verified = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt: t2,
+                signingKey: 'SK',
+                domain: 'example.com',
+                revoked: false,
+                manifestHex: 'AB',
+            };
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+
+            // One batch: the fold supersedes the diverging claim and the verified sighting rides in with it.
+            await validators.appendManifests(h.db, [claim, verified]);
+            const oneBatch = await h.db.select().from(manifest);
+            expect(oneBatch).toHaveLength(1);
+            expect(firstRow(oneBatch).domain).toBe('example.com');
+            expect(firstRow(oneBatch).observedAt).toEqual(t2);
+
+            // Split across two calls: the persisted-row upsert supersedes with the same final row (t2).
+            await truncateAll(h.db);
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+            await validators.appendManifests(h.db, [claim]);
+            await validators.appendManifests(h.db, [verified]);
+            const split = await h.db.select().from(manifest);
+            expect(split).toHaveLength(1);
+            expect(firstRow(split).domain).toBe('example.com');
+            expect(firstRow(split).observedAt).toEqual(t2);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
         it('appendNodeGeo stores one row per placement change and dedupes on (node, changed_at)', async () => {
             await nodes.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
             const t1 = new Date('2026-01-01T00:00:00.000Z');
@@ -1343,6 +1418,7 @@ describeDb('repositories', () => {
                     sessionId: opened.sessionId,
                     closedAt: t('05'),
                     reason: 'close',
+                    closeCode: null,
                 }),
                 '23514',
             );

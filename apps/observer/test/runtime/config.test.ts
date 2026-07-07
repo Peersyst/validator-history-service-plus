@@ -1,9 +1,14 @@
 import { describe, it, expect } from '@jest/globals';
 import { loadConfig } from '../../src/runtime/config.ts';
 
+// CRAWL_SEEDS is mandatory (no network default), so cases that build a full config supply a valid seed.
+// Cases that exercise the seed parser set or omit CRAWL_SEEDS to drive that check directly, and throw
+// cases whose target validation runs before the seed parse can stay minimal.
+const baseEnv = { CRAWL_SEEDS: 'seed.example.com' };
+
 describe('config', () => {
-    it('applies defaults when env is empty', () => {
-        const config = loadConfig({});
+    it('applies defaults when only the mandatory CRAWL_SEEDS is set', () => {
+        const config = loadConfig({ ...baseEnv });
         expect(config.network).toBe('mainnet');
         expect(config.nodeEnv).toBe('development');
         expect(config.logLevel).toBe('info');
@@ -14,7 +19,7 @@ describe('config', () => {
         expect(config.writerBatchSize).toBe(1000);
         expect(config.writerFlushIntervalMs).toBe(1000);
         expect(typeof config.version).toBe('string');
-        expect(config.crawlSeeds).toEqual([]);
+        expect(config.crawlSeeds).toEqual([{ host: 'seed.example.com', port: undefined }]);
         expect(config.crawlIntervalMs).toBe(120000);
         expect(config.crawlConcurrency).toBe(50);
         expect(config.crawlLedgerRangeThreshold).toBe(100000);
@@ -43,28 +48,31 @@ describe('config', () => {
     });
 
     it('parses comma-separated stream ports and protocols', () => {
-        const config = loadConfig({ STREAM_WS_PORTS: '443, 51233', STREAM_WS_PROTOCOLS: 'wss' });
+        const config = loadConfig({ ...baseEnv, STREAM_WS_PORTS: '443, 51233', STREAM_WS_PROTOCOLS: 'wss' });
         expect(config.streamWsPorts).toEqual([443, 51233]);
         expect(config.streamWsProtocols).toEqual(['wss']);
     });
 
     it('rejects an out-of-range or non-integer stream port', () => {
-        expect(() => loadConfig({ STREAM_WS_PORTS: '443,70000' })).toThrow(/Invalid STREAM_WS_PORTS/);
-        expect(() => loadConfig({ STREAM_WS_PORTS: 'abc' })).toThrow(/Invalid STREAM_WS_PORTS/);
+        expect(() => loadConfig({ ...baseEnv, STREAM_WS_PORTS: '443,70000' })).toThrow(/Invalid STREAM_WS_PORTS/);
+        expect(() => loadConfig({ ...baseEnv, STREAM_WS_PORTS: 'abc' })).toThrow(/Invalid STREAM_WS_PORTS/);
     });
 
     it('rejects a stream protocol other than wss or ws', () => {
-        expect(() => loadConfig({ STREAM_WS_PROTOCOLS: 'wss,http' })).toThrow(/Invalid STREAM_WS_PROTOCOLS/);
+        expect(() => loadConfig({ ...baseEnv, STREAM_WS_PROTOCOLS: 'wss,http' })).toThrow(
+            /Invalid STREAM_WS_PROTOCOLS/,
+        );
     });
 
     it('rejects a stream backoff cap below the base', () => {
         expect(() =>
-            loadConfig({ STREAM_ATTEMPT_BACKOFF_BASE_MS: '5000', STREAM_ATTEMPT_BACKOFF_MAX_MS: '4000' }),
+            loadConfig({ ...baseEnv, STREAM_ATTEMPT_BACKOFF_BASE_MS: '5000', STREAM_ATTEMPT_BACKOFF_MAX_MS: '4000' }),
         ).toThrow(/Invalid STREAM_ATTEMPT_BACKOFF_MAX_MS/);
     });
 
     it('parses network id and validation ledger lag filters', () => {
         const config = loadConfig({
+            ...baseEnv,
             NETWORK: 'sidechain',
             NETWORK_ID: '21337',
             STREAM_VALIDATION_MAX_LEDGER_LAG: '64',
@@ -72,19 +80,20 @@ describe('config', () => {
         expect(config.network).toBe('sidechain');
         expect(config.expectedNetworkId).toBe(21337);
         expect(config.streamValidationMaxLedgerLag).toBe(64);
-        expect(loadConfig({ NETWORK: 'testnet' }).expectedNetworkId).toBeNull();
+        expect(loadConfig({ ...baseEnv, NETWORK: 'testnet' }).expectedNetworkId).toBeNull();
     });
 
     it('rejects invalid stream filter numbers', () => {
-        expect(() => loadConfig({ NETWORK_ID: '-1' })).toThrow(/Invalid NETWORK_ID/);
-        expect(() => loadConfig({ NETWORK_ID: '1.5' })).toThrow(/Invalid NETWORK_ID/);
-        expect(() => loadConfig({ STREAM_VALIDATION_MAX_LEDGER_LAG: '0' })).toThrow(
+        expect(() => loadConfig({ ...baseEnv, NETWORK_ID: '-1' })).toThrow(/Invalid NETWORK_ID/);
+        expect(() => loadConfig({ ...baseEnv, NETWORK_ID: '1.5' })).toThrow(/Invalid NETWORK_ID/);
+        expect(() => loadConfig({ ...baseEnv, STREAM_VALIDATION_MAX_LEDGER_LAG: '0' })).toThrow(
             /Invalid STREAM_VALIDATION_MAX_LEDGER_LAG/,
         );
     });
 
     it('parses the compaction and rollup retention config', () => {
         const config = loadConfig({
+            ...baseEnv,
             VALIDATION_HOT_WINDOW_LEDGERS: '2048',
             COMPACTION_INTERVAL_MS: '60000',
             ROLLUP_HOURLY_RETENTION_DAYS: '30',
@@ -99,58 +108,80 @@ describe('config', () => {
     });
 
     it('accepts VALIDATION_HOT_WINDOW_LEDGERS at the floor', () => {
-        expect(loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '1024' }).validationHotWindowLedgers).toBe(1024);
+        expect(loadConfig({ ...baseEnv, VALIDATION_HOT_WINDOW_LEDGERS: '1024' }).validationHotWindowLedgers).toBe(1024);
     });
 
     it('rejects VALIDATION_HOT_WINDOW_LEDGERS that is not a multiple of the partition size', () => {
-        expect(() => loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '1500' })).toThrow(
+        expect(() => loadConfig({ ...baseEnv, VALIDATION_HOT_WINDOW_LEDGERS: '1500' })).toThrow(
             /Invalid VALIDATION_HOT_WINDOW_LEDGERS/,
         );
     });
 
     it('rejects VALIDATION_HOT_WINDOW_LEDGERS below the floor, where hours would drop unrolled', () => {
-        expect(() => loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '512' })).toThrow(
+        expect(() => loadConfig({ ...baseEnv, VALIDATION_HOT_WINDOW_LEDGERS: '512' })).toThrow(
             /Invalid VALIDATION_HOT_WINDOW_LEDGERS/,
         );
-        expect(() => loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '256' })).toThrow(
+        expect(() => loadConfig({ ...baseEnv, VALIDATION_HOT_WINDOW_LEDGERS: '256' })).toThrow(
             /Invalid VALIDATION_HOT_WINDOW_LEDGERS/,
         );
     });
 
     it('rejects a non-integer VALIDATION_HOT_WINDOW_LEDGERS', () => {
-        expect(() => loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '1024.5' })).toThrow(
+        expect(() => loadConfig({ ...baseEnv, VALIDATION_HOT_WINDOW_LEDGERS: '1024.5' })).toThrow(
             /Invalid VALIDATION_HOT_WINDOW_LEDGERS/,
         );
-        expect(() => loadConfig({ VALIDATION_HOT_WINDOW_LEDGERS: '0' })).toThrow(/Invalid VALIDATION_HOT_WINDOW_LEDGERS/);
+        expect(() => loadConfig({ ...baseEnv, VALIDATION_HOT_WINDOW_LEDGERS: '0' })).toThrow(
+            /Invalid VALIDATION_HOT_WINDOW_LEDGERS/,
+        );
     });
 
     it('rejects non-positive compaction, rollup-hourly, and ops retention values', () => {
-        expect(() => loadConfig({ COMPACTION_INTERVAL_MS: '0' })).toThrow(/Invalid COMPACTION_INTERVAL_MS/);
-        expect(() => loadConfig({ ROLLUP_HOURLY_RETENTION_DAYS: '0' })).toThrow(/Invalid ROLLUP_HOURLY_RETENTION_DAYS/);
-        expect(() => loadConfig({ ROLLUP_HOURLY_RETENTION_DAYS: '-1' })).toThrow(/Invalid ROLLUP_HOURLY_RETENTION_DAYS/);
-        expect(() => loadConfig({ ROLLUP_HOURLY_RETENTION_DAYS: '1' })).toThrow(
+        expect(() => loadConfig({ ...baseEnv, COMPACTION_INTERVAL_MS: '0' })).toThrow(/Invalid COMPACTION_INTERVAL_MS/);
+        expect(() => loadConfig({ ...baseEnv, ROLLUP_HOURLY_RETENTION_DAYS: '0' })).toThrow(
+            /Invalid ROLLUP_HOURLY_RETENTION_DAYS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, ROLLUP_HOURLY_RETENTION_DAYS: '-1' })).toThrow(
+            /Invalid ROLLUP_HOURLY_RETENTION_DAYS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, ROLLUP_HOURLY_RETENTION_DAYS: '1' })).toThrow(
             /must be at least 2 so a day is aggregated/,
         );
-        expect(loadConfig({ ROLLUP_HOURLY_RETENTION_DAYS: '2' }).rollupHourlyRetentionDays).toBe(2);
-        expect(() => loadConfig({ OPS_RETENTION_DAYS: '-5' })).toThrow(/Invalid OPS_RETENTION_DAYS/);
+        expect(loadConfig({ ...baseEnv, ROLLUP_HOURLY_RETENTION_DAYS: '2' }).rollupHourlyRetentionDays).toBe(2);
+        expect(() => loadConfig({ ...baseEnv, OPS_RETENTION_DAYS: '-5' })).toThrow(/Invalid OPS_RETENTION_DAYS/);
     });
 
     it('rejects a negative or non-integer ROLLUP_DAILY_RETENTION_DAYS but accepts zero', () => {
-        expect(loadConfig({ ROLLUP_DAILY_RETENTION_DAYS: '0' }).rollupDailyRetentionDays).toBe(0);
-        expect(() => loadConfig({ ROLLUP_DAILY_RETENTION_DAYS: '-1' })).toThrow(/Invalid ROLLUP_DAILY_RETENTION_DAYS/);
-        expect(() => loadConfig({ ROLLUP_DAILY_RETENTION_DAYS: '1.5' })).toThrow(/Invalid ROLLUP_DAILY_RETENTION_DAYS/);
+        expect(loadConfig({ ...baseEnv, ROLLUP_DAILY_RETENTION_DAYS: '0' }).rollupDailyRetentionDays).toBe(0);
+        expect(() => loadConfig({ ...baseEnv, ROLLUP_DAILY_RETENTION_DAYS: '-1' })).toThrow(
+            /Invalid ROLLUP_DAILY_RETENTION_DAYS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, ROLLUP_DAILY_RETENTION_DAYS: '1.5' })).toThrow(
+            /Invalid ROLLUP_DAILY_RETENTION_DAYS/,
+        );
     });
 
     it('rejects a present-but-empty integer knob instead of coercing it to zero', () => {
         // Number('') === 0, so an empty non-negative knob would silently configure 0. It must fail fast.
-        expect(() => loadConfig({ ROLLUP_DAILY_RETENTION_DAYS: '' })).toThrow(/Invalid ROLLUP_DAILY_RETENTION_DAYS/);
-        expect(() => loadConfig({ HEARTBEAT_INTERVAL_MS: '' })).toThrow(/Invalid HEARTBEAT_INTERVAL_MS/);
+        expect(() => loadConfig({ ...baseEnv, ROLLUP_DAILY_RETENTION_DAYS: '' })).toThrow(
+            /Invalid ROLLUP_DAILY_RETENTION_DAYS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, HEARTBEAT_INTERVAL_MS: '' })).toThrow(/Invalid HEARTBEAT_INTERVAL_MS/);
     });
 
     it('rejects integer knobs written in scientific or hex notation', () => {
         // Number coercion accepts '1e3' and '0x10'; the digit-only guard rejects them like ports do.
-        expect(() => loadConfig({ ROLLUP_DAILY_RETENTION_DAYS: '0x10' })).toThrow(/Invalid ROLLUP_DAILY_RETENTION_DAYS/);
-        expect(() => loadConfig({ HEARTBEAT_INTERVAL_MS: '1e3' })).toThrow(/Invalid HEARTBEAT_INTERVAL_MS/);
+        expect(() => loadConfig({ ...baseEnv, ROLLUP_DAILY_RETENTION_DAYS: '0x10' })).toThrow(
+            /Invalid ROLLUP_DAILY_RETENTION_DAYS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, HEARTBEAT_INTERVAL_MS: '1e3' })).toThrow(/Invalid HEARTBEAT_INTERVAL_MS/);
+    });
+
+    it('fails fast when CRAWL_SEEDS resolves to zero seeds', () => {
+        // Seeds have no network default and the crawler is wired unconditionally, so at least one is
+        // required. Absent, blank, whitespace, and comma-only values all resolve to zero seeds.
+        expect(() => loadConfig({})).toThrow(/Invalid CRAWL_SEEDS/);
+        expect(() => loadConfig({ CRAWL_SEEDS: '  ' })).toThrow(/Invalid CRAWL_SEEDS/);
+        expect(() => loadConfig({ CRAWL_SEEDS: ',,' })).toThrow(/Invalid CRAWL_SEEDS/);
     });
 
     it('parses CRAWL_SEEDS into host/port pairs', () => {
@@ -229,6 +260,7 @@ describe('config', () => {
 
     it('parses UNL publishers and manifest RPC config', () => {
         const config = loadConfig({
+            ...baseEnv,
             UNL_PUBLISHERS: JSON.stringify([
                 {
                     name: 'Custom',
@@ -254,7 +286,7 @@ describe('config', () => {
     });
 
     it('defaults non-mainnet UNL and manifest RPC config to empty lists', () => {
-        const config = loadConfig({ NETWORK: 'testnet' });
+        const config = loadConfig({ ...baseEnv, NETWORK: 'testnet' });
         expect(config.unlPublishers).toEqual([]);
         expect(config.manifestRpcUrls).toEqual([]);
     });
@@ -268,6 +300,7 @@ describe('config', () => {
 
     it('parses valid env', () => {
         const config = loadConfig({
+            ...baseEnv,
             NETWORK: 'testnet',
             NODE_ENV: 'production',
             LOG_LEVEL: 'debug',
@@ -291,16 +324,25 @@ describe('config', () => {
 
     it('defaults DATABASE_URL only when the variable is genuinely absent', () => {
         // An absent variable keeps the dev-convenience default.
-        expect(loadConfig({}).databaseUrl).toBe('postgres://vhs:vhs@localhost:55432/vhs_plus');
+        expect(loadConfig({ ...baseEnv }).databaseUrl).toBe('postgres://vhs:vhs@localhost:55432/vhs_plus');
         // A present-but-empty or whitespace value is a misconfiguration, not a request for the default.
         expect(() => loadConfig({ DATABASE_URL: '' })).toThrow(/Invalid DATABASE_URL/);
         expect(() => loadConfig({ DATABASE_URL: '   ' })).toThrow(/Invalid DATABASE_URL/);
     });
 
     it('defaults NETWORK only when the variable is genuinely absent', () => {
-        expect(loadConfig({}).network).toBe('mainnet');
+        expect(loadConfig({ ...baseEnv }).network).toBe('mainnet');
         expect(() => loadConfig({ NETWORK: '' })).toThrow(/Invalid NETWORK/);
         expect(() => loadConfig({ NETWORK: '   ' })).toThrow(/Invalid NETWORK/);
+    });
+
+    it('trims padded NETWORK so accidental padding still selects the mainnet defaults', () => {
+        // ' mainnet' copied from an env file must not silently disable the mainnet defaults.
+        const config = loadConfig({ ...baseEnv, NETWORK: ' mainnet' });
+        expect(config.network).toBe('mainnet');
+        expect(config.expectedNetworkId).toBe(0);
+        expect(config.unlPublishers.map((publisher) => publisher.name)).toEqual(['Ripple', 'XRPLF']);
+        expect(config.manifestRpcUrls).toEqual(['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234']);
     });
 
     it('rejects a validation ledger lag wider than the hot window, accepting them equal', () => {
@@ -309,7 +351,11 @@ describe('config', () => {
             loadConfig({ STREAM_VALIDATION_MAX_LEDGER_LAG: '1025', VALIDATION_HOT_WINDOW_LEDGERS: '1024' }),
         ).toThrow(/Invalid STREAM_VALIDATION_MAX_LEDGER_LAG/);
         // The boundary where lag equals the window is allowed.
-        const config = loadConfig({ STREAM_VALIDATION_MAX_LEDGER_LAG: '1024', VALIDATION_HOT_WINDOW_LEDGERS: '1024' });
+        const config = loadConfig({
+            ...baseEnv,
+            STREAM_VALIDATION_MAX_LEDGER_LAG: '1024',
+            VALIDATION_HOT_WINDOW_LEDGERS: '1024',
+        });
         expect(config.streamValidationMaxLedgerLag).toBe(1024);
     });
 
@@ -317,6 +363,17 @@ describe('config', () => {
         expect(() => loadConfig({ WRITER_MAX_BUFFERED_FACTS: '100', WRITER_BATCH_SIZE: '200' })).toThrow(
             /Invalid WRITER_BATCH_SIZE/,
         );
+    });
+
+    it('throws when WRITER_BATCH_SIZE exceeds the bind-parameter ceiling, accepting it at the ceiling', () => {
+        // Above the ceiling a batchSize-chunked INSERT can blow past Postgres's 65535 bind-parameter cap
+        // and the writer would retry the failing group at the same size forever. A generous buffer keeps
+        // the max-buffered check from tripping first.
+        expect(() => loadConfig({ WRITER_MAX_BUFFERED_FACTS: '20000', WRITER_BATCH_SIZE: '9001' })).toThrow(
+            /Invalid WRITER_BATCH_SIZE '9001', must not exceed '9000'/,
+        );
+        const config = loadConfig({ ...baseEnv, WRITER_MAX_BUFFERED_FACTS: '20000', WRITER_BATCH_SIZE: '9000' });
+        expect(config.writerBatchSize).toBe(9000);
     });
 
     it('throws on invalid LOG_LEVEL', () => {

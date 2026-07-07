@@ -109,6 +109,7 @@ describe('fact', () => {
                 ledgerIndex: ledgerIndex(42),
                 ledgerHash: ledgerHash(canonicalLedgerHash),
                 status: 'full',
+                signingTime: null,
                 arrivalTime: new Date('2026-06-25T00:00:01.000Z'),
             },
         };

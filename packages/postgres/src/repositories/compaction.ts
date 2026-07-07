@@ -16,6 +16,12 @@ export interface ValidationCompactionSummary {
     readonly partitionsSkippedOnLock: number;
     /** True when the recompute stage was skipped because the newest covered hour is already stored. */
     readonly recomputeSkipped: boolean;
+    /**
+     * True when partition drops were withheld this run because no ledger row anchors the oldest
+     * partition, so no hour could be aggregated. Raw is retained (disk grows) rather than dropping
+     * un-aggregated history, and it clears once the ledger-close stream recovers and coverage anchors again.
+     */
+    readonly dropsWithheldNoCoverage: boolean;
 }
 
 /** Row counts deleted by one ops-pruning run. */
@@ -60,6 +66,13 @@ const MILLIS_PER_HOUR = HOUR_BUCKET_SECONDS * 1000;
  * W = hotWindowLedgers, the newest partition is the active one being written and the rest are complete.
  * We keep the newest 2*(W/P) complete partitions, so raw retention oscillates between W and 2W ledgers,
  * which guarantees an hour is rolled up well before its partition can drop.
+ *
+ * That guarantee only holds while ledger close times anchor the coverage window. If the ledger-close
+ * stream is down while the validations stream keeps writing, the oldest partition has raw rows but no
+ * ledger row to date them, so no hour can be aggregated. Dropping on that tick would delete raw that was
+ * never rolled up, so instead we withhold every drop and return early: partitions accumulate (disk grows
+ * for the length of the ledger-stream outage) until the stream recovers, the recompute anchors timestamps
+ * again, and normal dropping resumes. Un-aggregated history is never traded away to reclaim disk.
  */
 export async function runValidationCompaction(
     db: Db,
@@ -75,6 +88,7 @@ export async function runValidationCompaction(
             partitionsDropped: 0,
             partitionsSkippedOnLock: 0,
             recomputeSkipped: false,
+            dropsWithheldNoCoverage: false,
         };
     }
 
@@ -82,14 +96,25 @@ export async function runValidationCompaction(
     const activeStart = partitions[partitions.length - 1]!.start;
 
     const coverage = await loadCoverage(db, oldestPresentStart, activeStart);
-    const recompute =
-        coverage === null
-            ? { hoursRecomputed: 0, daysRecomputed: 0, recomputeSkipped: false }
-            : await recomputeRollups(db, coverage, oldestPresentStart, activeStart);
+    // No ledger row dates the oldest partition, so no hour can be aggregated this tick (the ledger-close
+    // stream was down while validations kept writing). Withhold every drop and return before
+    // dropExpiredPartitions: dropping now would delete raw that was never rolled up. Partitions accumulate
+    // until the stream recovers and the recompute can anchor timestamps again, then normal dropping resumes.
+    if (coverage === null) {
+        return {
+            hoursRecomputed: 0,
+            daysRecomputed: 0,
+            partitionsDropped: 0,
+            partitionsSkippedOnLock: 0,
+            recomputeSkipped: false,
+            dropsWithheldNoCoverage: true,
+        };
+    }
 
+    const recompute = await recomputeRollups(db, coverage, oldestPresentStart, activeStart);
     const drop = await dropExpiredPartitions(db, partitions, opts.hotWindowLedgers);
 
-    return { ...recompute, ...drop };
+    return { ...recompute, ...drop, dropsWithheldNoCoverage: false };
 }
 
 /**
