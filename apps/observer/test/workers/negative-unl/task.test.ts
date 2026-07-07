@@ -278,6 +278,26 @@ describe('createNegativeUnlTask', () => {
         ]);
     });
 
+    it('moves past a stale url and stores the fresh response from the next url without events', async () => {
+        const r = recorder();
+        const accepted = rpcSnapshot(101);
+        const stale = rpcSnapshot(100);
+        const fresh = rpcSnapshot(102);
+        const fetch = scriptedFetch([
+            { kind: 'ok', snapshot: accepted },
+            { kind: 'ok', snapshot: stale },
+            { kind: 'ok', snapshot: fresh },
+        ]);
+        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl, secondaryUrl]));
+
+        await task.run(taskContext());
+        await task.run(taskContext());
+
+        expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl, primaryUrl, secondaryUrl]);
+        expect(r.snapshots).toEqual([observed(accepted), observed(fresh)]);
+        expect(r.facts).toEqual([]);
+    });
+
     it('emits store_failed and keeps the remembered ledger at the last stored snapshot', async () => {
         const r = recorder();
         const accepted = rpcSnapshot(40);

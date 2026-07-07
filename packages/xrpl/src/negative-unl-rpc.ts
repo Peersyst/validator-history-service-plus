@@ -52,7 +52,7 @@ export async function fetchNegativeUnlRpc(
         return Result.err(entryResponse.error);
     }
 
-    const entries = parseNegativeUnlEntries(entryResponse.value);
+    const entries = parseNegativeUnlEntries(entryResponse.value, ledger.value.ledgerIndexNumber);
     if (Result.isError(entries)) {
         return Result.err(entries.error);
     }
@@ -167,6 +167,7 @@ function parseValidatedLedger(
 
 function parseNegativeUnlEntries(
     root: Record<string, unknown>,
+    pinnedLedgerIndex: number,
 ): Result<readonly NegativeUnlEntryObservation[], NegativeUnlRpcError> {
     const result = asRecord(root.result);
     if (result === null) {
@@ -180,6 +181,18 @@ function parseNegativeUnlEntries(
         return Result.err(
             new NegativeUnlRpcError('negative_unl_rpc_failed', `ledger_entry RPC returned ${String(result.error)}`),
         );
+    }
+
+    // The request pins the exact validated index from step 1 and the snapshot is stamped with that
+    // index and close time. A successful reply that echoes a different ledger, or explicitly marks
+    // itself unvalidated, would attach entries to a ledger they were not read from, so it rejects
+    // the whole read rather than trusting that the pin was honored.
+    const echoedLedgerIndex = toUintOrNull(result.ledger_index);
+    if (echoedLedgerIndex !== null && echoedLedgerIndex !== pinnedLedgerIndex) {
+        return invalid('ledger_entry RPC answered for a different ledger than the pinned index');
+    }
+    if (result.validated === false) {
+        return invalid('ledger_entry RPC answered with unvalidated data for a pinned validated index');
     }
 
     const node = asRecord(result.node);

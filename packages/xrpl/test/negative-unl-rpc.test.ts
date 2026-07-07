@@ -130,6 +130,10 @@ function okLedgerResponse(): BoundedHttpResponse {
 
 function okNegativeUnlResponse(mutator?: (body: Record<string, unknown>) => void): BoundedHttpResponse {
     const body = cloneJson(negativeUnlEntry);
+    // A compliant server echoes the pinned index. The two fixtures were captured at different
+    // ledgers (the populated NegativeUNL episode predates the validated-ledger capture), so align
+    // the echo with the step 1 pin here; the mismatch rejection has its own case below.
+    ledgerResult(body).ledger_index = ledgerResult(cloneJson(ledgerValidated)).ledger_index;
     mutator?.(body);
     return responseFor({ body });
 }
@@ -356,6 +360,18 @@ describe('fetchNegativeUnlRpc', () => {
             name: 'wrong LedgerEntryType',
             mutate: (body: Record<string, unknown>) => {
                 negativeUnlNode(body).LedgerEntryType = 'AccountRoot';
+            },
+        },
+        {
+            name: 'echoed ledger index differing from the pinned index',
+            mutate: (body: Record<string, unknown>) => {
+                ledgerResult(body).ledger_index = 1;
+            },
+        },
+        {
+            name: 'explicitly unvalidated reply',
+            mutate: (body: Record<string, unknown>) => {
+                ledgerResult(body).validated = false;
             },
         },
     ])('rejects the whole NegativeUNL read for $name', async ({ mutate }) => {

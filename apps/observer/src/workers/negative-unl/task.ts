@@ -1,4 +1,4 @@
-import { Result, ledgerIndexToNumber, type NegativeUnlSnapshotObservation } from '@vhs-plus/domain';
+import { Result, ledgerIndexToNumber, type LedgerIndex, type NegativeUnlSnapshotObservation } from '@vhs-plus/domain';
 import { NegativeUnlReadRejectedReason, makeNegativeUnlReadRejectedEvent } from '@vhs-plus/facts';
 import { fetchNegativeUnlRpc } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
@@ -44,6 +44,7 @@ async function runNegativeUnlRefresh(
 
     const fetchNegativeUnl = deps.fetchNegativeUnl ?? fetchNegativeUnlRpc;
     let lastInvalidUrl: string | null = null;
+    let lastStale: { readonly url: string; readonly ledgerIndex: LedgerIndex } | null = null;
 
     for (const url of deps.rpcUrls) {
         if (ctx.signal.aborted) {
@@ -62,6 +63,23 @@ async function runNegativeUnlRefresh(
             continue;
         }
 
+        // Stale guard. It is process-memory only: right after a restart a lagging server can briefly
+        // close and reopen intervals, and the next fresh read converges. A stale answer is discarded
+        // whole and the pool moves on, so one lagging-but-responsive server cannot freeze updates
+        // while a healthy one sits behind it in the list.
+        const fetchedLedgerIndex = ledgerIndexToNumber(fetched.value.ledgerIndex);
+        if (state.lastAcceptedLedgerIndex !== null && fetchedLedgerIndex < state.lastAcceptedLedgerIndex) {
+            lastStale = { url, ledgerIndex: fetched.value.ledgerIndex };
+            deps.logger.warn(
+                {
+                    module: 'negative-unl',
+                    data: { url, ledgerIndex: fetchedLedgerIndex, reason: NegativeUnlReadRejectedReason.staleRead },
+                },
+                'negative unl read is stale',
+            );
+            continue;
+        }
+
         await recordSnapshot(deps, state, url, {
             ...fetched.value,
             observedAt: deps.now(),
@@ -73,6 +91,20 @@ async function runNegativeUnlRefresh(
         return;
     }
 
+    // One event per failed run. A run where some server answered validly but behind the accepted
+    // index reports stale_read (the pool had data, just not fresh), otherwise attribution falls to
+    // the last server that answered garbage, and a fully unattributable run reports a null subject.
+    if (lastStale !== null) {
+        deps.writer.enqueue(
+            makeNegativeUnlReadRejectedEvent({
+                observedAt: deps.now(),
+                subject: lastStale.url,
+                reason: NegativeUnlReadRejectedReason.staleRead,
+                ledgerIndex: lastStale.ledgerIndex,
+            }),
+        );
+        return;
+    }
     deps.writer.enqueue(
         makeNegativeUnlReadRejectedEvent({
             observedAt: deps.now(),
@@ -93,20 +125,6 @@ async function recordSnapshot(
     snapshot: NegativeUnlSnapshotObservation,
 ): Promise<void> {
     const ledgerIndex = ledgerIndexToNumber(snapshot.ledgerIndex);
-
-    // This guard is process-memory only. Right after a restart a lagging server can briefly close and
-    // reopen intervals, and the next fresh read converges.
-    if (state.lastAcceptedLedgerIndex !== null && ledgerIndex < state.lastAcceptedLedgerIndex) {
-        deps.writer.enqueue(
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: deps.now(),
-                subject: url,
-                reason: NegativeUnlReadRejectedReason.staleRead,
-                ledgerIndex: snapshot.ledgerIndex,
-            }),
-        );
-        return;
-    }
 
     const written = await deps.store.recordNegativeUnlSnapshot(snapshot);
     if (Result.isError(written)) {
