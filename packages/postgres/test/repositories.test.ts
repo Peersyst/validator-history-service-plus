@@ -20,6 +20,7 @@ import { startTestDb, describeDb, truncateAll, expectRejectsWithCode, firstRow, 
 import { validationPartitionName } from '../src/partitioning.ts';
 import type { Db } from '../src/db.ts';
 import * as validators from '../src/repositories/validators.ts';
+import * as manifests from '../src/repositories/manifests.ts';
 import * as ledgers from '../src/repositories/ledgers.ts';
 import * as amendments from '../src/repositories/amendments.ts';
 import * as nodes from '../src/repositories/nodes.ts';
@@ -719,7 +720,7 @@ describeDb('repositories', () => {
 
         it('appendManifests stores a revocation manifest with a null signing key', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await validators.appendManifests(h.db, [
+            await manifests.appendManifests(h.db, [
                 { masterKey: 'V1', seq: 4294967295, observedAt: new Date(), signingKey: null, revoked: true },
             ]);
             const rows = await h.db.select().from(manifest);
@@ -731,10 +732,10 @@ describeDb('repositories', () => {
         it('appendManifests replays exact rows and quarantines conflicting sequence evidence', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             const row = { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK', revoked: false };
-            await validators.appendManifests(h.db, [row]);
-            await validators.appendManifests(h.db, [row]);
+            await manifests.appendManifests(h.db, [row]);
+            await manifests.appendManifests(h.db, [row]);
 
-            await validators.appendManifests(h.db, [
+            await manifests.appendManifests(h.db, [
                 { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK2', revoked: false },
             ]);
             const rows = await h.db.select().from(manifest);
@@ -764,7 +765,7 @@ describeDb('repositories', () => {
                 manifestHex: 'AB',
             };
 
-            await validators.appendManifests(h.db, [streamCopy, backfillCopy]);
+            await manifests.appendManifests(h.db, [streamCopy, backfillCopy]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).manifestHex).toBe('AB');
@@ -773,7 +774,7 @@ describeDb('repositories', () => {
 
         it('appendManifests lets verified evidence supersede a persisted unverified claim', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await validators.appendManifests(h.db, [
+            await manifests.appendManifests(h.db, [
                 {
                     masterKey: 'V1',
                     seq: 1,
@@ -784,7 +785,7 @@ describeDb('repositories', () => {
                 },
             ]);
 
-            await validators.appendManifests(h.db, [
+            await manifests.appendManifests(h.db, [
                 {
                     masterKey: 'V1',
                     seq: 1,
@@ -800,12 +801,15 @@ describeDb('repositories', () => {
             expect(firstRow(rows).signingKey).toBe('SK');
             expect(firstRow(rows).domain).toBe('example.com');
             expect(firstRow(rows).manifestHex).toBe('AB');
-            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+            // The superseded FORGED claim is displaced, so its sighting leaves as a quarantine event.
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('manifest_conflict');
         });
 
         it('appendManifests keeps verified evidence when a conflicting unverified claim arrives later', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await validators.appendManifests(h.db, [
+            await manifests.appendManifests(h.db, [
                 {
                     masterKey: 'V1',
                     seq: 1,
@@ -816,7 +820,7 @@ describeDb('repositories', () => {
                 },
             ]);
 
-            await validators.appendManifests(h.db, [
+            await manifests.appendManifests(h.db, [
                 {
                     masterKey: 'V1',
                     seq: 1,
@@ -848,7 +852,7 @@ describeDb('repositories', () => {
                 manifestHex: 'AB',
             };
 
-            const result = await validators.appendManifests(h.db, [claim, claimReplay, verified]);
+            const result = await manifests.appendManifests(h.db, [claim, claimReplay, verified]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).signingKey).toBe('SK');
@@ -862,7 +866,7 @@ describeDb('repositories', () => {
 
         it('appendManifests quarantines an in-batch conflicting duplicate and keeps the first row', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await validators.appendManifests(h.db, [
+            await manifests.appendManifests(h.db, [
                 { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK', revoked: false },
                 { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK2', revoked: false },
             ]);
@@ -888,7 +892,7 @@ describeDb('repositories', () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
 
             // One call: the fold keeps the earliest observed_at even when the later sighting is first.
-            await validators.appendManifests(h.db, [at(t2), at(t1)]);
+            await manifests.appendManifests(h.db, [at(t2), at(t1)]);
             const oneCall = await h.db.select().from(manifest);
             expect(oneCall).toHaveLength(1);
             expect(firstRow(oneCall).observedAt).toEqual(t1);
@@ -896,8 +900,8 @@ describeDb('repositories', () => {
             // Two calls, later sighting first: the persisted-row upsert must reach the same final row.
             await truncateAll(h.db);
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
-            await validators.appendManifests(h.db, [at(t2)]);
-            await validators.appendManifests(h.db, [at(t1)]);
+            await manifests.appendManifests(h.db, [at(t2)]);
+            await manifests.appendManifests(h.db, [at(t1)]);
             const twoCalls = await h.db.select().from(manifest);
             expect(twoCalls).toHaveLength(1);
             expect(firstRow(twoCalls).observedAt).toEqual(t1);
@@ -916,8 +920,8 @@ describeDb('repositories', () => {
                 manifestHex: null,
             });
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
-            await validators.appendManifests(h.db, [at(t1)]);
-            await validators.appendManifests(h.db, [at(t2)]);
+            await manifests.appendManifests(h.db, [at(t1)]);
+            await manifests.appendManifests(h.db, [at(t2)]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).observedAt).toEqual(t1);
@@ -928,10 +932,10 @@ describeDb('repositories', () => {
             const t1 = new Date('2026-01-01T00:00:00.000Z');
             const t2 = new Date('2026-01-02T00:00:00.000Z');
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
-            await validators.appendManifests(h.db, [
+            await manifests.appendManifests(h.db, [
                 { masterKey: 'V1', seq: 1, observedAt: t1, signingKey: 'FORGED', revoked: false, manifestHex: null },
             ]);
-            await validators.appendManifests(h.db, [
+            await manifests.appendManifests(h.db, [
                 {
                     masterKey: 'V1',
                     seq: 1,
@@ -948,7 +952,10 @@ describeDb('repositories', () => {
             expect(firstRow(rows).manifestHex).toBe('AB');
             // The quarantined claim's earlier timestamp leaves with the claim; the verified sighting stays.
             expect(firstRow(rows).observedAt).toEqual(t2);
-            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('manifest_conflict');
+            expect(firstRow(events).observedAt).toEqual(t1);
         });
 
         it('appendManifests keeps the earliest observed_at for a blobless-then-verified replay whether folded or split', async () => {
@@ -966,7 +973,7 @@ describeDb('repositories', () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
 
             // One batch: the fold classifies matching-field evidence as a replay and keeps the earliest sighting.
-            await validators.appendManifests(h.db, [claim, verified]);
+            await manifests.appendManifests(h.db, [claim, verified]);
             const oneBatch = await h.db.select().from(manifest);
             expect(oneBatch).toHaveLength(1);
             expect(firstRow(oneBatch).manifestHex).toBe('AB');
@@ -975,8 +982,8 @@ describeDb('repositories', () => {
             // Split across two calls: the persisted-row upsert must reach the same final row (t1, not t2).
             await truncateAll(h.db);
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
-            await validators.appendManifests(h.db, [claim]);
-            await validators.appendManifests(h.db, [verified]);
+            await manifests.appendManifests(h.db, [claim]);
+            await manifests.appendManifests(h.db, [verified]);
             const split = await h.db.select().from(manifest);
             expect(split).toHaveLength(1);
             expect(firstRow(split).manifestHex).toBe('AB');
@@ -1008,7 +1015,7 @@ describeDb('repositories', () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
 
             // One batch: the fold supersedes the diverging claim and the verified sighting rides in with it.
-            await validators.appendManifests(h.db, [claim, verified]);
+            await manifests.appendManifests(h.db, [claim, verified]);
             const oneBatch = await h.db.select().from(manifest);
             expect(oneBatch).toHaveLength(1);
             expect(firstRow(oneBatch).domain).toBe('example.com');
@@ -1017,12 +1024,53 @@ describeDb('repositories', () => {
             // Split across two calls: the persisted-row upsert supersedes with the same final row (t2).
             await truncateAll(h.db);
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
-            await validators.appendManifests(h.db, [claim]);
-            await validators.appendManifests(h.db, [verified]);
+            await manifests.appendManifests(h.db, [claim]);
+            await manifests.appendManifests(h.db, [verified]);
             const split = await h.db.select().from(manifest);
             expect(split).toHaveLength(1);
             expect(firstRow(split).domain).toBe('example.com');
             expect(firstRow(split).observedAt).toEqual(t2);
+            const splitEvents = await h.db.select().from(collectorEvent);
+            expect(splitEvents).toHaveLength(1);
+            expect(firstRow(splitEvents).reason).toBe('manifest_conflict');
+            expect(firstRow(splitEvents).observedAt).toEqual(t1);
+        });
+
+        it('appendManifests quarantines the persisted claim a cross-batch verified supersede displaces', async () => {
+            const t1 = new Date('2026-01-01T00:00:00.000Z');
+            const t2 = new Date('2026-01-02T00:00:00.000Z');
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+            await manifests.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: t1, signingKey: 'SK-CLAIM', revoked: false, manifestHex: null },
+            ]);
+            await manifests.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: t2, signingKey: 'SK-REAL', revoked: false, manifestHex: 'AA' },
+            ]);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).signingKey).toBe('SK-REAL');
+            expect(firstRow(rows).manifestHex).toBe('AA');
+            // The displaced claim's sighting leaves with the claim, symmetric with foldManifestRows.
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('manifest_conflict');
+            expect(firstRow(events).observedAt).toEqual(t1);
+        });
+
+        it('appendManifests emits no event when verified evidence just coalesces a blob into a matching claim', async () => {
+            const t1 = new Date('2026-01-01T00:00:00.000Z');
+            const t2 = new Date('2026-01-02T00:00:00.000Z');
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+            await manifests.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: t1, signingKey: 'SK', revoked: false, manifestHex: null },
+            ]);
+            await manifests.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: t2, signingKey: 'SK', revoked: false, manifestHex: 'AA' },
+            ]);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).manifestHex).toBe('AA');
+            expect(firstRow(rows).observedAt).toEqual(t1);
             expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
         });
 
@@ -1535,7 +1583,7 @@ describeDb('repositories', () => {
                 revoked: false,
                 manifestHex: 'REPLAY',
             };
-            await validators.recordManifestObservations(h.db, [
+            await manifests.recordManifestObservations(h.db, [
                 { ...replayManifest, observedAt: new Date('2026-01-01T00:00:00.000Z') },
             ]);
 
@@ -1580,7 +1628,7 @@ describeDb('repositories', () => {
             const seq = manifestSeq(8);
             const existingSigningKey = signingKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
             const conflictingSigningKey = signingKey('n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT');
-            await validators.recordManifestObservations(h.db, [
+            await manifests.recordManifestObservations(h.db, [
                 {
                     masterKey,
                     seq,
@@ -1780,8 +1828,8 @@ describeDb('repositories', () => {
                 revoked: false,
                 manifestHex: null,
             };
-            await validators.recordManifestObservations(h.db, [observation]);
-            await validators.recordManifestObservations(h.db, [observation]);
+            await manifests.recordManifestObservations(h.db, [observation]);
+            await manifests.recordManifestObservations(h.db, [observation]);
 
             expect(await h.db.select().from(validator)).toHaveLength(1);
             const rows = await h.db.select().from(manifest);
@@ -1792,7 +1840,7 @@ describeDb('repositories', () => {
         });
 
         it('recordManifestObservations stores a revocation with a null signing key', async () => {
-            await validators.recordManifestObservations(h.db, [
+            await manifests.recordManifestObservations(h.db, [
                 {
                     masterKey,
                     seq: manifestSeq(0xffffffff),

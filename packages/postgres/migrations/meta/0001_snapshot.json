@@ -1,5 +1,5 @@
 {
-  "id": "3083f144-7411-4dbc-bc6d-332f9e3398f5",
+  "id": "5c13e38f-099f-48b4-9fac-2339347ef588",
   "prevId": "525195fd-8675-4b06-b05b-df1e7b755264",
   "version": "7",
   "dialect": "postgresql",
@@ -350,7 +350,12 @@
       },
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "validation_rollup_daily_counts_nonneg": {
+          "name": "validation_rollup_daily_counts_nonneg",
+          "value": "\"validation_rollup_daily\".\"signed_full\" >= 0 and \"validation_rollup_daily\".\"signed_partial\" >= 0 and \"validation_rollup_daily\".\"divergent\" >= 0 and \"validation_rollup_daily\".\"ledgers_observed\" >= 0 and \"validation_rollup_daily\".\"arr_lt_500ms\" >= 0 and \"validation_rollup_daily\".\"arr_lt_1s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_2s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_4s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_8s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_30s\" >= 0 and \"validation_rollup_daily\".\"arr_gte_30s\" >= 0 and \"validation_rollup_daily\".\"arr_unknown\" >= 0"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.validation_rollup_hourly": {
@@ -485,7 +490,12 @@
       },
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "validation_rollup_hourly_counts_nonneg": {
+          "name": "validation_rollup_hourly_counts_nonneg",
+          "value": "\"validation_rollup_hourly\".\"signed_full\" >= 0 and \"validation_rollup_hourly\".\"signed_partial\" >= 0 and \"validation_rollup_hourly\".\"divergent\" >= 0 and \"validation_rollup_hourly\".\"ledgers_observed\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_500ms\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_1s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_2s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_4s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_8s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_30s\" >= 0 and \"validation_rollup_hourly\".\"arr_gte_30s\" >= 0 and \"validation_rollup_hourly\".\"arr_unknown\" >= 0"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.ledger": {

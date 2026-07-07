@@ -322,8 +322,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         );
     }
     if (writerBatchSize > MAX_FACT_ROWS_PER_INSERT) {
-        // MAX_FACT_ROWS_PER_INSERT is owned by packages/postgres beside the insert projections that fix the
-        // widest fact row. Above it an oversized batch makes every chunked INSERT exceed Postgres's 65535
+        // MAX_FACT_ROWS_PER_INSERT is owned by packages/postgres, derived from the queued fact schema
+        // beside the fact-batch routing. Above it an oversized batch makes every chunked INSERT exceed Postgres's 65535
         // bind-parameter cap, so the group requeues whole and retries at the same size forever (flushGroup).
         throw new Error(
             `Invalid WRITER_BATCH_SIZE '${writerBatchSize}', must not exceed '${MAX_FACT_ROWS_PER_INSERT}', the Postgres bind-parameter ceiling for the widest queued fact row`,

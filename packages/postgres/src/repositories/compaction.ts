@@ -1,6 +1,7 @@
-import { sql } from 'drizzle-orm';
+import { and, eq, gte, lt, max, min, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { VALIDATION_PARTITION_LEDGERS, validationPartitionEnd } from '../partitioning.ts';
+import { collectorEvent, ledger, observerStatus, validationRollupDaily, validationRollupHourly } from '../schema/index.ts';
 
 // Row and operation types
 //
@@ -131,27 +132,33 @@ export async function pruneOps(
         readonly dailyRetentionDays: number;
     },
 ): Promise<OpsPruneSummary> {
-    const collectorEventsDeleted = await deleteOlderThan(
-        db,
-        sql`delete from collector_event where observed_at < now() - make_interval(days => ${opts.opsRetentionDays})`,
-    );
-    const observerStatusDeleted = await deleteOlderThan(
-        db,
-        sql`delete from observer_status where observed_at < now() - make_interval(days => ${opts.opsRetentionDays})`,
-    );
-    const hourlyRollupsDeleted = await deleteOlderThan(
-        db,
-        sql`delete from validation_rollup_hourly where hour_start < now() - make_interval(days => ${opts.hourlyRetentionDays})`,
-    );
+    const collectorEvents = await db
+        .delete(collectorEvent)
+        .where(lt(collectorEvent.observedAt, retentionCutoff(opts.opsRetentionDays)));
+    const observerStatuses = await db
+        .delete(observerStatus)
+        .where(lt(observerStatus.observedAt, retentionCutoff(opts.opsRetentionDays)));
+    const hourlyRollups = await db
+        .delete(validationRollupHourly)
+        .where(lt(validationRollupHourly.hourStart, retentionCutoff(opts.hourlyRetentionDays)));
+
+    // dailyRetentionDays of 0 keeps the daily rollup forever, so skip the delete entirely: a cutoff of
+    // "older than now()" would otherwise wipe the whole table instead of keeping it.
     const dailyRollupsDeleted =
         opts.dailyRetentionDays > 0
-            ? await deleteOlderThan(
-                  db,
-                  sql`delete from validation_rollup_daily where day_start < now() - make_interval(days => ${opts.dailyRetentionDays})`,
-              )
+            ? (
+                  await db
+                      .delete(validationRollupDaily)
+                      .where(lt(validationRollupDaily.dayStart, retentionCutoff(opts.dailyRetentionDays)))
+              ).rowCount ?? 0
             : 0;
 
-    return { collectorEventsDeleted, observerStatusDeleted, hourlyRollupsDeleted, dailyRollupsDeleted };
+    return {
+        collectorEventsDeleted: collectorEvents.rowCount ?? 0,
+        observerStatusDeleted: observerStatuses.rowCount ?? 0,
+        hourlyRollupsDeleted: hourlyRollups.rowCount ?? 0,
+        dailyRollupsDeleted,
+    };
 }
 
 // Private DB helpers
@@ -184,21 +191,33 @@ async function loadPartitionLayout(db: Db): Promise<readonly PartitionLayout[]> 
 async function loadCoverage(db: Db, oldestPresentStart: number, activeStart: number): Promise<Coverage | null> {
     const activeEnd = validationPartitionEnd(activeStart);
     const oldestEnd = validationPartitionEnd(oldestPresentStart);
-    const res = await db.execute(
-        sql`select
-            (select min(close_time) from ledger where ledger_index >= ${activeStart} and ledger_index < ${activeEnd}) as active_min,
-            (select max(close_time) from ledger where ledger_index >= ${oldestPresentStart} and ledger_index < ${activeStart}) as complete_max,
-            (select min(close_time) from ledger where ledger_index >= ${oldestPresentStart} and ledger_index < ${oldestEnd}) as oldest_min`,
-    );
-    const row = res.rows[0] as
-        | { active_min: string | null; complete_max: string | null; oldest_min: string | null }
-        | undefined;
-    if (row === undefined) return null;
 
-    const upperSource = row.active_min ?? row.complete_max;
-    if (upperSource === null || row.oldest_min === null) return null;
+    const activeMin = await minCloseTime(db, activeStart, activeEnd);
+    const completeMax = await maxCloseTime(db, oldestPresentStart, activeStart);
+    const oldestMin = await minCloseTime(db, oldestPresentStart, oldestEnd);
 
-    return { upper: new Date(upperSource), lower: new Date(row.oldest_min) };
+    const upper = activeMin ?? completeMax;
+    if (upper === null || oldestMin === null) return null;
+
+    return { upper, lower: oldestMin };
+}
+
+// close_time is a mode:'date' timestamptz column, so drizzle's min/max decode through the column and
+// return a Date (or null over an empty index range), matching the frontier the Coverage window needs.
+async function minCloseTime(db: Db, fromLedgerIndex: number, toLedgerIndex: number): Promise<Date | null> {
+    const [row] = await db
+        .select({ value: min(ledger.closeTime) })
+        .from(ledger)
+        .where(and(gte(ledger.ledgerIndex, fromLedgerIndex), lt(ledger.ledgerIndex, toLedgerIndex)));
+    return row?.value ?? null;
+}
+
+async function maxCloseTime(db: Db, fromLedgerIndex: number, toLedgerIndex: number): Promise<Date | null> {
+    const [row] = await db
+        .select({ value: max(ledger.closeTime) })
+        .from(ledger)
+        .where(and(gte(ledger.ledgerIndex, fromLedgerIndex), lt(ledger.ledgerIndex, toLedgerIndex)));
+    return row?.value ?? null;
 }
 
 /**
@@ -250,8 +269,12 @@ async function recomputeRollups(
 }
 
 async function hourAlreadyStored(db: Db, hourStart: Date): Promise<boolean> {
-    const res = await db.execute(sql`select 1 from validation_rollup_hourly where hour_start = ${hourStart} limit 1`);
-    return res.rows.length > 0;
+    const rows = await db
+        .select({ hourStart: validationRollupHourly.hourStart })
+        .from(validationRollupHourly)
+        .where(eq(validationRollupHourly.hourStart, hourStart))
+        .limit(1);
+    return rows.length > 0;
 }
 
 /**
@@ -429,13 +452,14 @@ async function dropExpiredPartitions(
     return { partitionsDropped, partitionsSkippedOnLock };
 }
 
-async function deleteOlderThan(db: Db, statement: ReturnType<typeof sql>): Promise<number> {
-    const res = await db.execute(statement);
-    return res.rowCount ?? 0;
-}
-
 // Private row builders and merge rules
 //
+// Retention boundary evaluated against the DB clock (now()), not the app clock, so pruning stays correct
+// regardless of app/DB skew. The days count is the only bound value; the rest is a fixed fragment.
+function retentionCutoff(days: number): SQL {
+    return sql`now() - make_interval(days => ${days})`;
+}
+
 /** Parse the aligned start ledger index from a partition's `FOR VALUES FROM (...) TO (...)` bound. */
 function partitionStartFromBound(bound: string): number {
     const match = /FROM \('?(-?\d+)'?\)/.exec(bound);

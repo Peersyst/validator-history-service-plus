@@ -1,7 +1,7 @@
 import { Result } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
 import { PostgresOperationFailedError, type ObserverStoreError } from '../errors.ts';
-import { loadSigningKeyResolverSnapshot, type SigningKeyResolverSnapshotRow } from '../repositories/validators.ts';
+import { loadSigningKeyResolverSnapshot, type SigningKeyResolverSnapshotRow } from '../repositories/manifests.ts';
 
 /** The validator-identity read surface. Boot-time snapshot reads that warm in-memory caches. */
 export interface PostgresIdentityStore {

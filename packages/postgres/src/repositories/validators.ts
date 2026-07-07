@@ -3,10 +3,7 @@ import {
     keepEarliestFirstSeenByKey,
     ledgerHashToString,
     ledgerIndexToNumber,
-    manifestSequenceToNumber,
     validatorMasterPublicKeyToString,
-    validatorSigningPublicKeyToString,
-    type ManifestObservation,
     type ValidationObservation,
     type ValidatorMasterPublicKey,
     type ValidatorStatusCurrent,
@@ -14,10 +11,10 @@ import {
     type ValidatorStatusTransition,
 } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, identityIngestionRejection, type CollectorEvent } from '@vhs-plus/facts';
-import { and, desc, inArray, isNotNull, sql } from 'drizzle-orm';
+import { and, desc, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { validationPartitionDdl, validationPartitionName, validationPartitionStart } from '../partitioning.ts';
-import { manifest, validation, validator, validatorStatus } from '../schema/index.ts';
+import { validation, validator, validatorStatus } from '../schema/index.ts';
 import { recordCollectorEvents } from './ops.ts';
 
 // Row and operation types
@@ -25,18 +22,6 @@ import { recordCollectorEvents } from './ops.ts';
 export type ValidatorInsert = typeof validator.$inferInsert;
 export type ValidationInsert = typeof validation.$inferInsert;
 export type ValidatorStatusInsert = typeof validatorStatus.$inferInsert;
-export type ManifestInsert = typeof manifest.$inferInsert;
-
-export interface AppendManifestsResult {
-    readonly accepted: readonly ManifestInsert[];
-    readonly conflicted: readonly ManifestInsert[];
-}
-
-export interface SigningKeyResolverSnapshotRow {
-    readonly signingKey: string | null;
-    readonly masterKey: string;
-    readonly seq: number;
-}
 
 // Persistence projections
 //
@@ -75,31 +60,6 @@ export function toValidationValidatorAnchors(vs: readonly ValidationObservation[
     return toValidatorAnchors(vs.map((v) => ({ validatorMasterKey: v.validatorMasterKey, observedAt: v.arrivalTime })));
 }
 
-/** Persistence projection: a domain manifest observation to its `manifest` changelog row. */
-export function toManifestRow(o: ManifestObservation): ManifestInsert {
-    return {
-        masterKey: validatorMasterPublicKeyToString(o.masterKey),
-        seq: manifestSequenceToNumber(o.seq),
-        observedAt: o.observedAt,
-        signingKey: o.signingKey === null ? null : validatorSigningPublicKeyToString(o.signingKey),
-        domain: o.domain,
-        revoked: o.revoked,
-        manifestHex: o.manifestHex ?? null,
-    };
-}
-
-// Postgres caps one statement at 65535 bind parameters, and the writer sends a same-table batch as a
-// single multi-row INSERT, so (columns per row) x (rows) must stay under that cap. The widest queued
-// fact insert row is toManifestRow at WIDEST_FACT_ROW_COLUMNS columns, so this bounds how many rows one
-// INSERT may carry. Update WIDEST_FACT_ROW_COLUMNS if any queued fact insert projection gains columns.
-const WIDEST_FACT_ROW_COLUMNS = 7;
-export const MAX_FACT_ROWS_PER_INSERT = Math.floor(65535 / WIDEST_FACT_ROW_COLUMNS);
-
-/** Persistence projection: the validator identity anchors implied by a batch of manifests. */
-export function toManifestValidatorAnchors(ms: readonly ManifestObservation[]): ValidatorInsert[] {
-    return toValidatorAnchors(ms.map((m) => ({ validatorMasterKey: m.masterKey, observedAt: m.observedAt })));
-}
-
 // Primitive writes
 //
 export async function insertValidatorIdentities(db: Db, rows: ValidatorInsert[]): Promise<void> {
@@ -134,91 +94,6 @@ export async function insertValidations(db: Db, rows: ValidationInsert[]): Promi
 
 // Write workflows and state transitions
 //
-/**
- * Append manifest changelog rows. Conflicting evidence for a persisted `(master_key, seq)` must not
- * fail the batch: the writer retries a failed group forever, so one bad row would wedge manifest
- * persistence. In-batch duplicates are folded first (a multi-row `ON CONFLICT DO UPDATE` with
- * duplicate arbiter keys is a PostgreSQL cardinality violation), then the replay predicate rides the
- * conflict branch itself so a concurrent writer cannot slip conflicting evidence past a pre-check.
- * Rows that hit conflict and fail the predicate are quarantined as collector events, with one
- * exception: verified evidence (non-null manifest hex) supersedes a persisted blobless claim rather
- * than being quarantined by it. The result splits original input rows by accepted or replayed
- * evidence versus conflicted evidence.
- */
-export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<AppendManifestsResult> {
-    if (rows.length === 0) return { accepted: [], conflicted: [] };
-    const folded = foldManifestRows(rows);
-    const conflicts = [...folded.conflicts];
-    const writtenKeys = new Set<string>();
-    const persistedConflictKeys = new Set<string>();
-    if (folded.rows.length > 0) {
-        const written = await db
-            .insert(manifest)
-            .values(folded.rows)
-            .onConflictDoUpdate({
-                target: [manifest.masterKey, manifest.seq],
-                // Verified beats unverified: when the persisted row is a blobless relayed claim and
-                // the incoming row was decoded from a signature-verified blob, the incoming evidence
-                // is authoritative; otherwise only an exact replay may coalesce in the blob hex.
-                // observed_at needs a stricter supersede guard than its sibling fields. The sibling
-                // fields can key their supersede on nullity alone because a pure replay leaves their
-                // values identical either way, but observed_at genuinely differs: a supersede adopts
-                // the verified evidence's sighting (the quarantined claim's timestamp leaves with the
-                // claim) only when the identity fields actually diverge, while a replay (matching
-                // fields, incoming blob just coalescing in) keeps the earliest sighting via least(...).
-                // That extra divergence check makes the final row order-independent across batches,
-                // matching the replay-vs-supersede split in foldManifestRows.
-                set: {
-                    signingKey: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.signing_key else ${manifest.signingKey} end`,
-                    domain: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.domain else ${manifest.domain} end`,
-                    revoked: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.revoked else ${manifest.revoked} end`,
-                    manifestHex: sql`coalesce(${manifest.manifestHex}, excluded.manifest_hex)`,
-                    observedAt: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null
-                        and (${manifest.signingKey} is distinct from excluded.signing_key
-                            or ${manifest.domain} is distinct from excluded.domain
-                            or ${manifest.revoked} <> excluded.revoked)
-                        then excluded.observed_at else least(${manifest.observedAt}, excluded.observed_at) end`,
-                },
-                setWhere: sql`(${manifest.signingKey} is not distinct from excluded.signing_key
-                    and ${manifest.domain} is not distinct from excluded.domain
-                    and ${manifest.revoked} = excluded.revoked
-                    and (${manifest.manifestHex} is null or excluded.manifest_hex is null or ${manifest.manifestHex} = excluded.manifest_hex))
-                    or (${manifest.manifestHex} is null and excluded.manifest_hex is not null)`,
-            })
-            .returning({ masterKey: manifest.masterKey, seq: manifest.seq });
-        for (const row of written) {
-            writtenKeys.add(manifestRowKey(row.masterKey, row.seq));
-        }
-        for (const row of folded.rows) {
-            const key = manifestRowKey(row.masterKey, row.seq);
-            if (writtenKeys.has(key)) {
-                continue;
-            }
-            persistedConflictKeys.add(key);
-            conflicts.push(row);
-        }
-    }
-    await quarantine(
-        db,
-        conflicts.map((row) =>
-            identityIngestionRejection({
-                observedAt: row.observedAt,
-                subject: `${row.masterKey}#${row.seq}`,
-                reason: IdentityIngestionEventReason.manifestConflict,
-            }),
-        ),
-    );
-    const inBatchConflictRows = new Set(folded.conflicts);
-    return {
-        accepted: rows.filter(
-            (row) => !inBatchConflictRows.has(row) && writtenKeys.has(manifestRowKey(row.masterKey, row.seq)),
-        ),
-        conflicted: rows.filter(
-            (row) => inBatchConflictRows.has(row) || persistedConflictKeys.has(manifestRowKey(row.masterKey, row.seq)),
-        ),
-    };
-}
-
 export async function recordValidationObservations(
     db: Db,
     observations: readonly ValidationObservation[],
@@ -269,41 +144,6 @@ export async function recordValidatorStatusObservations(
             await recordCollectorEvents(tx, conflicts);
         }
     });
-}
-
-/**
- * Apply one batch of stream manifests: anchor validator identities, then append the manifest
- * changelog rows. Replay stays idempotent on the `(master_key, seq)` primary key, and revocation
- * manifests store `signing_key = null` with `revoked = true`.
- */
-export async function recordManifestObservations(db: Db, observations: readonly ManifestObservation[]): Promise<void> {
-    if (observations.length === 0) return;
-    await db.transaction(async (tx) => {
-        await insertValidatorIdentities(tx, toManifestValidatorAnchors(observations));
-        await appendManifests(tx, observations.map(toManifestRow));
-    });
-}
-
-// Public reads
-//
-/**
- * Load the latest signature-verified manifest row per master for app cache warm-up, including
- * revoked or signing-key-less rows. Those still carry a seq fence: dropping them would let a
- * replayed older manifest re-poison attribution for a revoked master after a restart. This is a
- * public snapshot read that seeds a boot-time cache and decides no writes.
- */
-export async function loadSigningKeyResolverSnapshot(db: Db): Promise<SigningKeyResolverSnapshotRow[]> {
-    const latestByMaster = await db
-        .selectDistinctOn([manifest.masterKey], {
-            masterKey: manifest.masterKey,
-            signingKey: manifest.signingKey,
-            seq: manifest.seq,
-        })
-        .from(manifest)
-        .where(isNotNull(manifest.manifestHex))
-        .orderBy(manifest.masterKey, desc(manifest.seq));
-
-    return latestByMaster.map((row) => ({ masterKey: row.masterKey, signingKey: row.signingKey, seq: row.seq }));
 }
 
 // Private DB helpers
@@ -394,11 +234,6 @@ async function rejectConflictingValidatorStatusRows(
     return { rows: insertRows, conflicts };
 }
 
-async function quarantine(db: Db, events: readonly CollectorEvent[]): Promise<void> {
-    if (events.length === 0) return;
-    await recordCollectorEvents(db, events);
-}
-
 // Private row builders and merge rules
 //
 /** Persistence projection: a domain status transition to its `validator_status` changelog row. */
@@ -417,61 +252,6 @@ function validatorStatusConflictEvent(row: ValidatorStatusInsert): CollectorEven
         subject: `${row.masterKey}#${row.flagLedgerIndex}`,
         reason: IdentityIngestionEventReason.validatorStatusConflict,
     });
-}
-
-/**
- * Fold one batch by `(masterKey, seq)`. Exact replays collapse to one row (a null and a non-null
- * `manifestHex` merge to the non-null one, keeping the earliest `observedAt`). Rows carrying
- * different evidence for the same key are conflicts: the first-observed row stays the insert
- * candidate and later conflicting rows are quarantined, except that verified evidence (non-null
- * `manifestHex`, decoded from a signature-checked blob) supersedes a blobless relayed claim, so an
- * untrusted peer's claim can never block authentic evidence. The two-stage twin of this rule is the
- * `onConflictDoUpdate` in `appendManifests`; both must stay order-independent in the final row.
- */
-function foldManifestRows(rows: readonly ManifestInsert[]): { rows: ManifestInsert[]; conflicts: ManifestInsert[] } {
-    const folded = new Map<string, ManifestInsert>();
-    // The original input rows each folded candidate descends from (the first row plus its exact
-    // replays): a supersede must quarantine all of them, and conflicts must carry input row
-    // references because the accepted/conflicted split in appendManifests compares by identity.
-    const representatives = new Map<string, ManifestInsert[]>();
-    const conflicts: ManifestInsert[] = [];
-    for (const row of rows) {
-        const key = manifestRowKey(row.masterKey, row.seq);
-        const existing = folded.get(key);
-        if (existing === undefined) {
-            folded.set(key, { ...row });
-            representatives.set(key, [row]);
-            continue;
-        }
-        const existingHex = existing.manifestHex ?? null;
-        const rowHex = row.manifestHex ?? null;
-        const replay =
-            (existing.signingKey ?? null) === (row.signingKey ?? null) &&
-            (existing.domain ?? null) === (row.domain ?? null) &&
-            existing.revoked === row.revoked &&
-            (existingHex === null || rowHex === null || existingHex === rowHex);
-        if (!replay) {
-            if (existingHex === null && rowHex !== null) {
-                conflicts.push(...(representatives.get(key) ?? []));
-                folded.set(key, { ...row });
-                representatives.set(key, [row]);
-                continue;
-            }
-            conflicts.push(row);
-            continue;
-        }
-        representatives.get(key)?.push(row);
-        folded.set(key, {
-            ...existing,
-            manifestHex: existingHex ?? rowHex,
-            observedAt: row.observedAt < existing.observedAt ? row.observedAt : existing.observedAt,
-        });
-    }
-    return { rows: Array.from(folded.values()), conflicts };
-}
-
-function manifestRowKey(masterKey: string, seq: number): string {
-    return `${masterKey}\0${seq}`;
 }
 
 function validatorStatusConflictKey(masterKey: string, flagLedgerIndex: number): string {

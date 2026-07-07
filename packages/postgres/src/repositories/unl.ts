@@ -11,13 +11,8 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { PublisherManifestConflictError, UnlSequenceConflictError } from '../errors.ts';
 import { negativeUnl, publisher, publisherManifest, unlList, unlListEntry } from '../schema/index.ts';
-import {
-    appendManifests,
-    insertValidatorIdentities,
-    toManifestRow,
-    toValidatorAnchors,
-    type ManifestInsert,
-} from './validators.ts';
+import { appendManifests, toManifestRow, type ManifestInsert } from './manifests.ts';
+import { insertValidatorIdentities, toValidatorAnchors } from './validators.ts';
 
 // Row and operation types
 //

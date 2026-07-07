@@ -12,6 +12,7 @@ import {
     validator,
     validatorStatus,
     validation,
+    validationRollupHourly,
     negativeUnl,
     crawlRun,
     manifest,
@@ -118,6 +119,33 @@ describeDb('schema constraints', () => {
                 arrivalTime: new Date(),
             }),
             '23514',
+        );
+    });
+
+    it('rejects a validation_rollup_hourly row with a negative count (validation_rollup_hourly_counts_nonneg)', async () => {
+        // Rollup rows carry a FK to validator(master_key), so the anchor must exist for the row to
+        // reach the CHECK rather than fail on the FK. Rollup tables are not partitioned, so no
+        // partition setup is needed. Every count is notNull, so all 12 are supplied and only one is
+        // driven negative to trip the backstop.
+        await h.db.insert(validator).values({ masterKey: 'V9', firstSeen: new Date() }).onConflictDoNothing();
+        await expectRejectsWithCode(
+            h.db.insert(validationRollupHourly).values({
+                validatorMasterKey: 'V9',
+                hourStart: new Date('2026-04-01T00:00:00.000Z'),
+                signedFull: -1,
+                signedPartial: 0,
+                divergent: 0,
+                ledgersObserved: 0,
+                arrLt500ms: 0,
+                arrLt1s: 0,
+                arrLt2s: 0,
+                arrLt4s: 0,
+                arrLt8s: 0,
+                arrLt30s: 0,
+                arrGte30s: 0,
+                arrUnknown: 0,
+            }),
+            '23514', // check_violation (validation_rollup_hourly_counts_nonneg)
         );
     });
 
