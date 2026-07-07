@@ -1,0 +1,262 @@
+import { parseLedgerIndex, Result, type NodePublicKey } from '@vhs-plus/domain';
+import {
+    makeStreamLedgerRejectedEvent,
+    makeStreamMessageRejectedEvent,
+    makeStreamValidationRejectedEvent,
+    type FactForTable,
+} from '@vhs-plus/facts';
+import { parseStreamMessage, type StreamName, type XrplStreamMessage } from '@vhs-plus/xrpl';
+import type { Logger } from '../../runtime/logger.ts';
+import type { FactWriter } from '../../writer/writer.ts';
+import { streamMessageToFacts, type ValidationVerifier } from './facts.ts';
+import type { ManifestBackfill, SigningKeyResolver } from './identity.ts';
+import type { StreamHealth } from './health.ts';
+import type { ValidationDeduper } from './deduper.ts';
+import type { LedgerQuorum } from './ledger-quorum.ts';
+import { enqueueFactThenWarmCache, type ManifestCacheSink } from '../identity/accepted-manifest.ts';
+
+export interface MessageDispatchDeps {
+    readonly writer: FactWriter;
+    readonly health: StreamHealth;
+    readonly deduper: ValidationDeduper;
+    readonly ledgerQuorum: LedgerQuorum;
+    readonly logger: Logger;
+    readonly expectedNetworkId: number | null;
+    readonly validationMaxLedgerLag: number;
+    // Intersection on purpose: the converter reads the resolve half and enqueueFactThenWarmCache holds
+    // the write half, so neither side sees more capability than it owns.
+    readonly signingKeys: SigningKeyResolver & ManifestCacheSink;
+    readonly manifestBackfill: ManifestBackfill;
+    // Optional test seam. Undefined in production, where the converter falls back to real crypto.
+    readonly verifyValidation?: ValidationVerifier;
+}
+
+export interface MessageDispatch {
+    dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): void;
+}
+
+/**
+ * The per-message ingestion pipeline: parse one untrusted frame, convert it to facts, gate validation
+ * facts on the ledger quorum, warm the signing-key cache only after an accepted manifest, and advance
+ * per-stream freshness. Every path is synchronous with fire-and-forget writer enqueues, so the socket
+ * callback that drives it never awaits Postgres. The connection state machine and quorum eviction on
+ * teardown stay in the supervisor; this module never touches sockets, sessions, or the entries map.
+ */
+export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatch {
+    /** The dispatch callback never throws: a throwing handler drops one message, not the socket. */
+    function dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): void {
+        try {
+            const result = parseStreamMessage(json);
+            switch (result.kind) {
+                case 'message': {
+                    // Ledger messages drive the agreed ledger index, so they run the quorum path where an
+                    // uncorroborated far-future report writes no ledger fact and moves no cutoff.
+                    if (result.message.type === 'ledger') {
+                        dispatchLedgerMessage(node, result.message, arrivalTime);
+                        return;
+                    }
+                    const facts = streamMessageToFacts({
+                        message: result.message,
+                        arrivalTime,
+                        deduper: deps.deduper,
+                        logger: deps.logger,
+                        expectedNetworkId: deps.expectedNetworkId,
+                        agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
+                        validationMaxLedgerLag: deps.validationMaxLedgerLag,
+                        signingKeys: deps.signingKeys,
+                        manifestBackfill: deps.manifestBackfill,
+                        verifyValidation: deps.verifyValidation,
+                    });
+                    // Validation facts are the only family gated here: they land in the ledger-range
+                    // partitioned table, where an index far outside the agreed ledger index would target a
+                    // partition the observer must not create. Manifest, validator_status, and
+                    // amendment_vote facts keep their own flag-ledger and identity logic and enqueue
+                    // unconditionally.
+                    let ingested = false;
+                    for (const fact of facts) {
+                        if (fact.table === 'validation') {
+                            if (enqueueGatedValidation(node, fact, arrivalTime)) {
+                                ingested = true;
+                            }
+                            continue;
+                        }
+                        // Accept-then-warm runs per fact, not deferred past the loop: a later fact in
+                        // the same message throwing WriterQueueFullError must not skip the warm for a
+                        // manifest fact the writer already accepted.
+                        enqueueFactThenWarmCache(deps.writer, deps.signingKeys, fact);
+                        if (fact.table !== 'collector_event') {
+                            ingested = true;
+                        }
+                    }
+                    // Freshness tracks ingested data, not raw arrivals: advance the per-stream
+                    // heartbeat only when an ingested fact was actually enqueued, so a frame filtered
+                    // by network id, dropped as stale, rejected, or dropped by the hot-window guard
+                    // leaves it untouched and the observer_status heartbeat stays distinguishable from
+                    // chain staleness.
+                    if (ingested) {
+                        deps.health.markMessage(streamNameOf(result.message.type), arrivalTime);
+                    }
+                    return;
+                }
+                case 'rejected': {
+                    deps.logger.warn(
+                        { module: 'streams', data: { node, reason: result.reason, streamType: result.streamType } },
+                        'stream message rejected',
+                    );
+                    enqueueDiagnostic(
+                        makeStreamMessageRejectedEvent({
+                            observedAt: arrivalTime,
+                            streamType: result.streamType ?? null,
+                            reason: result.reason,
+                        }),
+                    );
+                    return;
+                }
+                case 'ignored':
+                    return;
+            }
+        } catch (error: unknown) {
+            deps.logger.error(
+                { module: 'streams', err: error, data: { node } },
+                'stream message dispatch failed, message dropped',
+            );
+        }
+    }
+
+    /**
+     * Ledger messages set the agreed ledger index, which is the k-th highest index the connected nodes
+     * report (the quorum rule). A single untrusted node cannot move the cutoff: its far-future index is
+     * stored but only becomes the agreed index once at least k connections corroborate it, and the ledger
+     * fact is persisted only once its index is agreed. Rejection diagnostics from the converter always flow.
+     */
+    function dispatchLedgerMessage(
+        node: NodePublicKey,
+        message: Extract<XrplStreamMessage, { readonly type: 'ledger' }>,
+        arrivalTime: Date,
+    ): void {
+        const parsed = parseLedgerIndex(message.raw.ledgerIndex);
+        if (Result.isError(parsed)) {
+            // Defensive backstop: the wire parser already rejects a non-integer index, so this reparse
+            // only guards the agreed index against a fractional, negative, or unsafe value reaching it.
+            rejectInvalidLedgerIndex(node, message.raw.ledgerIndex, arrivalTime);
+            return;
+        }
+        const ledgerIndex: number = parsed.value;
+
+        const facts = streamMessageToFacts({
+            message,
+            arrivalTime,
+            deduper: deps.deduper,
+            logger: deps.logger,
+            expectedNetworkId: deps.expectedNetworkId,
+            agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
+            validationMaxLedgerLag: deps.validationMaxLedgerLag,
+            signingKeys: deps.signingKeys,
+            manifestBackfill: deps.manifestBackfill,
+        });
+
+        // A ledger fact means the message passed network-id and hash validation. Only then does this
+        // node's report count toward the quorum and recompute the agreed ledger index. The far-future
+        // signal is checked before the report overwrites the node's prior entry; the agreed index read
+        // here is still the pre-report value the warn line quotes. A network-id or hash rejection produces
+        // only a diagnostic, which still flows unconditionally below.
+        if (facts.some((fact) => fact.table === 'ledger')) {
+            if (deps.ledgerQuorum.shouldWarnFarFuture(node, ledgerIndex)) {
+                deps.logger.warn(
+                    {
+                        module: 'streams',
+                        data: {
+                            node,
+                            index: ledgerIndex,
+                            agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
+                        },
+                    },
+                    'stream ledger far past agreed ledger index from a single node',
+                );
+            }
+            deps.ledgerQuorum.report(node, ledgerIndex);
+        }
+
+        // Every non-ledger fact (rejection diagnostics) is enqueued unconditionally. The ledger fact is
+        // persisted only once its index is agreed, i.e. at or below the recomputed agreed index, so at
+        // least k connections have reported this far. Freshness marks the ledger stream only when the fact was
+        // actually enqueued.
+        let ledgerFactEnqueued = false;
+        for (const fact of facts) {
+            if (fact.table === 'ledger') {
+                if (deps.ledgerQuorum.admitLedgerFact(fact.payload.ledgerIndex)) {
+                    deps.writer.enqueue(fact);
+                    ledgerFactEnqueued = true;
+                }
+                continue;
+            }
+            deps.writer.enqueue(fact);
+        }
+        if (ledgerFactEnqueued) {
+            deps.health.markMessage(streamNameOf(message.type), arrivalTime);
+        }
+    }
+
+    function rejectInvalidLedgerIndex(node: NodePublicKey, rawLedgerIndex: number, arrivalTime: Date): void {
+        deps.logger.warn(
+            {
+                module: 'streams',
+                data: { node, streamType: 'ledgerClosed', reason: 'invalid_ledger_index', ledgerIndex: rawLedgerIndex },
+            },
+            'stream ledger rejected: invalid ledger index',
+        );
+        enqueueDiagnostic(
+            makeStreamLedgerRejectedEvent({
+                observedAt: arrivalTime,
+                nodePublicKey: node,
+                reason: 'invalid_ledger_index',
+                ledgerIndex: null,
+            }),
+        );
+    }
+
+    /**
+     * Enqueue one validation fact only when the ledger quorum admits its index into the hot window around
+     * the agreed ledger index. A drop emits a stable diagnostic whose reason is the admission verdict and
+     * never counts as ingested. Returns true only when the fact was enqueued. The gated fact already won
+     * the first-arrival deduper inside the converter, so a burst of relayed copies of the same validation
+     * collapses to one drop diagnostic rather than flooding the queue.
+     */
+    function enqueueGatedValidation(node: NodePublicKey, fact: FactForTable<'validation'>, arrivalTime: Date): boolean {
+        const ledgerIndex = fact.payload.ledgerIndex;
+        const verdict = deps.ledgerQuorum.admitValidation(ledgerIndex);
+        if (verdict === 'admitted') {
+            deps.writer.enqueue(fact);
+            return true;
+        }
+        enqueueDiagnostic(
+            makeStreamValidationRejectedEvent({
+                observedAt: arrivalTime,
+                nodePublicKey: node,
+                reason: verdict,
+                ledgerIndex,
+            }),
+        );
+        return false;
+    }
+
+    // Collector events are sample facts, and the writer's sample contract is drop-oldest under
+    // pressure, never throw. The helper is not a guard: it names the call site as diagnostic
+    // emission so product-fact dispatch and telemetry stay visually distinct.
+    function enqueueDiagnostic(fact: FactForTable<'collector_event'>): void {
+        deps.writer.enqueue(fact);
+    }
+
+    return { dispatch };
+}
+
+function streamNameOf(type: 'validation' | 'ledger' | 'manifest'): StreamName {
+    switch (type) {
+        case 'validation':
+            return 'validations';
+        case 'ledger':
+            return 'ledger';
+        case 'manifest':
+            return 'manifests';
+    }
+}
