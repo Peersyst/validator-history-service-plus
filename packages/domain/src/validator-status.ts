@@ -7,10 +7,17 @@
 // over a generic helper for readability, so any structural change here must be mirrored there. The
 // two already diverged once, do not let it happen silently again.
 import { firstObservationOrChanged } from './changelog.ts';
-import type { ValidatorStatusObservation } from './observations.ts';
-import { ledgerIndexToNumber } from './values/ledger-index.ts';
-import { validatorMasterPublicKeyToString } from './values/validator-public-key.ts';
-import { xrplServerVersionToString } from './values/xrpl-server-version.ts';
+import { ledgerIndexToNumber, type LedgerIndex } from './values/ledger-index.ts';
+import { validatorMasterPublicKeyToString, type ValidatorMasterPublicKey } from './values/validator-public-key.ts';
+import { xrplServerVersionToString, type XrplServerVersion } from './values/xrpl-server-version.ts';
+
+/** One validator server version signal observed at a flag ledger cadence. */
+export interface ValidatorStatusObservation {
+    readonly validatorMasterKey: ValidatorMasterPublicKey;
+    readonly changedAt: Date;
+    readonly version: XrplServerVersion;
+    readonly flagLedgerIndex: LedgerIndex;
+}
 
 /** The latest known status for one validator, as previously recorded evidence. */
 export interface ValidatorStatusCurrent {

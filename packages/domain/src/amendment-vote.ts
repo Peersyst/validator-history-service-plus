@@ -6,10 +6,22 @@
 // same-flag quarantine without flipping memory) with a different payload. The duplication is chosen
 // over a generic helper for readability, so any structural change here must be mirrored there. The
 // two already diverged once, do not let it happen silently again.
-import type { AmendmentVoteSetObservation } from './observations.ts';
-import { amendmentIdToString } from './values/amendment-id.ts';
-import { ledgerIndexToNumber } from './values/ledger-index.ts';
-import { validatorMasterPublicKeyToString } from './values/validator-public-key.ts';
+import { amendmentIdToString, type AmendmentId } from './values/amendment-id.ts';
+import { ledgerIndexToNumber, type LedgerIndex } from './values/ledger-index.ts';
+import { validatorMasterPublicKeyToString, type ValidatorMasterPublicKey } from './values/validator-public-key.ts';
+
+/**
+ * The complete amendment vote set one validator published in one observed pre-flag full validation.
+ * Presence in `amendmentIds` is a yes vote; absence is a no. An empty set is itself an observation
+ * (the validator voted for nothing), which is why the whole set is one fact: the persistence layer
+ * can only derive yes-to-no transitions when it knows the list was observed and complete.
+ */
+export interface AmendmentVoteSetObservation {
+    readonly validatorMasterKey: ValidatorMasterPublicKey;
+    readonly flagLedgerIndex: LedgerIndex;
+    readonly changedAt: Date;
+    readonly amendmentIds: readonly AmendmentId[];
+}
 
 /** The latest known vote for one (validator, amendment) pair, as previously recorded evidence. */
 export interface AmendmentVoteCurrent {

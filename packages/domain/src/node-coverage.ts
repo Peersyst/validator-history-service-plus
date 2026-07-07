@@ -1,7 +1,24 @@
 // Domain-only rules for node coverage history observations. Callers provide the current coverage
 // row and this module returns the verdict: insert the first epoch, refresh coverage in place, or
 // open a new prune epoch. The store owns coverage state, and IO stays at that boundary.
-import type { NodeCoverageObservation } from './observations.ts';
+import type { NodePublicKey } from './values/node-public-key.ts';
+
+/**
+ * One node's ledger coverage at one crawl. Unlike the changelogs this is not a queued fact: it goes
+ * through the store facade, which reads the node's current coverage row and updates it in place or
+ * opens a new prune epoch (see {@link decideNodeCoverage}). `direct` lets the store keep a stale
+ * lister from opening a false prune epoch. Coverage fields are null when the source did not report
+ * `complete_ledgers`.
+ */
+export interface NodeCoverageObservation {
+    readonly nodePublicKey: NodePublicKey;
+    readonly observedAt: Date;
+    readonly direct: boolean;
+    readonly oldestLedger: number | null;
+    readonly newestLedger: number | null;
+    readonly ledgerRanges: number | null;
+    readonly ledgerCount: number | null;
+}
 
 /** The current coverage row fields the prune decision needs. */
 export interface NodeCoverageCurrent {
