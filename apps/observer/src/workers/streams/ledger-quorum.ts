@@ -39,6 +39,11 @@ export interface LedgerQuorum {
     /** The agreed ledger index, or null before any quorum has formed. */
     agreedLedgerIndex(): number | null;
     /**
+     * The agreed index for monotonic clocks. It requires two current reports at or above the agreed index,
+     * so a one-node startup report cannot permanently poison a clock before the quorum self-heals.
+     */
+    clockSafeAgreedLedgerIndex(): number | null;
+    /**
      * True when a ledger fact's index is agreed, i.e. at or below the agreed index. False when there is
      * no agreed index.
      */
@@ -91,6 +96,16 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
         agreedLedgerIndex = descending[k - 1] ?? null;
     }
 
+    function countReportsAtOrAbove(ledgerIndex: number): number {
+        let count = 0;
+        for (const reportedLedgerIndex of reportedLedgerIndexes.values()) {
+            if (reportedLedgerIndex >= ledgerIndex) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
     return {
         report(node, ledgerIndex) {
             reportedLedgerIndexes.set(node, ledgerIndex);
@@ -106,6 +121,12 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
         },
         agreedLedgerIndex() {
             return agreedLedgerIndex;
+        },
+        clockSafeAgreedLedgerIndex() {
+            if (agreedLedgerIndex === null) {
+                return null;
+            }
+            return countReportsAtOrAbove(agreedLedgerIndex) >= 2 ? agreedLedgerIndex : null;
         },
         admitLedgerFact(ledgerIndex) {
             return agreedLedgerIndex !== null && ledgerIndex <= agreedLedgerIndex;

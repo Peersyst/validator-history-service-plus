@@ -1,6 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 import { Result, type ManifestObservation, type NodePublicKey } from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
+import { createLedgerClock, type LedgerClockSink, type LedgerClockSnapshot } from '../../../src/runtime/ledger-clock.ts';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import { createStreamHealth } from '../../../src/workers/streams/health.ts';
 import { WriterQueueFullError } from '../../../src/writer/writer.ts';
@@ -104,6 +105,7 @@ function dispatchHarness(
         readonly signingKeys?: SigningKeyResolver & ManifestCacheSink;
         readonly manifestBackfill?: ManifestBackfill;
         readonly verifyValidation?: ValidationVerifier;
+        readonly ledgerClock?: LedgerClockSink;
         readonly onAcceptedFact?: (fact: Fact) => void;
         readonly onRejectedFact?: (fact: Fact) => void;
     } = {},
@@ -111,6 +113,7 @@ function dispatchHarness(
     const clock = { ms: Date.parse('2026-07-01T00:00:00.000Z') };
     const health = createStreamHealth();
     const facts: Fact[] = [];
+    const ledgerClockReports: LedgerClockSnapshot[] = [];
     const warns: LogFields[] = [];
     const errors: ErrorLogFields[] = [];
     let enqueueError: Error | null = null;
@@ -146,6 +149,11 @@ function dispatchHarness(
         health,
         deduper: createValidationDeduper(),
         ledgerQuorum: createLedgerQuorum({ hotWindowLedgers: options.validationHotWindowLedgers ?? 1024 }),
+        ledgerClock: options.ledgerClock ?? {
+            reportAgreedLedger: (snapshot) => {
+                ledgerClockReports.push(snapshot);
+            },
+        },
         logger,
         expectedNetworkId: options.expectedNetworkId ?? 0,
         validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
@@ -161,6 +169,7 @@ function dispatchHarness(
         clock,
         health,
         facts,
+        ledgerClockReports,
         warns,
         errors,
         send,
@@ -307,6 +316,60 @@ describe('message dispatch', () => {
         // A validation at that agreed index clears the stale cutoff keyed on the initialized watermark.
         h.send('N1', capturedValidation);
         expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+    });
+
+    it('feeds accepted clock-safe ledger quorum updates to the ledger clock', () => {
+        const h = dispatchHarness({ validationMaxLedgerLag: 256 });
+
+        h.send('N1', capturedLedgerClosed);
+        expect(h.ledgerClockReports).toEqual([]);
+
+        h.send('N2', capturedLedgerClosed);
+        expect(h.ledgerClockReports).toEqual([
+            { ledgerIndex: capturedLedgerClosed.ledger_index, observedAt: new Date(h.clock.ms) },
+        ]);
+    });
+
+    it('does not feed rejected ledger messages to the ledger clock', () => {
+        const h = dispatchHarness({ expectedNetworkId: 0 });
+
+        h.send('N1', { ...capturedLedgerClosed, network_id: 21337 });
+        h.send('N1', { ...capturedLedgerClosed, ledger_index: -5 });
+        h.send('N1', { ...capturedLedgerClosed, ledger_hash: 'not-a-ledger-hash' });
+
+        expect(h.ledgerClockReports).toEqual([]);
+    });
+
+    it('does not poison a real monotonic ledger clock from a one-node startup report', () => {
+        const ledgerClock = createLedgerClock();
+        const h = dispatchHarness({ ledgerClock, validationMaxLedgerLag: 256 });
+        const farFuture = capturedLedgerClosed.ledger_index + 5_000;
+
+        h.send('N1', { ...capturedLedgerClosed, ledger_index: farFuture });
+        expect(ledgerClock.current()).toBeNull();
+
+        h.send('N2', capturedLedgerClosed);
+        expect(ledgerClock.current()).toEqual({
+            ledgerIndex: capturedLedgerClosed.ledger_index,
+            observedAt: new Date(h.clock.ms),
+        });
+    });
+
+    it('feeds the agreed ledger, not an uncorroborated far-future report, to the ledger clock', () => {
+        const h = dispatchHarness({ validationMaxLedgerLag: 256 });
+        h.send('N1', capturedLedgerClosed);
+        h.send('N2', capturedLedgerClosed);
+        h.ledgerClockReports.length = 0;
+
+        const gap = capturedLedgerClosed.ledger_index + 5_000;
+        h.send('N1', { ...capturedLedgerClosed, ledger_index: gap });
+        expect(h.ledgerClockReports).toEqual([
+            { ledgerIndex: capturedLedgerClosed.ledger_index, observedAt: new Date(h.clock.ms) },
+        ]);
+
+        h.ledgerClockReports.length = 0;
+        h.send('N2', { ...capturedLedgerClosed, ledger_index: gap });
+        expect(h.ledgerClockReports).toEqual([{ ledgerIndex: gap, observedAt: new Date(h.clock.ms) }]);
     });
 
     it('advances the agreed index on a large gap only once a second node corroborates the far index', () => {

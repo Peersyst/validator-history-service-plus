@@ -199,6 +199,23 @@ describe('createAmendmentRefreshTask', () => {
         expect(r.snapshots).toEqual([snapshot(amendments)]);
     });
 
+    it('stores the first successful feature response without reading later urls', async () => {
+        const r = recorder();
+        const first = [feature({ name: 'First Catalog' })];
+        const later = [feature({ name: 'Later Catalog' })];
+        const fetch = scriptedFetch([
+            { kind: 'ok', amendments: first },
+            { kind: 'ok', amendments: later },
+        ]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+
+        await task.run(taskContext());
+
+        expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl]);
+        expect(r.snapshots).toEqual([snapshot(first)]);
+        expect(r.facts).toEqual([]);
+    });
+
     it('emits one fetch_failed event when every url has a transport failure', async () => {
         const r = recorder();
         const fetch = scriptedFetch([

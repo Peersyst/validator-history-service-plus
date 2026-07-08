@@ -103,9 +103,16 @@ function featureBody(mutator?: (body: Record<string, unknown>) => void): Record<
     return body;
 }
 
-function featuresRecord(body: Record<string, unknown>): Record<string, unknown> {
+function resultRecord(body: Record<string, unknown>): Record<string, unknown> {
     const result = asRecord(body.result);
-    const features = result === null ? null : asRecord(result.features);
+    if (result === null) {
+        throw new Error('fixture result must be an object');
+    }
+    return result;
+}
+
+function featuresRecord(body: Record<string, unknown>): Record<string, unknown> {
+    const features = asRecord(resultRecord(body).features);
     if (features === null) {
         throw new Error('fixture features must be an object');
     }
@@ -118,6 +125,14 @@ function featureEntry(body: Record<string, unknown>, key: string): Record<string
         throw new Error('fixture feature entry must be an object');
     }
     return entry;
+}
+
+function firstFeatureKey(body: Record<string, unknown>): string {
+    const key = Object.keys(featuresRecord(body))[0];
+    if (key === undefined) {
+        throw new Error('fixture needs at least one feature');
+    }
+    return key;
 }
 
 function fetchWithBody(body: unknown): ReturnType<typeof fetchFeatureRpc> {
@@ -162,6 +177,20 @@ describe('fetchFeatureRpc', () => {
         }
     });
 
+    it('does not require validated ledger metadata for feature catalog refresh', async () => {
+        const result = await fetchWithBody(
+            featureBody((draft) => {
+                delete resultRecord(draft).validated;
+                delete resultRecord(draft).ledger_index;
+            }),
+        );
+
+        expect(Result.isError(result)).toBe(false);
+        if (!Result.isError(result)) {
+            expect(result.value).toHaveLength(104);
+        }
+    });
+
     it('posts the public feature request body to the configured URL', async () => {
         const routed = requesterRouting({ feature: responseFor({ body: featureBody() }) });
 
@@ -182,39 +211,38 @@ describe('fetchFeatureRpc', () => {
     });
 
     it.each([
-        { name: 'non-record features', body: { result: { features: [] } } },
+        {
+            name: 'non-record features',
+            mutate: (body: Record<string, unknown>) => {
+                resultRecord(body).features = [];
+            },
+        },
         {
             name: 'invalid amendment-id key',
-            body: { result: { features: { invalid: { enabled: true, supported: true } } } },
+            mutate: (body: Record<string, unknown>) => {
+                resultRecord(body).features = { invalid: { enabled: true, supported: true } };
+            },
         },
         {
             name: 'non-boolean enabled',
-            body: {
-                result: {
-                    features: {
-                        '00C1FC4A53E60AB02C864641002B3172F38677E29C26C5406685179B37E1EDAC': {
-                            enabled: 'true',
-                            supported: true,
-                        },
-                    },
-                },
+            mutate: (body: Record<string, unknown>) => {
+                featureEntry(body, firstFeatureKey(body)).enabled = 'true';
+            },
+        },
+        {
+            name: 'missing supported',
+            mutate: (body: Record<string, unknown>) => {
+                delete featureEntry(body, firstFeatureKey(body)).supported;
             },
         },
         {
             name: 'non-boolean supported',
-            body: {
-                result: {
-                    features: {
-                        '00C1FC4A53E60AB02C864641002B3172F38677E29C26C5406685179B37E1EDAC': {
-                            enabled: true,
-                            supported: 1,
-                        },
-                    },
-                },
+            mutate: (body: Record<string, unknown>) => {
+                featureEntry(body, firstFeatureKey(body)).supported = 1;
             },
         },
-    ])('treats $name as invalid', async ({ body }) => {
-        const result = await fetchWithBody(body);
+    ])('treats $name as invalid', async ({ mutate }) => {
+        const result = await fetchWithBody(featureBody(mutate));
 
         expect(Result.isError(result)).toBe(true);
         if (Result.isError(result)) {
@@ -223,7 +251,11 @@ describe('fetchFeatureRpc', () => {
     });
 
     it('accepts an empty features record', async () => {
-        const result = await fetchWithBody({ result: { features: {} } });
+        const result = await fetchWithBody(
+            featureBody((draft) => {
+                resultRecord(draft).features = {};
+            }),
+        );
 
         expect(Result.isError(result)).toBe(false);
         if (!Result.isError(result)) {
@@ -233,7 +265,7 @@ describe('fetchFeatureRpc', () => {
 
     it('maps an oversized body to failed', async () => {
         const { requester } = requesterRouting({
-            feature: responseFor({ body: { result: { features: {} } }, contentLength: '1000001' }),
+            feature: responseFor({ body: featureBody(), contentLength: '1000001' }),
         });
 
         const result = await fetchFeatureRpc({ url: 'http://rpc.test', timeoutMs: 5000 }, requester);

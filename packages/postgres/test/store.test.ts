@@ -402,7 +402,9 @@ describeDb('observer store', () => {
     it('unl store records a snapshot and treats a same-sequence replay as a no-op', async () => {
         const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
         expect(Result.isOk(first)).toBe(true);
-        const replay = await store.unl.recordPublisherUnlSnapshot(unlSnapshot({ sourceUri: 'https://mirror.test/unl' }));
+        const replay = await store.unl.recordPublisherUnlSnapshot(
+            unlSnapshot({ sourceUri: 'https://mirror.test/unl' }),
+        );
         expect(Result.isOk(replay)).toBe(true);
         expect(await h.db.select().from(validator)).toHaveLength(0); // no entries, so no anchors
     });

@@ -6,6 +6,7 @@ import {
     type FactForTable,
 } from '@vhs-plus/facts';
 import { parseStreamMessage, type StreamName, type XrplStreamMessage } from '@vhs-plus/xrpl';
+import type { LedgerClockSink } from '../../runtime/ledger-clock.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import { streamMessageToFacts, type ValidationVerifier } from './facts.ts';
@@ -20,6 +21,7 @@ export interface MessageDispatchDeps {
     readonly health: StreamHealth;
     readonly deduper: ValidationDeduper;
     readonly ledgerQuorum: LedgerQuorum;
+    readonly ledgerClock: LedgerClockSink;
     readonly logger: Logger;
     readonly expectedNetworkId: number | null;
     readonly validationMaxLedgerLag: number;
@@ -50,7 +52,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             switch (result.kind) {
                 case 'message': {
                     // Ledger messages drive the agreed ledger index, so they run the quorum path where an
-                    // uncorroborated far-future report writes no ledger fact and moves no cutoff.
+                    // uncorroborated far-future report cannot feed the monotonic ledger clock.
                     if (result.message.type === 'ledger') {
                         dispatchLedgerMessage(node, result.message, arrivalTime);
                         return;
@@ -125,9 +127,9 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
 
     /**
      * Ledger messages set the agreed ledger index, which is the k-th highest index the connected nodes
-     * report (the quorum rule). A single untrusted node cannot move the cutoff: its far-future index is
-     * stored but only becomes the agreed index once at least k connections corroborate it, and the ledger
-     * fact is persisted only once its index is agreed. Rejection diagnostics from the converter always flow.
+     * report (the quorum rule). Ledger and validation fact gates use that value. The monotonic ledger clock
+     * uses the stricter clock-safe view so a one-node startup report cannot poison it before quorum self-heals.
+     * Rejection diagnostics from the converter always flow.
      */
     function dispatchLedgerMessage(
         node: NodePublicKey,
@@ -175,6 +177,13 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                 );
             }
             deps.ledgerQuorum.report(node, ledgerIndex);
+            const clockSafeAgreedLedgerIndex = deps.ledgerQuorum.clockSafeAgreedLedgerIndex();
+            if (clockSafeAgreedLedgerIndex !== null) {
+                deps.ledgerClock.reportAgreedLedger({
+                    ledgerIndex: clockSafeAgreedLedgerIndex,
+                    observedAt: arrivalTime,
+                });
+            }
         }
 
         // Every non-ledger fact (rejection diagnostics) is enqueued unconditionally. The ledger fact is

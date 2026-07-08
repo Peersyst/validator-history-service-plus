@@ -42,7 +42,8 @@ export interface Config {
     manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mainnet defaults to s1/s2
     manifestRpcMinIntervalMs: number; // MANIFEST_RPC_MIN_INTERVAL_MS (default 1000)
     manifestRpcTimeoutMs: number; // MANIFEST_RPC_TIMEOUT_MS (default 10000), per-request manifest RPC fetch timeout
-    negativeUnlRefreshIntervalMs: number; // NEGATIVE_UNL_REFRESH_INTERVAL_MS (default 300000)
+    negativeUnlCheckIntervalMs: number; // NEGATIVE_UNL_CHECK_INTERVAL_MS, alias NEGATIVE_UNL_REFRESH_INTERVAL_MS (default 5000)
+    negativeUnlRefreshGraceMs: number; // NEGATIVE_UNL_REFRESH_GRACE_MS, alias NEGATIVE_UNL_GRACE_PERIOD_MS (default 30000)
     amendmentRefreshIntervalMs: number; // AMENDMENT_REFRESH_INTERVAL_MS (default 3600000)
     ledgerStateRpcTimeoutMs: number; // LEDGER_STATE_RPC_TIMEOUT_MS (default 10000), negative-unl and feature reads
     version: string; // read from package.json
@@ -99,6 +100,19 @@ function parsePositiveInt(name: string, value: string | undefined, fallback: num
         throw new Error(`Invalid ${name} '${value}', expected a positive integer`);
     }
     return parsed;
+}
+
+function parsePositiveIntWithAlias(
+    name: string,
+    value: string | undefined,
+    aliasName: string,
+    aliasValue: string | undefined,
+    fallback: number,
+): number {
+    if (value !== undefined) {
+        return parsePositiveInt(name, value, fallback);
+    }
+    return parsePositiveInt(aliasName, aliasValue, fallback);
 }
 
 function parseNonNegativeInt(name: string, value: string | undefined, fallback: number): number {
@@ -447,10 +461,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             1000,
         ),
         manifestRpcTimeoutMs: parsePositiveInt('MANIFEST_RPC_TIMEOUT_MS', env.MANIFEST_RPC_TIMEOUT_MS, 10000),
-        negativeUnlRefreshIntervalMs: parsePositiveInt(
+        negativeUnlCheckIntervalMs: parsePositiveIntWithAlias(
+            'NEGATIVE_UNL_CHECK_INTERVAL_MS',
+            env.NEGATIVE_UNL_CHECK_INTERVAL_MS,
             'NEGATIVE_UNL_REFRESH_INTERVAL_MS',
             env.NEGATIVE_UNL_REFRESH_INTERVAL_MS,
-            300000,
+            5000,
+        ),
+        negativeUnlRefreshGraceMs: parsePositiveIntWithAlias(
+            'NEGATIVE_UNL_REFRESH_GRACE_MS',
+            env.NEGATIVE_UNL_REFRESH_GRACE_MS,
+            'NEGATIVE_UNL_GRACE_PERIOD_MS',
+            env.NEGATIVE_UNL_GRACE_PERIOD_MS,
+            30000,
         ),
         amendmentRefreshIntervalMs: parsePositiveInt(
             'AMENDMENT_REFRESH_INTERVAL_MS',

@@ -22,12 +22,16 @@ function entry(validatorMasterKey: ValidatorMasterPublicKey, firstLedgerSequence
     return { validatorMasterKey, firstLedgerSequence: firstLedgerSequence as LedgerIndex };
 }
 
-function snapshot(entries: readonly NegativeUnlEntryObservation[] = []): NegativeUnlSnapshotObservation {
+function snapshot(
+    entries: readonly NegativeUnlEntryObservation[] = [],
+    over: Partial<NegativeUnlSnapshotObservation> = {},
+): NegativeUnlSnapshotObservation {
     return {
         ledgerIndex: 1024 as LedgerIndex,
         ledgerCloseTime,
         observedAt,
         entries,
+        ...over,
     };
 }
 
@@ -95,7 +99,63 @@ describe('decideNegativeUnlTransitions', () => {
         expect(d).toEqual({
             closes: [],
             opens: [],
-            conflicts: [{ validatorMasterKey: 'VA', observedFromIndex: 250, openFromIndex: 300 }],
+            conflicts: [
+                { kind: 'entry_before_open', validatorMasterKey: 'VA', observedFromIndex: 250, openFromIndex: 300 },
+            ],
+        });
+    });
+
+    it('surfaces a conflict without closing when absence is from a ledger before the open interval', () => {
+        const d = decideNegativeUnlTransitions(snapshot([], { ledgerIndex: 250 as LedgerIndex }), [open('VA', 300)]);
+        expect(d).toEqual({
+            closes: [],
+            opens: [],
+            conflicts: [
+                {
+                    kind: 'stale_absence_before_open',
+                    validatorMasterKey: 'VA',
+                    snapshotLedgerIndex: 250,
+                    openFromIndex: 300,
+                },
+            ],
+        });
+    });
+
+    it('treats the whole snapshot as stale when it predates any open interval', () => {
+        const d = decideNegativeUnlTransitions(snapshot([], { ledgerIndex: 250 as LedgerIndex }), [
+            open('VA', 100),
+            open('VB', 300),
+        ]);
+        expect(d).toEqual({
+            closes: [],
+            opens: [],
+            conflicts: [
+                {
+                    kind: 'stale_absence_before_open',
+                    validatorMasterKey: 'VB',
+                    snapshotLedgerIndex: 250,
+                    openFromIndex: 300,
+                },
+            ],
+        });
+    });
+
+    it('leaves intervals untouched when a stale whole snapshot still contains entries', () => {
+        const d = decideNegativeUnlTransitions(
+            snapshot([entry(validatorA, 100), entry(validatorC, 240)], { ledgerIndex: 250 as LedgerIndex }),
+            [open('VA', 100), open('VB', 300)],
+        );
+        expect(d).toEqual({
+            closes: [],
+            opens: [],
+            conflicts: [
+                {
+                    kind: 'stale_absence_before_open',
+                    validatorMasterKey: 'VB',
+                    snapshotLedgerIndex: 250,
+                    openFromIndex: 300,
+                },
+            ],
         });
     });
 
@@ -118,7 +178,9 @@ describe('decideNegativeUnlTransitions', () => {
                 { validatorMasterKey: 'VD', disabledFromIndex: 450 },
                 { validatorMasterKey: 'VB', disabledFromIndex: 210 },
             ],
-            conflicts: [{ validatorMasterKey: 'VE', observedFromIndex: 480, openFromIndex: 500 }],
+            conflicts: [
+                { kind: 'entry_before_open', validatorMasterKey: 'VE', observedFromIndex: 480, openFromIndex: 500 },
+            ],
         });
     });
 

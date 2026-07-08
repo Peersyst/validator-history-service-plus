@@ -47,7 +47,8 @@ describe('config', () => {
         expect(config.manifestRpcUrls).toEqual(['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234']);
         expect(config.manifestRpcMinIntervalMs).toBe(1000);
         expect(config.manifestRpcTimeoutMs).toBe(10000);
-        expect(config.negativeUnlRefreshIntervalMs).toBe(300000);
+        expect(config.negativeUnlCheckIntervalMs).toBe(5000);
+        expect(config.negativeUnlRefreshGraceMs).toBe(30000);
         expect(config.amendmentRefreshIntervalMs).toBe(3600000);
         expect(config.ledgerStateRpcTimeoutMs).toBe(10000);
     });
@@ -279,9 +280,10 @@ describe('config', () => {
             MANIFEST_RPC_URLS: 'https://rpc1.example, https://rpc2.example',
             MANIFEST_RPC_MIN_INTERVAL_MS: '12',
             MANIFEST_RPC_TIMEOUT_MS: '13',
-            NEGATIVE_UNL_REFRESH_INTERVAL_MS: '14',
-            AMENDMENT_REFRESH_INTERVAL_MS: '15',
-            LEDGER_STATE_RPC_TIMEOUT_MS: '16',
+            NEGATIVE_UNL_CHECK_INTERVAL_MS: '14',
+            NEGATIVE_UNL_REFRESH_GRACE_MS: '15',
+            AMENDMENT_REFRESH_INTERVAL_MS: '16',
+            LEDGER_STATE_RPC_TIMEOUT_MS: '17',
         });
 
         expect(config.unlPublishers).toEqual([
@@ -293,9 +295,10 @@ describe('config', () => {
         expect(config.manifestRpcUrls).toEqual(['https://rpc1.example', 'https://rpc2.example']);
         expect(config.manifestRpcMinIntervalMs).toBe(12);
         expect(config.manifestRpcTimeoutMs).toBe(13);
-        expect(config.negativeUnlRefreshIntervalMs).toBe(14);
-        expect(config.amendmentRefreshIntervalMs).toBe(15);
-        expect(config.ledgerStateRpcTimeoutMs).toBe(16);
+        expect(config.negativeUnlCheckIntervalMs).toBe(14);
+        expect(config.negativeUnlRefreshGraceMs).toBe(15);
+        expect(config.amendmentRefreshIntervalMs).toBe(16);
+        expect(config.ledgerStateRpcTimeoutMs).toBe(17);
     });
 
     it('rejects a non-positive MANIFEST_RPC_TIMEOUT_MS', () => {
@@ -305,7 +308,47 @@ describe('config', () => {
         );
     });
 
-    it('rejects zero, negative, or junk NEGATIVE_UNL_REFRESH_INTERVAL_MS', () => {
+    it('uses NEGATIVE_UNL_REFRESH_INTERVAL_MS as a check interval alias when the new name is absent', () => {
+        const config = loadConfig({ ...baseEnv, NEGATIVE_UNL_REFRESH_INTERVAL_MS: '14' });
+        expect(config.negativeUnlCheckIntervalMs).toBe(14);
+    });
+
+    it('lets NEGATIVE_UNL_CHECK_INTERVAL_MS win over the old refresh interval alias', () => {
+        const config = loadConfig({
+            ...baseEnv,
+            NEGATIVE_UNL_CHECK_INTERVAL_MS: '15',
+            NEGATIVE_UNL_REFRESH_INTERVAL_MS: '14',
+        });
+        expect(config.negativeUnlCheckIntervalMs).toBe(15);
+    });
+
+    it('uses NEGATIVE_UNL_GRACE_PERIOD_MS as a grace period alias when the new name is absent', () => {
+        const config = loadConfig({ ...baseEnv, NEGATIVE_UNL_GRACE_PERIOD_MS: '25000' });
+        expect(config.negativeUnlRefreshGraceMs).toBe(25000);
+    });
+
+    it('lets NEGATIVE_UNL_REFRESH_GRACE_MS win over the old grace period alias', () => {
+        const config = loadConfig({
+            ...baseEnv,
+            NEGATIVE_UNL_REFRESH_GRACE_MS: '26000',
+            NEGATIVE_UNL_GRACE_PERIOD_MS: '25000',
+        });
+        expect(config.negativeUnlRefreshGraceMs).toBe(26000);
+    });
+
+    it('rejects zero, negative, or junk NEGATIVE_UNL_CHECK_INTERVAL_MS', () => {
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_CHECK_INTERVAL_MS: '0' })).toThrow(
+            /Invalid NEGATIVE_UNL_CHECK_INTERVAL_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_CHECK_INTERVAL_MS: '-1' })).toThrow(
+            /Invalid NEGATIVE_UNL_CHECK_INTERVAL_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_CHECK_INTERVAL_MS: 'junk' })).toThrow(
+            /Invalid NEGATIVE_UNL_CHECK_INTERVAL_MS/,
+        );
+    });
+
+    it('rejects zero, negative, or junk NEGATIVE_UNL_REFRESH_INTERVAL_MS alias', () => {
         expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_REFRESH_INTERVAL_MS: '0' })).toThrow(
             /Invalid NEGATIVE_UNL_REFRESH_INTERVAL_MS/,
         );
@@ -314,6 +357,30 @@ describe('config', () => {
         );
         expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_REFRESH_INTERVAL_MS: 'junk' })).toThrow(
             /Invalid NEGATIVE_UNL_REFRESH_INTERVAL_MS/,
+        );
+    });
+
+    it('rejects zero, negative, or junk NEGATIVE_UNL_REFRESH_GRACE_MS', () => {
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_REFRESH_GRACE_MS: '0' })).toThrow(
+            /Invalid NEGATIVE_UNL_REFRESH_GRACE_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_REFRESH_GRACE_MS: '-1' })).toThrow(
+            /Invalid NEGATIVE_UNL_REFRESH_GRACE_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_REFRESH_GRACE_MS: 'junk' })).toThrow(
+            /Invalid NEGATIVE_UNL_REFRESH_GRACE_MS/,
+        );
+    });
+
+    it('rejects zero, negative, or junk NEGATIVE_UNL_GRACE_PERIOD_MS alias', () => {
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_GRACE_PERIOD_MS: '0' })).toThrow(
+            /Invalid NEGATIVE_UNL_GRACE_PERIOD_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_GRACE_PERIOD_MS: '-1' })).toThrow(
+            /Invalid NEGATIVE_UNL_GRACE_PERIOD_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, NEGATIVE_UNL_GRACE_PERIOD_MS: 'junk' })).toThrow(
+            /Invalid NEGATIVE_UNL_GRACE_PERIOD_MS/,
         );
     });
 

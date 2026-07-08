@@ -1,5 +1,5 @@
 import { parseValidatorMasterPublicKey, Result, type ValidatorMasterPublicKey } from '@vhs-plus/domain';
-import { IdentityIngestionEventReason, type Fact } from '@vhs-plus/facts';
+import type { Fact } from '@vhs-plus/facts';
 import type { RawValidationMessage } from '@vhs-plus/xrpl';
 import type { ManifestBackfill, SigningKeyResolver, ValidationManifestEvidence } from './identity.ts';
 
@@ -10,7 +10,8 @@ import type { ManifestBackfill, SigningKeyResolver, ValidationManifestEvidence }
  *
  *   1. the signature-verified signing-key cache (a master learned from a verified manifest),
  *   2. a signature-verified manifest carried on this validation whose signing key matches it,
- *   3. the unverified wire `master_key`, used only as a fallback when no verified mapping exists yet;
+ *   3. the validation public key itself as a self-signed fallback when no distinct master claim exists,
+ *   4. a distinct unverified wire `master_key`, used only as a fallback when no verified mapping exists yet;
  *      that fallback also warms a manifest backfill so later copies resolve from verified evidence.
  *
  * Pure and IO-free: it decides attribution and which diagnostics to emit, but never persists, never
@@ -56,22 +57,29 @@ export function resolveValidatorMasterKey(
         if (Result.isError(masterKey)) {
             return { kind: 'rejected', facts: [deps.rejectValidation('invalid_master_key')] };
         }
-        // No verified mapping yet: attribute to the claim (best available evidence) and warm the
-        // verified mapping for future validations. The enqueue is silent, no diagnostic here.
+        const validationMasterKey = validationPublicKeyAsMasterKey(raw);
+        if (validationMasterKey === masterKey.value) {
+            return { kind: 'accepted', masterKey: masterKey.value, mismatch: null };
+        }
+
+        // No verified mapping yet and the relayed claim is distinct from the validation key: attribute to
+        // the claim (best available evidence) and warm the verified mapping for future validations. The
+        // enqueue is silent, no diagnostic here.
         deps.manifestBackfill?.enqueue(raw.validationPublicKey);
         return { kind: 'accepted', masterKey: masterKey.value, mismatch: null };
     }
 
-    // Unresolved: no verified mapping and no claim. Enqueue a backfill attempt and emit the
-    // diagnostic only once per backoff window (enqueue returns true only for a new attempt window),
-    // so an uncached masterless validator does not flood one event per relayed copy.
-    if (deps.manifestBackfill === undefined || !deps.manifestBackfill.enqueue(raw.validationPublicKey)) {
-        return { kind: 'rejected', facts: [] };
+    // With no verified mapping and no wire claim, treat the validation key as a self-signed master key.
+    // Public streams commonly omit master_key for this shape, so this stays accepted without a backfill.
+    return { kind: 'accepted', masterKey: validationPublicKeyAsMasterKey(raw), mismatch: null };
+}
+
+function validationPublicKeyAsMasterKey(raw: RawValidationMessage): ValidatorMasterPublicKey {
+    const masterKey = parseValidatorMasterPublicKey(raw.validationPublicKey);
+    if (Result.isError(masterKey)) {
+        throw new Error('parsed validation public key failed validator master key parse');
     }
-    return {
-        kind: 'rejected',
-        facts: [deps.rejectValidation(IdentityIngestionEventReason.unresolvedSigningKey)],
-    };
+    return masterKey.value;
 }
 
 // Attribute to the master proven by verified evidence (the signing-key cache or a verified manifest).

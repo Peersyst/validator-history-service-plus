@@ -7,6 +7,7 @@ import {
     type StreamEndpointCandidate,
     type XrplStreamClient,
 } from '@vhs-plus/xrpl';
+import type { LedgerClockSnapshot } from '../../../src/runtime/ledger-clock.ts';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import { createStreamCandidateRegistry } from '../../../src/workers/streams/registry.ts';
 import { createStreamHealth } from '../../../src/workers/streams/health.ts';
@@ -269,6 +270,8 @@ function harness(
     const registry = createStreamCandidateRegistry();
     const health = createStreamHealth();
     const facts: Fact[] = [];
+    const ledgerClockReports: LedgerClockSnapshot[] = [];
+    let ledgerClockClears = 0;
     const warns: LogFields[] = [];
     const errors: ErrorLogFields[] = [];
     let enqueueError: Error | null = null;
@@ -308,6 +311,14 @@ function harness(
         health,
         deduper: createValidationDeduper(),
         ledgerQuorum: createLedgerQuorum({ hotWindowLedgers: options.validationHotWindowLedgers ?? 1024 }),
+        ledgerClock: {
+            reportAgreedLedger: (snapshot) => {
+                ledgerClockReports.push(snapshot);
+            },
+            clear: () => {
+                ledgerClockClears++;
+            },
+        },
         logger,
         now: () => new Date(clock.ms),
         endpointDefaults: { protocols: ['wss'], ports: options.ports ?? [443] },
@@ -349,6 +360,8 @@ function harness(
         registry,
         health,
         facts,
+        ledgerClockReports,
+        ledgerClockClears: () => ledgerClockClears,
         warns,
         errors,
         settle,
@@ -381,6 +394,7 @@ describe('stream supervisor', () => {
             await h.supervisor.stop();
             expect(h.store.bulkCloses).toHaveLength(2);
             expect(h.store.bulkCloses[1]).toMatchObject({ reason: 'observer_shutdown' });
+            expect(h.ledgerClockClears()).toBe(1);
         } finally {
             jest.useRealTimers();
         }
@@ -516,6 +530,65 @@ describe('stream supervisor', () => {
             expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
             // The health tracker saw the dispatched ledger message.
             expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).not.toBeNull();
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('forwards active stream ledger quorum updates to the ledger clock', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.client.script('wss://45.55.10.2:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1'), candidate('N2', '45.55.10.2')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const first = connectionFor(h.client, '45.55.10.1');
+            const second = connectionFor(h.client, '45.55.10.2');
+
+            first.callbacks.onMessage(capturedLedgerClosed);
+            expect(h.ledgerClockReports).toEqual([]);
+
+            second.callbacks.onMessage(capturedLedgerClosed);
+
+            expect(h.ledgerClockReports).toEqual([
+                { ledgerIndex: capturedLedgerClosed.ledger_index, observedAt: new Date('2026-07-01T00:00:00.000Z') },
+            ]);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('does not advance the ledger clock from a disconnected lower reporter eviction', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ validationMaxLedgerLag: 256 });
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.client.script('wss://45.55.10.2:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1'), candidate('N2', '45.55.10.2')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const lower = connectionFor(h.client, '45.55.10.1');
+            const higher = connectionFor(h.client, '45.55.10.2');
+
+            const base = capturedLedgerClosed.ledger_index;
+            const farFuture = base + 5_000;
+            lower.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: base });
+            higher.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: farFuture });
+            expect(h.ledgerClockReports.map((report) => report.ledgerIndex)).toEqual([base]);
+            h.ledgerClockReports.length = 0;
+
+            lower.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.settle();
+
+            expect(h.ledgerClockReports).toEqual([]);
 
             await h.supervisor.stop();
         } finally {

@@ -51,6 +51,33 @@ describe('ledger quorum', () => {
         });
     });
 
+    describe('clockSafeAgreedLedgerIndex', () => {
+        it('waits for two current reports before exposing an index to monotonic clocks', () => {
+            const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
+
+            quorum.report(node('N1'), 10_000_000);
+            expect(quorum.agreedLedgerIndex()).toBe(10_000_000);
+            expect(quorum.clockSafeAgreedLedgerIndex()).toBeNull();
+
+            quorum.report(node('N2'), 100);
+            expect(quorum.agreedLedgerIndex()).toBe(100);
+            expect(quorum.clockSafeAgreedLedgerIndex()).toBe(100);
+        });
+
+        it('returns null after eviction leaves fewer than two current reports', () => {
+            const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
+
+            quorum.report(node('N1'), 100);
+            quorum.report(node('N2'), 100);
+            expect(quorum.clockSafeAgreedLedgerIndex()).toBe(100);
+
+            quorum.evict(node('N2'));
+
+            expect(quorum.agreedLedgerIndex()).toBe(100);
+            expect(quorum.clockSafeAgreedLedgerIndex()).toBeNull();
+        });
+    });
+
     describe('agreed-index stability on eviction', () => {
         it('keeps the last agreed index when eviction empties the map', () => {
             const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });

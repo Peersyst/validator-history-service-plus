@@ -46,34 +46,33 @@ describe('decideAmendmentStatusTransitions', () => {
         ]);
     });
 
-    it('emits for enabled flips, supported flips, and both flips as one row', () => {
-        const enabled = decideAmendmentStatusTransitions(
+    it('emits for enabled flips', () => {
+        const d = decideAmendmentStatusTransitions(
             snapshot([feature(amendmentA, { enabled: true, supported: true })]),
             latest([[amendmentA, { enabled: false, supported: true }]]),
         );
-        const supported = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA, { enabled: true, supported: true })]),
-            latest([[amendmentA, { enabled: true, supported: false }]]),
-        );
-        const both = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA, { enabled: true, supported: true })]),
-            latest([[amendmentA, { enabled: false, supported: false }]]),
-        );
 
-        expect(enabled).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: true, supported: true }]);
-        expect(supported).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: true, supported: true }]);
-        expect(both).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: true, supported: true }]);
+        expect(d).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: true, supported: true }]);
     });
 
-    it('emits nothing for identical status', () => {
+    it('emits for supported flips', () => {
         const d = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA, { enabled: true, supported: false })]),
+            snapshot([feature(amendmentA, { enabled: true, supported: true })]),
             latest([[amendmentA, { enabled: true, supported: false }]]),
+        );
+
+        expect(d).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: true, supported: true }]);
+    });
+
+    it('emits nothing for identical enabled and supported status', () => {
+        const d = decideAmendmentStatusTransitions(
+            snapshot([feature(amendmentA, { enabled: true, supported: true })]),
+            latest([[amendmentA, { enabled: true, supported: true }]]),
         );
         expect(d).toEqual([]);
     });
 
-    it('counts nullable latest columns as different from booleans', () => {
+    it('counts nullable latest enabled as different from booleans', () => {
         const d = decideAmendmentStatusTransitions(
             snapshot([
                 feature(amendmentA, { enabled: false, supported: true }),
@@ -81,7 +80,7 @@ describe('decideAmendmentStatusTransitions', () => {
             ]),
             latest([
                 [amendmentA, { enabled: null, supported: true }],
-                [amendmentB, { enabled: true, supported: null }],
+                [amendmentB, { enabled: null, supported: false }],
             ]),
         );
         expect(d).toEqual([
@@ -90,10 +89,18 @@ describe('decideAmendmentStatusTransitions', () => {
         ]);
     });
 
+    it('counts nullable latest supported as different from observed booleans', () => {
+        const d = decideAmendmentStatusTransitions(
+            snapshot([feature(amendmentA, { enabled: true, supported: false })]),
+            latest([[amendmentA, { enabled: true, supported: null }]]),
+        );
+        expect(d).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: true, supported: false }]);
+    });
+
     it('does not treat name difference alone as a status change', () => {
         const d = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA, { name: 'Known Name', enabled: true, supported: false })]),
-            latest([[amendmentA, { enabled: true, supported: false }]]),
+            snapshot([feature(amendmentA, { name: 'Known Name', enabled: true, supported: true })]),
+            latest([[amendmentA, { enabled: true, supported: true }]]),
         );
         expect(d).toEqual([]);
     });

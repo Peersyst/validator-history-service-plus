@@ -1,6 +1,6 @@
 import { ledgerIndexToNumber, type LedgerIndex } from './values/ledger-index.ts';
 
-/** XRPL amendment vote cadence. Validators publish flag-ledger signals at Flag Ledger - 1. */
+/** XRPL flag ledger cadence. Validators publish amendment signals at Flag Ledger - 1. */
 export const FLAG_LEDGER_INTERVAL = 256;
 
 /** Return true for validation messages whose ledger is immediately before a flag ledger. */
