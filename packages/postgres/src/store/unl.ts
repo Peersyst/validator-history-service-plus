@@ -7,7 +7,7 @@ import {
     type ObserverStoreError,
 } from '../errors.ts';
 import { recordNegativeUnlSnapshot, recordPublisherUnlSnapshot } from '../repositories/unl.ts';
-import { runStoreOp } from './run-store-op.ts';
+import { runOp } from './op.ts';
 
 /** The UNL-facing Postgres write surface. Snapshot writes are transactional and not queued. */
 export interface PostgresUnlStore {
@@ -29,7 +29,7 @@ export function createPostgresUnlStore(db: Db): PostgresUnlStore {
             }
         },
         recordNegativeUnlSnapshot(snapshot) {
-            return runStoreOp('recordNegativeUnlSnapshot', () => recordNegativeUnlSnapshot(db, snapshot));
+            return runOp('recordNegativeUnlSnapshot', () => recordNegativeUnlSnapshot(db, snapshot));
         },
     };
 }

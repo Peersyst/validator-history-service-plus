@@ -68,7 +68,7 @@ export interface NegativeUnlDecision {
  * open intervals from persistence. Validator identities are canonical master key strings on the
  * persistence-facing side. Absence from a pinned read closes an open interval at that ledger, while
  * re-entry at a later FirstLedgerSequence closes the old interval at the new observed boundary and
- * opens a new one. Earlier observed evidence is quarantined as a conflict so the stored interval
+ * opens a new one. Earlier observed evidence is returned as a conflict so the stored interval
  * stays untouched.
  */
 export function decideNegativeUnlTransitions(

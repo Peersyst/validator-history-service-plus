@@ -608,7 +608,7 @@ describeDb('repositories', () => {
             expect(await h.db.select().from(amendmentVote)).toHaveLength(0);
         });
 
-        it('recordAmendmentVoteObservations quarantines a same-flag contradiction, first evidence wins', async () => {
+        it('recordAmendmentVoteObservations records a same-flag conflict, first evidence wins', async () => {
             await amendments.recordAmendmentVoteObservations(h.db, [
                 {
                     validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
@@ -634,7 +634,7 @@ describeDb('repositories', () => {
             expect(firstRow(events).reason).toBe('amendment_vote_conflict');
         });
 
-        it('recordAmendmentVoteObservations quarantines an in-batch same-flag contradiction', async () => {
+        it('recordAmendmentVoteObservations records an in-batch same-flag conflict', async () => {
             await amendments.recordAmendmentVoteObservations(h.db, [
                 {
                     validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
@@ -895,7 +895,7 @@ describeDb('repositories', () => {
             expect(firstRow(rows).revoked).toBe(true);
         });
 
-        it('appendManifests replays exact rows and quarantines conflicting sequence evidence', async () => {
+        it('appendManifests replays exact rows and records conflicting sequence evidence', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             const row = { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK', revoked: false };
             await manifests.appendManifests(h.db, [row]);
@@ -967,7 +967,7 @@ describeDb('repositories', () => {
             expect(firstRow(rows).signingKey).toBe('SK');
             expect(firstRow(rows).domain).toBe('example.com');
             expect(firstRow(rows).manifestHex).toBe('AB');
-            // The superseded FORGED claim is displaced, so its sighting leaves as a quarantine event.
+            // The superseded FORGED claim is displaced, so its sighting leaves as a conflict event.
             const events = await h.db.select().from(collectorEvent);
             expect(events).toHaveLength(1);
             expect(firstRow(events).reason).toBe('manifest_conflict');
@@ -1005,7 +1005,7 @@ describeDb('repositories', () => {
             expect(firstRow(events).reason).toBe('manifest_conflict');
         });
 
-        it('appendManifests quarantines in-batch unverified claims superseded by verified evidence', async () => {
+        it('appendManifests records conflicts for superseded in-batch unverified claims', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             const claim = { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'FORGED', revoked: false };
             const claimReplay = { ...claim };
@@ -1030,7 +1030,7 @@ describeDb('repositories', () => {
             expect(events.every((event) => event.reason === 'manifest_conflict')).toBe(true);
         });
 
-        it('appendManifests quarantines an in-batch conflicting duplicate and keeps the first row', async () => {
+        it('appendManifests records a conflict for an in-batch duplicate and keeps the first row', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await manifests.appendManifests(h.db, [
                 { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK', revoked: false },
@@ -1116,7 +1116,7 @@ describeDb('repositories', () => {
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).signingKey).toBe('SK');
             expect(firstRow(rows).manifestHex).toBe('AB');
-            // The quarantined claim's earlier timestamp leaves with the claim; the verified sighting stays.
+            // The displaced claim's earlier timestamp leaves with the claim; the verified sighting stays.
             expect(firstRow(rows).observedAt).toEqual(t2);
             const events = await h.db.select().from(collectorEvent);
             expect(events).toHaveLength(1);
@@ -1209,7 +1209,7 @@ describeDb('repositories', () => {
             expect(firstRow(splitEvents).observedAt).toEqual(t1);
         });
 
-        it('appendManifests quarantines the persisted claim a cross-batch verified supersede displaces', async () => {
+        it('appendManifests records a conflict for the persisted claim displaced by a verified supersede', async () => {
             const t1 = new Date('2026-01-01T00:00:00.000Z');
             const t2 = new Date('2026-01-02T00:00:00.000Z');
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
@@ -1921,7 +1921,7 @@ describeDb('repositories', () => {
             expect(rows.every((row) => row.disabledToTime?.toISOString() === '2026-01-01T00:03:00.000Z')).toBe(true);
         });
 
-        it('recordNegativeUnlSnapshot quarantines stale absence before an open interval', async () => {
+        it('recordNegativeUnlSnapshot records stale absence before an open interval as a conflict', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: validatorIdA, firstSeen: new Date() }]);
             await unl.openNegativeUnl(h.db, [{ validatorMasterKey: validatorIdA, disabledFromIndex: 200 }]);
 
@@ -1999,7 +1999,7 @@ describeDb('repositories', () => {
             ).toBe(true);
         });
 
-        it('recordNegativeUnlSnapshot quarantines a conflict and leaves the interval untouched', async () => {
+        it('recordNegativeUnlSnapshot records a conflict and leaves the interval untouched', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: validatorIdA, firstSeen: new Date() }]);
             await unl.openNegativeUnl(h.db, [{ validatorMasterKey: validatorIdA, disabledFromIndex: 200 }]);
 
@@ -2283,7 +2283,7 @@ describeDb('repositories', () => {
             expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
         });
 
-        it('recordValidatorStatusObservations quarantines an in-batch same-flag version contradiction', async () => {
+        it('recordValidatorStatusObservations records an in-batch same-flag version conflict', async () => {
             const base = {
                 validatorMasterKey: masterKey,
                 flagLedgerIndex: ledgerIndex(512),

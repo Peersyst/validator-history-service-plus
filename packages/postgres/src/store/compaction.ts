@@ -7,7 +7,7 @@ import {
     type OpsPruneSummary,
     type ValidationCompactionSummary,
 } from '../repositories/compaction.ts';
-import { runStoreOp } from './run-store-op.ts';
+import { runOp } from './op.ts';
 
 /** The retention-facing Postgres write surface, driven directly from a scheduler tick. */
 export interface PostgresCompactionStore {
@@ -25,10 +25,10 @@ export interface PostgresCompactionStore {
 export function createPostgresCompactionStore(db: Db): PostgresCompactionStore {
     return {
         runValidationCompaction(opts) {
-            return runStoreOp('runValidationCompaction', () => runValidationCompaction(db, opts));
+            return runOp('runValidationCompaction', () => runValidationCompaction(db, opts));
         },
         pruneOps(opts) {
-            return runStoreOp('pruneOps', () => pruneOps(db, opts));
+            return runOp('pruneOps', () => pruneOps(db, opts));
         },
     };
 }

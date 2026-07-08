@@ -151,7 +151,7 @@ export async function closeNegativeUnl(
     }
 }
 
-/** Record one pinned NegativeUNL read in one transaction: anchor, load, decide, close-then-open, quarantine. */
+/** Record one pinned NegativeUNL read in one transaction: anchor, load, decide, close-then-open, record conflicts. */
 export async function recordNegativeUnlSnapshot(db: Db, snapshot: NegativeUnlSnapshotObservation): Promise<void> {
     await db.transaction(async (tx) => {
         await insertValidatorIdentities(

@@ -7,7 +7,7 @@ import { PostgresOperationFailedError, type ObserverStoreError } from '../errors
  * repository already returns a Result, or that must map their own typed errors first, keep their own
  * try/catch instead of routing through this.
  */
-export async function runStoreOp<T>(operation: string, run: () => Promise<T>): Promise<Result<T, ObserverStoreError>> {
+export async function runOp<T>(operation: string, run: () => Promise<T>): Promise<Result<T, ObserverStoreError>> {
     try {
         return Result.ok(await run());
     } catch (cause: unknown) {

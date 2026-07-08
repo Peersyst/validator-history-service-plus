@@ -27,7 +27,7 @@ export interface SigningKeyResolverSnapshotRow {
 }
 
 // A persisted blobless manifest claim, pre-read for observability before a cross-batch verified
-// supersede overwrites it, so the displaced identity's sighting can still leave a quarantine event.
+// supersede overwrites it, so the displaced identity's sighting can still be recorded as a conflict event.
 interface PersistedManifestClaim {
     readonly masterKey: string;
     readonly seq: number;
@@ -65,11 +65,11 @@ export function toManifestValidatorAnchors(ms: readonly ManifestObservation[]): 
  * persistence. In-batch duplicates are folded first (a multi-row `ON CONFLICT DO UPDATE` with
  * duplicate arbiter keys is a PostgreSQL cardinality violation), then the replay predicate rides the
  * conflict branch itself so a concurrent writer cannot slip conflicting evidence past a pre-check.
- * Rows that hit conflict and fail the predicate are quarantined as collector events, with one
+ * Rows that hit conflict and fail the predicate are recorded as collector events, with one
  * exception: verified evidence (non-null manifest hex) supersedes a persisted blobless claim rather
- * than being quarantined by it. That cross-batch supersede in turn quarantines the displaced persisted
+ * than being rejected by it. That cross-batch supersede in turn records the displaced persisted
  * claim as a manifest_conflict event carrying the claim's own sighting, so a silently overwritten
- * changelog fact is as loud as the in-batch quarantine in foldManifestRows. The claim is pre-read
+ * changelog fact is as visible as the in-batch conflict in foldManifestRows. The claim is pre-read
  * before the upsert for observability only: the conflict-branch predicate stays the persistence gate
  * and writtenKeys confirms the row was actually taken, so a concurrent-writer race can at most miss an
  * event, never corrupt the row. The result splits original input rows by accepted or replayed evidence
@@ -85,7 +85,7 @@ export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<A
     const supersededClaimEvents: CollectorEvent[] = [];
     if (folded.rows.length > 0) {
         // Snapshot the persisted blobless claims a verified supersede in this batch would silently
-        // overwrite, read before the upsert so the displaced claim's sighting can leave a quarantine
+        // overwrite, read before the upsert so the displaced claim's sighting can leave a conflict
         // event behind. Observability only: the upsert's conflict-branch predicate is the persistence
         // gate, so a stale snapshot from a concurrent-writer race can at most miss an event.
         const verifiedRows = folded.rows.filter((row) => (row.manifestHex ?? null) !== null);
@@ -101,7 +101,7 @@ export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<A
                 // observed_at needs a stricter supersede guard than its sibling fields. The sibling
                 // fields can key their supersede on nullity alone because a pure replay leaves their
                 // values identical either way, but observed_at genuinely differs: a supersede adopts
-                // the verified evidence's sighting (the quarantined claim's timestamp leaves with the
+                // the verified evidence's sighting (the displaced claim's timestamp leaves with the
                 // claim) only when the identity fields actually diverge, while a replay (matching
                 // fields, incoming blob just coalescing in) keeps the earliest sighting via least(...).
                 // That extra divergence check makes the final row order-independent across batches,
@@ -139,7 +139,7 @@ export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<A
         for (const claim of supersedableClaims) {
             const key = manifestRowKey(claim.masterKey, claim.seq);
             const verified = verifiedByKey.get(key);
-            // Quarantine a displaced claim only when the upsert actually took the row (writtenKeys) and
+            // Record a displaced claim only when the upsert actually took the row (writtenKeys) and
             // the incoming identity diverged from it. A matching-field replay just coalesced the blob in
             // and left the claim's identity intact, so it is not a conflict and leaves no event.
             if (verified === undefined || !writtenKeys.has(key)) continue;
@@ -153,7 +153,7 @@ export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<A
             );
         }
     }
-    await quarantine(db, [
+    await recordCollectorEvents(db, [
         ...conflicts.map((row) =>
             identityIngestionRejection({
                 observedAt: row.observedAt,
@@ -211,11 +211,6 @@ export async function loadSigningKeyResolverSnapshot(db: Db): Promise<SigningKey
 
 // Private DB helpers
 //
-async function quarantine(db: Db, events: readonly CollectorEvent[]): Promise<void> {
-    if (events.length === 0) return;
-    await recordCollectorEvents(db, events);
-}
-
 /**
  * Pre-read the persisted blobless manifest claims (null hex) that verified evidence in this batch
  * could displace. The inArray bounds form a cartesian superset of the wanted (master_key, seq) pairs,
@@ -250,15 +245,15 @@ async function loadSupersedableManifestClaims(
  * Fold one batch by `(masterKey, seq)`. Exact replays collapse to one row (a null and a non-null
  * `manifestHex` merge to the non-null one, keeping the earliest `observedAt`). Rows carrying
  * different evidence for the same key are conflicts: the first-observed row stays the insert
- * candidate and later conflicting rows are quarantined, except that verified evidence (non-null
- * `manifestHex`, decoded from a signature-checked blob) supersedes a blobless relayed claim, so an
- * untrusted peer's claim can never block authentic evidence. The two-stage twin of this rule is the
+ * candidate and later conflicting rows are returned in `conflicts`, except that verified evidence
+ * (non-null `manifestHex`, decoded from a signature-checked blob) supersedes a blobless relayed claim,
+ * so an untrusted peer's claim can never block authentic evidence. The two-stage twin of this rule is the
  * `onConflictDoUpdate` in `appendManifests`; both must stay order-independent in the final row.
  */
 function foldManifestRows(rows: readonly ManifestInsert[]): { rows: ManifestInsert[]; conflicts: ManifestInsert[] } {
     const folded = new Map<string, ManifestInsert>();
     // The original input rows each folded candidate descends from (the first row plus its exact
-    // replays): a supersede must quarantine all of them, and conflicts must carry input row
+    // replays): a supersede must mark all of them as conflicts, and conflicts must carry input row
     // references because the accepted/conflicted split in appendManifests compares by identity.
     const representatives = new Map<string, ManifestInsert[]>();
     const conflicts: ManifestInsert[] = [];
@@ -305,7 +300,7 @@ function manifestRowKey(masterKey: string, seq: number): string {
  * Does a persisted blobless claim's identity diverge from the verified evidence about to overwrite it?
  * Mirrors the `is distinct from` divergence guard on observed_at in the appendManifests upsert (null
  * normalized for signing_key and domain, revoked compared strictly), so a matching-field replay (the
- * blob just coalescing in) reads as no divergence and leaves the displaced sighting unquarantined.
+ * blob just coalescing in) reads as no divergence and leaves the displaced sighting without a conflict event.
  */
 function manifestClaimDiverges(claim: PersistedManifestClaim, verified: ManifestInsert): boolean {
     return (

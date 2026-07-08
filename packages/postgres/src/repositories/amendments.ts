@@ -14,7 +14,7 @@ import { IdentityIngestionEventReason, identityIngestionRejection, type Collecto
 import { and, desc, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { amendment, amendmentStatus, amendmentVote } from '../schema/index.ts';
-import { partitionByPersistedConflict } from './conflict-quarantine.ts';
+import { partitionByPersistedConflict } from './conflict-partition.ts';
 import { recordCollectorEvents } from './ops.ts';
 import { insertValidatorIdentities, toValidatorAnchors } from './validators.ts';
 
@@ -72,7 +72,7 @@ export async function recordFeatureSnapshot(db: Db, snapshot: AmendmentFeatureSn
  * Apply one batch of observed amendment vote sets as a changed-only changelog. The domain decides
  * ({@link decideAmendmentVoteTransitions}): presence in an observed set is a yes, absence is a no,
  * stale sets are fenced, and same-flag contradictions come back as conflicts. This only executes
- * the verdict. Conflicting evidence is quarantined as a collector event instead of failing the
+ * the verdict. Conflicting evidence is recorded as a collector event instead of failing the
  * batch: the writer retries a failed group forever, so a thrown conflict would wedge amendment
  * persistence.
  */
@@ -96,7 +96,7 @@ export async function recordAmendmentVoteObservations(
         const decision = decideAmendmentVoteTransitions(observations, latest);
         const checked = await rejectConflictingAmendmentVoteRows(tx, decision.transitions.map(toAmendmentVoteRow));
         if (checked.rows.length > 0) {
-            // The precheck quarantines observed contradictions; this targetless backstop covers both the
+            // The precheck records observed contradictions as conflicts; this targetless backstop covers both the
             // (validator_master_key, amendment_id, changed_at) primary key and the amendment_vote_one_per_flag
             // unique index, so the insert itself can never throw on a conflict and wedge the writer's
             // forever-retrying group. First observation wins, matching this table's first-evidence-wins semantics.
@@ -163,9 +163,9 @@ async function loadLatestAmendmentVotes(
 }
 
 /**
- * Quarantine same-flag contradictions that arrive too late for the domain fold (batch replays across
+ * Partition same-flag contradictions that arrive too late for the domain fold (batch replays across
  * calls, concurrent-writer races), converting them to events instead of letting the insert throw. The
- * shared {@link partitionByPersistedConflict} rule owns the insert-vs-quarantine-vs-drop decision.
+ * shared {@link partitionByPersistedConflict} rule owns the insert-vs-conflict-event-vs-replay decision.
  */
 async function rejectConflictingAmendmentVoteRows(
     db: Db,

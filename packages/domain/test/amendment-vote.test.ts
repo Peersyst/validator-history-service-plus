@@ -130,7 +130,7 @@ describe('decideAmendmentVoteTransitions', () => {
         expect(d.conflicts).toEqual([]);
     });
 
-    it('quarantines an in-batch same-flag contradiction, first evidence wins', () => {
+    it('reports an in-batch same-flag contradiction, first evidence wins', () => {
         const d = decideAmendmentVoteTransitions(
             [set({ changedAt: t0 }), set({ changedAt: t1, amendmentIds: [] })],
             latest([]),
@@ -143,7 +143,7 @@ describe('decideAmendmentVoteTransitions', () => {
         ]);
     });
 
-    it('quarantines an in-batch same-flag yes contradicting a pending no', () => {
+    it('reports an in-batch same-flag yes contradicting a pending no', () => {
         // The no lands first (derived from absence against persisted evidence), then a set at the
         // same flag says yes. The pending no wins and the yes is surfaced as the conflict.
         const d = decideAmendmentVoteTransitions(
@@ -167,7 +167,7 @@ describe('decideAmendmentVoteTransitions', () => {
         expect(d.conflicts).toEqual([]);
     });
 
-    it('does not flip in-batch memory to a quarantined yes, so no spurious no follows', () => {
+    it('does not flip in-batch memory to a conflicting yes, so no spurious no follows', () => {
         const d = decideAmendmentVoteTransitions(
             [
                 set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, amendmentIds: [] }),
@@ -184,7 +184,7 @@ describe('decideAmendmentVoteTransitions', () => {
         ]);
     });
 
-    it('still emits a later clean transition after a quarantined yes left memory as no', () => {
+    it('still emits a later clean transition after a conflicting yes left memory as no', () => {
         const d = decideAmendmentVoteTransitions(
             [
                 set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, amendmentIds: [] }),
@@ -202,9 +202,9 @@ describe('decideAmendmentVoteTransitions', () => {
         ]);
     });
 
-    it('does not flip in-batch memory to a quarantined yes, so a later present still emits its yes', () => {
-        // Persisted no at 512. Present at 512 contradicts it (quarantined, no wins), and present at
-        // the newer flag 768 is genuine new evidence that must still emit its yes: the quarantined
+    it('does not flip in-batch memory to a conflicting yes, so a later present still emits its yes', () => {
+        // Persisted no at 512. Present at 512 contradicts it (conflict, no wins), and present at
+        // the newer flag 768 is genuine new evidence that must still emit its yes: the conflicting
         // present must not flip in-batch memory to yes, which would silently swallow the 768 yes.
         const d = decideAmendmentVoteTransitions(
             [
@@ -221,7 +221,7 @@ describe('decideAmendmentVoteTransitions', () => {
         ]);
     });
 
-    it('quarantines a same-flag present contradicting a persisted no, first evidence wins', () => {
+    it('reports a same-flag present contradicting a persisted no, first evidence wins', () => {
         const d = decideAmendmentVoteTransitions(
             [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0 })],
             latest([['VA', amendmentA, { vote: false, flagLedgerIndex: 512 }]]),
@@ -232,7 +232,7 @@ describe('decideAmendmentVoteTransitions', () => {
         ]);
     });
 
-    it('mirrors the presence case for absence: same-flag absent quarantines and a later absent still emits its no', () => {
+    it('mirrors presence: same-flag absent conflicts, later absent still emits no', () => {
         const d = decideAmendmentVoteTransitions(
             [
                 set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, amendmentIds: [] }),

@@ -143,7 +143,8 @@ export function makeAmendmentRefreshRejectedEvent(args: {
 }
 
 /**
- * Build the diagnostic payload emitted when identity ingestion rejects or quarantines evidence.
+ * Build the diagnostic payload emitted when identity ingestion rejects evidence or records conflicting
+ * evidence.
  * `reason` is an open string on purpose, like `kind`, and the DB column stays an open set. Closed
  * wire-parse unions stay in packages/xrpl and flow through verbatim, so a rename there cannot
  * silently diverge from a mirror here. Observer and persistence reasons are pooled in
@@ -163,7 +164,7 @@ export function identityIngestionRejection(args: {
     };
 }
 
-/** Build the diagnostic fact emitted when identity ingestion rejects or quarantines evidence. */
+/** Build the diagnostic fact emitted when identity ingestion rejects evidence or records conflicting evidence. */
 export function makeIdentityIngestionRejectedEvent(args: {
     readonly observedAt: Date;
     readonly subject: string;

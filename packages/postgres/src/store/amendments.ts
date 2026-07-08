@@ -2,7 +2,7 @@ import { Result, type AmendmentFeatureSnapshotObservation } from '@vhs-plus/doma
 import type { Db } from '../db.ts';
 import type { ObserverStoreError } from '../errors.ts';
 import { recordFeatureSnapshot } from '../repositories/amendments.ts';
-import { runStoreOp } from './run-store-op.ts';
+import { runOp } from './op.ts';
 
 export interface PostgresAmendmentStore {
     recordFeatureSnapshot(snapshot: AmendmentFeatureSnapshotObservation): Promise<Result<void, ObserverStoreError>>;
@@ -11,7 +11,7 @@ export interface PostgresAmendmentStore {
 export function createPostgresAmendmentStore(db: Db): PostgresAmendmentStore {
     return {
         recordFeatureSnapshot(snapshot) {
-            return runStoreOp('recordFeatureSnapshot', () => recordFeatureSnapshot(db, snapshot));
+            return runOp('recordFeatureSnapshot', () => recordFeatureSnapshot(db, snapshot));
         },
     };
 }

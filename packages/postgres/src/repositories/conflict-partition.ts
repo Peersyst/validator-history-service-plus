@@ -1,12 +1,11 @@
 import type { CollectorEvent } from '@vhs-plus/facts';
 
 /**
- * Partition changelog rows against already-persisted evidence for the same keys, quarantining
- * contradictions instead of letting an insert throw and wedge the writer's forever-retrying group.
- * A row whose key is not persisted is kept for insert; a row whose key is persisted with a different
- * value becomes a conflict event; a row that matches persisted evidence is dropped as an idempotent
- * replay. Callers run their own typed superset SELECT and pass the rows back in, so the changelog
- * repositories share this one insert-vs-quarantine-vs-drop rule without it drifting between tables.
+ * Partition changelog rows against already-persisted evidence for the same keys. A row whose key is
+ * not persisted is kept for insert; a row whose key is persisted with a different value becomes a
+ * conflict event; a row that matches persisted evidence is dropped as an idempotent replay. Callers
+ * run their own typed superset SELECT and pass the rows back in, so the changelog repositories share
+ * this one insert-vs-conflict-event-vs-replay rule without it drifting between tables.
  */
 export function partitionByPersistedConflict<Row, Existing, Value>(args: {
     readonly rows: readonly Row[];

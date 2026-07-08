@@ -12,7 +12,7 @@ import {
     openNodeConnectionSession,
     type OpenedNodeConnectionSession,
 } from '../repositories/nodes.ts';
-import { runStoreOp } from './run-store-op.ts';
+import { runOp } from './op.ts';
 
 /** The stream-facing Postgres write surface. */
 export interface PostgresStreamStore {
@@ -36,17 +36,17 @@ export function createPostgresStreamStore(db: Db): PostgresStreamStore {
         // open session in one bulk write, so shutdown fits the signal-handler budget.
         closeOpenConnectionSessions(args) {
             // closeOpenNodeConnectionSessions returns a closed-row count the facade does not expose.
-            return runStoreOp('closeOpenConnectionSessions', async () => {
+            return runOp('closeOpenConnectionSessions', async () => {
                 await closeOpenNodeConnectionSessions(db, args);
             });
         },
         // Anchor, close any stale open row as 'superseded', and insert the new open session in one
         // transaction, returning the superseded id so the supervisor can log and emit a diagnostic.
         openConnectionSession(start) {
-            return runStoreOp('openConnectionSession', () => openNodeConnectionSession(db, start));
+            return runOp('openConnectionSession', () => openNodeConnectionSession(db, start));
         },
         closeConnectionSession(close) {
-            return runStoreOp('closeConnectionSession', () => closeNodeConnectionSession(db, close));
+            return runOp('closeConnectionSession', () => closeNodeConnectionSession(db, close));
         },
     };
 }
