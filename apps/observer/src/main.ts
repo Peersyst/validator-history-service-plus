@@ -1,19 +1,23 @@
 import { createPostgresStore } from '@vhs-plus/postgres';
 import { createCrawlFetcherHandle, createXrplStreamClient } from '@vhs-plus/xrpl';
+import { createAmendmentRefreshTask } from './workers/amendments/task.ts';
 import { createCrawlTask } from './workers/crawl/task.ts';
 import { createStreamCandidateRegistry } from './workers/streams/registry.ts';
 import { createStreamHealth, createStreamHealthTask } from './workers/streams/health.ts';
+import { createMessageDispatch } from './workers/streams/dispatch.ts';
 import { StreamSupervisor } from './workers/streams/supervisor.ts';
 import { createValidationDeduper } from './workers/streams/deduper.ts';
 import { createLedgerQuorum } from './workers/streams/ledger-quorum.ts';
 import { ManifestBackfillQueue } from './workers/identity/manifest.ts';
 import { SigningKeyResolverCache } from './workers/identity/signing-key.ts';
 import { createSigningKeySeedComponent } from './workers/identity/seed.ts';
+import { createNegativeUnlTask } from './workers/negative-unl/task.ts';
 import { createUnlTask } from './workers/unl/task.ts';
 import { createCompactionTask } from './workers/compaction/task.ts';
 import { loadConfig } from './runtime/config.ts';
 import { HealthServer, type HealthInfo } from './runtime/health.ts';
 import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
+import { createAgreedLedgerState } from './runtime/agreed-ledger.ts';
 import { createLogger } from './runtime/logger.ts';
 import { Scheduler } from './runtime/scheduler.ts';
 import { Writer } from './writer/writer.ts';
@@ -79,14 +83,29 @@ async function main(): Promise<void> {
     const streamCandidates = createStreamCandidateRegistry();
     const streamHealth = createStreamHealth();
     const streamClient = createXrplStreamClient({ connectTimeoutMs: config.streamConnectTimeoutMs });
+    const agreedLedger = createAgreedLedgerState();
+    const ledgerQuorum = createLedgerQuorum({ hotWindowLedgers: config.validationHotWindowLedgers });
+    const messageDispatch = createMessageDispatch({
+        writer,
+        health: streamHealth,
+        deduper: createValidationDeduper(),
+        ledgerQuorum,
+        agreedLedger,
+        logger,
+        expectedNetworkId: config.expectedNetworkId,
+        validationMaxLedgerLag: config.streamValidationMaxLedgerLag,
+        signingKeys,
+        manifestBackfill,
+    });
     const streamSupervisor = new StreamSupervisor({
         writer,
         store: store.streams,
         candidates: streamCandidates,
         client: streamClient,
         health: streamHealth,
-        deduper: createValidationDeduper(),
-        ledgerQuorum: createLedgerQuorum({ hotWindowLedgers: config.validationHotWindowLedgers }),
+        messageDispatch,
+        ledgerQuorum,
+        agreedLedger,
         logger,
         now: () => new Date(),
         endpointDefaults: { protocols: config.streamWsProtocols, ports: config.streamWsPorts },
@@ -94,10 +113,6 @@ async function main(): Promise<void> {
         attemptBackoffMaxMs: config.streamAttemptBackoffMaxMs,
         reconcileIntervalMs: config.streamReconcileIntervalMs,
         connectConcurrency: config.streamConnectConcurrency,
-        expectedNetworkId: config.expectedNetworkId,
-        validationMaxLedgerLag: config.streamValidationMaxLedgerLag,
-        signingKeys,
-        manifestBackfill,
     });
 
     const scheduler = new Scheduler({ logger });
@@ -136,6 +151,32 @@ async function main(): Promise<void> {
             writer,
             store: store.unl,
             signingKeys,
+            logger,
+            now: () => new Date(),
+        }),
+    );
+
+    scheduler.register(
+        createNegativeUnlTask({
+            rpcUrls: config.manifestRpcUrls,
+            checkIntervalMs: config.negativeUnlCheckIntervalMs,
+            graceMs: config.negativeUnlRefreshGraceMs,
+            timeoutMs: config.ledgerStateRpcTimeoutMs,
+            writer,
+            store: store.unl,
+            agreedLedger,
+            logger,
+            now: () => new Date(),
+        }),
+    );
+
+    scheduler.register(
+        createAmendmentRefreshTask({
+            rpcUrls: config.manifestRpcUrls,
+            intervalMs: config.amendmentRefreshIntervalMs,
+            timeoutMs: config.ledgerStateRpcTimeoutMs,
+            writer,
+            store: store.amendments,
             logger,
             now: () => new Date(),
         }),

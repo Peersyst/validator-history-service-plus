@@ -39,9 +39,13 @@ export interface Config {
     unlRefreshIntervalMs: number; // UNL_REFRESH_INTERVAL_MS (default 3600000)
     unlFetchTimeoutMs: number; // UNL_FETCH_TIMEOUT_MS (default 10000)
     unlFetchConcurrency: number; // UNL_FETCH_CONCURRENCY (default 4)
-    manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mainnet defaults to s1/s2
+    manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mandatory
     manifestRpcMinIntervalMs: number; // MANIFEST_RPC_MIN_INTERVAL_MS (default 1000)
     manifestRpcTimeoutMs: number; // MANIFEST_RPC_TIMEOUT_MS (default 10000), per-request manifest RPC fetch timeout
+    negativeUnlCheckIntervalMs: number; // NEGATIVE_UNL_CHECK_INTERVAL_MS, alias NEGATIVE_UNL_REFRESH_INTERVAL_MS (default 5000)
+    negativeUnlRefreshGraceMs: number; // NEGATIVE_UNL_REFRESH_GRACE_MS, alias NEGATIVE_UNL_GRACE_PERIOD_MS (default 30000)
+    amendmentRefreshIntervalMs: number; // AMENDMENT_REFRESH_INTERVAL_MS (default 3600000)
+    ledgerStateRpcTimeoutMs: number; // LEDGER_STATE_RPC_TIMEOUT_MS (default 10000), negative-unl and feature reads
     version: string; // read from package.json
 }
 
@@ -61,7 +65,7 @@ function parseNetwork(value: string | undefined): string {
         throw new Error(`Invalid NETWORK '${value}', expected a non-empty string`);
     }
     // Return the trimmed value so accidental padding (for example ' mainnet' copied from an env file)
-    // still matches the mainnet default checks for network id, UNL publishers, and manifest RPC urls.
+    // still matches the mainnet default checks for network id and UNL publishers.
     return trimmed;
 }
 
@@ -98,6 +102,19 @@ function parsePositiveInt(name: string, value: string | undefined, fallback: num
     return parsed;
 }
 
+function parsePositiveIntWithAlias(
+    name: string,
+    value: string | undefined,
+    aliasName: string,
+    aliasValue: string | undefined,
+    fallback: number,
+): number {
+    if (value !== undefined) {
+        return parsePositiveInt(name, value, fallback);
+    }
+    return parsePositiveInt(aliasName, aliasValue, fallback);
+}
+
 function parseNonNegativeInt(name: string, value: string | undefined, fallback: number): number {
     if (value === undefined) {
         return fallback;
@@ -109,15 +126,18 @@ function parseNonNegativeInt(name: string, value: string | undefined, fallback: 
     return parsed;
 }
 
+function isPortInRange(text: string): boolean {
+    return /^\d+$/.test(text) && Number(text) >= 1 && Number(text) <= 65535;
+}
+
 function parsePort(name: string, value: string | undefined, fallback: number): number {
     if (value === undefined) {
         return fallback;
     }
-    const port = Number(value);
-    if (!/^\d+$/.test(value) || port < 1 || port > 65535) {
+    if (!isPortInRange(value)) {
         throw new Error(`Invalid ${name} '${value}', expected an integer between 1 and 65535`);
     }
-    return port;
+    return Number(value);
 }
 
 function parseOptionalNonNegativeInt(name: string, value: string | undefined, fallback: number | null): number | null {
@@ -137,11 +157,10 @@ function defaultNetworkId(network: string): number | null {
 }
 
 function parseCrawlSeedPort(entry: string, portText: string): number {
-    const port = Number(portText);
-    if (!/^\d+$/.test(portText) || port < 1 || port > 65535) {
+    if (!isPortInRange(portText)) {
         throw new Error(`Invalid CRAWL_SEEDS entry '${entry}', port must be an integer between 1 and 65535`);
     }
-    return port;
+    return Number(portText);
 }
 
 function parseCrawlSeed(entry: string): CrawlSeed {
@@ -183,9 +202,9 @@ function parseCrawlSeed(entry: string): CrawlSeed {
     return { host, port: parseCrawlSeedPort(entry, entry.slice(firstColon + 1)) };
 }
 
-// Seeds have no network default: unlike UNL publishers and manifest RPC urls, there is no mainnet
-// fallback list, and the crawler is wired unconditionally, so at least one seed is mandatory. An
-// absent, blank, or comma-only value resolves to zero seeds and fails fast like the other knobs.
+// Seeds have no network default: unlike UNL publishers, there is no fallback list, and the crawler
+// is wired unconditionally, so at least one seed is mandatory. An absent, blank, or comma-only value
+// resolves to zero seeds and fails fast like the other knobs.
 function parseCrawlSeeds(value: string | undefined): CrawlSeed[] {
     const seeds =
         value === undefined
@@ -215,11 +234,10 @@ function parseStreamWsPorts(value: string | undefined): readonly number[] {
         .map((entry) => entry.trim())
         .filter((entry) => entry !== '')
         .map((entry) => {
-            const port = Number(entry);
-            if (!/^\d+$/.test(entry) || port < 1 || port > 65535) {
+            if (!isPortInRange(entry)) {
                 throw new Error(`Invalid STREAM_WS_PORTS entry '${entry}', expected an integer between 1 and 65535`);
             }
-            return port;
+            return Number(entry);
         });
 }
 
@@ -251,8 +269,6 @@ const MAINNET_UNL_PUBLISHERS = [
         publisherPublicKey: 'ED42AEC58B701EEBB77356FFFEC26F83C1F0407263530F068C7C73D392C7E06FD1',
     },
 ] as const;
-
-const MAINNET_MANIFEST_RPC_URLS = ['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234'] as const;
 
 function parseUnlPublishers(value: string | undefined, network: string): readonly ValidatorListPublisherConfig[] {
     if (value === undefined || value.trim() === '') {
@@ -288,18 +304,18 @@ function parseUnlPublisherConfig(value: unknown): ValidatorListPublisherConfig {
     return { name: record.name, uri: record.uri, publisherPublicKey: publisherPublicKey.value };
 }
 
-function parseCsvUrls(value: string | undefined, fallback: readonly string[]): readonly string[] {
-    if (value === undefined || value.trim() === '') {
-        return fallback;
+function parseManifestRpcUrls(value: string | undefined): readonly string[] {
+    const urls =
+        value === undefined
+            ? []
+            : value
+                  .split(',')
+                  .map((entry) => entry.trim())
+                  .filter((entry) => entry !== '');
+    if (urls.length === 0) {
+        throw new Error(`Invalid MANIFEST_RPC_URLS '${value ?? ''}', expected at least one comma-separated URL`);
     }
-    return value
-        .split(',')
-        .map((entry) => entry.trim())
-        .filter((entry) => entry !== '');
-}
-
-function defaultManifestRpcUrls(network: string): readonly string[] {
-    return network.toLowerCase() === 'mainnet' ? MAINNET_MANIFEST_RPC_URLS : [];
+    return urls;
 }
 
 function readVersion(): string {
@@ -437,13 +453,37 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         unlRefreshIntervalMs: parsePositiveInt('UNL_REFRESH_INTERVAL_MS', env.UNL_REFRESH_INTERVAL_MS, 3600000),
         unlFetchTimeoutMs: parsePositiveInt('UNL_FETCH_TIMEOUT_MS', env.UNL_FETCH_TIMEOUT_MS, 10000),
         unlFetchConcurrency: parsePositiveInt('UNL_FETCH_CONCURRENCY', env.UNL_FETCH_CONCURRENCY, 4),
-        manifestRpcUrls: parseCsvUrls(env.MANIFEST_RPC_URLS, defaultManifestRpcUrls(network)),
+        manifestRpcUrls: parseManifestRpcUrls(env.MANIFEST_RPC_URLS),
         manifestRpcMinIntervalMs: parsePositiveInt(
             'MANIFEST_RPC_MIN_INTERVAL_MS',
             env.MANIFEST_RPC_MIN_INTERVAL_MS,
             1000,
         ),
         manifestRpcTimeoutMs: parsePositiveInt('MANIFEST_RPC_TIMEOUT_MS', env.MANIFEST_RPC_TIMEOUT_MS, 10000),
+        negativeUnlCheckIntervalMs: parsePositiveIntWithAlias(
+            'NEGATIVE_UNL_CHECK_INTERVAL_MS',
+            env.NEGATIVE_UNL_CHECK_INTERVAL_MS,
+            'NEGATIVE_UNL_REFRESH_INTERVAL_MS',
+            env.NEGATIVE_UNL_REFRESH_INTERVAL_MS,
+            5000,
+        ),
+        negativeUnlRefreshGraceMs: parsePositiveIntWithAlias(
+            'NEGATIVE_UNL_REFRESH_GRACE_MS',
+            env.NEGATIVE_UNL_REFRESH_GRACE_MS,
+            'NEGATIVE_UNL_GRACE_PERIOD_MS',
+            env.NEGATIVE_UNL_GRACE_PERIOD_MS,
+            30000,
+        ),
+        amendmentRefreshIntervalMs: parsePositiveInt(
+            'AMENDMENT_REFRESH_INTERVAL_MS',
+            env.AMENDMENT_REFRESH_INTERVAL_MS,
+            3600000,
+        ),
+        ledgerStateRpcTimeoutMs: parsePositiveInt(
+            'LEDGER_STATE_RPC_TIMEOUT_MS',
+            env.LEDGER_STATE_RPC_TIMEOUT_MS,
+            10000,
+        ),
         version: readVersion(),
     };
 }

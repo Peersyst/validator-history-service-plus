@@ -6,9 +6,8 @@ import {
     type PublisherMasterPublicKey,
     type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
-import { request } from 'undici';
 import { asRecord, toNonEmptyStringOrNull } from './value-parsers.ts';
-import { fetchBoundedBody, type HttpRequester } from './response-body.ts';
+import { composeAbortSignal, defaultRequester, fetchBoundedBody, type HttpRequester } from './response-body.ts';
 import { rippleTimeToDate } from './time.ts';
 import { validatorMasterKeyFromHex, verifySafely } from './keys.ts';
 import {
@@ -64,16 +63,13 @@ export interface FetchValidatorListOptions extends ValidatorListPublisherConfig 
 
 const DEFAULT_MAX_BYTES = 1_000_000;
 
-const defaultRequester: HttpRequester = (url, options) => request(url, options);
-
 /** Fetch one HTTPS validator-list response from a configured public list site. */
 export async function fetchAndParseValidatorList(
     opts: FetchValidatorListOptions,
     requester: HttpRequester = defaultRequester,
 ): Promise<Result<readonly ParsedUnlSnapshot[], ValidatorListError>> {
     try {
-        const timeout = AbortSignal.timeout(opts.timeoutMs);
-        const signal = opts.signal === undefined ? timeout : AbortSignal.any([opts.signal, timeout]);
+        const signal = composeAbortSignal(opts.timeoutMs, opts.signal);
         const response = await requester(opts.uri, { method: 'GET', signal });
         const body = await fetchBoundedBody(response, opts.maxBytes ?? DEFAULT_MAX_BYTES);
         if (body.kind === 'http_error') {

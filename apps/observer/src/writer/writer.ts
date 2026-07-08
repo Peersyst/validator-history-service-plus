@@ -192,9 +192,9 @@ export class Writer implements Component, FactWriter {
         }
         // Bounded statements: Postgres caps bind parameters per statement, and a failed batch requeues
         // whole, so an oversized same-table batch would be retried at the same oversized size forever and
-        // never succeed. Slicing into batchSize chunks keeps every statement inside the cap (config bounds
-        // WRITER_BATCH_SIZE below the bind-parameter limit for the widest fact row, see WRITER_BATCH_SIZE_MAX
-        // in runtime/config.ts), so a transient stall cannot become a permanent per-table stall. Chunks
+        // never succeed. Slicing into batchSize chunks keeps every statement inside the cap (runtime
+        // config bounds WRITER_BATCH_SIZE to MAX_FACT_ROWS_PER_INSERT, the widest queued fact-row limit),
+        // so a transient stall cannot become a permanent per-table stall. Chunks
         // persist in order; the first chunk failure requeues that chunk plus the group's unsent remainder
         // (preserving order) and stops this group, so already-committed chunks are never resent. The streak
         // counts at most one failed flush per table because we return on the first failing chunk.

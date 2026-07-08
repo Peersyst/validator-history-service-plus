@@ -1,4 +1,4 @@
-import { Result, type UnlSnapshotObservation } from '@vhs-plus/domain';
+import { Result, type NegativeUnlSnapshotObservation, type UnlSnapshotObservation } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
 import {
     PostgresOperationFailedError,
@@ -6,11 +6,13 @@ import {
     UnlSequenceConflictError,
     type ObserverStoreError,
 } from '../errors.ts';
-import { recordPublisherUnlSnapshot } from '../repositories/unl.ts';
+import { recordNegativeUnlSnapshot, recordPublisherUnlSnapshot } from '../repositories/unl.ts';
+import { runOp } from './op.ts';
 
 /** The UNL-facing Postgres write surface. Snapshot writes are transactional and not queued. */
 export interface PostgresUnlStore {
     recordPublisherUnlSnapshot(snapshot: UnlSnapshotObservation): Promise<Result<void, ObserverStoreError>>;
+    recordNegativeUnlSnapshot(snapshot: NegativeUnlSnapshotObservation): Promise<Result<void, ObserverStoreError>>;
 }
 
 export function createPostgresUnlStore(db: Db): PostgresUnlStore {
@@ -25,6 +27,9 @@ export function createPostgresUnlStore(db: Db): PostgresUnlStore {
                 }
                 return Result.err(new PostgresOperationFailedError({ operation: 'recordPublisherUnlSnapshot', cause }));
             }
+        },
+        recordNegativeUnlSnapshot(snapshot) {
+            return runOp('recordNegativeUnlSnapshot', () => recordNegativeUnlSnapshot(db, snapshot));
         },
     };
 }

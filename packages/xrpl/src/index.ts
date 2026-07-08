@@ -15,6 +15,15 @@ export type {
 export { rippleTimeToDate } from './time.ts';
 export { decodeValidatorManifest } from './manifest.ts';
 export { fetchManifestRpc, ManifestRpcError } from './manifest-rpc.ts';
+export {
+    fetchNegativeUnlRpc,
+    NegativeUnlRpcError,
+    NEGATIVE_UNL_KEYLET_INDEX,
+    type NegativeUnlRpcSnapshot,
+} from './rpc/negative-unl.ts';
+export { fetchFeatureRpc, FeatureRpcError } from './rpc/feature.ts';
+export { collectPublicRpcResponses } from './rpc/rpc.ts';
+export type { PublicRpcEndpointFetch, PublicRpcResponseAttempt, PublicRpcResponseCollection } from './rpc/rpc.ts';
 export { fetchAndParseValidatorList } from './validator-list.ts';
 export type { ParsedUnlSnapshot, ValidatorListPublisherConfig } from './validator-list.ts';
 export type {

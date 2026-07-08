@@ -15,6 +15,7 @@ import { and, desc, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { validationPartitionDdl, validationPartitionName, validationPartitionStart } from '../partitioning.ts';
 import { validation, validator, validatorStatus } from '../schema/index.ts';
+import { partitionByPersistedConflict } from './conflict-partition.ts';
 import { recordCollectorEvents } from './ops.ts';
 
 // Row and operation types
@@ -109,7 +110,7 @@ export async function recordValidationObservations(
  * Apply one batch of validator status observations as a changed-only changelog. The domain decides
  * ({@link decideValidatorStatusTransitions}): observations fold in flag-ledger order, stale flag
  * signals are fenced, only first-or-changed versions become transitions, and same-flag contradictory
- * versions come back as conflicts. This only executes the verdict. Conflicting evidence is quarantined
+ * versions come back as conflicts. This only executes the verdict. Conflicting evidence is recorded
  * as a collector event instead of failing the batch: the writer retries a failed group forever, so a
  * thrown conflict would wedge validator-status persistence.
  */
@@ -130,7 +131,7 @@ export async function recordValidatorStatusObservations(
         const decision = decideValidatorStatusTransitions(observations, latest);
         const checked = await rejectConflictingValidatorStatusRows(tx, decision.transitions.map(toValidatorStatusRow));
         if (checked.rows.length > 0) {
-            // The precheck quarantines observed contradictions; this targetless backstop covers both the
+            // The precheck records observed contradictions as conflicts; this targetless backstop covers both the
             // (master_key, changed_at) primary key and the validator_status_one_per_flag unique index, so the
             // insert itself can never throw on a conflict and wedge the writer's forever-retrying group.
             // First observation wins on any conflict, matching this table's first-evidence-wins semantics.
@@ -188,10 +189,9 @@ async function loadLatestValidatorStatuses(
 }
 
 /**
- * Observability backstop for same-flag contradictions the domain fold could not see: batch replays
- * across calls and concurrent-writer races. The domain owns the same-flag first-evidence-wins verdict
- * (it quarantines against persisted evidence too, since it owns batch memory); this only converts what
- * arrives too late for the fold into quarantine events instead of letting the insert throw.
+ * Partition same-flag contradictions that arrive too late for the domain fold (batch replays across
+ * calls, concurrent-writer races), converting them to events instead of letting the insert throw. The
+ * shared {@link partitionByPersistedConflict} rule owns the insert-vs-conflict-event-vs-replay decision.
  */
 async function rejectConflictingValidatorStatusRows(
     db: Db,
@@ -215,23 +215,15 @@ async function rejectConflictingValidatorStatusRows(
                 inArray(validatorStatus.flagLedgerIndex, flagLedgerIndexes),
             ),
         );
-    const existing = new Map(
-        existingRows.map((row) => [validatorStatusConflictKey(row.masterKey, row.flagLedgerIndex), row.version]),
-    );
-    const insertRows: ValidatorStatusInsert[] = [];
-    const conflicts: CollectorEvent[] = [];
-    for (const row of rows) {
-        const key = validatorStatusConflictKey(row.masterKey, row.flagLedgerIndex);
-        const existingVersion = existing.get(key);
-        if (existingVersion === undefined) {
-            insertRows.push(row);
-            continue;
-        }
-        if (existingVersion !== row.version) {
-            conflicts.push(validatorStatusConflictEvent(row));
-        }
-    }
-    return { rows: insertRows, conflicts };
+    return partitionByPersistedConflict({
+        rows,
+        existing: existingRows,
+        rowKey: (row) => validatorStatusConflictKey(row.masterKey, row.flagLedgerIndex),
+        existingKey: (row) => validatorStatusConflictKey(row.masterKey, row.flagLedgerIndex),
+        rowValue: (row) => row.version,
+        existingValue: (row) => row.version,
+        conflictEvent: validatorStatusConflictEvent,
+    });
 }
 
 // Private row builders and merge rules

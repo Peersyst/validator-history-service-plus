@@ -6,6 +6,7 @@ import {
     type FactForTable,
 } from '@vhs-plus/facts';
 import { parseStreamMessage, type StreamName, type XrplStreamMessage } from '@vhs-plus/xrpl';
+import type { AgreedLedgerReporter } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import { streamMessageToFacts, type ValidationVerifier } from './facts.ts';
@@ -20,6 +21,7 @@ export interface MessageDispatchDeps {
     readonly health: StreamHealth;
     readonly deduper: ValidationDeduper;
     readonly ledgerQuorum: LedgerQuorum;
+    readonly agreedLedger: AgreedLedgerReporter;
     readonly logger: Logger;
     readonly expectedNetworkId: number | null;
     readonly validationMaxLedgerLag: number;
@@ -43,6 +45,23 @@ export interface MessageDispatch {
  * teardown stay in the supervisor; this module never touches sockets, sessions, or the entries map.
  */
 export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatch {
+    // Build the fact list from one stream message. The ledger branch never reads verifyValidation
+    // (only the validation branch does), so sharing the full arg set changes no behavior.
+    function toFacts(message: XrplStreamMessage, arrivalTime: Date) {
+        return streamMessageToFacts({
+            message,
+            arrivalTime,
+            deduper: deps.deduper,
+            logger: deps.logger,
+            expectedNetworkId: deps.expectedNetworkId,
+            agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
+            validationMaxLedgerLag: deps.validationMaxLedgerLag,
+            signingKeys: deps.signingKeys,
+            manifestBackfill: deps.manifestBackfill,
+            verifyValidation: deps.verifyValidation,
+        });
+    }
+
     /** The dispatch callback never throws: a throwing handler drops one message, not the socket. */
     function dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): void {
         try {
@@ -50,23 +69,12 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             switch (result.kind) {
                 case 'message': {
                     // Ledger messages drive the agreed ledger index, so they run the quorum path where an
-                    // uncorroborated far-future report writes no ledger fact and moves no cutoff.
+                    // uncorroborated far-future report cannot feed the agreed ledger state.
                     if (result.message.type === 'ledger') {
                         dispatchLedgerMessage(node, result.message, arrivalTime);
                         return;
                     }
-                    const facts = streamMessageToFacts({
-                        message: result.message,
-                        arrivalTime,
-                        deduper: deps.deduper,
-                        logger: deps.logger,
-                        expectedNetworkId: deps.expectedNetworkId,
-                        agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
-                        validationMaxLedgerLag: deps.validationMaxLedgerLag,
-                        signingKeys: deps.signingKeys,
-                        manifestBackfill: deps.manifestBackfill,
-                        verifyValidation: deps.verifyValidation,
-                    });
+                    const facts = toFacts(result.message, arrivalTime);
                     // Validation facts are the only family gated here: they land in the ledger-range
                     // partitioned table, where an index far outside the agreed ledger index would target a
                     // partition the observer must not create. Manifest, validator_status, and
@@ -125,9 +133,9 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
 
     /**
      * Ledger messages set the agreed ledger index, which is the k-th highest index the connected nodes
-     * report (the quorum rule). A single untrusted node cannot move the cutoff: its far-future index is
-     * stored but only becomes the agreed index once at least k connections corroborate it, and the ledger
-     * fact is persisted only once its index is agreed. Rejection diagnostics from the converter always flow.
+     * report (the quorum rule). Ledger and validation fact gates use that value. The agreed ledger state
+     * uses the stricter clock-safe view so a one-node startup report cannot poison it before quorum self-heals.
+     * Rejection diagnostics from the converter always flow.
      */
     function dispatchLedgerMessage(
         node: NodePublicKey,
@@ -143,17 +151,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
         }
         const ledgerIndex: number = parsed.value;
 
-        const facts = streamMessageToFacts({
-            message,
-            arrivalTime,
-            deduper: deps.deduper,
-            logger: deps.logger,
-            expectedNetworkId: deps.expectedNetworkId,
-            agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
-            validationMaxLedgerLag: deps.validationMaxLedgerLag,
-            signingKeys: deps.signingKeys,
-            manifestBackfill: deps.manifestBackfill,
-        });
+        const facts = toFacts(message, arrivalTime);
 
         // A ledger fact means the message passed network-id and hash validation. Only then does this
         // node's report count toward the quorum and recompute the agreed ledger index. The far-future
@@ -175,6 +173,13 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                 );
             }
             deps.ledgerQuorum.report(node, ledgerIndex);
+            const clockSafeAgreedLedgerIndex = deps.ledgerQuorum.clockSafeAgreedLedgerIndex();
+            if (clockSafeAgreedLedgerIndex !== null) {
+                deps.agreedLedger.reportAgreedLedger({
+                    ledgerIndex: clockSafeAgreedLedgerIndex,
+                    observedAt: arrivalTime,
+                });
+            }
         }
 
         // Every non-ledger fact (rejection diagnostics) is enqueued unconditionally. The ledger fact is

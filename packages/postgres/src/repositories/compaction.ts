@@ -192,9 +192,9 @@ async function loadCoverage(db: Db, oldestPresentStart: number, activeStart: num
     const activeEnd = validationPartitionEnd(activeStart);
     const oldestEnd = validationPartitionEnd(oldestPresentStart);
 
-    const activeMin = await minCloseTime(db, activeStart, activeEnd);
-    const completeMax = await maxCloseTime(db, oldestPresentStart, activeStart);
-    const oldestMin = await minCloseTime(db, oldestPresentStart, oldestEnd);
+    const activeMin = await boundedCloseTime(db, activeStart, activeEnd, min);
+    const completeMax = await boundedCloseTime(db, oldestPresentStart, activeStart, max);
+    const oldestMin = await boundedCloseTime(db, oldestPresentStart, oldestEnd, min);
 
     const upper = activeMin ?? completeMax;
     if (upper === null || oldestMin === null) return null;
@@ -204,17 +204,14 @@ async function loadCoverage(db: Db, oldestPresentStart: number, activeStart: num
 
 // close_time is a mode:'date' timestamptz column, so drizzle's min/max decode through the column and
 // return a Date (or null over an empty index range), matching the frontier the Coverage window needs.
-async function minCloseTime(db: Db, fromLedgerIndex: number, toLedgerIndex: number): Promise<Date | null> {
+async function boundedCloseTime(
+    db: Db,
+    fromLedgerIndex: number,
+    toLedgerIndex: number,
+    aggregate: typeof min | typeof max,
+): Promise<Date | null> {
     const [row] = await db
-        .select({ value: min(ledger.closeTime) })
-        .from(ledger)
-        .where(and(gte(ledger.ledgerIndex, fromLedgerIndex), lt(ledger.ledgerIndex, toLedgerIndex)));
-    return row?.value ?? null;
-}
-
-async function maxCloseTime(db: Db, fromLedgerIndex: number, toLedgerIndex: number): Promise<Date | null> {
-    const [row] = await db
-        .select({ value: max(ledger.closeTime) })
+        .select({ value: aggregate(ledger.closeTime) })
         .from(ledger)
         .where(and(gte(ledger.ledgerIndex, fromLedgerIndex), lt(ledger.ledgerIndex, toLedgerIndex)));
     return row?.value ?? null;

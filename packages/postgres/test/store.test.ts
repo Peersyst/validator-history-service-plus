@@ -1,6 +1,7 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq } from 'drizzle-orm';
 import {
+    parseAmendmentId,
     parseLedgerHash,
     parseLedgerIndex,
     parseManifestSequence,
@@ -10,7 +11,9 @@ import {
     parseValidatorMasterPublicKey,
     parseValidatorSigningPublicKey,
     Result,
+    type AmendmentFeatureSnapshotObservation,
     type LedgerHash,
+    type NegativeUnlSnapshotObservation,
     type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
 import type { FactForTable } from '@vhs-plus/facts';
@@ -24,7 +27,10 @@ import {
     nodeConnectionSession,
     nodeState,
     nodeVersion,
+    amendment,
+    amendmentStatus,
     publisherManifest,
+    negativeUnl,
     unlList,
     validation,
     validator,
@@ -40,6 +46,14 @@ function ledgerIndex(value: number) {
 
 function ledgerHash(value: string) {
     const result = parseLedgerHash(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function amendmentId(value: string) {
+    const result = parseAmendmentId(value);
     if (Result.isError(result)) {
         throw result.error;
     }
@@ -100,6 +114,7 @@ function manifestSeq(value: number) {
 }
 
 const publisherIdValue = `ED${'1'.repeat(64)}`;
+const amendmentIdValue = 'A'.repeat(64);
 
 function publisherKey(value: string) {
     const result = parsePublisherMasterPublicKey(value);
@@ -141,6 +156,35 @@ function unlSnapshot(over: Partial<UnlSnapshotObservation> = {}): UnlSnapshotObs
             manifestHex: 'publisher-manifest-1',
         },
         entries: [],
+        ...over,
+    };
+}
+
+function negativeUnlSnapshot(over: Partial<NegativeUnlSnapshotObservation> = {}): NegativeUnlSnapshotObservation {
+    return {
+        ledgerIndex: ledgerIndex(200),
+        ledgerCloseTime: new Date('2026-01-01T00:01:00.000Z'),
+        observedAt: new Date('2026-01-01T00:01:01.000Z'),
+        entries: [
+            {
+                validatorMasterKey: validatorKey(capturedMasterKey),
+                firstLedgerSequence: ledgerIndex(100),
+            },
+        ],
+        ...over,
+    };
+}
+
+function featureSnapshot(over: Partial<AmendmentFeatureSnapshotObservation> = {}): AmendmentFeatureSnapshotObservation {
+    return {
+        observedAt: new Date('2026-02-01T00:00:00.000Z'),
+        amendments: [
+            {
+                amendmentId: amendmentId(amendmentIdValue),
+                name: 'Known Feature',
+                enabled: false,
+            },
+        ],
         ...over,
     };
 }
@@ -357,7 +401,9 @@ describeDb('observer store', () => {
     it('unl store records a snapshot and treats a same-sequence replay as a no-op', async () => {
         const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
         expect(Result.isOk(first)).toBe(true);
-        const replay = await store.unl.recordPublisherUnlSnapshot(unlSnapshot({ sourceUri: 'https://mirror.test/unl' }));
+        const replay = await store.unl.recordPublisherUnlSnapshot(
+            unlSnapshot({ sourceUri: 'https://mirror.test/unl' }),
+        );
         expect(Result.isOk(replay)).toBe(true);
         expect(await h.db.select().from(validator)).toHaveLength(0); // no entries, so no anchors
     });
@@ -408,6 +454,59 @@ describeDb('observer store', () => {
         const rows = await h.db.select().from(publisherManifest);
         expect(rows).toHaveLength(1);
         expect(firstRow(rows).manifestHex).toBe('publisher-manifest-1');
+    });
+
+    it('unl store records a NegativeUNL snapshot through the facade', async () => {
+        const recorded = await store.unl.recordNegativeUnlSnapshot(negativeUnlSnapshot());
+
+        expect(Result.isOk(recorded)).toBe(true);
+        expect(await h.db.select().from(validator)).toHaveLength(1);
+        const row = firstRow(await h.db.select().from(negativeUnl));
+        expect(row.validatorMasterKey).toBe(capturedMasterKey);
+        expect(row.disabledFromIndex).toBe(100);
+        expect(row.disabledFromTime).toBeNull();
+    });
+
+    it('unl store wraps unexpected NegativeUNL snapshot failures in a tagged error', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const recorded = await broken.unl.recordNegativeUnlSnapshot(negativeUnlSnapshot());
+
+        expect(Result.isError(recorded)).toBe(true);
+        if (!Result.isError(recorded)) {
+            throw new Error('expected NegativeUNL record to fail');
+        }
+        expect(recorded.error).toMatchObject({
+            _tag: 'PostgresOperationFailed',
+            operation: 'recordNegativeUnlSnapshot',
+        });
+    });
+
+    it('amendment store records a feature snapshot through the facade', async () => {
+        const recorded = await store.amendments.recordFeatureSnapshot(featureSnapshot());
+
+        expect(Result.isOk(recorded)).toBe(true);
+        expect(await h.db.select().from(amendment)).toHaveLength(1);
+        const row = firstRow(await h.db.select().from(amendmentStatus));
+        expect(row.amendmentId).toBe(amendmentIdValue);
+        expect(row.enabled).toBe(false);
+    });
+
+    it('amendment store wraps unexpected feature snapshot failures in a tagged error', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const recorded = await broken.amendments.recordFeatureSnapshot(featureSnapshot());
+
+        expect(Result.isError(recorded)).toBe(true);
+        if (!Result.isError(recorded)) {
+            throw new Error('expected amendment feature record to fail');
+        }
+        expect(recorded.error).toMatchObject({
+            _tag: 'PostgresOperationFailed',
+            operation: 'recordFeatureSnapshot',
+        });
     });
 
     it('rolls back validator anchors when a validation cannot be written', async () => {

@@ -7,10 +7,13 @@ import {
     type StreamEndpointCandidate,
     type XrplStreamClient,
 } from '@vhs-plus/xrpl';
+import type { AgreedLedgerSnapshot } from '../../../src/runtime/agreed-ledger.ts';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import { createStreamCandidateRegistry } from '../../../src/workers/streams/registry.ts';
 import { createStreamHealth } from '../../../src/workers/streams/health.ts';
+import { connectedNodesOf } from '../../support/stream-health.ts';
 import { WriterQueueFullError } from '../../../src/writer/writer.ts';
+import { createMessageDispatch } from '../../../src/workers/streams/dispatch.ts';
 import { StreamSupervisor } from '../../../src/workers/streams/supervisor.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
 import { createLedgerQuorum } from '../../../src/workers/streams/ledger-quorum.ts';
@@ -269,6 +272,8 @@ function harness(
     const registry = createStreamCandidateRegistry();
     const health = createStreamHealth();
     const facts: Fact[] = [];
+    const agreedLedgerReports: AgreedLedgerSnapshot[] = [];
+    let agreedLedgerClears = 0;
     const warns: LogFields[] = [];
     const errors: ErrorLogFields[] = [];
     let enqueueError: Error | null = null;
@@ -283,31 +288,55 @@ function harness(
             errors.push(fields);
         },
     };
+    const writer = {
+        enqueue: (fact: Fact) => {
+            if (enqueueErrorForTable !== null && enqueueErrorForTable.table === fact.table) {
+                const error = enqueueErrorForTable.error;
+                enqueueErrorForTable = null;
+                options.onRejectedFact?.(fact);
+                throw error;
+            }
+            if (enqueueError !== null) {
+                const error = enqueueError;
+                enqueueError = null;
+                throw error;
+            }
+            facts.push(fact);
+            options.onAcceptedFact?.(fact);
+        },
+    };
+    const ledgerQuorum = createLedgerQuorum({ hotWindowLedgers: options.validationHotWindowLedgers ?? 1024 });
+    const agreedLedger = {
+        reportAgreedLedger: (snapshot: AgreedLedgerSnapshot) => {
+            agreedLedgerReports.push(snapshot);
+        },
+        clearAgreedLedger: () => {
+            agreedLedgerClears++;
+        },
+    };
+    const messageDispatch = createMessageDispatch({
+        writer,
+        health,
+        deduper: createValidationDeduper(),
+        ledgerQuorum,
+        agreedLedger,
+        logger,
+        expectedNetworkId: options.expectedNetworkId ?? 0,
+        validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
+        signingKeys: options.signingKeys ?? { resolve: () => null, applyManifest: () => {} },
+        manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
+        verifyValidation: options.verifyValidation ?? acceptingVerifier,
+    });
     const reconcileIntervalMs = options.reconcileIntervalMs ?? 100;
     const supervisor = new StreamSupervisor({
-        writer: {
-            enqueue: (fact) => {
-                if (enqueueErrorForTable !== null && enqueueErrorForTable.table === fact.table) {
-                    const error = enqueueErrorForTable.error;
-                    enqueueErrorForTable = null;
-                    options.onRejectedFact?.(fact);
-                    throw error;
-                }
-                if (enqueueError !== null) {
-                    const error = enqueueError;
-                    enqueueError = null;
-                    throw error;
-                }
-                facts.push(fact);
-                options.onAcceptedFact?.(fact);
-            },
-        },
+        writer,
         store: storeFake.store,
         candidates: registry,
         client,
         health,
-        deduper: createValidationDeduper(),
-        ledgerQuorum: createLedgerQuorum({ hotWindowLedgers: options.validationHotWindowLedgers ?? 1024 }),
+        messageDispatch,
+        ledgerQuorum,
+        agreedLedger,
         logger,
         now: () => new Date(clock.ms),
         endpointDefaults: { protocols: ['wss'], ports: options.ports ?? [443] },
@@ -315,11 +344,6 @@ function harness(
         attemptBackoffMaxMs: 4000,
         reconcileIntervalMs,
         connectConcurrency: options.connectConcurrency ?? 25,
-        expectedNetworkId: options.expectedNetworkId ?? 0,
-        validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
-        signingKeys: options.signingKeys ?? { resolve: () => null, applyManifest: () => {} },
-        manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
-        verifyValidation: options.verifyValidation ?? acceptingVerifier,
     });
 
     const settle = async (): Promise<void> => {
@@ -349,6 +373,8 @@ function harness(
         registry,
         health,
         facts,
+        agreedLedgerReports,
+        agreedLedgerClears: () => agreedLedgerClears,
         warns,
         errors,
         settle,
@@ -381,6 +407,7 @@ describe('stream supervisor', () => {
             await h.supervisor.stop();
             expect(h.store.bulkCloses).toHaveLength(2);
             expect(h.store.bulkCloses[1]).toMatchObject({ reason: 'observer_shutdown' });
+            expect(h.agreedLedgerClears()).toBe(1);
         } finally {
             jest.useRealTimers();
         }
@@ -429,7 +456,7 @@ describe('stream supervisor', () => {
             await h.settle();
 
             expect(h.store.opens).toEqual([{ endpointUrl: 'wss://45.55.10.1:443' }]);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
             expect(h.eventsOf('stream_subscribed')).toHaveLength(1);
             // The attempt succeeded, so no failure diagnostics were written.
             expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
@@ -452,7 +479,7 @@ describe('stream supervisor', () => {
             await h.settle();
 
             expect(h.client.connections[0]?.closeCount).toBe(1);
-            expect(h.health.connectedNodes()).toBe(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
             expect(h.eventsOf('stream_connect_failed')[0]).toMatchObject({
                 payload: { reason: 'session_open_failed', count: 1 },
             });
@@ -460,7 +487,7 @@ describe('stream supervisor', () => {
             // The failed attempt backs off, then reconnects and succeeds.
             await h.tick(1100);
             expect(h.store.opens).toHaveLength(2);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             await h.supervisor.stop();
         } finally {
@@ -523,6 +550,65 @@ describe('stream supervisor', () => {
         }
     });
 
+    it('forwards active stream ledger quorum updates to the agreed ledger state', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.client.script('wss://45.55.10.2:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1'), candidate('N2', '45.55.10.2')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const first = connectionFor(h.client, '45.55.10.1');
+            const second = connectionFor(h.client, '45.55.10.2');
+
+            first.callbacks.onMessage(capturedLedgerClosed);
+            expect(h.agreedLedgerReports).toEqual([]);
+
+            second.callbacks.onMessage(capturedLedgerClosed);
+
+            expect(h.agreedLedgerReports).toEqual([
+                { ledgerIndex: capturedLedgerClosed.ledger_index, observedAt: new Date('2026-07-01T00:00:00.000Z') },
+            ]);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('does not advance the agreed ledger state from a disconnected lower reporter eviction', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ validationMaxLedgerLag: 256 });
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.client.script('wss://45.55.10.2:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1'), candidate('N2', '45.55.10.2')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const lower = connectionFor(h.client, '45.55.10.1');
+            const higher = connectionFor(h.client, '45.55.10.2');
+
+            const base = capturedLedgerClosed.ledger_index;
+            const farFuture = base + 5_000;
+            lower.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: base });
+            higher.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: farFuture });
+            expect(h.agreedLedgerReports.map((report) => report.ledgerIndex)).toEqual([base]);
+            h.agreedLedgerReports.length = 0;
+
+            lower.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.settle();
+
+            expect(h.agreedLedgerReports).toEqual([]);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
     it('a lone liar among honest reporters writes no ledger fact and does not move the watermark', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
@@ -553,9 +639,7 @@ describe('stream supervisor', () => {
             });
 
             expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(honestLedgerFacts);
-            expect(
-                h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === fakeIndex),
-            ).toHaveLength(0);
+            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === fakeIndex)).toHaveLength(0);
 
             // The watermark was never poisoned, so a validation at the real index still clears the cutoff.
             connectionFor(h.client, '45.55.10.2').callbacks.onMessage(capturedValidation);
@@ -635,9 +719,9 @@ describe('stream supervisor', () => {
             // First copy of the new index: k = 2 not yet met, so no ledger fact and freshness does not move.
             first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: next });
             expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === next)).toHaveLength(0);
-            expect(
-                h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg?.getTime(),
-            ).toBe(freshAtBase?.getTime());
+            expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg?.getTime()).toBe(
+                freshAtBase?.getTime(),
+            );
 
             // Second copy corroborates: the ledger fact is written and freshness advances to now.
             second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: next });
@@ -712,7 +796,7 @@ describe('stream supervisor', () => {
             h.throwOnNextEnqueue(new Error('writer queue is full'));
             expect(() => connection.callbacks.onMessage(capturedLedgerClosed)).not.toThrow();
             expect(h.errors.length).toBeGreaterThan(0);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             connection.callbacks.onMessage(capturedLedgerClosed);
             // The first ledger fact was dropped with its message. The ledger dedup lives in
@@ -761,7 +845,7 @@ describe('stream supervisor', () => {
             expect(rejectedManifestEnqueue).toBe(true);
             expect(appliedAfterRejected).toEqual([]);
             expect(h.errors.length).toBeGreaterThan(0);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             connection.callbacks.onMessage(capturedLedgerClosed);
             expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
@@ -833,7 +917,7 @@ describe('stream supervisor', () => {
                 signingKey: signedManifestFixture.signingKey,
             });
             expect(h.errors.length).toBeGreaterThan(0);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             await h.supervisor.stop();
         } finally {
@@ -904,7 +988,7 @@ describe('stream supervisor', () => {
 
             // The first reconcile fired only two attempts even though five candidates were due.
             expect(h.client.connectCalls).toHaveLength(2);
-            expect(h.health.connectedNodes()).toBe(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
 
             // Both slots stay occupied by the hung attempts, so later reconcile ticks never exceed the cap.
             await h.tick(500);
@@ -932,17 +1016,17 @@ describe('stream supervisor', () => {
             await h.settle();
             // First round: only the cap connects, the other three are deferred behind it.
             expect(h.client.connectCalls).toHaveLength(2);
-            expect(h.health.connectedNodes()).toBe(2);
+            expect(connectedNodesOf(h.health)).toBe(2);
 
             // Each later round admits up to the cap more of the deferred candidates: connect calls grow
             // round by round until every candidate has been attempted.
             await h.tick(100);
             expect(h.client.connectCalls).toHaveLength(4);
-            expect(h.health.connectedNodes()).toBe(4);
+            expect(connectedNodesOf(h.health)).toBe(4);
 
             await h.tick(100);
             expect(h.client.connectCalls).toHaveLength(5);
-            expect(h.health.connectedNodes()).toBe(5);
+            expect(connectedNodesOf(h.health)).toBe(5);
 
             // Every due candidate was attempted exactly once: no starvation, no double-connect, even after
             // further idle rounds.
@@ -969,7 +1053,7 @@ describe('stream supervisor', () => {
             await h.supervisor.start();
             await h.settle();
             expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443']);
-            expect(h.health.connectedNodes()).toBe(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
 
             // N1 falls out of the registry: the reconcile scan aborts its hung attempt and frees the slot,
             // so the deferred N2 is admitted in the same round instead of starving.
@@ -979,7 +1063,7 @@ describe('stream supervisor', () => {
             await h.tick(100);
 
             expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443', 'wss://45.55.10.2:443']);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             await h.supervisor.stop();
         } finally {
@@ -1019,14 +1103,14 @@ describe('stream supervisor', () => {
             await h.supervisor.start();
             await h.settle();
             expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443', 'wss://45.55.10.1:80']);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             // Two close writes fail, the bounded third succeeds after spaced retries.
             h.store.failCloses(2);
             h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
             await h.settle();
 
-            expect(h.health.connectedNodes()).toBe(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
             expect(h.store.closes).toEqual([]); // first write failed, retry waits out its delay
             expect(h.errors).toHaveLength(1);
             expect(h.eventsOf('stream_disconnected')[0]).toMatchObject({
@@ -1037,7 +1121,7 @@ describe('stream supervisor', () => {
             // Reconnect from base backoff, trying the last successful endpoint before the fanout.
             await h.tick(1100);
             expect(h.client.connectCalls[2]).toBe('wss://45.55.10.1:80');
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             // The retries are spaced 1s apart: the second fails, the third lands the close.
             expect(h.errors).toHaveLength(2);
@@ -1060,7 +1144,7 @@ describe('stream supervisor', () => {
 
             await h.supervisor.start();
             await h.settle();
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             // Every bounded close write fails: the detached retry burns its whole budget of three.
             h.store.failCloses(3);
@@ -1068,14 +1152,14 @@ describe('stream supervisor', () => {
             await h.settle();
             // First attempt failed; the node already cooled down and counts disconnected.
             expect(h.errors).toHaveLength(1);
-            expect(h.health.connectedNodes()).toBe(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
             expect(h.eventsOf('stream_reconnect_scheduled')).toHaveLength(1);
 
             // At t=1000 the base-backoff reconnect fires (a fresh session, sessionId 2) while the second
             // close attempt for the old session also fails: the lost close leaves no zombie active entry.
             await h.tick(1100);
             expect(h.store.opens).toHaveLength(2);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
             expect(h.errors).toHaveLength(2);
 
             // At t=2000 the third and final attempt fails and the retry loop gives up. No close row was
@@ -1166,7 +1250,7 @@ describe('stream supervisor', () => {
 
             await h.supervisor.start();
             await h.settle();
-            expect(h.health.connectedNodes()).toBe(1); // NCOOL failed, NACTIVE subscribed
+            expect(connectedNodesOf(h.health)).toBe(1); // NCOOL failed, NACTIVE subscribed
             const callsBeforeDrop = h.client.connectCalls.length;
 
             for (let i = 0; i < 3; i++) {
@@ -1177,7 +1261,7 @@ describe('stream supervisor', () => {
             // NCOOL never redials after leaving the registry. NACTIVE's session stays open.
             expect(h.client.connectCalls.length).toBe(callsBeforeDrop);
             expect(h.client.connections[0]?.closeCount).toBe(0);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             await h.supervisor.stop();
             expect(h.client.connections[0]?.closeCount).toBe(1);
@@ -1207,14 +1291,14 @@ describe('stream supervisor', () => {
             await h.settle();
 
             // The interval was closed, nothing stays counted connected, and the node cools down.
-            expect(h.health.connectedNodes()).toBe(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
             expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: 1006 }]);
             expect(h.eventsOf('stream_disconnected')).toHaveLength(1);
 
             // The candidate reconnects after the base backoff instead of going dark.
             await h.tick(1100);
             expect(h.store.opens).toHaveLength(2);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             await h.supervisor.stop();
         } finally {
@@ -1231,13 +1315,13 @@ describe('stream supervisor', () => {
 
             await h.supervisor.start();
             await h.settle();
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             // A socket error, not a clean close: the disconnect reason is 'error' and carries no close code.
             h.client.connections[0]?.callbacks.onError(new Error('socket blew up'));
             await h.settle();
 
-            expect(h.health.connectedNodes()).toBe(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
             const disconnected = h.eventsOf('stream_disconnected');
             expect(disconnected).toHaveLength(1);
             expect(disconnected[0]).toMatchObject({ payload: { subject: 'N1', reason: 'error' } });
@@ -1247,7 +1331,7 @@ describe('stream supervisor', () => {
             expect(h.eventsOf('stream_reconnect_scheduled')).toHaveLength(1);
             await h.tick(1100);
             expect(h.store.opens).toHaveLength(2);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             await h.supervisor.stop();
         } finally {
@@ -1311,7 +1395,7 @@ describe('stream supervisor', () => {
             h.store.releaseOpens();
             await h.settle();
 
-            expect(h.health.connectedNodes()).toBe(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
             // The replayed disconnect carries the remembered 'error' reason and its null close code.
             expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'error', closeCode: null }]);
             const disconnected = h.eventsOf('stream_disconnected');
@@ -1321,7 +1405,7 @@ describe('stream supervisor', () => {
             // The candidate reconnects after the base backoff instead of going dark.
             await h.tick(1100);
             expect(h.store.opens).toHaveLength(2);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             await h.supervisor.stop();
         } finally {
@@ -1353,7 +1437,7 @@ describe('stream supervisor', () => {
             // The socket closed and the freshly inserted session row was closed too, not leaked.
             expect(h.client.connections[0]?.closeCount).toBe(1);
             expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: null }]);
-            expect(h.health.connectedNodes()).toBe(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
 
             await h.supervisor.stop();
         } finally {
@@ -1377,7 +1461,7 @@ describe('stream supervisor', () => {
             await h.tick(100);
 
             expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443', 'wss://45.55.10.2:443']);
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             await h.supervisor.stop();
         } finally {
@@ -1400,7 +1484,7 @@ describe('stream supervisor', () => {
             // Drop the session: with a huge base backoff the node would stay dark for minutes.
             h.client.connections[0]?.callbacks.onClose({ code: 1000, reason: 'bye' });
             await h.settle();
-            expect(h.health.connectedNodes()).toBe(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
 
             // The next successful crawl reports a new preferred IP: due immediately, and the
             // stale last-good URL for the old IP is not dialed.
@@ -1410,7 +1494,7 @@ describe('stream supervisor', () => {
             const redial = h.client.connectCalls.slice(2);
             expect(redial[0]).toBe('wss://45.55.10.2:443');
             expect(redial).not.toContain('wss://45.55.10.1:80');
-            expect(h.health.connectedNodes()).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
 
             await h.supervisor.stop();
         } finally {

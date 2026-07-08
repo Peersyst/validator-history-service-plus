@@ -1,4 +1,5 @@
 export { Result } from 'better-result';
+export * from './amendment-status.ts';
 export * from './amendment-vote.ts';
 export * from './changelog.ts';
 export * from './crawl-result.ts';
@@ -6,6 +7,7 @@ export * from './flag-ledger.ts';
 export * from './identity-anchor.ts';
 export * from './ledger-close.ts';
 export * from './manifest.ts';
+export * from './negative-unl.ts';
 export * from './node-connection-session.ts';
 export * from './node-coverage.ts';
 export * from './node-observation.ts';

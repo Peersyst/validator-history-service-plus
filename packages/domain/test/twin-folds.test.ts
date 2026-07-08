@@ -1,7 +1,7 @@
 // Structural twin guard for the two flag-ledger changelog folds. decideValidatorStatusTransitions and
 // decideAmendmentVoteTransitions share one skeleton (flag-ledger sort, same-flag first-evidence-wins
-// quarantine that does not flip in-batch memory, stale fence, accepted-only memory update). Their fold
-// bodies legitimately differ (a scalar version compare vs a presence/absence two-loop over a nested
+// conflict handling that does not flip in-batch memory, stale fence, accepted-only memory update). Their
+// fold bodies legitimately differ (a scalar version compare vs a presence/absence two-loop over a nested
 // map), so this file does not compare implementations. It drives both folds through one shared case
 // matrix expressed only in the skeleton semantics and asserts they produce the same verdict, so a silent
 // divergence in the shared skeleton fails CI instead of living only in the twin-warning prose on each
@@ -146,7 +146,7 @@ const cases: readonly Case[] = [
         expected: { transitions: [], conflicts: [] },
     },
     {
-        name: 'quarantines a same-flag contradiction against persisted evidence, first evidence wins',
+        name: 'reports a same-flag contradiction against persisted evidence, first evidence wins',
         prior: [{ marker: 'X', flagLedgerIndex: BASE }],
         signals: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 }],
         expected: { transitions: [], conflicts: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 }] },
@@ -164,7 +164,7 @@ const cases: readonly Case[] = [
         expected: { transitions: [], conflicts: [] },
     },
     {
-        name: 'does not flip in-batch memory to a quarantined belief, so a later genuine change still emits',
+        name: 'does not flip in-batch memory to a conflicting belief, so a later genuine change still emits',
         prior: [{ marker: 'X', flagLedgerIndex: BASE }],
         signals: [
             { marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 },
@@ -176,7 +176,7 @@ const cases: readonly Case[] = [
         },
     },
     {
-        name: 'quarantines an in-batch same-flag contradiction, first evidence wins',
+        name: 'reports an in-batch same-flag contradiction, first evidence wins',
         prior: [],
         signals: [
             { marker: 'X', flagLedgerIndex: BASE, changedAt: t0 },

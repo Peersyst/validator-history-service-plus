@@ -1,12 +1,13 @@
 import { Result } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
-import { PostgresOperationFailedError, type ObserverStoreError } from '../errors.ts';
+import type { ObserverStoreError } from '../errors.ts';
 import {
     pruneOps,
     runValidationCompaction,
     type OpsPruneSummary,
     type ValidationCompactionSummary,
 } from '../repositories/compaction.ts';
+import { runOp } from './op.ts';
 
 /** The retention-facing Postgres write surface, driven directly from a scheduler tick. */
 export interface PostgresCompactionStore {
@@ -23,20 +24,11 @@ export interface PostgresCompactionStore {
 /** Build the concrete Postgres adapter for the compaction scheduler seam. */
 export function createPostgresCompactionStore(db: Db): PostgresCompactionStore {
     return {
-        async runValidationCompaction(opts) {
-            try {
-                return Result.ok(await runValidationCompaction(db, opts));
-            } catch (cause: unknown) {
-                return Result.err(new PostgresOperationFailedError({ operation: 'runValidationCompaction', cause }));
-            }
+        runValidationCompaction(opts) {
+            return runOp('runValidationCompaction', () => runValidationCompaction(db, opts));
         },
-
-        async pruneOps(opts) {
-            try {
-                return Result.ok(await pruneOps(db, opts));
-            } catch (cause: unknown) {
-                return Result.err(new PostgresOperationFailedError({ operation: 'pruneOps', cause }));
-            }
+        pruneOps(opts) {
+            return runOp('pruneOps', () => pruneOps(db, opts));
         },
     };
 }

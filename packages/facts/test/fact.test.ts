@@ -12,10 +12,15 @@ import {
     Result,
 } from '@vhs-plus/domain';
 import {
+    AmendmentRefreshRejectedReason,
+    IdentityIngestionEventReason,
+    NegativeUnlReadRejectedReason,
     identityIngestionRejection,
     makeBackpressureEvent,
+    makeAmendmentRefreshRejectedEvent,
     makeCrawlIncompleteEvent,
     makeIdentityIngestionRejectedEvent,
+    makeNegativeUnlReadRejectedEvent,
     makeStreamConnectFailedEvent,
     makeStreamDisconnectedEvent,
     makeStreamLedgerRejectedEvent,
@@ -194,6 +199,80 @@ describe('fact', () => {
 
         expect(fact.table).toBe('collector_event');
         expect(fact.payload).toEqual(payload);
+    });
+
+    it('builds NegativeUNL read rejected events with nullable subjects, ledger indexes, and counts', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const index = ledgerIndex(9001);
+
+        const fact = makeNegativeUnlReadRejectedEvent({
+            observedAt,
+            subject: null,
+            reason: NegativeUnlReadRejectedReason.fetchFailed,
+            ledgerIndex: index,
+            count: 4,
+        });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toEqual({
+            observedAt,
+            kind: 'negative_unl_read_rejected',
+            subject: null,
+            reason: 'fetch_failed',
+            ledgerIndex: index,
+            count: 4,
+        });
+    });
+
+    it('normalizes null and absent NegativeUNL ledger indexes like collector event row projection', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const nullLedgerFact = makeNegativeUnlReadRejectedEvent({
+            observedAt,
+            subject: 'https://vl.example/unl',
+            reason: NegativeUnlReadRejectedReason.staleRead,
+            ledgerIndex: null,
+            count: null,
+        });
+        const absentLedgerFact = makeNegativeUnlReadRejectedEvent({
+            observedAt,
+            subject: 'https://vl.example/unl',
+            reason: NegativeUnlReadRejectedReason.responseInvalid,
+        });
+
+        expect(nullLedgerFact.payload.ledgerIndex).toBeNull();
+        expect(nullLedgerFact.payload.count).toBeNull();
+        expect(absentLedgerFact.payload.ledgerIndex).toBeNull();
+        expect(absentLedgerFact.payload.count).toBeNull();
+    });
+
+    it('builds amendment refresh rejected events with nullable subjects and counts', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+
+        const fact = makeAmendmentRefreshRejectedEvent({
+            observedAt,
+            subject: null,
+            reason: AmendmentRefreshRejectedReason.storeFailed,
+            count: 2,
+        });
+        const absentCountFact = makeAmendmentRefreshRejectedEvent({
+            observedAt,
+            subject: 'https://features.example/amendments',
+            reason: AmendmentRefreshRejectedReason.responseInvalid,
+        });
+
+        expect(fact.table).toBe('collector_event');
+        expect(fact.payload).toEqual({
+            observedAt,
+            kind: 'amendment_refresh_rejected',
+            subject: null,
+            reason: 'store_failed',
+            count: 2,
+        });
+        expect(absentCountFact.payload.count).toBeNull();
+    });
+
+    it('exposes the NegativeUNL identity conflict reason', () => {
+        expect(IdentityIngestionEventReason.negativeUnlConflict).toBe('negative_unl_conflict');
     });
 
     it('manifest facts are changelog-shaped envelopes narrowed by their table', () => {

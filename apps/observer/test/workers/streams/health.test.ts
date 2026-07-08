@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 import { createStreamHealth } from '../../../src/workers/streams/health.ts';
+import { connectedNodesOf } from '../../support/stream-health.ts';
 
 describe('stream health', () => {
     it('reports zero connected nodes and null stream timestamps before any activity', () => {
@@ -25,7 +26,7 @@ describe('stream health', () => {
         health.markMessage('validations', new Date('2026-07-01T00:00:02.000Z'));
         health.markMessage('validations', new Date('2026-07-01T00:00:03.000Z'));
 
-        expect(health.connectedNodes()).toBe(4);
+        expect(connectedNodesOf(health)).toBe(4);
         const snapshot = health.snapshot({ observedAt: new Date('2026-07-01T00:00:04.000Z'), version: '1.2.3' });
         expect(snapshot.connectedNodes).toBe(4);
         expect(snapshot.ledgerStreamLastMsg?.toISOString()).toBe('2026-07-01T00:00:01.000Z');

@@ -1,0 +1,322 @@
+import { describe, expect, it } from '@jest/globals';
+import {
+    Result,
+    type AmendmentFeatureObservation,
+    type AmendmentFeatureSnapshotObservation,
+    type AmendmentId,
+} from '@vhs-plus/domain';
+import { AmendmentRefreshRejectedReason, makeAmendmentRefreshRejectedEvent, type Fact } from '@vhs-plus/facts';
+import { FeatureRpcError } from '@vhs-plus/xrpl';
+import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
+import { createAmendmentRefreshTask, type FetchFeatures } from '../../../src/workers/amendments/task.ts';
+import type { AmendmentStore, AmendmentStoreError } from '../../../src/workers/amendments/store.ts';
+import { silentLogger } from '../../support/logger.ts';
+
+const observedAt = new Date('2026-07-07T00:00:00.000Z');
+const primaryUrl = 'https://rpc-one.example';
+const secondaryUrl = 'https://rpc-two.example';
+const amendmentId = 'A'.repeat(64) as AmendmentId;
+
+const now = (): Date => new Date(observedAt);
+
+type FeatureRpcReason = ConstructorParameters<typeof FeatureRpcError>[0];
+
+type FeatureFetchStep =
+    | {
+          readonly kind: 'ok';
+          readonly amendments: readonly AmendmentFeatureObservation[];
+          readonly abort?: AbortController;
+      }
+    | {
+          readonly kind: 'error';
+          readonly reason: FeatureRpcReason;
+          readonly abort?: AbortController;
+      };
+
+class StoreError extends Error {
+    readonly _tag: AmendmentStoreError['_tag'];
+
+    constructor(tag: AmendmentStoreError['_tag'] = 'PostgresOperationFailed') {
+        super(tag);
+        this.name = 'StoreError';
+        this._tag = tag;
+    }
+}
+
+function taskContext(signal = new AbortController().signal) {
+    return { task: 'amendment-refresh', signal, logger: silentLogger };
+}
+
+function recordingLogger(): {
+    readonly logger: Logger;
+    readonly infos: LogFields[];
+    readonly warns: ErrorLogFields[];
+    readonly errors: ErrorLogFields[];
+} {
+    const infos: LogFields[] = [];
+    const warns: ErrorLogFields[] = [];
+    const errors: ErrorLogFields[] = [];
+    return {
+        logger: {
+            debug() {},
+            info(fields) {
+                infos.push(fields);
+            },
+            warn(fields) {
+                warns.push(fields);
+            },
+            error(fields) {
+                errors.push(fields);
+            },
+        },
+        infos,
+        warns,
+        errors,
+    };
+}
+
+function recorder() {
+    const facts: Fact[] = [];
+    const snapshots: AmendmentFeatureSnapshotObservation[] = [];
+    const storeResults: Array<Result<void, AmendmentStoreError>> = [];
+    const store: AmendmentStore = {
+        recordFeatureSnapshot: async (snapshot) => {
+            snapshots.push(snapshot);
+            return storeResults.shift() ?? Result.ok();
+        },
+    };
+
+    return {
+        facts,
+        snapshots,
+        store,
+        writer: { enqueue: (fact: Fact) => facts.push(fact) },
+        failNextStore: (error: AmendmentStoreError) => {
+            storeResults.push(Result.err(error));
+        },
+    };
+}
+
+function baseDeps(
+    r: ReturnType<typeof recorder>,
+    fetchFeatures: FetchFeatures,
+    rpcUrls: readonly string[] = [primaryUrl],
+) {
+    return {
+        rpcUrls,
+        intervalMs: 60000,
+        timeoutMs: 2500,
+        writer: r.writer,
+        store: r.store,
+        logger: silentLogger,
+        now,
+        fetchFeatures,
+    };
+}
+
+function scriptedFetch(steps: readonly FeatureFetchStep[]): {
+    readonly fetchFeatures: FetchFeatures;
+    readonly calls: Array<Parameters<FetchFeatures>[0]>;
+} {
+    const queue = [...steps];
+    const calls: Array<Parameters<FetchFeatures>[0]> = [];
+    const fetchFeatures: FetchFeatures = async (args) => {
+        calls.push(args);
+        const step = queue.shift();
+        if (step === undefined) {
+            throw new Error('unexpected feature fetch');
+        }
+        step.abort?.abort();
+        if (step.kind === 'error') {
+            return Result.err(new FeatureRpcError(step.reason, step.reason));
+        }
+        return Result.ok(step.amendments);
+    };
+    return { fetchFeatures, calls };
+}
+
+function feature(overrides: Partial<AmendmentFeatureObservation> = {}): AmendmentFeatureObservation {
+    return {
+        amendmentId,
+        name: 'TestAmendment',
+        enabled: true,
+        ...overrides,
+    };
+}
+
+function snapshot(amendments: readonly AmendmentFeatureObservation[]): AmendmentFeatureSnapshotObservation {
+    return {
+        observedAt: now(),
+        amendments,
+    };
+}
+
+describe('createAmendmentRefreshTask', () => {
+    it('does not run on start or fetch when no rpc urls are configured', async () => {
+        const r = recorder();
+        const fetch = scriptedFetch([]);
+        const task = createAmendmentRefreshTask({
+            ...baseDeps(r, fetch.fetchFeatures, []),
+            rpcUrls: [],
+        });
+
+        await task.run(taskContext());
+
+        expect(task.runOnStart).toBe(false);
+        expect(fetch.calls).toHaveLength(0);
+        expect(r.facts).toEqual([]);
+        expect(r.snapshots).toEqual([]);
+    });
+
+    it('warns on a failed url and stores the first valid feature response from the pool', async () => {
+        const r = recorder();
+        const logs = recordingLogger();
+        const amendments = [feature()];
+        const fetch = scriptedFetch([
+            { kind: 'error', reason: 'feature_rpc_failed' },
+            { kind: 'ok', amendments },
+        ]);
+        const task = createAmendmentRefreshTask({
+            ...baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]),
+            logger: logs.logger,
+        });
+        const ctx = taskContext();
+
+        await task.run(ctx);
+
+        expect(fetch.calls).toEqual([
+            expect.objectContaining({ url: primaryUrl, timeoutMs: 2500, signal: ctx.signal }),
+            expect.objectContaining({ url: secondaryUrl, timeoutMs: 2500, signal: ctx.signal }),
+        ]);
+        expect(logs.warns).toEqual([
+            expect.objectContaining({
+                module: 'amendments',
+                data: { url: primaryUrl, reason: 'feature_rpc_failed' },
+            }),
+        ]);
+        expect(r.facts).toEqual([]);
+        expect(r.snapshots).toEqual([snapshot(amendments)]);
+    });
+
+    it('stores the first successful feature response without reading later urls', async () => {
+        const r = recorder();
+        const first = [feature({ name: 'First Catalog' })];
+        const later = [feature({ name: 'Later Catalog' })];
+        const fetch = scriptedFetch([
+            { kind: 'ok', amendments: first },
+            { kind: 'ok', amendments: later },
+        ]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+
+        await task.run(taskContext());
+
+        expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl]);
+        expect(r.snapshots).toEqual([snapshot(first)]);
+        expect(r.facts).toEqual([]);
+    });
+
+    it('emits one fetch_failed event when every url has a transport failure', async () => {
+        const r = recorder();
+        const fetch = scriptedFetch([
+            { kind: 'error', reason: 'feature_rpc_failed' },
+            { kind: 'error', reason: 'feature_rpc_failed' },
+        ]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+
+        await task.run(taskContext());
+
+        expect(r.snapshots).toEqual([]);
+        expect(r.facts).toEqual([
+            makeAmendmentRefreshRejectedEvent({
+                observedAt: now(),
+                subject: null,
+                reason: AmendmentRefreshRejectedReason.fetchFailed,
+                count: 2,
+            }),
+        ]);
+    });
+
+    it('attributes a whole-pool invalid response event to the last invalid answering url', async () => {
+        const r = recorder();
+        const fetch = scriptedFetch([
+            { kind: 'error', reason: 'feature_rpc_invalid' },
+            { kind: 'error', reason: 'feature_rpc_failed' },
+        ]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+
+        await task.run(taskContext());
+
+        expect(r.snapshots).toEqual([]);
+        expect(r.facts).toEqual([
+            makeAmendmentRefreshRejectedEvent({
+                observedAt: now(),
+                subject: primaryUrl,
+                reason: AmendmentRefreshRejectedReason.responseInvalid,
+                count: 2,
+            }),
+        ]);
+    });
+
+    it('composes observedAt from the injected clock on successful writes', async () => {
+        const r = recorder();
+        const amendments = [feature({ enabled: false })];
+        const fetch = scriptedFetch([{ kind: 'ok', amendments }]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures));
+
+        await task.run(taskContext());
+
+        expect(r.snapshots).toEqual([snapshot(amendments)]);
+        expect(r.facts).toEqual([]);
+    });
+
+    it('emits store_failed when the feature snapshot cannot be recorded', async () => {
+        const r = recorder();
+        const amendments = [feature()];
+        r.failNextStore(new StoreError());
+        const fetch = scriptedFetch([{ kind: 'ok', amendments }]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures));
+
+        await task.run(taskContext());
+
+        expect(r.snapshots).toEqual([snapshot(amendments)]);
+        expect(r.facts).toEqual([
+            makeAmendmentRefreshRejectedEvent({
+                observedAt: now(),
+                subject: primaryUrl,
+                reason: AmendmentRefreshRejectedReason.storeFailed,
+            }),
+        ]);
+    });
+
+    it('stops after an abort during pool iteration and emits nothing after shutdown', async () => {
+        const r = recorder();
+        const controller = new AbortController();
+        const fetch = scriptedFetch([
+            { kind: 'error', reason: 'feature_rpc_failed', abort: controller },
+            { kind: 'ok', amendments: [feature()] },
+        ]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+
+        await task.run(taskContext(controller.signal));
+
+        expect(fetch.calls).toHaveLength(1);
+        expect(r.snapshots).toEqual([]);
+        expect(r.facts).toEqual([]);
+    });
+
+    it('stops after an abort following a successful fetch before storing', async () => {
+        const r = recorder();
+        const controller = new AbortController();
+        const fetch = scriptedFetch([
+            { kind: 'ok', amendments: [feature()], abort: controller },
+            { kind: 'ok', amendments: [feature({ name: 'Later Feature' })] },
+        ]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+
+        await task.run(taskContext(controller.signal));
+
+        expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl]);
+        expect(r.snapshots).toEqual([]);
+        expect(r.facts).toEqual([]);
+    });
+});

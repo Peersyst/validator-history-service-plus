@@ -15,6 +15,13 @@
       "when": 1783429052089,
       "tag": "0001_moaning_lorna_dane",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1783505598598,
+      "tag": "0002_drop_amendment_status_supported",
+      "breakpoints": true
     }
   ]
 }

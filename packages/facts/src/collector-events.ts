@@ -13,7 +13,7 @@ export interface CollectorEvent {
 
 /**
  * Stable collector-event reasons owned by the observer and persistence layers: store conflicts,
- * off-cadence flag signals, unresolved signing keys, and similar observer-internal outcomes.
+ * off-cadence flag signals, and similar observer-internal outcomes.
  * Reason vocabularies produced by xrpl wire parsing are not owned here. They live in that layer's
  * closed, compiler-checked unions (ValidatorListParseReason, ManifestDecodeReason) and flow through
  * the open `reason` field unchanged, so a rename there cannot silently diverge from a facts mirror.
@@ -21,17 +21,34 @@ export interface CollectorEvent {
 export const IdentityIngestionEventReason = {
     manifestMasterMismatch: 'manifest_master_mismatch',
     unlSequenceConflict: 'unl_sequence_conflict',
+    negativeUnlConflict: 'negative_unl_conflict',
     unlExpiredWhenFetched: 'unl_expired_when_fetched',
     invalidAmendmentId: 'invalid_amendment_id',
     invalidServerVersion: 'invalid_server_version',
     offCadenceFlagSignal: 'off_cadence_flag_signal',
-    unresolvedSigningKey: 'unresolved_signing_key',
     signingKeyMasterMismatch: 'signing_key_master_mismatch',
     manifestConflict: 'manifest_conflict',
     validatorStatusConflict: 'validator_status_conflict',
     amendmentVoteConflict: 'amendment_vote_conflict',
     unlStoreFailed: 'unl_store_failed',
 } as const;
+
+export const NegativeUnlReadRejectedReason = {
+    fetchFailed: 'fetch_failed',
+    staleRead: 'stale_read',
+    responseInvalid: 'response_invalid',
+    storeFailed: 'store_failed',
+} as const;
+export type NegativeUnlReadRejectedReason =
+    (typeof NegativeUnlReadRejectedReason)[keyof typeof NegativeUnlReadRejectedReason];
+
+export const AmendmentRefreshRejectedReason = {
+    fetchFailed: 'fetch_failed',
+    responseInvalid: 'response_invalid',
+    storeFailed: 'store_failed',
+} as const;
+export type AmendmentRefreshRejectedReason =
+    (typeof AmendmentRefreshRejectedReason)[keyof typeof AmendmentRefreshRejectedReason];
 
 /**
  * Build the diagnostic fact the writer emits after dropping sample facts under backpressure. It
@@ -75,7 +92,59 @@ export function makeWriterFlushStalledEvent(args: {
 }
 
 /**
- * Build the diagnostic payload emitted when identity ingestion rejects or quarantines evidence.
+ * Build the diagnostic fact for a NegativeUNL refresh read that failed before usable evidence reached
+ * identity ingestion. Its own `kind` keeps URL-attributed read failures separate from
+ * `identity_ingestion_rejected`: `subject` is the attributable URL, or null when the whole pool failed
+ * without attribution. NegativeUNL evidence-conflict events stay under the existing
+ * `identity_ingestion_rejected` kind because their subjects are validator master keys, and URL subjects
+ * must not mix with master-key subjects under a group-by (kind, reason).
+ */
+export function makeNegativeUnlReadRejectedEvent(args: {
+    readonly observedAt: Date;
+    readonly subject: string | null;
+    readonly reason: NegativeUnlReadRejectedReason;
+    readonly ledgerIndex?: LedgerIndex | null;
+    readonly count?: number | null;
+}): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        payload: {
+            observedAt: args.observedAt,
+            kind: 'negative_unl_read_rejected',
+            subject: args.subject,
+            reason: args.reason,
+            ledgerIndex: args.ledgerIndex ?? null,
+            count: args.count ?? null,
+        },
+    };
+}
+
+/**
+ * Build the diagnostic fact for an amendment feature refresh that failed before accepted state reached
+ * storage. Its own `kind` keeps URL-attributed refresh failures separate from identity ingestion rejects,
+ * so group-by (kind, reason) stays scoped to one subject vocabulary.
+ */
+export function makeAmendmentRefreshRejectedEvent(args: {
+    readonly observedAt: Date;
+    readonly subject: string | null;
+    readonly reason: AmendmentRefreshRejectedReason;
+    readonly count?: number | null;
+}): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        payload: {
+            observedAt: args.observedAt,
+            kind: 'amendment_refresh_rejected',
+            subject: args.subject,
+            reason: args.reason,
+            count: args.count ?? null,
+        },
+    };
+}
+
+/**
+ * Build the diagnostic payload emitted when identity ingestion rejects evidence or records conflicting
+ * evidence.
  * `reason` is an open string on purpose, like `kind`, and the DB column stays an open set. Closed
  * wire-parse unions stay in packages/xrpl and flow through verbatim, so a rename there cannot
  * silently diverge from a mirror here. Observer and persistence reasons are pooled in
@@ -95,7 +164,7 @@ export function identityIngestionRejection(args: {
     };
 }
 
-/** Build the diagnostic fact emitted when identity ingestion rejects or quarantines evidence. */
+/** Build the diagnostic fact emitted when identity ingestion rejects evidence or records conflicting evidence. */
 export function makeIdentityIngestionRejectedEvent(args: {
     readonly observedAt: Date;
     readonly subject: string;

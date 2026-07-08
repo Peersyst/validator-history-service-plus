@@ -267,7 +267,7 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     // A full pre-flag validation always carries a vote decision, even when it is a vote for nothing:
     // rippled omits the Amendments field when the set is empty, so an absent set (null) is emitted as
     // an empty vote observation, not skipped. Emitting the empty set lets the deriver record yes -> no
-    // transitions when a validator drops a previously-held vote. One malformed id still quarantines the
+    // transitions when a validator drops a previously-held vote. One malformed id still rejects the
     // whole set: blob entries are codec-validated hashes, so this is a defensive backstop.
     const amendmentIds: AmendmentId[] = [];
     for (const rawAmendment of voteSet ?? []) {

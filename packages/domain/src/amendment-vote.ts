@@ -3,7 +3,7 @@
 // append and same-flag contradictions to surface. Persistence mechanics stay with the caller.
 //
 // Deliberate twin: validator-status.ts shares this fold machinery (flag-ledger sort, pending map,
-// same-flag quarantine without flipping memory) with a different payload. The duplication is chosen
+// same-flag conflict handling without flipping memory) with a different payload. The duplication is chosen
 // over a generic helper for readability, so any structural change here must be mirrored there. The
 // two already diverged once, do not let it happen silently again.
 import { amendmentIdToString, type AmendmentId } from './values/amendment-id.ts';
@@ -41,7 +41,7 @@ export interface AmendmentVoteTransition {
     readonly flagLedgerIndex: number;
 }
 
-/** Changed-only transitions to append, and same-flag contradictions the caller should quarantine. */
+/** Changed-only transitions to append, and same-flag contradictions the caller should handle as conflicts. */
 export interface AmendmentVoteDecision {
     readonly transitions: readonly AmendmentVoteTransition[];
     readonly conflicts: readonly AmendmentVoteTransition[];
@@ -54,8 +54,9 @@ export interface AmendmentVoteDecision {
  * validator the observer did not see produces no transitions at all. A transition is emitted only
  * when the vote actually changed, sets older than the latest evidence for an amendment are fenced
  * out as stale, and contradictory evidence at the same flag ledger becomes a conflict with first
- * evidence winning. This module owns the whole same-flag first-evidence-wins verdict, including against
- * persisted evidence, because only the layer that owns batch memory can quarantine without flipping it.
+ * evidence winning. This module owns the whole same-flag first-evidence-wins verdict, including
+ * against persisted evidence, because only the layer that owns batch memory can surface the conflict
+ * without flipping it.
  */
 export function decideAmendmentVoteTransitions(
     observations: readonly AmendmentVoteSetObservation[],
@@ -103,7 +104,7 @@ export function decideAmendmentVoteTransitions(
             if (previous !== undefined && flagLedgerIndex === previous.flagLedgerIndex && !previous.vote) {
                 // Same flag ledger, contradictory evidence: a no was already recorded for this flag
                 // and this observed set says present. Surface it, first evidence wins, and leave
-                // in-batch memory as the quarantined no so a later present at a newer flag still
+                // in-batch memory as the accepted no so a later present at a newer flag still
                 // emits its genuine yes rather than being folded into an accepted-yes refresh.
                 conflicts.push({
                     validatorMasterKey: validatorKey,
@@ -116,7 +117,7 @@ export function decideAmendmentVoteTransitions(
             }
             // A previous yes needs no push: refreshing its flag ledger is not new evidence and is
             // always accepted. Otherwise only accept the belief update when the push was emitted, so
-            // a quarantined transition never flips in-batch memory out of step with emitted history.
+            // a conflicting transition never flips in-batch memory out of step with emitted history.
             const accepted =
                 previous !== undefined && previous.vote
                     ? true

@@ -24,31 +24,25 @@ export class XrplKeyDecodeError extends Error {
 
 /** Convert validator-list hex public key bytes to a canonical validator master key. */
 export function validatorMasterKeyFromHex(hexPublicKey: string) {
-    const bytes = validatorPublicKeyBytesFromHex(hexPublicKey);
-    if (Result.isError(bytes)) {
-        return Result.err(bytes.error);
-    }
-    try {
-        const base58 = encodeNodePublic(bytes.value);
-        const parsed = parseValidatorMasterPublicKey(base58);
-        if (Result.isError(parsed)) {
-            return Result.err(new XrplKeyDecodeError('invalid_public_key', parsed.error.message));
-        }
-        return Result.ok(parsed.value);
-    } catch (cause: unknown) {
-        return Result.err(new XrplKeyDecodeError('invalid_public_key', String(cause)));
-    }
+    return validatorKeyFromHex(hexPublicKey, parseValidatorMasterPublicKey);
 }
 
 /** Convert validator-list hex public key bytes to a canonical validator signing key. */
 export function validatorSigningKeyFromHex(hexPublicKey: string) {
+    return validatorKeyFromHex(hexPublicKey, parseValidatorSigningPublicKey);
+}
+
+/** Canonicalize validator hex public key bytes through a domain parser (master or signing key). */
+function validatorKeyFromHex<T>(
+    hexPublicKey: string,
+    parse: (base58: string) => Result<T, Error>,
+): Result<T, XrplKeyDecodeError> {
     const bytes = validatorPublicKeyBytesFromHex(hexPublicKey);
     if (Result.isError(bytes)) {
         return Result.err(bytes.error);
     }
     try {
-        const base58 = encodeNodePublic(bytes.value);
-        const parsed = parseValidatorSigningPublicKey(base58);
+        const parsed = parse(encodeNodePublic(bytes.value));
         if (Result.isError(parsed)) {
             return Result.err(new XrplKeyDecodeError('invalid_public_key', parsed.error.message));
         }

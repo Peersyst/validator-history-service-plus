@@ -3,7 +3,7 @@
 // contradictions to surface. Persistence mechanics stay with the caller.
 //
 // Deliberate twin: amendment-vote.ts shares this fold machinery (flag-ledger sort, pending map,
-// same-flag quarantine without flipping memory) with a different payload. The duplication is chosen
+// same-flag conflict handling without flipping memory) with a different payload. The duplication is chosen
 // over a generic helper for readability, so any structural change here must be mirrored there. The
 // two already diverged once, do not let it happen silently again.
 import { firstObservationOrChanged } from './changelog.ts';
@@ -36,7 +36,7 @@ export interface ValidatorStatusTransition {
     readonly flagLedgerIndex: number;
 }
 
-/** Changed-only transitions to append, and same-flag contradictions the caller should quarantine. */
+/** Changed-only transitions to append, and same-flag contradictions the caller should handle as conflicts. */
 export interface ValidatorStatusDecision {
     readonly transitions: readonly ValidatorStatusTransition[];
     readonly conflicts: readonly ValidatorStatusTransition[];
@@ -47,8 +47,9 @@ export interface ValidatorStatusDecision {
  * canonical validator master key string. A transition is emitted only on the first observed version or
  * when the version actually changed, signals older than the latest evidence for a validator are fenced
  * out as stale, and two contradictory versions at the same flag ledger become a conflict with first
- * evidence winning. This module owns the whole same-flag first-evidence-wins verdict, including against
- * persisted evidence, because only the layer that owns batch memory can quarantine without flipping it.
+ * evidence winning. This module owns the whole same-flag first-evidence-wins verdict, including
+ * against persisted evidence, because only the layer that owns batch memory can surface the conflict
+ * without flipping it.
  */
 export function decideValidatorStatusTransitions(
     observations: readonly ValidatorStatusObservation[],
@@ -93,16 +94,16 @@ export function decideValidatorStatusTransitions(
         ) {
             // Same flag ledger, contradictory evidence: a different version is already recorded for
             // this flag and this signal disagrees. Surface it, first evidence wins, and leave in-batch
-            // memory as the quarantined version so a later changed version at a newer flag still emits
+            // memory as the accepted version so a later changed version at a newer flag still emits
             // its genuine transition rather than being folded into an accepted-version refresh. This
             // holds against persisted evidence too: only the layer that owns batch memory can
-            // quarantine without flipping it.
+            // surface the conflict without flipping it.
             conflicts.push({ validatorMasterKey: validatorKey, changedAt: obs.changedAt, version, flagLedgerIndex });
             continue;
         }
         // An unchanged version needs no push: refreshing its flag ledger is not new evidence and is
         // always accepted. Otherwise only accept the belief update when the push was emitted, so a
-        // quarantined transition never flips in-batch memory out of step with emitted history.
+        // conflicting transition never flips in-batch memory out of step with emitted history.
         const accepted =
             previous !== undefined && !firstObservationOrChanged(previous.version, version)
                 ? true

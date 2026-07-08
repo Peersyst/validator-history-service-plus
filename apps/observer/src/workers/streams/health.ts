@@ -10,7 +10,6 @@ import type { FactWriter } from '../../writer/writer.ts';
  */
 export interface StreamHealth {
     markMessage(stream: StreamName, at: Date): void;
-    connectedNodes(): number;
     setConnectedNodes(count: number): void;
     snapshot(args: { readonly observedAt: Date; readonly version: string }): ObserverStatusObservation;
 }
@@ -23,9 +22,6 @@ export function createStreamHealth(): StreamHealth {
     return {
         markMessage(stream, at) {
             lastMessage.set(stream, at);
-        },
-        connectedNodes() {
-            return connected;
         },
         setConnectedNodes(count) {
             connected = count;

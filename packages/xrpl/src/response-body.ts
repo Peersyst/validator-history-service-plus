@@ -1,5 +1,5 @@
 import { Result } from '@vhs-plus/domain';
-import type { Dispatcher } from 'undici';
+import { request, type Dispatcher } from 'undici';
 
 export type HttpResponseBody = Dispatcher.ResponseData['body'];
 
@@ -28,6 +28,19 @@ export type HttpRequester = (
         readonly signal: AbortSignal;
     },
 ) => Promise<BoundedHttpResponse>;
+
+/** The default {@link HttpRequester}: undici's `request`, used unless a test injects a fake. */
+export const defaultRequester: HttpRequester = (url, options) => request(url, options);
+
+/**
+ * Compose a per-fetch timeout with an optional caller signal (observer shutdown) so a fetch is
+ * cancelled by whichever fires first. Shared by the public XRPL fetch surfaces that route through
+ * this seam. (The crawl fetcher keeps its own retry-aware variant.)
+ */
+export function composeAbortSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    return signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+}
 
 /** Outcome of a bounded fetch: the buffered body, or a reason each caller maps to its own error. */
 export type BoundedBodyResult =

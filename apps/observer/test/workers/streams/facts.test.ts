@@ -412,42 +412,7 @@ describe('streamMessageToFacts', () => {
         expect(warns).toEqual([]);
     });
 
-    it('rejects an unresolved validation once per backoff window when enqueue opens a new window', () => {
-        const withoutMasterKey: Record<string, unknown> = { ...capturedValidation };
-        delete withoutMasterKey.master_key;
-        const manifestBackfill: ManifestBackfill = { enqueue: () => true };
-
-        const { facts, warns } = convert(withoutMasterKey, createValidationDeduper(), { manifestBackfill });
-
-        expect(facts).toHaveLength(1);
-        expect(facts[0]).toMatchObject({
-            table: 'collector_event',
-            payload: {
-                kind: 'stream_message_rejected',
-                subject: 'validationReceived',
-                reason: 'unresolved_signing_key',
-            },
-        });
-        expect(warns).toHaveLength(1);
-    });
-
-    it('drops an unresolved validation silently when enqueue reports no new window', () => {
-        const withoutMasterKey: Record<string, unknown> = { ...capturedValidation };
-        delete withoutMasterKey.master_key;
-        const deduper = createValidationDeduper();
-        const manifestBackfill: ManifestBackfill = { enqueue: () => false };
-
-        const { facts, warns } = convert(withoutMasterKey, deduper, { manifestBackfill });
-
-        expect(facts).toEqual([]);
-        expect(warns).toEqual([]);
-
-        // The silent drop did not burn the dedup key: a later resolvable copy still stores the fact.
-        const resolvable = convert(capturedValidation, deduper);
-        expect(resolvable.facts[0]).toMatchObject({ table: 'validation' });
-    });
-
-    it('enqueues manifest backfill for an unresolved signing key', () => {
+    it('accepts a no-master-key validation under its validation public key without backfill', () => {
         const withoutMasterKey: Record<string, unknown> = { ...capturedValidation };
         delete withoutMasterKey.master_key;
         const enqueued: string[] = [];
@@ -458,12 +423,42 @@ describe('streamMessageToFacts', () => {
             },
         };
 
-        convert(withoutMasterKey, createValidationDeduper(), { manifestBackfill });
+        const { facts, warns } = convert(withoutMasterKey, createValidationDeduper(), { manifestBackfill });
 
-        expect(enqueued).toEqual([capturedValidation.validation_public_key]);
+        expect(facts.map((f) => f.table)).toEqual(['validation']);
+        expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: capturedValidation.validation_public_key },
+        });
+        expect(
+            facts.some((f) => f.table === 'collector_event' && f.payload.reason === 'unresolved_signing_key'),
+        ).toBe(false);
+        expect(enqueued).toEqual([]);
+        expect(warns).toEqual([]);
     });
 
-    it('warms the verified mapping when a cache miss falls back to a valid wire claim', () => {
+    it('does not enqueue manifest backfill when wire master_key matches the validation key', () => {
+        const selfSigned = { ...capturedValidation, master_key: capturedValidation.validation_public_key };
+        const enqueued: string[] = [];
+        const manifestBackfill: ManifestBackfill = {
+            enqueue: (key) => {
+                enqueued.push(key);
+                return true;
+            },
+        };
+
+        const { facts, warns } = convert(selfSigned, createValidationDeduper(), { manifestBackfill });
+
+        expect(facts.map((f) => f.table)).toEqual(['validation']);
+        expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: capturedValidation.validation_public_key },
+        });
+        expect(enqueued).toEqual([]);
+        expect(warns).toEqual([]);
+    });
+
+    it('enqueues manifest backfill when a cache miss falls back to a distinct wire master_key', () => {
         const enqueued: string[] = [];
         const manifestBackfill: ManifestBackfill = {
             enqueue: (key) => {
@@ -479,7 +474,7 @@ describe('streamMessageToFacts', () => {
             table: 'validation',
             payload: { validatorMasterKey: capturedValidation.master_key },
         });
-        // The fallback to the claim warms the backfill but emits no diagnostic event or warn log.
+        // The fallback to the distinct claim warms the backfill but emits no diagnostic event or warn log.
         expect(enqueued).toEqual([capturedValidation.validation_public_key]);
         expect(warns).toEqual([]);
     });
@@ -521,35 +516,36 @@ describe('streamMessageToFacts', () => {
         expect(warns).toEqual([]);
     });
 
-    it('emits a verified validation-carried manifest even when the validation cannot be attributed', () => {
+    it('emits an unrelated verified attached manifest while storing no-master validation under its validation key', () => {
         // The verified manifest's signing key does not match this validation's signing key, so it cannot
-        // resolve attribution. With a cold cache and no wire master_key the validation stays unresolved,
-        // but the signature-verified manifest is authoritative identity evidence and must still be stored.
+        // resolve attribution. With a cold cache and no wire master_key, the validation falls back to its
+        // own validation public key while the signature-verified manifest is still stored.
         const withUnrelatedManifest: Record<string, unknown> = {
             ...capturedValidation,
             manifest: signedManifestFixture.manifest,
         };
         delete withUnrelatedManifest.master_key;
-        const manifestBackfill: ManifestBackfill = { enqueue: () => true };
+        const enqueued: string[] = [];
+        const manifestBackfill: ManifestBackfill = {
+            enqueue: (key) => {
+                enqueued.push(key);
+                return true;
+            },
+        };
 
         const { facts, warns } = convert(withUnrelatedManifest, createValidationDeduper(), { manifestBackfill });
 
-        expect(facts.map((f) => f.table)).toEqual(['manifest', 'collector_event']);
+        expect(facts.map((f) => f.table)).toEqual(['validation', 'manifest']);
         expect(facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: capturedValidation.validation_public_key },
+        });
+        expect(facts[1]).toMatchObject({
             table: 'manifest',
             payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
         });
-        expect(facts[1]).toMatchObject({
-            table: 'collector_event',
-            payload: {
-                kind: 'stream_message_rejected',
-                subject: 'validationReceived',
-                reason: 'unresolved_signing_key',
-            },
-        });
-        // The unattributed validation itself is not stored.
-        expect(facts.some((f) => f.table === 'validation')).toBe(false);
-        expect(warns).toHaveLength(1);
+        expect(enqueued).toEqual([]);
+        expect(warns).toEqual([]);
     });
 
     it('attributes to the verified manifest master and flags a conflicting wire master_key', () => {

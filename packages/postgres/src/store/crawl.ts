@@ -3,6 +3,7 @@ import type { Db } from '../db.ts';
 import { PostgresOperationFailedError, type ObserverStoreError } from '../errors.ts';
 import { finishCrawlRun, startCrawlRun } from '../repositories/crawl.ts';
 import { recordNodeObservations as recordNodeObservationRows } from '../repositories/nodes.ts';
+import { runOp } from './op.ts';
 
 /** The crawl-facing Postgres write surface. */
 export interface PostgresCrawlStore {
@@ -21,14 +22,11 @@ export function createPostgresCrawlStore(db: Db): PostgresCrawlStore {
     return {
         // crawl_run lifecycle is written directly through the facade (not the Writer): low-rate,
         // must-not-drop, two-phase. startCrawl closes any orphan then opens a run, in one transaction.
-        async startCrawl(args) {
-            try {
-                return Result.ok(await startCrawlRun(db, args.startedAt));
-            } catch (cause: unknown) {
-                return Result.err(new PostgresOperationFailedError({ operation: 'startCrawl', cause }));
-            }
+        startCrawl(args) {
+            return runOp('startCrawl', () => startCrawlRun(db, args.startedAt));
         },
 
+        // finishCrawlRun already returns a typed Result, so only a thrown error needs wrapping here.
         async endCrawl(args) {
             try {
                 return await finishCrawlRun(db, args);
@@ -39,13 +37,8 @@ export function createPostgresCrawlStore(db: Db): PostgresCrawlStore {
 
         // One crawl's node observations: compare version/state with latest persisted values and
         // apply coverage against its current epoch in the same node-coverage write path.
-        async recordNodeObservations(observations) {
-            try {
-                await recordNodeObservationRows(db, observations);
-                return Result.ok();
-            } catch (cause: unknown) {
-                return Result.err(new PostgresOperationFailedError({ operation: 'recordNodeObservations', cause }));
-            }
+        recordNodeObservations(observations) {
+            return runOp('recordNodeObservations', () => recordNodeObservationRows(db, observations));
         },
     };
 }
