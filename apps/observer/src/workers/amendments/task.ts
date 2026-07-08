@@ -1,6 +1,6 @@
 import { Result, type AmendmentFeatureSnapshotObservation } from '@vhs-plus/domain';
 import { AmendmentRefreshRejectedReason, makeAmendmentRefreshRejectedEvent } from '@vhs-plus/facts';
-import { fetchFeatureRpc } from '@vhs-plus/xrpl';
+import { collectPublicRpcResponses, fetchFeatureRpc } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
@@ -33,35 +33,35 @@ async function runAmendmentRefresh(deps: AmendmentRefreshTaskDeps, ctx: TaskCont
         return;
     }
 
-    const fetchFeatures = deps.fetchFeatures ?? fetchFeatureRpc;
+    const attempts = await collectPublicRpcResponses({
+        urls: deps.rpcUrls,
+        timeoutMs: deps.timeoutMs,
+        signal: ctx.signal,
+        fetch: deps.fetchFeatures ?? fetchFeatureRpc,
+        stopAfterFirstSuccess: true,
+    });
+    if (attempts.kind === 'aborted') {
+        return;
+    }
+
     let lastInvalidUrl: string | null = null;
-
-    for (const url of deps.rpcUrls) {
-        if (ctx.signal.aborted) {
-            return;
-        }
-
-        const fetched = await fetchFeatures({ url, timeoutMs: deps.timeoutMs, signal: ctx.signal });
-        if (Result.isError(fetched)) {
-            if (fetched.error.reason === 'feature_rpc_invalid') {
-                lastInvalidUrl = url;
+    for (const attempt of attempts.attempts) {
+        if (Result.isError(attempt.result)) {
+            if (attempt.result.error.reason === 'feature_rpc_invalid') {
+                lastInvalidUrl = attempt.url;
             }
             deps.logger.warn(
-                { module: 'amendments', err: fetched.error, data: { url, reason: fetched.error.reason } },
+                {
+                    module: 'amendments',
+                    err: attempt.result.error,
+                    data: { url: attempt.url, reason: attempt.result.error.reason },
+                },
                 'amendment feature fetch failed',
             );
             continue;
         }
 
-        if (ctx.signal.aborted) {
-            return;
-        }
-
-        await recordSnapshot(deps, url, { observedAt: deps.now(), amendments: fetched.value });
-        return;
-    }
-
-    if (ctx.signal.aborted) {
+        await recordSnapshot(deps, attempt.url, { observedAt: deps.now(), amendments: attempt.result.value });
         return;
     }
 
@@ -73,7 +73,7 @@ async function runAmendmentRefresh(deps: AmendmentRefreshTaskDeps, ctx: TaskCont
                 lastInvalidUrl === null
                     ? AmendmentRefreshRejectedReason.fetchFailed
                     : AmendmentRefreshRejectedReason.responseInvalid,
-            count: deps.rpcUrls.length,
+            count: attempts.attempts.length,
         }),
     );
 }

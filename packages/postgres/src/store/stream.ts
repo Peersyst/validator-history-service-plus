@@ -5,13 +5,14 @@ import {
     type NodeConnectionSessionStart,
 } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
-import { PostgresOperationFailedError, type ObserverStoreError } from '../errors.ts';
+import type { ObserverStoreError } from '../errors.ts';
 import {
     closeNodeConnectionSession,
     closeOpenNodeConnectionSessions,
     openNodeConnectionSession,
     type OpenedNodeConnectionSession,
 } from '../repositories/nodes.ts';
+import { runStoreOp } from './run-store-op.ts';
 
 /** The stream-facing Postgres write surface. */
 export interface PostgresStreamStore {
@@ -33,34 +34,19 @@ export function createPostgresStreamStore(db: Db): PostgresStreamStore {
     return {
         // Startup cleanup ('observer_restart') and shutdown ('observer_shutdown') both close every
         // open session in one bulk write, so shutdown fits the signal-handler budget.
-        async closeOpenConnectionSessions(args) {
-            try {
+        closeOpenConnectionSessions(args) {
+            // closeOpenNodeConnectionSessions returns a closed-row count the facade does not expose.
+            return runStoreOp('closeOpenConnectionSessions', async () => {
                 await closeOpenNodeConnectionSessions(db, args);
-                return Result.ok();
-            } catch (cause: unknown) {
-                return Result.err(
-                    new PostgresOperationFailedError({ operation: 'closeOpenConnectionSessions', cause }),
-                );
-            }
+            });
         },
-
         // Anchor, close any stale open row as 'superseded', and insert the new open session in one
         // transaction, returning the superseded id so the supervisor can log and emit a diagnostic.
-        async openConnectionSession(start) {
-            try {
-                return Result.ok(await openNodeConnectionSession(db, start));
-            } catch (cause: unknown) {
-                return Result.err(new PostgresOperationFailedError({ operation: 'openConnectionSession', cause }));
-            }
+        openConnectionSession(start) {
+            return runStoreOp('openConnectionSession', () => openNodeConnectionSession(db, start));
         },
-
-        async closeConnectionSession(close) {
-            try {
-                await closeNodeConnectionSession(db, close);
-                return Result.ok();
-            } catch (cause: unknown) {
-                return Result.err(new PostgresOperationFailedError({ operation: 'closeConnectionSession', cause }));
-            }
+        closeConnectionSession(close) {
+            return runStoreOp('closeConnectionSession', () => closeNodeConnectionSession(db, close));
         },
     };
 }

@@ -4,10 +4,15 @@ import {
     type ValidatorMasterPublicKey,
     type ValidatorSigningPublicKey,
 } from '@vhs-plus/domain';
-import { request } from 'undici';
 import { decodeValidatorManifest, type ManifestDecodeReason } from './manifest.ts';
-import { fetchBoundedBody, type HttpRequester } from './response-body.ts';
 import { asRecord } from './value-parsers.ts';
+import {
+    classifyJsonRpcRootError,
+    postJsonRpcRoot,
+    type HttpRequester,
+    type JsonRpcRequestBody,
+    type JsonRpcRootError,
+} from './rpc/rpc.ts';
 
 export type ManifestRpcReason =
     | 'manifest_rpc_failed'
@@ -26,62 +31,47 @@ export class ManifestRpcError extends Error {
     }
 }
 
-// A manifest RPC response carries one small manifest; anything near this bound is hostile.
-const MAX_RESPONSE_BYTES = 1_000_000;
-
-const defaultRequester: HttpRequester = (url, options) => request(url, options);
-
 /** Fetch and decode a public `manifest` RPC response for a master or signing key. */
 export async function fetchManifestRpc(
     args: {
         readonly url: string;
         readonly publicKey: ValidatorMasterPublicKey | ValidatorSigningPublicKey;
         readonly timeoutMs: number;
-        // Optional caller signal (observer shutdown) composed with the per-fetch timeout.
+        // Optional caller signal (observer shutdown) composed with the per-fetch timeout by the seam.
         readonly signal?: AbortSignal;
     },
-    requester: HttpRequester = defaultRequester,
+    requester?: HttpRequester,
 ): Promise<Result<DecodedManifestObservation, ManifestRpcError>> {
-    try {
-        const timeout = AbortSignal.timeout(args.timeoutMs);
-        const signal = args.signal === undefined ? timeout : AbortSignal.any([args.signal, timeout]);
-        const response = await requester(args.url, {
-            method: 'POST',
-            body: JSON.stringify({ method: 'manifest', params: [{ public_key: args.publicKey }] }),
-            headers: { 'content-type': 'application/json' },
-            signal,
-        });
-        const body = await fetchBoundedBody(response, MAX_RESPONSE_BYTES);
-        if (body.kind === 'http_error') {
-            return Result.err(new ManifestRpcError('manifest_rpc_failed', `HTTP ${body.statusCode}`));
-        }
-        if (body.kind === 'too_large') {
-            return Result.err(new ManifestRpcError('manifest_rpc_failed', 'manifest RPC response is too large'));
-        }
-        if (body.kind === 'stream_error') {
-            return Result.err(new ManifestRpcError('manifest_rpc_failed', String(body.cause)));
-        }
-        const parsed = parseRpcJson(body.body.toString('utf8'));
-        if (Result.isError(parsed)) {
-            return Result.err(parsed.error);
-        }
-        const manifest = parsed.value.result?.manifest;
-        if (typeof manifest !== 'string') {
-            return Result.err(new ManifestRpcError('manifest_rpc_not_found', 'manifest RPC returned no manifest'));
-        }
-        const decoded = decodeValidatorManifest(manifest, { verifySignatures: true });
-        if (Result.isError(decoded)) {
-            return Result.err(new ManifestRpcError(decoded.error.reason, decoded.error.message));
-        }
-        if (!manifestMatchesRequestedKey(args.publicKey, decoded.value)) {
-            return Result.err(
-                new ManifestRpcError('manifest_rpc_key_mismatch', 'manifest RPC returned a manifest for another key'),
-            );
-        }
-        return Result.ok(decoded.value);
-    } catch (cause: unknown) {
-        return Result.err(new ManifestRpcError('manifest_rpc_failed', String(cause)));
+    const response = await postJsonRpcRoot(args, manifestRequestBody(args.publicKey), requester);
+    if (Result.isError(response)) {
+        return Result.err(mapManifestTransportError(response.error));
     }
+
+    const result = asRecord(response.value.result);
+    const manifest = result?.manifest;
+    if (typeof manifest !== 'string') {
+        return Result.err(new ManifestRpcError('manifest_rpc_not_found', 'manifest RPC returned no manifest'));
+    }
+
+    const decoded = decodeValidatorManifest(manifest, { verifySignatures: true });
+    if (Result.isError(decoded)) {
+        return Result.err(new ManifestRpcError(decoded.error.reason, decoded.error.message));
+    }
+    if (!manifestMatchesRequestedKey(args.publicKey, decoded.value)) {
+        return Result.err(
+            new ManifestRpcError('manifest_rpc_key_mismatch', 'manifest RPC returned a manifest for another key'),
+        );
+    }
+    return Result.ok(decoded.value);
+}
+
+function manifestRequestBody(publicKey: ValidatorMasterPublicKey | ValidatorSigningPublicKey): JsonRpcRequestBody {
+    return { method: 'manifest', params: [{ public_key: publicKey }] };
+}
+
+function mapManifestTransportError(error: JsonRpcRootError): ManifestRpcError {
+    const { severity, message } = classifyJsonRpcRootError(error, 'manifest RPC response is too large');
+    return new ManifestRpcError(severity === 'failed' ? 'manifest_rpc_failed' : 'manifest_rpc_invalid', message);
 }
 
 function manifestMatchesRequestedKey(
@@ -89,16 +79,4 @@ function manifestMatchesRequestedKey(
     manifest: DecodedManifestObservation,
 ): boolean {
     return publicKey === manifest.masterKey || publicKey === manifest.signingKey;
-}
-
-function parseRpcJson(json: string): Result<{ readonly result?: { readonly manifest?: unknown } }, ManifestRpcError> {
-    try {
-        const parsed = asRecord(JSON.parse(json));
-        if (parsed === null) {
-            return Result.err(new ManifestRpcError('manifest_rpc_invalid', 'RPC response must be an object'));
-        }
-        return Result.ok(parsed as { readonly result?: { readonly manifest?: unknown } });
-    } catch (cause: unknown) {
-        return Result.err(new ManifestRpcError('manifest_rpc_invalid', String(cause)));
-    }
 }

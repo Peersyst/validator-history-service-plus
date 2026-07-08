@@ -6,7 +6,7 @@ import {
     type NegativeUnlSnapshotObservation,
 } from '@vhs-plus/domain';
 import { NegativeUnlReadRejectedReason, makeNegativeUnlReadRejectedEvent } from '@vhs-plus/facts';
-import { fetchNegativeUnlRpc } from '@vhs-plus/xrpl';
+import { collectPublicRpcResponses, fetchNegativeUnlRpc } from '@vhs-plus/xrpl';
 import type { AgreedLedgerReader, AgreedLedgerSnapshot } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
@@ -82,39 +82,44 @@ async function runNegativeUnlRefresh(
         return;
     }
 
-    const fetchNegativeUnl = deps.fetchNegativeUnl ?? fetchNegativeUnlRpc;
+    const attempts = await collectPublicRpcResponses({
+        urls: deps.rpcUrls,
+        timeoutMs: deps.timeoutMs,
+        signal: ctx.signal,
+        fetch: deps.fetchNegativeUnl ?? fetchNegativeUnlRpc,
+    });
+    if (attempts.kind === 'aborted') {
+        return;
+    }
+
     const candidates: NegativeUnlCandidate[] = [];
     let lastInvalidUrl: string | null = null;
     let lastStale: { readonly url: string; readonly ledgerIndex: LedgerIndex } | null = null;
 
-    for (const url of deps.rpcUrls) {
-        if (ctx.signal.aborted) {
-            return;
-        }
-
-        const fetched = await fetchNegativeUnl({ url, timeoutMs: deps.timeoutMs, signal: ctx.signal });
-        if (ctx.signal.aborted) {
-            return;
-        }
-        if (Result.isError(fetched)) {
-            if (fetched.error.reason === 'negative_unl_rpc_invalid') {
-                lastInvalidUrl = url;
+    for (const attempt of attempts.attempts) {
+        if (Result.isError(attempt.result)) {
+            if (attempt.result.error.reason === 'negative_unl_rpc_invalid') {
+                lastInvalidUrl = attempt.url;
             }
             deps.logger.warn(
-                { module: 'negative-unl', err: fetched.error, data: { url, reason: fetched.error.reason } },
+                {
+                    module: 'negative-unl',
+                    err: attempt.result.error,
+                    data: { url: attempt.url, reason: attempt.result.error.reason },
+                },
                 'negative unl fetch failed',
             );
             continue;
         }
 
-        const fetchedLedgerIndex = ledgerIndexToNumber(fetched.value.ledgerIndex);
+        const fetchedLedgerIndex = ledgerIndexToNumber(attempt.result.value.ledgerIndex);
         if (fetchedLedgerIndex < target.targetLedgerIndex) {
-            lastStale = { url, ledgerIndex: fetched.value.ledgerIndex };
+            lastStale = { url: attempt.url, ledgerIndex: attempt.result.value.ledgerIndex };
             deps.logger.warn(
                 {
                     module: 'negative-unl',
                     data: {
-                        url,
+                        url: attempt.url,
                         ledgerIndex: fetchedLedgerIndex,
                         targetLedgerIndex: target.targetLedgerIndex,
                         reason: NegativeUnlReadRejectedReason.staleRead,
@@ -125,7 +130,7 @@ async function runNegativeUnlRefresh(
             continue;
         }
 
-        candidates.push({ url, snapshot: fetched.value, ledgerIndex: fetchedLedgerIndex });
+        candidates.push({ url: attempt.url, snapshot: attempt.result.value, ledgerIndex: fetchedLedgerIndex });
     }
 
     if (ctx.signal.aborted) {
@@ -163,7 +168,7 @@ async function runNegativeUnlRefresh(
                 lastInvalidUrl === null
                     ? NegativeUnlReadRejectedReason.fetchFailed
                     : NegativeUnlReadRejectedReason.responseInvalid,
-            count: deps.rpcUrls.length,
+            count: attempts.attempts.length,
         }),
     );
 }

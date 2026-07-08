@@ -1,6 +1,13 @@
 import { Result, parseAmendmentId, type AmendmentFeatureObservation } from '@vhs-plus/domain';
 import { asRecord, toNonEmptyStringOrNull } from '../value-parsers.ts';
-import { postJsonRpcRoot, type HttpRequester, type JsonRpcRequestBody, type JsonRpcRootError } from './rpc.ts';
+import {
+    classifyJsonRpcRootError,
+    postJsonRpcRoot,
+    type HttpRequester,
+    type JsonRpcPostArgs,
+    type JsonRpcRequestBody,
+    type JsonRpcRootError,
+} from './rpc.ts';
 
 export type FeatureRpcReason = 'feature_rpc_failed' | 'feature_rpc_invalid';
 
@@ -16,7 +23,7 @@ export class FeatureRpcError extends Error {
 
 /** Fetch public amendment feature status from one answering XRPL server. */
 export async function fetchFeatureRpc(
-    args: { readonly url: string; readonly timeoutMs: number; readonly signal?: AbortSignal },
+    args: JsonRpcPostArgs,
     requester?: HttpRequester,
 ): Promise<Result<readonly AmendmentFeatureObservation[], FeatureRpcError>> {
     const response = await postJsonRpcRoot(args, featureRequestBody(), requester);
@@ -75,20 +82,8 @@ function parseFeatureResult(
 }
 
 function mapFeatureTransportError(error: JsonRpcRootError): FeatureRpcError {
-    switch (error.kind) {
-        case 'http_error':
-            return new FeatureRpcError('feature_rpc_failed', `HTTP ${error.statusCode}`);
-        case 'too_large':
-            return new FeatureRpcError('feature_rpc_failed', 'feature RPC response is too large');
-        case 'stream_error':
-            return new FeatureRpcError('feature_rpc_failed', String(error.cause));
-        case 'request_failed':
-            return new FeatureRpcError('feature_rpc_failed', String(error.cause));
-        case 'invalid_json':
-            return new FeatureRpcError('feature_rpc_invalid', String(error.cause));
-        case 'non_object':
-            return new FeatureRpcError('feature_rpc_invalid', 'RPC response must be an object');
-    }
+    const { severity, message } = classifyJsonRpcRootError(error, 'feature RPC response is too large');
+    return new FeatureRpcError(severity === 'failed' ? 'feature_rpc_failed' : 'feature_rpc_invalid', message);
 }
 
 function invalid<T>(message: string): Result<T, FeatureRpcError> {

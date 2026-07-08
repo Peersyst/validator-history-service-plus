@@ -14,6 +14,7 @@ import { IdentityIngestionEventReason, identityIngestionRejection, type Collecto
 import { and, desc, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { amendment, amendmentStatus, amendmentVote } from '../schema/index.ts';
+import { partitionByPersistedConflict } from './conflict-quarantine.ts';
 import { recordCollectorEvents } from './ops.ts';
 import { insertValidatorIdentities, toValidatorAnchors } from './validators.ts';
 
@@ -162,10 +163,9 @@ async function loadLatestAmendmentVotes(
 }
 
 /**
- * Observability backstop for same-flag contradictions the domain fold could not see: batch replays
- * across calls and concurrent-writer races. The domain owns the same-flag first-evidence-wins verdict
- * (it quarantines against persisted evidence too, since it owns batch memory); this only converts what
- * arrives too late for the fold into quarantine events instead of letting the insert throw.
+ * Quarantine same-flag contradictions that arrive too late for the domain fold (batch replays across
+ * calls, concurrent-writer races), converting them to events instead of letting the insert throw. The
+ * shared {@link partitionByPersistedConflict} rule owns the insert-vs-quarantine-vs-drop decision.
  */
 async function rejectConflictingAmendmentVoteRows(
     db: Db,
@@ -192,20 +192,15 @@ async function rejectConflictingAmendmentVoteRows(
                 inArray(amendmentVote.flagLedgerIndex, flagLedgerIndexes),
             ),
         );
-    const existing = new Map(existingRows.map((row) => [amendmentVoteFlagKey(row), row.vote]));
-    const insertRows: AmendmentVoteInsert[] = [];
-    const conflicts: CollectorEvent[] = [];
-    for (const row of rows) {
-        const existingVote = existing.get(amendmentVoteFlagKey(row));
-        if (existingVote === undefined) {
-            insertRows.push(row);
-            continue;
-        }
-        if (existingVote !== row.vote) {
-            conflicts.push(amendmentVoteConflictEvent(row));
-        }
-    }
-    return { rows: insertRows, conflicts };
+    return partitionByPersistedConflict({
+        rows,
+        existing: existingRows,
+        rowKey: amendmentVoteFlagKey,
+        existingKey: amendmentVoteFlagKey,
+        rowValue: (row) => row.vote,
+        existingValue: (row) => row.vote,
+        conflictEvent: amendmentVoteConflictEvent,
+    });
 }
 
 // Private row builders and merge rules

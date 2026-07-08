@@ -26,14 +26,10 @@ import type { AgreedLedgerReporter, AgreedLedgerState } from '../../runtime/agre
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import type { StreamCandidateRegistry } from './registry.ts';
-import type { ValidationVerifier } from './facts.ts';
-import { createMessageDispatch, type MessageDispatch } from './dispatch.ts';
-import type { ManifestBackfill, SigningKeyResolver } from './identity.ts';
+import type { MessageDispatch } from './dispatch.ts';
 import type { StreamHealth } from './health.ts';
 import type { StreamStore } from './store.ts';
-import type { ValidationDeduper } from './deduper.ts';
 import type { LedgerQuorum } from './ledger-quorum.ts';
-import type { ManifestCacheSink } from '../identity/accepted-manifest.ts';
 
 export interface StreamSupervisorDeps {
     readonly writer: FactWriter;
@@ -41,7 +37,7 @@ export interface StreamSupervisorDeps {
     readonly candidates: StreamCandidateRegistry;
     readonly client: XrplStreamClient;
     readonly health: StreamHealth;
-    readonly deduper: ValidationDeduper;
+    readonly messageDispatch: MessageDispatch;
     readonly ledgerQuorum: LedgerQuorum;
     readonly agreedLedger: AgreedLedgerReporter & Pick<AgreedLedgerState, 'clearAgreedLedger'>;
     readonly logger: Logger;
@@ -51,14 +47,6 @@ export interface StreamSupervisorDeps {
     readonly attemptBackoffMaxMs: number;
     readonly reconcileIntervalMs: number;
     readonly connectConcurrency: number;
-    readonly expectedNetworkId: number | null;
-    readonly validationMaxLedgerLag: number;
-    // Intersection on purpose: forwarded whole to the message dispatcher, which hands the read half to
-    // the converter and the write half to enqueueFactThenWarmCache, so neither side sees more than it owns.
-    readonly signingKeys: SigningKeyResolver & ManifestCacheSink;
-    readonly manifestBackfill: ManifestBackfill;
-    // Optional test seam. Undefined in production, where the converter falls back to real crypto.
-    readonly verifyValidation?: ValidationVerifier;
 }
 
 interface ActiveSession {
@@ -111,7 +99,7 @@ export class StreamSupervisor implements Component {
 
     constructor(deps: StreamSupervisorDeps) {
         this.deps = deps;
-        this.messageDispatch = createMessageDispatch(deps);
+        this.messageDispatch = deps.messageDispatch;
     }
 
     async start(): Promise<void> {
@@ -212,7 +200,7 @@ export class StreamSupervisor implements Component {
         }
 
         const nowMs = this.deps.now().getTime();
-        let connecting = this.connectingCount();
+        let connecting = this.countByStateKind('connecting');
         for (const entry of this.entries.values()) {
             if (connecting >= this.deps.connectConcurrency) {
                 break;
@@ -227,20 +215,10 @@ export class StreamSupervisor implements Component {
         }
     }
 
-    private connectingCount(): number {
+    private countByStateKind(kind: CandidateState['kind']): number {
         let count = 0;
         for (const entry of this.entries.values()) {
-            if (entry.state.kind === 'connecting') {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private activeCount(): number {
-        let count = 0;
-        for (const entry of this.entries.values()) {
-            if (entry.state.kind === 'active') {
+            if (entry.state.kind === kind) {
                 count++;
             }
         }
@@ -418,7 +396,7 @@ export class StreamSupervisor implements Component {
             entry.state = { kind: 'active', session, connectedAtMs: this.deps.now().getTime(), previousFailures };
             entry.lastGoodUrl = url;
             activated = true;
-            this.deps.health.setConnectedNodes(this.activeCount());
+            this.deps.health.setConnectedNodes(this.countByStateKind('active'));
             this.enqueueDiagnostic(makeStreamSubscribedEvent({ observedAt: this.deps.now(), nodePublicKey: node }));
             if (pending.disconnect !== null) {
                 // The socket died while the open was in flight: run the normal disconnect path now
@@ -472,7 +450,7 @@ export class StreamSupervisor implements Component {
             } else {
                 this.entries.delete(node);
             }
-            this.deps.health.setConnectedNodes(this.activeCount());
+            this.deps.health.setConnectedNodes(this.countByStateKind('active'));
             this.enqueueDiagnostic(
                 makeStreamDisconnectedEvent({
                     observedAt: this.deps.now(),

@@ -13,7 +13,7 @@ export interface CollectorEvent {
 
 /**
  * Stable collector-event reasons owned by the observer and persistence layers: store conflicts,
- * off-cadence flag signals, unresolved signing keys, and similar observer-internal outcomes.
+ * off-cadence flag signals, and similar observer-internal outcomes.
  * Reason vocabularies produced by xrpl wire parsing are not owned here. They live in that layer's
  * closed, compiler-checked unions (ValidatorListParseReason, ManifestDecodeReason) and flow through
  * the open `reason` field unchanged, so a rename there cannot silently diverge from a facts mirror.
@@ -26,7 +26,6 @@ export const IdentityIngestionEventReason = {
     invalidAmendmentId: 'invalid_amendment_id',
     invalidServerVersion: 'invalid_server_version',
     offCadenceFlagSignal: 'off_cadence_flag_signal',
-    unresolvedSigningKey: 'unresolved_signing_key',
     signingKeyMasterMismatch: 'signing_key_master_mismatch',
     manifestConflict: 'manifest_conflict',
     validatorStatusConflict: 'validator_status_conflict',

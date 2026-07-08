@@ -45,6 +45,23 @@ export interface MessageDispatch {
  * teardown stay in the supervisor; this module never touches sockets, sessions, or the entries map.
  */
 export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatch {
+    // Build the fact list from one stream message. The ledger branch never reads verifyValidation
+    // (only the validation branch does), so sharing the full arg set changes no behavior.
+    function toFacts(message: XrplStreamMessage, arrivalTime: Date) {
+        return streamMessageToFacts({
+            message,
+            arrivalTime,
+            deduper: deps.deduper,
+            logger: deps.logger,
+            expectedNetworkId: deps.expectedNetworkId,
+            agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
+            validationMaxLedgerLag: deps.validationMaxLedgerLag,
+            signingKeys: deps.signingKeys,
+            manifestBackfill: deps.manifestBackfill,
+            verifyValidation: deps.verifyValidation,
+        });
+    }
+
     /** The dispatch callback never throws: a throwing handler drops one message, not the socket. */
     function dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): void {
         try {
@@ -57,18 +74,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                         dispatchLedgerMessage(node, result.message, arrivalTime);
                         return;
                     }
-                    const facts = streamMessageToFacts({
-                        message: result.message,
-                        arrivalTime,
-                        deduper: deps.deduper,
-                        logger: deps.logger,
-                        expectedNetworkId: deps.expectedNetworkId,
-                        agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
-                        validationMaxLedgerLag: deps.validationMaxLedgerLag,
-                        signingKeys: deps.signingKeys,
-                        manifestBackfill: deps.manifestBackfill,
-                        verifyValidation: deps.verifyValidation,
-                    });
+                    const facts = toFacts(result.message, arrivalTime);
                     // Validation facts are the only family gated here: they land in the ledger-range
                     // partitioned table, where an index far outside the agreed ledger index would target a
                     // partition the observer must not create. Manifest, validator_status, and
@@ -145,17 +151,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
         }
         const ledgerIndex: number = parsed.value;
 
-        const facts = streamMessageToFacts({
-            message,
-            arrivalTime,
-            deduper: deps.deduper,
-            logger: deps.logger,
-            expectedNetworkId: deps.expectedNetworkId,
-            agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
-            validationMaxLedgerLag: deps.validationMaxLedgerLag,
-            signingKeys: deps.signingKeys,
-            manifestBackfill: deps.manifestBackfill,
-        });
+        const facts = toFacts(message, arrivalTime);
 
         // A ledger fact means the message passed network-id and hash validation. Only then does this
         // node's report count toward the quorum and recompute the agreed ledger index. The far-future

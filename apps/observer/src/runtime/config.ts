@@ -126,15 +126,18 @@ function parseNonNegativeInt(name: string, value: string | undefined, fallback: 
     return parsed;
 }
 
+function isPortInRange(text: string): boolean {
+    return /^\d+$/.test(text) && Number(text) >= 1 && Number(text) <= 65535;
+}
+
 function parsePort(name: string, value: string | undefined, fallback: number): number {
     if (value === undefined) {
         return fallback;
     }
-    const port = Number(value);
-    if (!/^\d+$/.test(value) || port < 1 || port > 65535) {
+    if (!isPortInRange(value)) {
         throw new Error(`Invalid ${name} '${value}', expected an integer between 1 and 65535`);
     }
-    return port;
+    return Number(value);
 }
 
 function parseOptionalNonNegativeInt(name: string, value: string | undefined, fallback: number | null): number | null {
@@ -154,11 +157,10 @@ function defaultNetworkId(network: string): number | null {
 }
 
 function parseCrawlSeedPort(entry: string, portText: string): number {
-    const port = Number(portText);
-    if (!/^\d+$/.test(portText) || port < 1 || port > 65535) {
+    if (!isPortInRange(portText)) {
         throw new Error(`Invalid CRAWL_SEEDS entry '${entry}', port must be an integer between 1 and 65535`);
     }
-    return port;
+    return Number(portText);
 }
 
 function parseCrawlSeed(entry: string): CrawlSeed {
@@ -232,11 +234,10 @@ function parseStreamWsPorts(value: string | undefined): readonly number[] {
         .map((entry) => entry.trim())
         .filter((entry) => entry !== '')
         .map((entry) => {
-            const port = Number(entry);
-            if (!/^\d+$/.test(entry) || port < 1 || port > 65535) {
+            if (!isPortInRange(entry)) {
                 throw new Error(`Invalid STREAM_WS_PORTS entry '${entry}', expected an integer between 1 and 65535`);
             }
-            return port;
+            return Number(entry);
         });
 }
 

@@ -2,7 +2,14 @@ import { Result, parseLedgerIndex, type LedgerIndex, type NegativeUnlEntryObserv
 import { validatorMasterKeyFromHex } from '../keys.ts';
 import { rippleTimeToDate } from '../time.ts';
 import { asRecord, toNonEmptyStringOrNull, toUintOrNull } from '../value-parsers.ts';
-import { postJsonRpcRoot, type HttpRequester, type JsonRpcRequestBody, type JsonRpcRootError } from './rpc.ts';
+import {
+    classifyJsonRpcRootError,
+    postJsonRpcRoot,
+    type HttpRequester,
+    type JsonRpcPostArgs,
+    type JsonRpcRequestBody,
+    type JsonRpcRootError,
+} from './rpc.ts';
 
 /** Fixed keylet of the on-ledger NegativeUNL singleton. */
 export const NEGATIVE_UNL_KEYLET_INDEX = '2E8A59AA9D3B5B186B0B9E0F62E6C02587CA74A4D778938E957B6357D364B244';
@@ -28,7 +35,7 @@ export interface NegativeUnlRpcSnapshot {
 
 /** Fetch a validated ledger and the NegativeUNL singleton pinned to that same ledger index. */
 export async function fetchNegativeUnlRpc(
-    args: { readonly url: string; readonly timeoutMs: number; readonly signal?: AbortSignal },
+    args: JsonRpcPostArgs,
     requester?: HttpRequester,
 ): Promise<Result<NegativeUnlRpcSnapshot, NegativeUnlRpcError>> {
     const ledgerResponse = await postNegativeUnlRpc(args, ledgerRequestBody(), requester);
@@ -77,7 +84,7 @@ function ledgerEntryRequestBody(ledgerIndex: number): JsonRpcRequestBody {
 }
 
 async function postNegativeUnlRpc(
-    args: { readonly url: string; readonly timeoutMs: number; readonly signal?: AbortSignal },
+    args: JsonRpcPostArgs,
     body: JsonRpcRequestBody,
     requester?: HttpRequester,
 ): Promise<Result<Record<string, unknown>, NegativeUnlRpcError>> {
@@ -267,20 +274,11 @@ function parseDisabledValidator(
 }
 
 function mapNegativeUnlTransportError(error: JsonRpcRootError): NegativeUnlRpcError {
-    switch (error.kind) {
-        case 'http_error':
-            return new NegativeUnlRpcError('negative_unl_rpc_failed', `HTTP ${error.statusCode}`);
-        case 'too_large':
-            return new NegativeUnlRpcError('negative_unl_rpc_failed', 'negative UNL RPC response is too large');
-        case 'stream_error':
-            return new NegativeUnlRpcError('negative_unl_rpc_failed', String(error.cause));
-        case 'request_failed':
-            return new NegativeUnlRpcError('negative_unl_rpc_failed', String(error.cause));
-        case 'invalid_json':
-            return new NegativeUnlRpcError('negative_unl_rpc_invalid', String(error.cause));
-        case 'non_object':
-            return new NegativeUnlRpcError('negative_unl_rpc_invalid', 'RPC response must be an object');
-    }
+    const { severity, message } = classifyJsonRpcRootError(error, 'negative UNL RPC response is too large');
+    return new NegativeUnlRpcError(
+        severity === 'failed' ? 'negative_unl_rpc_failed' : 'negative_unl_rpc_invalid',
+        message,
+    );
 }
 
 function invalid<T>(message: string): Result<T, NegativeUnlRpcError> {

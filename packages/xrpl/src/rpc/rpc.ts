@@ -1,6 +1,5 @@
 import { Result } from '@vhs-plus/domain';
-import { request } from 'undici';
-import { fetchBoundedBody, type HttpRequester } from '../response-body.ts';
+import { composeAbortSignal, defaultRequester, fetchBoundedBody, type HttpRequester } from '../response-body.ts';
 import { asRecord } from '../value-parsers.ts';
 
 export type { HttpRequester } from '../response-body.ts';
@@ -24,10 +23,19 @@ export interface JsonRpcRequestBody {
     readonly params?: readonly object[];
 }
 
+export type PublicRpcEndpointFetch<T, E> = (args: JsonRpcPostArgs) => Promise<Result<T, E>>;
+
+export interface PublicRpcResponseAttempt<T, E> {
+    readonly url: string;
+    readonly result: Result<T, E>;
+}
+
+export type PublicRpcResponseCollection<T, E> =
+    | { readonly kind: 'completed'; readonly attempts: readonly PublicRpcResponseAttempt<T, E>[] }
+    | { readonly kind: 'aborted'; readonly attempts: readonly PublicRpcResponseAttempt<T, E>[] };
+
 // A ledger-state JSON-RPC response should be small. Anything near this bound is hostile.
 const MAX_RESPONSE_BYTES = 1_000_000;
-
-export const defaultRequester: HttpRequester = (url, options) => request(url, options);
 
 export async function postJsonRpcRoot(
     args: JsonRpcPostArgs,
@@ -59,9 +67,35 @@ export async function postJsonRpcRoot(
     return parseJsonRoot(responseBody.toString('utf8'));
 }
 
-function composeAbortSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-    const timeout = AbortSignal.timeout(timeoutMs);
-    return signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+/**
+ * Try a configured public XRPL RPC URL pool with one request shape. This owns only the endpoint-loop
+ * mechanics: URL ordering, shared timeout/signal args, optional first-success short-circuit, and
+ * shutdown abort checks. Callers keep worker-specific selection, logging, and collector events local.
+ */
+export async function collectPublicRpcResponses<T, E>(args: {
+    readonly urls: readonly string[];
+    readonly timeoutMs: number;
+    readonly signal: AbortSignal;
+    readonly fetch: PublicRpcEndpointFetch<T, E>;
+    readonly stopAfterFirstSuccess?: boolean;
+}): Promise<PublicRpcResponseCollection<T, E>> {
+    const attempts: PublicRpcResponseAttempt<T, E>[] = [];
+    for (const url of args.urls) {
+        if (args.signal.aborted) {
+            return { kind: 'aborted', attempts };
+        }
+
+        const result = await args.fetch({ url, timeoutMs: args.timeoutMs, signal: args.signal });
+        if (args.signal.aborted) {
+            return { kind: 'aborted', attempts };
+        }
+
+        attempts.push({ url, result });
+        if (args.stopAfterFirstSuccess === true && !Result.isError(result)) {
+            break;
+        }
+    }
+    return { kind: 'completed', attempts };
 }
 
 function parseJsonRoot(json: string): Result<Record<string, unknown>, JsonRpcRootError> {
@@ -77,4 +111,30 @@ function parseJsonRoot(json: string): Result<Record<string, unknown>, JsonRpcRoo
         return Result.err({ kind: 'non_object' });
     }
     return Result.ok(root);
+}
+
+/**
+ * Classify a transport-layer JSON-RPC failure into a severity and message. Each caller maps the
+ * severity onto its own tagged error family (a `*_rpc_failed` vs `*_rpc_invalid` reason) and passes
+ * the family-specific `too_large` wording, so this owns the one shared six-arm switch without
+ * collapsing the per-family error classes.
+ */
+export function classifyJsonRpcRootError(
+    error: JsonRpcRootError,
+    tooLargeMessage: string,
+): { readonly severity: 'failed' | 'invalid'; readonly message: string } {
+    switch (error.kind) {
+        case 'http_error':
+            return { severity: 'failed', message: `HTTP ${error.statusCode}` };
+        case 'too_large':
+            return { severity: 'failed', message: tooLargeMessage };
+        case 'stream_error':
+            return { severity: 'failed', message: String(error.cause) };
+        case 'request_failed':
+            return { severity: 'failed', message: String(error.cause) };
+        case 'invalid_json':
+            return { severity: 'invalid', message: String(error.cause) };
+        case 'non_object':
+            return { severity: 'invalid', message: 'RPC response must be an object' };
+    }
 }

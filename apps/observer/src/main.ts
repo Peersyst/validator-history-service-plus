@@ -4,6 +4,7 @@ import { createAmendmentRefreshTask } from './workers/amendments/task.ts';
 import { createCrawlTask } from './workers/crawl/task.ts';
 import { createStreamCandidateRegistry } from './workers/streams/registry.ts';
 import { createStreamHealth, createStreamHealthTask } from './workers/streams/health.ts';
+import { createMessageDispatch } from './workers/streams/dispatch.ts';
 import { StreamSupervisor } from './workers/streams/supervisor.ts';
 import { createValidationDeduper } from './workers/streams/deduper.ts';
 import { createLedgerQuorum } from './workers/streams/ledger-quorum.ts';
@@ -83,14 +84,27 @@ async function main(): Promise<void> {
     const streamHealth = createStreamHealth();
     const streamClient = createXrplStreamClient({ connectTimeoutMs: config.streamConnectTimeoutMs });
     const agreedLedger = createAgreedLedgerState();
+    const ledgerQuorum = createLedgerQuorum({ hotWindowLedgers: config.validationHotWindowLedgers });
+    const messageDispatch = createMessageDispatch({
+        writer,
+        health: streamHealth,
+        deduper: createValidationDeduper(),
+        ledgerQuorum,
+        agreedLedger,
+        logger,
+        expectedNetworkId: config.expectedNetworkId,
+        validationMaxLedgerLag: config.streamValidationMaxLedgerLag,
+        signingKeys,
+        manifestBackfill,
+    });
     const streamSupervisor = new StreamSupervisor({
         writer,
         store: store.streams,
         candidates: streamCandidates,
         client: streamClient,
         health: streamHealth,
-        deduper: createValidationDeduper(),
-        ledgerQuorum: createLedgerQuorum({ hotWindowLedgers: config.validationHotWindowLedgers }),
+        messageDispatch,
+        ledgerQuorum,
         agreedLedger,
         logger,
         now: () => new Date(),
@@ -99,10 +113,6 @@ async function main(): Promise<void> {
         attemptBackoffMaxMs: config.streamAttemptBackoffMaxMs,
         reconcileIntervalMs: config.streamReconcileIntervalMs,
         connectConcurrency: config.streamConnectConcurrency,
-        expectedNetworkId: config.expectedNetworkId,
-        validationMaxLedgerLag: config.streamValidationMaxLedgerLag,
-        signingKeys,
-        manifestBackfill,
     });
 
     const scheduler = new Scheduler({ logger });
