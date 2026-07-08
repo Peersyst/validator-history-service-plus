@@ -4,9 +4,8 @@ import { amendmentIdToString, type AmendmentId } from './values/amendment-id.ts'
 export interface AmendmentFeatureObservation {
     readonly amendmentId: AmendmentId;
     readonly name: string | null;
+    /** Whether the amendment is enabled on ledger, observer-relative to this reply. */
     readonly enabled: boolean;
-    /** As the answering server reported it, observer-relative. */
-    readonly supported: boolean;
 }
 
 /** One observer read of amendment feature statuses from an answering server. */
@@ -18,7 +17,6 @@ export interface AmendmentFeatureSnapshotObservation {
 /** Latest persisted amendment feature status, with nullable columns from storage. */
 export interface AmendmentStatusCurrent {
     readonly enabled: boolean | null;
-    readonly supported: boolean | null;
 }
 
 /** One changed-only amendment feature status transition to persist. */
@@ -27,13 +25,13 @@ export interface AmendmentStatusTransition {
     /** Same instant as the source snapshot's observedAt. */
     readonly changedAt: Date;
     readonly enabled: boolean;
-    readonly supported: boolean;
 }
 
 /**
  * Decide amendment feature status transitions from one answering server snapshot against the latest
  * persisted status keyed by canonical amendment id string. First sight emits a baseline row, and
- * later rows emit only when enabled or supported changes. Name is metadata, not status. An amendment
+ * later rows emit only when enabled changes. Name is metadata, not status. The RPC supported flag is
+ * server-local capability metadata, so it is not part of persisted amendment status. An amendment
  * known to persistence but absent from this snapshot emits nothing because a feature reply describes
  * one answering server, so absence is not evidence.
  */
@@ -52,16 +50,11 @@ export function decideAmendmentStatusTransitions(
         seen.add(amendmentId);
 
         const current = latestStatus.get(amendmentId);
-        if (
-            current === undefined ||
-            current.enabled !== amendment.enabled ||
-            current.supported !== amendment.supported
-        ) {
+        if (current === undefined || current.enabled !== amendment.enabled) {
             transitions.push({
                 amendmentId,
                 changedAt: snapshot.observedAt,
                 enabled: amendment.enabled,
-                supported: amendment.supported,
             });
         }
     }

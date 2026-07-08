@@ -22,7 +22,7 @@ import {
     type XrplStreamClient,
 } from '@vhs-plus/xrpl';
 import type { Component } from '../../runtime/lifecycle.ts';
-import type { LedgerClock, LedgerClockSink } from '../../runtime/ledger-clock.ts';
+import type { AgreedLedgerReporter, AgreedLedgerState } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import type { StreamCandidateRegistry } from './registry.ts';
@@ -43,7 +43,7 @@ export interface StreamSupervisorDeps {
     readonly health: StreamHealth;
     readonly deduper: ValidationDeduper;
     readonly ledgerQuorum: LedgerQuorum;
-    readonly ledgerClock: LedgerClockSink & Pick<LedgerClock, 'clear'>;
+    readonly agreedLedger: AgreedLedgerReporter & Pick<AgreedLedgerState, 'clearAgreedLedger'>;
     readonly logger: Logger;
     readonly now: () => Date;
     readonly endpointDefaults: StreamEndpointDefaults;
@@ -148,7 +148,7 @@ export class StreamSupervisor implements Component {
             entry.state = { kind: 'idle' };
         }
         this.deps.ledgerQuorum.clear();
-        this.deps.ledgerClock.clear();
+        this.deps.agreedLedger.clearAgreedLedger();
         this.deps.health.setConnectedNodes(0);
         await Promise.all([...this.attempts]);
 

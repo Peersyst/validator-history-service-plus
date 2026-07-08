@@ -16,7 +16,7 @@ import { createCompactionTask } from './workers/compaction/task.ts';
 import { loadConfig } from './runtime/config.ts';
 import { HealthServer, type HealthInfo } from './runtime/health.ts';
 import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
-import { createLedgerClock } from './runtime/ledger-clock.ts';
+import { createAgreedLedgerState } from './runtime/agreed-ledger.ts';
 import { createLogger } from './runtime/logger.ts';
 import { Scheduler } from './runtime/scheduler.ts';
 import { Writer } from './writer/writer.ts';
@@ -82,7 +82,7 @@ async function main(): Promise<void> {
     const streamCandidates = createStreamCandidateRegistry();
     const streamHealth = createStreamHealth();
     const streamClient = createXrplStreamClient({ connectTimeoutMs: config.streamConnectTimeoutMs });
-    const ledgerClock = createLedgerClock();
+    const agreedLedger = createAgreedLedgerState();
     const streamSupervisor = new StreamSupervisor({
         writer,
         store: store.streams,
@@ -91,7 +91,7 @@ async function main(): Promise<void> {
         health: streamHealth,
         deduper: createValidationDeduper(),
         ledgerQuorum: createLedgerQuorum({ hotWindowLedgers: config.validationHotWindowLedgers }),
-        ledgerClock,
+        agreedLedger,
         logger,
         now: () => new Date(),
         endpointDefaults: { protocols: config.streamWsProtocols, ports: config.streamWsPorts },
@@ -161,7 +161,7 @@ async function main(): Promise<void> {
             timeoutMs: config.ledgerStateRpcTimeoutMs,
             writer,
             store: store.unl,
-            ledgerClock,
+            agreedLedger,
             logger,
             now: () => new Date(),
         }),

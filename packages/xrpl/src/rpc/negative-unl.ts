@@ -1,9 +1,8 @@
 import { Result, parseLedgerIndex, type LedgerIndex, type NegativeUnlEntryObservation } from '@vhs-plus/domain';
-import { request } from 'undici';
-import { validatorMasterKeyFromHex } from './keys.ts';
-import { fetchBoundedBody, type HttpRequester } from './response-body.ts';
-import { rippleTimeToDate } from './time.ts';
-import { asRecord, toNonEmptyStringOrNull, toUintOrNull } from './value-parsers.ts';
+import { validatorMasterKeyFromHex } from '../keys.ts';
+import { rippleTimeToDate } from '../time.ts';
+import { asRecord, toNonEmptyStringOrNull, toUintOrNull } from '../value-parsers.ts';
+import { postJsonRpcRoot, type HttpRequester, type JsonRpcRootError } from './rpc.ts';
 
 /** Fixed keylet of the on-ledger NegativeUNL singleton. */
 export const NEGATIVE_UNL_KEYLET_INDEX = '2E8A59AA9D3B5B186B0B9E0F62E6C02587CA74A4D778938E957B6357D364B244';
@@ -27,17 +26,12 @@ export interface NegativeUnlRpcSnapshot {
     readonly entries: readonly NegativeUnlEntryObservation[];
 }
 
-// A NegativeUNL RPC pair carries one ledger header and one singleton entry; anything near this bound is hostile.
-const MAX_RESPONSE_BYTES = 1_000_000;
-
-const defaultRequester: HttpRequester = (url, options) => request(url, options);
-
 /** Fetch a validated ledger and the NegativeUNL singleton pinned to that same ledger index. */
 export async function fetchNegativeUnlRpc(
     args: { readonly url: string; readonly timeoutMs: number; readonly signal?: AbortSignal },
-    requester: HttpRequester = defaultRequester,
+    requester?: HttpRequester,
 ): Promise<Result<NegativeUnlRpcSnapshot, NegativeUnlRpcError>> {
-    const ledgerResponse = await postRpc(args, ledgerRequestBody(), requester);
+    const ledgerResponse = await postNegativeUnlRpc(args, ledgerRequestBody(), requester);
     if (Result.isError(ledgerResponse)) {
         return Result.err(ledgerResponse.error);
     }
@@ -47,7 +41,11 @@ export async function fetchNegativeUnlRpc(
         return Result.err(ledger.error);
     }
 
-    const entryResponse = await postRpc(args, ledgerEntryRequestBody(ledger.value.ledgerIndexNumber), requester);
+    const entryResponse = await postNegativeUnlRpc(
+        args,
+        ledgerEntryRequestBody(ledger.value.ledgerIndexNumber),
+        requester,
+    );
     if (Result.isError(entryResponse)) {
         return Result.err(entryResponse.error);
     }
@@ -64,67 +62,30 @@ export async function fetchNegativeUnlRpc(
     });
 }
 
-function ledgerRequestBody(): string {
-    return JSON.stringify({
+function ledgerRequestBody(): Record<string, unknown> {
+    return {
         method: 'ledger',
         params: [{ ledger_index: 'validated', transactions: false, expand: false, accounts: false }],
-    });
+    };
 }
 
-function ledgerEntryRequestBody(ledgerIndex: number): string {
-    return JSON.stringify({
+function ledgerEntryRequestBody(ledgerIndex: number): Record<string, unknown> {
+    return {
         method: 'ledger_entry',
         params: [{ index: NEGATIVE_UNL_KEYLET_INDEX, ledger_index: ledgerIndex }],
-    });
+    };
 }
 
-async function postRpc(
+async function postNegativeUnlRpc(
     args: { readonly url: string; readonly timeoutMs: number; readonly signal?: AbortSignal },
-    body: string,
-    requester: HttpRequester,
+    body: Record<string, unknown>,
+    requester?: HttpRequester,
 ): Promise<Result<Record<string, unknown>, NegativeUnlRpcError>> {
-    try {
-        const timeout = AbortSignal.timeout(args.timeoutMs);
-        const signal = args.signal === undefined ? timeout : AbortSignal.any([args.signal, timeout]);
-        if (signal.aborted) {
-            return Result.err(new NegativeUnlRpcError('negative_unl_rpc_failed', 'request aborted'));
-        }
-
-        const response = await requester(args.url, {
-            method: 'POST',
-            body,
-            headers: { 'content-type': 'application/json' },
-            signal,
-        });
-        const boundedBody = await fetchBoundedBody(response, MAX_RESPONSE_BYTES);
-        if (boundedBody.kind === 'http_error') {
-            return Result.err(new NegativeUnlRpcError('negative_unl_rpc_failed', `HTTP ${boundedBody.statusCode}`));
-        }
-        if (boundedBody.kind === 'too_large') {
-            return Result.err(
-                new NegativeUnlRpcError('negative_unl_rpc_failed', 'negative UNL RPC response is too large'),
-            );
-        }
-        if (boundedBody.kind === 'stream_error') {
-            return Result.err(new NegativeUnlRpcError('negative_unl_rpc_failed', String(boundedBody.cause)));
-        }
-
-        return parseRpcJson(boundedBody.body.toString('utf8'));
-    } catch (cause: unknown) {
-        return Result.err(new NegativeUnlRpcError('negative_unl_rpc_failed', String(cause)));
+    const response = await postJsonRpcRoot(args, body, requester);
+    if (Result.isError(response)) {
+        return Result.err(mapNegativeUnlTransportError(response.error));
     }
-}
-
-function parseRpcJson(json: string): Result<Record<string, unknown>, NegativeUnlRpcError> {
-    try {
-        const parsed = asRecord(JSON.parse(json));
-        if (parsed === null) {
-            return Result.err(new NegativeUnlRpcError('negative_unl_rpc_failed', 'RPC response must be an object'));
-        }
-        return Result.ok(parsed);
-    } catch (cause: unknown) {
-        return Result.err(new NegativeUnlRpcError('negative_unl_rpc_failed', String(cause)));
-    }
+    return response;
 }
 
 function parseValidatedLedger(
@@ -136,6 +97,12 @@ function parseValidatedLedger(
     const result = asRecord(root.result);
     if (result === null) {
         return invalid('ledger RPC result must be an object');
+    }
+
+    if (result.error !== undefined) {
+        return Result.err(
+            new NegativeUnlRpcError('negative_unl_rpc_failed', `ledger RPC returned ${String(result.error)}`),
+        );
     }
 
     const ledgerIndexNumber = toUintOrNull(result.ledger_index);
@@ -261,6 +228,23 @@ function parseDisabledValidator(entry: unknown): Result<NegativeUnlEntryObservat
         validatorMasterKey: validatorMasterKey.value,
         firstLedgerSequence: firstLedgerSequence.value,
     });
+}
+
+function mapNegativeUnlTransportError(error: JsonRpcRootError): NegativeUnlRpcError {
+    switch (error.kind) {
+        case 'http_error':
+            return new NegativeUnlRpcError('negative_unl_rpc_failed', `HTTP ${error.statusCode}`);
+        case 'too_large':
+            return new NegativeUnlRpcError('negative_unl_rpc_failed', 'negative UNL RPC response is too large');
+        case 'stream_error':
+            return new NegativeUnlRpcError('negative_unl_rpc_failed', String(error.cause));
+        case 'request_failed':
+            return new NegativeUnlRpcError('negative_unl_rpc_failed', String(error.cause));
+        case 'invalid_json':
+            return new NegativeUnlRpcError('negative_unl_rpc_invalid', String(error.cause));
+        case 'non_object':
+            return new NegativeUnlRpcError('negative_unl_rpc_invalid', 'RPC response must be an object');
+    }
 }
 
 function invalid<T>(message: string): Result<T, NegativeUnlRpcError> {

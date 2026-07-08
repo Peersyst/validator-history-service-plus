@@ -183,7 +183,6 @@ function featureSnapshot(over: Partial<AmendmentFeatureSnapshotObservation> = {}
                 amendmentId: amendmentId(amendmentIdValue),
                 name: 'Known Feature',
                 enabled: false,
-                supported: true,
             },
         ],
         ...over,
@@ -492,7 +491,6 @@ describeDb('observer store', () => {
         const row = firstRow(await h.db.select().from(amendmentStatus));
         expect(row.amendmentId).toBe(amendmentIdValue);
         expect(row.enabled).toBe(false);
-        expect(row.supported).toBe(true);
     });
 
     it('amendment store wraps unexpected feature snapshot failures in a tagged error', async () => {

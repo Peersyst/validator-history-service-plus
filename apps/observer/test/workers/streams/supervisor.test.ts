@@ -7,7 +7,7 @@ import {
     type StreamEndpointCandidate,
     type XrplStreamClient,
 } from '@vhs-plus/xrpl';
-import type { LedgerClockSnapshot } from '../../../src/runtime/ledger-clock.ts';
+import type { AgreedLedgerSnapshot } from '../../../src/runtime/agreed-ledger.ts';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import { createStreamCandidateRegistry } from '../../../src/workers/streams/registry.ts';
 import { createStreamHealth } from '../../../src/workers/streams/health.ts';
@@ -270,8 +270,8 @@ function harness(
     const registry = createStreamCandidateRegistry();
     const health = createStreamHealth();
     const facts: Fact[] = [];
-    const ledgerClockReports: LedgerClockSnapshot[] = [];
-    let ledgerClockClears = 0;
+    const agreedLedgerReports: AgreedLedgerSnapshot[] = [];
+    let agreedLedgerClears = 0;
     const warns: LogFields[] = [];
     const errors: ErrorLogFields[] = [];
     let enqueueError: Error | null = null;
@@ -311,12 +311,12 @@ function harness(
         health,
         deduper: createValidationDeduper(),
         ledgerQuorum: createLedgerQuorum({ hotWindowLedgers: options.validationHotWindowLedgers ?? 1024 }),
-        ledgerClock: {
+        agreedLedger: {
             reportAgreedLedger: (snapshot) => {
-                ledgerClockReports.push(snapshot);
+                agreedLedgerReports.push(snapshot);
             },
-            clear: () => {
-                ledgerClockClears++;
+            clearAgreedLedger: () => {
+                agreedLedgerClears++;
             },
         },
         logger,
@@ -360,8 +360,8 @@ function harness(
         registry,
         health,
         facts,
-        ledgerClockReports,
-        ledgerClockClears: () => ledgerClockClears,
+        agreedLedgerReports,
+        agreedLedgerClears: () => agreedLedgerClears,
         warns,
         errors,
         settle,
@@ -394,7 +394,7 @@ describe('stream supervisor', () => {
             await h.supervisor.stop();
             expect(h.store.bulkCloses).toHaveLength(2);
             expect(h.store.bulkCloses[1]).toMatchObject({ reason: 'observer_shutdown' });
-            expect(h.ledgerClockClears()).toBe(1);
+            expect(h.agreedLedgerClears()).toBe(1);
         } finally {
             jest.useRealTimers();
         }
@@ -537,7 +537,7 @@ describe('stream supervisor', () => {
         }
     });
 
-    it('forwards active stream ledger quorum updates to the ledger clock', async () => {
+    it('forwards active stream ledger quorum updates to the agreed ledger state', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
@@ -551,11 +551,11 @@ describe('stream supervisor', () => {
             const second = connectionFor(h.client, '45.55.10.2');
 
             first.callbacks.onMessage(capturedLedgerClosed);
-            expect(h.ledgerClockReports).toEqual([]);
+            expect(h.agreedLedgerReports).toEqual([]);
 
             second.callbacks.onMessage(capturedLedgerClosed);
 
-            expect(h.ledgerClockReports).toEqual([
+            expect(h.agreedLedgerReports).toEqual([
                 { ledgerIndex: capturedLedgerClosed.ledger_index, observedAt: new Date('2026-07-01T00:00:00.000Z') },
             ]);
 
@@ -565,7 +565,7 @@ describe('stream supervisor', () => {
         }
     });
 
-    it('does not advance the ledger clock from a disconnected lower reporter eviction', async () => {
+    it('does not advance the agreed ledger state from a disconnected lower reporter eviction', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ validationMaxLedgerLag: 256 });
@@ -582,13 +582,13 @@ describe('stream supervisor', () => {
             const farFuture = base + 5_000;
             lower.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: base });
             higher.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: farFuture });
-            expect(h.ledgerClockReports.map((report) => report.ledgerIndex)).toEqual([base]);
-            h.ledgerClockReports.length = 0;
+            expect(h.agreedLedgerReports.map((report) => report.ledgerIndex)).toEqual([base]);
+            h.agreedLedgerReports.length = 0;
 
             lower.callbacks.onClose({ code: 1006, reason: 'abnormal' });
             await h.settle();
 
-            expect(h.ledgerClockReports).toEqual([]);
+            expect(h.agreedLedgerReports).toEqual([]);
 
             await h.supervisor.stop();
         } finally {
@@ -626,9 +626,7 @@ describe('stream supervisor', () => {
             });
 
             expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(honestLedgerFacts);
-            expect(
-                h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === fakeIndex),
-            ).toHaveLength(0);
+            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === fakeIndex)).toHaveLength(0);
 
             // The watermark was never poisoned, so a validation at the real index still clears the cutoff.
             connectionFor(h.client, '45.55.10.2').callbacks.onMessage(capturedValidation);
@@ -708,9 +706,9 @@ describe('stream supervisor', () => {
             // First copy of the new index: k = 2 not yet met, so no ledger fact and freshness does not move.
             first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: next });
             expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === next)).toHaveLength(0);
-            expect(
-                h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg?.getTime(),
-            ).toBe(freshAtBase?.getTime());
+            expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg?.getTime()).toBe(
+                freshAtBase?.getTime(),
+            );
 
             // Second copy corroborates: the ledger fact is written and freshness advances to now.
             second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: next });

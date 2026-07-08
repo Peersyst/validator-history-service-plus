@@ -6,7 +6,7 @@ import {
     type FactForTable,
 } from '@vhs-plus/facts';
 import { parseStreamMessage, type StreamName, type XrplStreamMessage } from '@vhs-plus/xrpl';
-import type { LedgerClockSink } from '../../runtime/ledger-clock.ts';
+import type { AgreedLedgerReporter } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import { streamMessageToFacts, type ValidationVerifier } from './facts.ts';
@@ -21,7 +21,7 @@ export interface MessageDispatchDeps {
     readonly health: StreamHealth;
     readonly deduper: ValidationDeduper;
     readonly ledgerQuorum: LedgerQuorum;
-    readonly ledgerClock: LedgerClockSink;
+    readonly agreedLedger: AgreedLedgerReporter;
     readonly logger: Logger;
     readonly expectedNetworkId: number | null;
     readonly validationMaxLedgerLag: number;
@@ -52,7 +52,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             switch (result.kind) {
                 case 'message': {
                     // Ledger messages drive the agreed ledger index, so they run the quorum path where an
-                    // uncorroborated far-future report cannot feed the monotonic ledger clock.
+                    // uncorroborated far-future report cannot feed the agreed ledger state.
                     if (result.message.type === 'ledger') {
                         dispatchLedgerMessage(node, result.message, arrivalTime);
                         return;
@@ -127,7 +127,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
 
     /**
      * Ledger messages set the agreed ledger index, which is the k-th highest index the connected nodes
-     * report (the quorum rule). Ledger and validation fact gates use that value. The monotonic ledger clock
+     * report (the quorum rule). Ledger and validation fact gates use that value. The agreed ledger state
      * uses the stricter clock-safe view so a one-node startup report cannot poison it before quorum self-heals.
      * Rejection diagnostics from the converter always flow.
      */
@@ -179,7 +179,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             deps.ledgerQuorum.report(node, ledgerIndex);
             const clockSafeAgreedLedgerIndex = deps.ledgerQuorum.clockSafeAgreedLedgerIndex();
             if (clockSafeAgreedLedgerIndex !== null) {
-                deps.ledgerClock.reportAgreedLedger({
+                deps.agreedLedger.reportAgreedLedger({
                     ledgerIndex: clockSafeAgreedLedgerIndex,
                     observedAt: arrivalTime,
                 });

@@ -140,7 +140,6 @@ function feature(overrides: Partial<AmendmentFeatureObservation> = {}): Amendmen
         amendmentId,
         name: 'TestAmendment',
         enabled: true,
-        supported: true,
         ...overrides,
     };
 }
@@ -301,6 +300,22 @@ describe('createAmendmentRefreshTask', () => {
         await task.run(taskContext(controller.signal));
 
         expect(fetch.calls).toHaveLength(1);
+        expect(r.snapshots).toEqual([]);
+        expect(r.facts).toEqual([]);
+    });
+
+    it('stops after an abort following a successful fetch before storing', async () => {
+        const r = recorder();
+        const controller = new AbortController();
+        const fetch = scriptedFetch([
+            { kind: 'ok', amendments: [feature()], abort: controller },
+            { kind: 'ok', amendments: [feature({ name: 'Later Feature' })] },
+        ]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+
+        await task.run(taskContext(controller.signal));
+
+        expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl]);
         expect(r.snapshots).toEqual([]);
         expect(r.facts).toEqual([]);
     });

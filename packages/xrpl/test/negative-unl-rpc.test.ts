@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from '@jest/globals';
 import { Result, ledgerIndexToNumber } from '@vhs-plus/domain';
 import { validatorMasterKeyFromHex } from '../src/keys.ts';
-import { fetchNegativeUnlRpc, NEGATIVE_UNL_KEYLET_INDEX } from '../src/negative-unl-rpc.ts';
+import { fetchNegativeUnlRpc, NEGATIVE_UNL_KEYLET_INDEX } from '../src/rpc/negative-unl.ts';
 import type { BoundedHttpResponse, HttpRequester, HttpResponseBody } from '../src/response-body.ts';
 import { asRecord } from '../src/value-parsers.ts';
 
@@ -262,6 +262,12 @@ describe('fetchNegativeUnlRpc', () => {
         }
     });
 
+    it('treats result errors on the validated ledger read as a failure', async () => {
+        await expectNegativeUnlFailed({
+            ledgerResponse: responseFor({ body: { result: { error: 'noNetwork', status: 'error' } } }),
+        });
+    });
+
     it('treats lgrNotFound on the pinned ledger read as a failure', async () => {
         await expectNegativeUnlFailed({
             ledgerEntryResponse: responseFor({ body: { result: { error: 'lgrNotFound', status: 'error' } } }),
@@ -273,8 +279,6 @@ describe('fetchNegativeUnlRpc', () => {
             name: 'non-2xx on step 1',
             ledgerResponse: () => responseFor({ body: { error: 'boom' }, statusCode: 500 }),
         },
-        { name: 'malformed JSON on step 1', ledgerResponse: () => rawResponse('{') },
-        { name: 'non-object root on step 1', ledgerResponse: () => rawResponse('[]') },
         {
             name: 'oversized body on step 1',
             ledgerResponse: () => responseFor({ body: { result: {} }, contentLength: '1000001' }),
@@ -283,8 +287,6 @@ describe('fetchNegativeUnlRpc', () => {
             name: 'non-2xx on step 2',
             ledgerEntryResponse: () => responseFor({ body: { error: 'boom' }, statusCode: 500 }),
         },
-        { name: 'malformed JSON on step 2', ledgerEntryResponse: () => rawResponse('{') },
-        { name: 'non-object root on step 2', ledgerEntryResponse: () => rawResponse('[]') },
         {
             name: 'oversized body on step 2',
             ledgerEntryResponse: () => responseFor({ body: { result: {} }, contentLength: '1000001' }),
@@ -302,6 +304,25 @@ describe('fetchNegativeUnlRpc', () => {
         }
 
         await expectNegativeUnlFailed(args);
+    });
+
+    it.each([
+        { name: 'malformed JSON on step 1', ledgerResponse: () => rawResponse('{') },
+        { name: 'non-object root on step 1', ledgerResponse: () => rawResponse('[]') },
+        { name: 'malformed JSON on step 2', ledgerEntryResponse: () => rawResponse('{') },
+        { name: 'non-object root on step 2', ledgerEntryResponse: () => rawResponse('[]') },
+    ] satisfies readonly FailureCase[])('maps $name to invalid', async ({ ledgerResponse, ledgerEntryResponse }) => {
+        const { result } = fetchWithRoutes({
+            ledger: ledgerResponse?.() ?? okLedgerResponse(),
+            ledger_entry: ledgerEntryResponse?.() ?? okNegativeUnlResponse(),
+        });
+
+        const resolved = await result;
+
+        expect(Result.isError(resolved)).toBe(true);
+        if (Result.isError(resolved)) {
+            expect(resolved.error.reason).toBe('negative_unl_rpc_invalid');
+        }
     });
 
     it.each([

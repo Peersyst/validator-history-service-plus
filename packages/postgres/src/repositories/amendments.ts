@@ -122,12 +122,11 @@ async function loadLatestAmendmentStatus(
         .selectDistinctOn([amendmentStatus.amendmentId], {
             amendmentId: amendmentStatus.amendmentId,
             enabled: amendmentStatus.enabled,
-            supported: amendmentStatus.supported,
         })
         .from(amendmentStatus)
         .where(inArray(amendmentStatus.amendmentId, ids))
         .orderBy(amendmentStatus.amendmentId, desc(amendmentStatus.changedAt));
-    return new Map(rows.map((row) => [row.amendmentId, { enabled: row.enabled, supported: row.supported }]));
+    return new Map(rows.map((row) => [row.amendmentId, { enabled: row.enabled }]));
 }
 
 /**
@@ -216,7 +215,6 @@ function toAmendmentStatusRow(transition: AmendmentStatusTransition): AmendmentS
         amendmentId: transition.amendmentId,
         changedAt: transition.changedAt,
         enabled: transition.enabled,
-        supported: transition.supported,
     };
 }
 

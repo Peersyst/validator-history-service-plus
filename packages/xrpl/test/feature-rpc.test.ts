@@ -4,13 +4,13 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from '@jest/globals';
 import { Result, amendmentIdToString } from '@vhs-plus/domain';
-import { fetchFeatureRpc } from '../src/feature-rpc.ts';
+import { fetchFeatureRpc } from '../src/rpc/feature.ts';
 import type { BoundedHttpResponse, HttpRequester, HttpResponseBody } from '../src/response-body.ts';
 import { asRecord } from '../src/value-parsers.ts';
 
 // Fixture provenance: feature.json was captured 2026-07-07 with curl against
 // https://s1.ripple.com:51234, method feature, params [{}]. It contains 104 amendments, each with
-// a name, enabled boolean, and supported boolean, plus a top-level warnings array from Clio.
+// a name, enabled boolean, server-local supported boolean, plus a top-level warnings array from Clio.
 const here = dirname(fileURLToPath(import.meta.url));
 const featureFixture = JSON.parse(readFileSync(join(here, 'fixtures/feature.json'), 'utf8')) as Record<string, unknown>;
 
@@ -165,7 +165,6 @@ describe('fetchFeatureRpc', () => {
                 amendmentId: first?.amendmentId,
                 name: 'RequireFullyCanonicalSig',
                 enabled: true,
-                supported: true,
             });
 
             const missingNameKey = Object.keys(featuresRecord(body))[1];
@@ -184,6 +183,25 @@ describe('fetchFeatureRpc', () => {
                 delete resultRecord(draft).ledger_index;
             }),
         );
+
+        expect(Result.isError(result)).toBe(false);
+        if (!Result.isError(result)) {
+            expect(result.value).toHaveLength(104);
+        }
+    });
+
+    it('ignores missing or malformed server-local supported fields', async () => {
+        const body = featureBody((draft) => {
+            const firstKey = firstFeatureKey(draft);
+            delete featureEntry(draft, firstKey).supported;
+            const secondKey = Object.keys(featuresRecord(draft))[1];
+            if (secondKey === undefined) {
+                throw new Error('fixture needs at least two features');
+            }
+            featureEntry(draft, secondKey).supported = 'not-a-status-signal';
+        });
+
+        const result = await fetchWithBody(body);
 
         expect(Result.isError(result)).toBe(false);
         if (!Result.isError(result)) {
@@ -220,25 +238,13 @@ describe('fetchFeatureRpc', () => {
         {
             name: 'invalid amendment-id key',
             mutate: (body: Record<string, unknown>) => {
-                resultRecord(body).features = { invalid: { enabled: true, supported: true } };
+                resultRecord(body).features = { invalid: { enabled: true } };
             },
         },
         {
             name: 'non-boolean enabled',
             mutate: (body: Record<string, unknown>) => {
                 featureEntry(body, firstFeatureKey(body)).enabled = 'true';
-            },
-        },
-        {
-            name: 'missing supported',
-            mutate: (body: Record<string, unknown>) => {
-                delete featureEntry(body, firstFeatureKey(body)).supported;
-            },
-        },
-        {
-            name: 'non-boolean supported',
-            mutate: (body: Record<string, unknown>) => {
-                featureEntry(body, firstFeatureKey(body)).supported = 1;
             },
         },
     ])('treats $name as invalid', async ({ mutate }) => {

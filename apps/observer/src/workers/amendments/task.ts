@@ -53,6 +53,10 @@ async function runAmendmentRefresh(deps: AmendmentRefreshTaskDeps, ctx: TaskCont
             continue;
         }
 
+        if (ctx.signal.aborted) {
+            return;
+        }
+
         await recordSnapshot(deps, url, { observedAt: deps.now(), amendments: fetched.value });
         return;
     }

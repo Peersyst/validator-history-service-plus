@@ -7,7 +7,7 @@ import {
 } from '@vhs-plus/domain';
 import { NegativeUnlReadRejectedReason, makeNegativeUnlReadRejectedEvent } from '@vhs-plus/facts';
 import { fetchNegativeUnlRpc } from '@vhs-plus/xrpl';
-import type { LedgerClockReader, LedgerClockSnapshot } from '../../runtime/ledger-clock.ts';
+import type { AgreedLedgerReader, AgreedLedgerSnapshot } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
@@ -22,7 +22,7 @@ export interface NegativeUnlTaskDeps {
     readonly timeoutMs: number;
     readonly writer: FactWriter;
     readonly store: NegativeUnlStore;
-    readonly ledgerClock: LedgerClockReader;
+    readonly agreedLedger: AgreedLedgerReader;
     readonly logger: Logger;
     readonly now: () => Date;
     readonly fetchNegativeUnl?: FetchNegativeUnl;
@@ -47,7 +47,7 @@ interface PendingNegativeUnlTarget extends NegativeUnlRefreshTarget {
 
 interface NegativeUnlTaskState {
     pendingTarget: PendingNegativeUnlTarget | null;
-    completedTargetLedgerIndex: number | null;
+    completedThroughTargetLedgerIndex: number | null;
 }
 
 export function createNegativeUnlTask(deps: NegativeUnlTaskDeps): ScheduledTask {
@@ -57,7 +57,7 @@ export function createNegativeUnlTask(deps: NegativeUnlTaskDeps): ScheduledTask 
 
     const state: NegativeUnlTaskState = {
         pendingTarget: null,
-        completedTargetLedgerIndex: null,
+        completedThroughTargetLedgerIndex: null,
     };
 
     return {
@@ -77,7 +77,7 @@ async function runNegativeUnlRefresh(
         return;
     }
 
-    const target = dueNegativeUnlTarget(state, deps.ledgerClock.current(), deps.now(), deps.graceMs);
+    const target = dueNegativeUnlTarget(state, deps.agreedLedger.currentAgreedLedger(), deps.now(), deps.graceMs);
     if (target === null) {
         return;
     }
@@ -170,7 +170,7 @@ async function runNegativeUnlRefresh(
 
 function dueNegativeUnlTarget(
     state: NegativeUnlTaskState,
-    current: LedgerClockSnapshot | null,
+    current: AgreedLedgerSnapshot | null,
     now: Date,
     graceMs: number,
 ): NegativeUnlRefreshTarget | null {
@@ -215,7 +215,7 @@ function dueNegativeUnlTarget(
 
 function dueAttemptedNegativeUnlTarget(
     pendingTarget: PendingNegativeUnlTarget,
-    current: LedgerClockSnapshot,
+    current: AgreedLedgerSnapshot,
     now: Date,
 ): NegativeUnlRefreshTarget | null {
     if (current.ledgerIndex < pendingTarget.targetLedgerIndex) {
@@ -228,7 +228,9 @@ function dueAttemptedNegativeUnlTarget(
 }
 
 function targetIsCompleted(state: NegativeUnlTaskState, targetLedgerIndex: number): boolean {
-    return state.completedTargetLedgerIndex !== null && targetLedgerIndex <= state.completedTargetLedgerIndex;
+    return (
+        state.completedThroughTargetLedgerIndex !== null && targetLedgerIndex <= state.completedThroughTargetLedgerIndex
+    );
 }
 
 function negativeUnlTargetFromAgreedLedger(
@@ -282,20 +284,40 @@ async function recordSnapshot(
         return;
     }
 
-    markNegativeUnlTargetComplete(state, target);
+    markNegativeUnlTargetComplete(state, target, ledgerIndex);
     deps.logger.info(
         { module: 'negative-unl', data: { ledgerIndex, entryCount: snapshot.entries.length } },
         'negative unl snapshot recorded',
     );
 }
 
-function markNegativeUnlTargetComplete(state: NegativeUnlTaskState, target: NegativeUnlRefreshTarget): void {
-    if (state.completedTargetLedgerIndex === null || target.targetLedgerIndex > state.completedTargetLedgerIndex) {
-        state.completedTargetLedgerIndex = target.targetLedgerIndex;
+function markNegativeUnlTargetComplete(
+    state: NegativeUnlTaskState,
+    target: NegativeUnlRefreshTarget,
+    snapshotLedgerIndex: number,
+): void {
+    const coveredTargetLedgerIndex = completedTargetLedgerForSnapshot(snapshotLedgerIndex) ?? target.targetLedgerIndex;
+    const completedThroughTargetLedgerIndex = Math.max(target.targetLedgerIndex, coveredTargetLedgerIndex);
+    if (
+        state.completedThroughTargetLedgerIndex === null ||
+        completedThroughTargetLedgerIndex > state.completedThroughTargetLedgerIndex
+    ) {
+        state.completedThroughTargetLedgerIndex = completedThroughTargetLedgerIndex;
     }
-    if (state.pendingTarget !== null && state.pendingTarget.targetLedgerIndex <= state.completedTargetLedgerIndex) {
+    if (
+        state.pendingTarget !== null &&
+        state.pendingTarget.targetLedgerIndex <= state.completedThroughTargetLedgerIndex
+    ) {
         state.pendingTarget = null;
     }
+}
+
+function completedTargetLedgerForSnapshot(ledgerIndex: number): number | null {
+    const flagLedgerIndex = Math.floor((ledgerIndex - 1) / FLAG_LEDGER_INTERVAL) * FLAG_LEDGER_INTERVAL;
+    if (flagLedgerIndex <= 0) {
+        return null;
+    }
+    return flagLedgerIndex + 1;
 }
 
 function cloneNegativeUnlRefreshTarget(target: NegativeUnlRefreshTarget): NegativeUnlRefreshTarget {

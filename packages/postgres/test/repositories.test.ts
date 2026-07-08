@@ -201,7 +201,6 @@ function amendmentFeature(
         amendmentId: amendmentId(id),
         name: `Feature ${id.slice(-4)}`,
         enabled: false,
-        supported: true,
         ...over,
     };
 }
@@ -742,25 +741,22 @@ describeDb('repositories', () => {
             expect(firstRow(rows).vote).toBe(true);
         });
 
-        it('appendAmendmentStatus records enabled and supported as changelog rows', async () => {
+        it('appendAmendmentStatus records enabled as changelog rows', async () => {
             await amendments.insertAmendmentIds(h.db, [amendmentIdA]);
             await amendments.appendAmendmentStatus(h.db, [
                 {
                     amendmentId: amendmentIdA,
                     changedAt: new Date('2026-01-01T00:00:00.000Z'),
                     enabled: false,
-                    supported: true,
                 },
                 {
                     amendmentId: amendmentIdA,
                     changedAt: new Date('2026-01-02T00:00:00.000Z'),
                     enabled: true,
-                    supported: false,
                 },
             ]);
             const rows = await h.db.select().from(amendmentStatus).orderBy(amendmentStatus.changedAt);
             expect(rows.map((row) => row.enabled)).toEqual([false, true]);
-            expect(rows.map((row) => row.supported)).toEqual([true, false]);
         });
 
         it('recordFeatureSnapshot interns all ids and appends one baseline status row per amendment', async () => {
@@ -769,7 +765,6 @@ describeDb('repositories', () => {
                 amendmentFeature(amendmentHex(index + 1), {
                     name: index % 3 === 0 ? null : `Feature ${index + 1}`,
                     enabled: index % 5 === 0,
-                    supported: index % 2 === 0,
                 }),
             );
 
@@ -779,7 +774,7 @@ describeDb('repositories', () => {
             const rows = await h.db.select().from(amendmentStatus).orderBy(amendmentStatus.amendmentId);
             expect(rows).toHaveLength(36);
             expect(rows.every((row) => row.changedAt.toISOString() === observedAt.toISOString())).toBe(true);
-            expect(rows.map((row) => row.supported)).toEqual(features.map((entry) => entry.supported));
+            expect(rows.map((row) => row.enabled)).toEqual(features.map((entry) => entry.enabled));
         });
 
         it('recordFeatureSnapshot appends zero rows for an unchanged second refresh', async () => {
@@ -798,52 +793,6 @@ describeDb('repositories', () => {
             );
 
             expect(await h.db.select().from(amendmentStatus)).toHaveLength(2);
-        });
-
-        it('recordFeatureSnapshot appends exactly one row for a supported-only flip', async () => {
-            await amendments.insertAmendmentIds(h.db, [amendmentIdA]);
-            await h.db.insert(amendmentStatus).values({
-                amendmentId: amendmentIdA,
-                changedAt: new Date('2026-02-01T00:00:00.000Z'),
-                enabled: true,
-                supported: false,
-            });
-
-            await amendments.recordFeatureSnapshot(
-                h.db,
-                featureSnapshot(
-                    [amendmentFeature(amendmentIdA, { enabled: true, supported: true })],
-                    new Date('2026-02-01T00:05:00.000Z'),
-                ),
-            );
-
-            const rows = await h.db.select().from(amendmentStatus).orderBy(amendmentStatus.changedAt);
-            expect(rows).toHaveLength(2);
-            expect(rows.map((row) => row.enabled)).toEqual([true, true]);
-            expect(rows.map((row) => row.supported)).toEqual([false, true]);
-        });
-
-        it('recordFeatureSnapshot repairs latest supported null with an observed boolean', async () => {
-            await amendments.insertAmendmentIds(h.db, [amendmentIdA]);
-            await h.db.insert(amendmentStatus).values({
-                amendmentId: amendmentIdA,
-                changedAt: new Date('2026-02-01T00:00:00.000Z'),
-                enabled: true,
-                supported: null,
-            });
-
-            await amendments.recordFeatureSnapshot(
-                h.db,
-                featureSnapshot(
-                    [amendmentFeature(amendmentIdA, { enabled: true, supported: false })],
-                    new Date('2026-02-01T00:05:00.000Z'),
-                ),
-            );
-
-            const rows = await h.db.select().from(amendmentStatus).orderBy(amendmentStatus.changedAt);
-            expect(rows).toHaveLength(2);
-            expect(rows.map((row) => row.enabled)).toEqual([true, true]);
-            expect(rows.map((row) => row.supported)).toEqual([null, false]);
         });
 
         it('recordFeatureSnapshot appends exactly one row for an enabled flip', async () => {
@@ -904,24 +853,22 @@ describeDb('repositories', () => {
             expect(amendmentRow.name).toBe('Feature From Reply');
             const statusRow = firstRow(await h.db.select().from(amendmentStatus));
             expect(statusRow.enabled).toBe(true);
-            expect(statusRow.supported).toBe(true);
         });
 
         it('recordFeatureSnapshot absorbs same-changedAt replay through the status primary key', async () => {
             const observedAt = new Date('2026-02-01T00:00:00.000Z');
             await amendments.recordFeatureSnapshot(
                 h.db,
-                featureSnapshot([amendmentFeature(amendmentIdA, { enabled: false, supported: true })], observedAt),
+                featureSnapshot([amendmentFeature(amendmentIdA, { enabled: false })], observedAt),
             );
             await amendments.recordFeatureSnapshot(
                 h.db,
-                featureSnapshot([amendmentFeature(amendmentIdA, { enabled: true, supported: false })], observedAt),
+                featureSnapshot([amendmentFeature(amendmentIdA, { enabled: true })], observedAt),
             );
 
             const rows = await h.db.select().from(amendmentStatus);
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).enabled).toBe(false);
-            expect(firstRow(rows).supported).toBe(true);
         });
 
         it('recordFeatureSnapshot rolls back amendment upserts when status append fails', async () => {

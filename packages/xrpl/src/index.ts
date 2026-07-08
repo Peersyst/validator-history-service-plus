@@ -20,8 +20,8 @@ export {
     NegativeUnlRpcError,
     NEGATIVE_UNL_KEYLET_INDEX,
     type NegativeUnlRpcSnapshot,
-} from './negative-unl-rpc.ts';
-export { fetchFeatureRpc, FeatureRpcError } from './feature-rpc.ts';
+} from './rpc/negative-unl.ts';
+export { fetchFeatureRpc, FeatureRpcError } from './rpc/feature.ts';
 export { fetchAndParseValidatorList } from './validator-list.ts';
 export type { ParsedUnlSnapshot, ValidatorListPublisherConfig } from './validator-list.ts';
 export type {

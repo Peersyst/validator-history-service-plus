@@ -21,7 +21,6 @@ function feature(
         amendmentId,
         name: null,
         enabled: false,
-        supported: true,
         ...over,
     };
 }
@@ -37,70 +36,50 @@ function latest(entries: readonly [string, AmendmentStatusCurrent][]): ReadonlyM
 describe('decideAmendmentStatusTransitions', () => {
     it('emits a baseline row per amendment on first sight', () => {
         const d = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA), feature(amendmentB, { enabled: true, supported: false })]),
+            snapshot([feature(amendmentA), feature(amendmentB, { enabled: true })]),
             latest([]),
         );
         expect(d).toEqual([
-            { amendmentId: amendmentA, changedAt: observedAt, enabled: false, supported: true },
-            { amendmentId: amendmentB, changedAt: observedAt, enabled: true, supported: false },
+            { amendmentId: amendmentA, changedAt: observedAt, enabled: false },
+            { amendmentId: amendmentB, changedAt: observedAt, enabled: true },
         ]);
     });
 
     it('emits for enabled flips', () => {
         const d = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA, { enabled: true, supported: true })]),
-            latest([[amendmentA, { enabled: false, supported: true }]]),
+            snapshot([feature(amendmentA, { enabled: true })]),
+            latest([[amendmentA, { enabled: false }]]),
         );
 
-        expect(d).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: true, supported: true }]);
+        expect(d).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: true }]);
     });
 
-    it('emits for supported flips', () => {
+    it('emits nothing for identical enabled status', () => {
         const d = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA, { enabled: true, supported: true })]),
-            latest([[amendmentA, { enabled: true, supported: false }]]),
-        );
-
-        expect(d).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: true, supported: true }]);
-    });
-
-    it('emits nothing for identical enabled and supported status', () => {
-        const d = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA, { enabled: true, supported: true })]),
-            latest([[amendmentA, { enabled: true, supported: true }]]),
+            snapshot([feature(amendmentA, { enabled: true })]),
+            latest([[amendmentA, { enabled: true }]]),
         );
         expect(d).toEqual([]);
     });
 
     it('counts nullable latest enabled as different from booleans', () => {
         const d = decideAmendmentStatusTransitions(
-            snapshot([
-                feature(amendmentA, { enabled: false, supported: true }),
-                feature(amendmentB, { enabled: true, supported: false }),
-            ]),
+            snapshot([feature(amendmentA, { enabled: false }), feature(amendmentB, { enabled: true })]),
             latest([
-                [amendmentA, { enabled: null, supported: true }],
-                [amendmentB, { enabled: null, supported: false }],
+                [amendmentA, { enabled: null }],
+                [amendmentB, { enabled: null }],
             ]),
         );
         expect(d).toEqual([
-            { amendmentId: amendmentA, changedAt: observedAt, enabled: false, supported: true },
-            { amendmentId: amendmentB, changedAt: observedAt, enabled: true, supported: false },
+            { amendmentId: amendmentA, changedAt: observedAt, enabled: false },
+            { amendmentId: amendmentB, changedAt: observedAt, enabled: true },
         ]);
-    });
-
-    it('counts nullable latest supported as different from observed booleans', () => {
-        const d = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA, { enabled: true, supported: false })]),
-            latest([[amendmentA, { enabled: true, supported: null }]]),
-        );
-        expect(d).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: true, supported: false }]);
     });
 
     it('does not treat name difference alone as a status change', () => {
         const d = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA, { name: 'Known Name', enabled: true, supported: true })]),
-            latest([[amendmentA, { enabled: true, supported: true }]]),
+            snapshot([feature(amendmentA, { name: 'Known Name', enabled: true })]),
+            latest([[amendmentA, { enabled: true }]]),
         );
         expect(d).toEqual([]);
     });
@@ -108,25 +87,20 @@ describe('decideAmendmentStatusTransitions', () => {
     it('does not emit for an amendment in latest status but missing from the snapshot', () => {
         const d = decideAmendmentStatusTransitions(
             snapshot([feature(amendmentA)]),
-            latest([[amendmentB, { enabled: true, supported: true }]]),
+            latest([[amendmentB, { enabled: true }]]),
         );
-        expect(d).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: false, supported: true }]);
+        expect(d).toEqual([{ amendmentId: amendmentA, changedAt: observedAt, enabled: false }]);
     });
 
     it('emits nothing for an empty snapshot', () => {
-        expect(
-            decideAmendmentStatusTransitions(snapshot(), latest([[amendmentA, { enabled: true, supported: true }]])),
-        ).toEqual([]);
+        expect(decideAmendmentStatusTransitions(snapshot(), latest([[amendmentA, { enabled: true }]]))).toEqual([]);
     });
 
     it('uses the first duplicate amendment id in one snapshot', () => {
         const d = decideAmendmentStatusTransitions(
-            snapshot([
-                feature(amendmentC, { enabled: true, supported: false }),
-                feature(amendmentC, { enabled: false, supported: true }),
-            ]),
+            snapshot([feature(amendmentC, { enabled: true }), feature(amendmentC, { enabled: false })]),
             latest([]),
         );
-        expect(d).toEqual([{ amendmentId: amendmentC, changedAt: observedAt, enabled: true, supported: false }]);
+        expect(d).toEqual([{ amendmentId: amendmentC, changedAt: observedAt, enabled: true }]);
     });
 });
