@@ -124,8 +124,10 @@ function cloneJson<T>(value: T): T {
     return JSON.parse(JSON.stringify(value)) as T;
 }
 
-function okLedgerResponse(): BoundedHttpResponse {
-    return responseFor({ body: cloneJson(ledgerValidated) });
+function okLedgerResponse(mutator?: (body: Record<string, unknown>) => void): BoundedHttpResponse {
+    const body = cloneJson(ledgerValidated);
+    mutator?.(body);
+    return responseFor({ body });
 }
 
 function okNegativeUnlResponse(mutator?: (body: Record<string, unknown>) => void): BoundedHttpResponse {
@@ -262,6 +264,52 @@ describe('fetchNegativeUnlRpc', () => {
         }
     });
 
+    it.each([
+        {
+            name: 'an explicitly unvalidated reply',
+            mutate: (body: Record<string, unknown>) => {
+                ledgerResult(body).validated = false;
+            },
+        },
+        {
+            name: 'a ledger echo differing from the pinned index',
+            mutate: (body: Record<string, unknown>) => {
+                ledgerResult(body).ledger_index = 1;
+            },
+        },
+    ])('rejects entryNotFound with $name', async ({ mutate }) => {
+        const body = cloneJson(negativeUnlEntryNotFound);
+        mutate(body);
+        const { result } = fetchWithRoutes({
+            ledger: okLedgerResponse(),
+            ledger_entry: responseFor({ body }),
+        });
+
+        const resolved = await result;
+
+        expect(Result.isError(resolved)).toBe(true);
+        if (Result.isError(resolved)) {
+            expect(resolved.error.reason).toBe('negative_unl_rpc_invalid');
+        }
+    });
+
+    it('accepts a validated ledger reply with omitted optional validation metadata', async () => {
+        const { result } = fetchWithRoutes({
+            ledger: okLedgerResponse((body) => {
+                delete ledgerResult(body).validated;
+                delete ledgerObject(body).ledger_index;
+            }),
+            ledger_entry: okNegativeUnlResponse(),
+        });
+
+        const resolved = await result;
+
+        expect(Result.isError(resolved)).toBe(false);
+        if (!Result.isError(resolved)) {
+            expect(ledgerIndexToNumber(resolved.value.ledgerIndex)).toBe(105433827);
+        }
+    });
+
     it('treats result errors on the validated ledger read as a failure', async () => {
         await expectNegativeUnlFailed({
             ledgerResponse: responseFor({ body: { result: { error: 'noNetwork', status: 'error' } } }),
@@ -333,6 +381,18 @@ describe('fetchNegativeUnlRpc', () => {
             },
         },
         {
+            name: 'explicitly unvalidated reply',
+            mutate: (body: Record<string, unknown>) => {
+                ledgerResult(body).validated = false;
+            },
+        },
+        {
+            name: 'nested ledger_index differing from top-level ledger_index',
+            mutate: (body: Record<string, unknown>) => {
+                ledgerObject(body).ledger_index = 1;
+            },
+        },
+        {
             name: 'missing close_time',
             mutate: (body: Record<string, unknown>) => {
                 delete ledgerObject(body).close_time;
@@ -365,6 +425,12 @@ describe('fetchNegativeUnlRpc', () => {
             name: 'fractional FirstLedgerSequence',
             mutate: (body: Record<string, unknown>) => {
                 firstDisabledValidator(body).FirstLedgerSequence = 105411840.5;
+            },
+        },
+        {
+            name: 'future FirstLedgerSequence',
+            mutate: (body: Record<string, unknown>) => {
+                firstDisabledValidator(body).FirstLedgerSequence = 105433828;
             },
         },
         {

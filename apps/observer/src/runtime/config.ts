@@ -39,7 +39,7 @@ export interface Config {
     unlRefreshIntervalMs: number; // UNL_REFRESH_INTERVAL_MS (default 3600000)
     unlFetchTimeoutMs: number; // UNL_FETCH_TIMEOUT_MS (default 10000)
     unlFetchConcurrency: number; // UNL_FETCH_CONCURRENCY (default 4)
-    manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mainnet defaults to s1/s2
+    manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mandatory
     manifestRpcMinIntervalMs: number; // MANIFEST_RPC_MIN_INTERVAL_MS (default 1000)
     manifestRpcTimeoutMs: number; // MANIFEST_RPC_TIMEOUT_MS (default 10000), per-request manifest RPC fetch timeout
     negativeUnlCheckIntervalMs: number; // NEGATIVE_UNL_CHECK_INTERVAL_MS, alias NEGATIVE_UNL_REFRESH_INTERVAL_MS (default 5000)
@@ -65,7 +65,7 @@ function parseNetwork(value: string | undefined): string {
         throw new Error(`Invalid NETWORK '${value}', expected a non-empty string`);
     }
     // Return the trimmed value so accidental padding (for example ' mainnet' copied from an env file)
-    // still matches the mainnet default checks for network id, UNL publishers, and manifest RPC urls.
+    // still matches the mainnet default checks for network id and UNL publishers.
     return trimmed;
 }
 
@@ -200,9 +200,9 @@ function parseCrawlSeed(entry: string): CrawlSeed {
     return { host, port: parseCrawlSeedPort(entry, entry.slice(firstColon + 1)) };
 }
 
-// Seeds have no network default: unlike UNL publishers and manifest RPC urls, there is no mainnet
-// fallback list, and the crawler is wired unconditionally, so at least one seed is mandatory. An
-// absent, blank, or comma-only value resolves to zero seeds and fails fast like the other knobs.
+// Seeds have no network default: unlike UNL publishers, there is no fallback list, and the crawler
+// is wired unconditionally, so at least one seed is mandatory. An absent, blank, or comma-only value
+// resolves to zero seeds and fails fast like the other knobs.
 function parseCrawlSeeds(value: string | undefined): CrawlSeed[] {
     const seeds =
         value === undefined
@@ -269,8 +269,6 @@ const MAINNET_UNL_PUBLISHERS = [
     },
 ] as const;
 
-const MAINNET_MANIFEST_RPC_URLS = ['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234'] as const;
-
 function parseUnlPublishers(value: string | undefined, network: string): readonly ValidatorListPublisherConfig[] {
     if (value === undefined || value.trim() === '') {
         return network.toLowerCase() === 'mainnet' ? MAINNET_UNL_PUBLISHERS.map(parseUnlPublisherConfig) : [];
@@ -305,18 +303,18 @@ function parseUnlPublisherConfig(value: unknown): ValidatorListPublisherConfig {
     return { name: record.name, uri: record.uri, publisherPublicKey: publisherPublicKey.value };
 }
 
-function parseCsvUrls(value: string | undefined, fallback: readonly string[]): readonly string[] {
-    if (value === undefined || value.trim() === '') {
-        return fallback;
+function parseManifestRpcUrls(value: string | undefined): readonly string[] {
+    const urls =
+        value === undefined
+            ? []
+            : value
+                  .split(',')
+                  .map((entry) => entry.trim())
+                  .filter((entry) => entry !== '');
+    if (urls.length === 0) {
+        throw new Error(`Invalid MANIFEST_RPC_URLS '${value ?? ''}', expected at least one comma-separated URL`);
     }
-    return value
-        .split(',')
-        .map((entry) => entry.trim())
-        .filter((entry) => entry !== '');
-}
-
-function defaultManifestRpcUrls(network: string): readonly string[] {
-    return network.toLowerCase() === 'mainnet' ? MAINNET_MANIFEST_RPC_URLS : [];
+    return urls;
 }
 
 function readVersion(): string {
@@ -454,7 +452,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         unlRefreshIntervalMs: parsePositiveInt('UNL_REFRESH_INTERVAL_MS', env.UNL_REFRESH_INTERVAL_MS, 3600000),
         unlFetchTimeoutMs: parsePositiveInt('UNL_FETCH_TIMEOUT_MS', env.UNL_FETCH_TIMEOUT_MS, 10000),
         unlFetchConcurrency: parsePositiveInt('UNL_FETCH_CONCURRENCY', env.UNL_FETCH_CONCURRENCY, 4),
-        manifestRpcUrls: parseCsvUrls(env.MANIFEST_RPC_URLS, defaultManifestRpcUrls(network)),
+        manifestRpcUrls: parseManifestRpcUrls(env.MANIFEST_RPC_URLS),
         manifestRpcMinIntervalMs: parsePositiveInt(
             'MANIFEST_RPC_MIN_INTERVAL_MS',
             env.MANIFEST_RPC_MIN_INTERVAL_MS,
@@ -480,7 +478,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             env.AMENDMENT_REFRESH_INTERVAL_MS,
             3600000,
         ),
-        ledgerStateRpcTimeoutMs: parsePositiveInt('LEDGER_STATE_RPC_TIMEOUT_MS', env.LEDGER_STATE_RPC_TIMEOUT_MS, 10000),
+        ledgerStateRpcTimeoutMs: parsePositiveInt(
+            'LEDGER_STATE_RPC_TIMEOUT_MS',
+            env.LEDGER_STATE_RPC_TIMEOUT_MS,
+            10000,
+        ),
         version: readVersion(),
     };
 }

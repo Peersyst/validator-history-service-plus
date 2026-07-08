@@ -2,13 +2,13 @@ import { describe, it, expect } from '@jest/globals';
 import { MAX_FACT_ROWS_PER_INSERT } from '@vhs-plus/postgres';
 import { loadConfig } from '../../src/runtime/config.ts';
 
-// CRAWL_SEEDS is mandatory (no network default), so cases that build a full config supply a valid seed.
-// Cases that exercise the seed parser set or omit CRAWL_SEEDS to drive that check directly, and throw
-// cases whose target validation runs before the seed parse can stay minimal.
-const baseEnv = { CRAWL_SEEDS: 'seed.example.com' };
+// CRAWL_SEEDS and MANIFEST_RPC_URLS are mandatory, so cases that build a full config supply both.
+// Cases that exercise the seed or manifest parser set or omit those values to drive that check directly,
+// and throw cases whose target validation runs before those parses can stay minimal.
+const baseEnv = { CRAWL_SEEDS: 'seed.example.com', MANIFEST_RPC_URLS: 'https://rpc.example' };
 
 describe('config', () => {
-    it('applies defaults when only the mandatory CRAWL_SEEDS is set', () => {
+    it('applies defaults when only mandatory CRAWL_SEEDS and MANIFEST_RPC_URLS are set', () => {
         const config = loadConfig({ ...baseEnv });
         expect(config.network).toBe('mainnet');
         expect(config.nodeEnv).toBe('development');
@@ -44,7 +44,7 @@ describe('config', () => {
         expect(config.unlRefreshIntervalMs).toBe(3600000);
         expect(config.unlFetchTimeoutMs).toBe(10000);
         expect(config.unlFetchConcurrency).toBe(4);
-        expect(config.manifestRpcUrls).toEqual(['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234']);
+        expect(config.manifestRpcUrls).toEqual(['https://rpc.example']);
         expect(config.manifestRpcMinIntervalMs).toBe(1000);
         expect(config.manifestRpcTimeoutMs).toBe(10000);
         expect(config.negativeUnlCheckIntervalMs).toBe(5000);
@@ -190,8 +190,24 @@ describe('config', () => {
         expect(() => loadConfig({ CRAWL_SEEDS: ',,' })).toThrow(/Invalid CRAWL_SEEDS/);
     });
 
+    it('fails fast when MANIFEST_RPC_URLS resolves to zero urls', () => {
+        expect(() => loadConfig({ CRAWL_SEEDS: 'seed.example.com' })).toThrow(/Invalid MANIFEST_RPC_URLS/);
+        expect(() => loadConfig({ CRAWL_SEEDS: 'seed.example.com', MANIFEST_RPC_URLS: '' })).toThrow(
+            /Invalid MANIFEST_RPC_URLS/,
+        );
+        expect(() => loadConfig({ CRAWL_SEEDS: 'seed.example.com', MANIFEST_RPC_URLS: '   ' })).toThrow(
+            /Invalid MANIFEST_RPC_URLS/,
+        );
+        expect(() => loadConfig({ CRAWL_SEEDS: 'seed.example.com', MANIFEST_RPC_URLS: ',,' })).toThrow(
+            /Invalid MANIFEST_RPC_URLS/,
+        );
+        expect(() => loadConfig({ CRAWL_SEEDS: 'seed.example.com', MANIFEST_RPC_URLS: ' , , ' })).toThrow(
+            /Invalid MANIFEST_RPC_URLS/,
+        );
+    });
+
     it('parses CRAWL_SEEDS into host/port pairs', () => {
-        const config = loadConfig({ CRAWL_SEEDS: 'a.example.com, b.example.com:2459' });
+        const config = loadConfig({ ...baseEnv, CRAWL_SEEDS: 'a.example.com, b.example.com:2459' });
         expect(config.crawlSeeds).toEqual([
             { host: 'a.example.com', port: undefined },
             { host: 'b.example.com', port: 2459 },
@@ -199,7 +215,7 @@ describe('config', () => {
     });
 
     it('preserves IPv6 CRAWL_SEEDS and supports bracketed IPv6 ports', () => {
-        const config = loadConfig({ CRAWL_SEEDS: '2606:4700:4700::1111, [2001:4860:4860::8888]:51235' });
+        const config = loadConfig({ ...baseEnv, CRAWL_SEEDS: '2606:4700:4700::1111, [2001:4860:4860::8888]:51235' });
         expect(config.crawlSeeds).toEqual([
             { host: '2606:4700:4700::1111', port: undefined },
             { host: '2001:4860:4860::8888', port: 51235 },
@@ -251,7 +267,9 @@ describe('config', () => {
     it('rejects a UNL_PUBLISHERS entry with an empty name', () => {
         expect(() =>
             loadConfig({
-                UNL_PUBLISHERS: JSON.stringify([{ name: '', uri: 'https://u', publisherPublicKey: 'ed' + '1'.repeat(64) }]),
+                UNL_PUBLISHERS: JSON.stringify([
+                    { name: '', uri: 'https://u', publisherPublicKey: 'ed' + '1'.repeat(64) },
+                ]),
             }),
         ).toThrow('Invalid UNL_PUBLISHERS entry, name must be a non-empty string');
     });
@@ -259,7 +277,9 @@ describe('config', () => {
     it('rejects a UNL_PUBLISHERS entry with an empty uri', () => {
         expect(() =>
             loadConfig({
-                UNL_PUBLISHERS: JSON.stringify([{ name: 'Custom', uri: '', publisherPublicKey: 'ed' + '1'.repeat(64) }]),
+                UNL_PUBLISHERS: JSON.stringify([
+                    { name: 'Custom', uri: '', publisherPublicKey: 'ed' + '1'.repeat(64) },
+                ]),
             }),
         ).toThrow('Invalid UNL_PUBLISHERS entry, uri must be a non-empty string');
     });
@@ -302,7 +322,9 @@ describe('config', () => {
     });
 
     it('rejects a non-positive MANIFEST_RPC_TIMEOUT_MS', () => {
-        expect(() => loadConfig({ ...baseEnv, MANIFEST_RPC_TIMEOUT_MS: '0' })).toThrow(/Invalid MANIFEST_RPC_TIMEOUT_MS/);
+        expect(() => loadConfig({ ...baseEnv, MANIFEST_RPC_TIMEOUT_MS: '0' })).toThrow(
+            /Invalid MANIFEST_RPC_TIMEOUT_MS/,
+        );
         expect(() => loadConfig({ ...baseEnv, MANIFEST_RPC_TIMEOUT_MS: '-1' })).toThrow(
             /Invalid MANIFEST_RPC_TIMEOUT_MS/,
         );
@@ -408,10 +430,10 @@ describe('config', () => {
         );
     });
 
-    it('defaults non-mainnet UNL and manifest RPC config to empty lists', () => {
+    it('defaults non-mainnet UNL publishers to empty while preserving explicit manifest RPC URLs', () => {
         const config = loadConfig({ ...baseEnv, NETWORK: 'testnet' });
         expect(config.unlPublishers).toEqual([]);
-        expect(config.manifestRpcUrls).toEqual([]);
+        expect(config.manifestRpcUrls).toEqual(['https://rpc.example']);
     });
 
     it('rejects invalid UNL publisher JSON', () => {
@@ -465,7 +487,7 @@ describe('config', () => {
         expect(config.network).toBe('mainnet');
         expect(config.expectedNetworkId).toBe(0);
         expect(config.unlPublishers.map((publisher) => publisher.name)).toEqual(['Ripple', 'XRPLF']);
-        expect(config.manifestRpcUrls).toEqual(['https://s1.ripple.com:51234', 'https://s2.ripple.com:51234']);
+        expect(config.manifestRpcUrls).toEqual(['https://rpc.example']);
     });
 
     it('rejects a validation ledger lag wider than the hot window, accepting them equal', () => {

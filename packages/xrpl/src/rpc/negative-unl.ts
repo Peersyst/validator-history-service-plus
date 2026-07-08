@@ -2,7 +2,7 @@ import { Result, parseLedgerIndex, type LedgerIndex, type NegativeUnlEntryObserv
 import { validatorMasterKeyFromHex } from '../keys.ts';
 import { rippleTimeToDate } from '../time.ts';
 import { asRecord, toNonEmptyStringOrNull, toUintOrNull } from '../value-parsers.ts';
-import { postJsonRpcRoot, type HttpRequester, type JsonRpcRootError } from './rpc.ts';
+import { postJsonRpcRoot, type HttpRequester, type JsonRpcRequestBody, type JsonRpcRootError } from './rpc.ts';
 
 /** Fixed keylet of the on-ledger NegativeUNL singleton. */
 export const NEGATIVE_UNL_KEYLET_INDEX = '2E8A59AA9D3B5B186B0B9E0F62E6C02587CA74A4D778938E957B6357D364B244';
@@ -62,14 +62,14 @@ export async function fetchNegativeUnlRpc(
     });
 }
 
-function ledgerRequestBody(): Record<string, unknown> {
+function ledgerRequestBody(): JsonRpcRequestBody {
     return {
         method: 'ledger',
         params: [{ ledger_index: 'validated', transactions: false, expand: false, accounts: false }],
     };
 }
 
-function ledgerEntryRequestBody(ledgerIndex: number): Record<string, unknown> {
+function ledgerEntryRequestBody(ledgerIndex: number): JsonRpcRequestBody {
     return {
         method: 'ledger_entry',
         params: [{ index: NEGATIVE_UNL_KEYLET_INDEX, ledger_index: ledgerIndex }],
@@ -78,7 +78,7 @@ function ledgerEntryRequestBody(ledgerIndex: number): Record<string, unknown> {
 
 async function postNegativeUnlRpc(
     args: { readonly url: string; readonly timeoutMs: number; readonly signal?: AbortSignal },
-    body: Record<string, unknown>,
+    body: JsonRpcRequestBody,
     requester?: HttpRequester,
 ): Promise<Result<Record<string, unknown>, NegativeUnlRpcError>> {
     const response = await postJsonRpcRoot(args, body, requester);
@@ -105,6 +105,10 @@ function parseValidatedLedger(
         );
     }
 
+    if (result.validated === false) {
+        return invalid('ledger RPC answered with unvalidated data for the validated ledger request');
+    }
+
     const ledgerIndexNumber = toUintOrNull(result.ledger_index);
     if (ledgerIndexNumber === null) {
         return invalid('ledger RPC result must include a valid ledger_index');
@@ -118,6 +122,16 @@ function parseValidatedLedger(
     const ledger = asRecord(result.ledger);
     if (ledger === null) {
         return invalid('ledger RPC result must include a ledger object');
+    }
+
+    if (ledger.ledger_index !== undefined) {
+        const nestedLedgerIndex = toUintOrNull(ledger.ledger_index);
+        if (nestedLedgerIndex === null) {
+            return invalid('ledger RPC ledger object must include a valid ledger_index when present');
+        }
+        if (nestedLedgerIndex !== ledgerIndexNumber) {
+            return invalid('ledger RPC nested ledger_index differs from top-level ledger_index');
+        }
     }
 
     const closeTime = toUintOrNull(ledger.close_time);
@@ -142,6 +156,10 @@ function parseNegativeUnlEntries(
     }
 
     if (result.error === 'entryNotFound') {
+        const metadata = validatePinnedLedgerEntryMetadata(result, pinnedLedgerIndex);
+        if (Result.isError(metadata)) {
+            return Result.err(metadata.error);
+        }
         return Result.ok([]);
     }
     if (result.error !== undefined) {
@@ -154,12 +172,9 @@ function parseNegativeUnlEntries(
     // index and close time. A successful reply that echoes a different ledger, or explicitly marks
     // itself unvalidated, would attach entries to a ledger they were not read from, so it rejects
     // the whole read rather than trusting that the pin was honored.
-    const echoedLedgerIndex = toUintOrNull(result.ledger_index);
-    if (echoedLedgerIndex !== null && echoedLedgerIndex !== pinnedLedgerIndex) {
-        return invalid('ledger_entry RPC answered for a different ledger than the pinned index');
-    }
-    if (result.validated === false) {
-        return invalid('ledger_entry RPC answered with unvalidated data for a pinned validated index');
+    const metadata = validatePinnedLedgerEntryMetadata(result, pinnedLedgerIndex);
+    if (Result.isError(metadata)) {
+        return Result.err(metadata.error);
     }
 
     const node = asRecord(result.node);
@@ -183,7 +198,7 @@ function parseNegativeUnlEntries(
     for (const entry of disabledValidators) {
         // Do not filter malformed entries: a silently dropped entry would read as absence downstream and
         // manufacture a false close.
-        const parsed = parseDisabledValidator(entry);
+        const parsed = parseDisabledValidator(entry, pinnedLedgerIndex);
         if (Result.isError(parsed)) {
             return Result.err(parsed.error);
         }
@@ -197,7 +212,24 @@ function parseNegativeUnlEntries(
     return Result.ok(entries);
 }
 
-function parseDisabledValidator(entry: unknown): Result<NegativeUnlEntryObservation, NegativeUnlRpcError> {
+function validatePinnedLedgerEntryMetadata(
+    result: Record<string, unknown>,
+    pinnedLedgerIndex: number,
+): Result<void, NegativeUnlRpcError> {
+    const echoedLedgerIndex = toUintOrNull(result.ledger_index);
+    if (echoedLedgerIndex !== null && echoedLedgerIndex !== pinnedLedgerIndex) {
+        return invalid('ledger_entry RPC answered for a different ledger than the pinned index');
+    }
+    if (result.validated === false) {
+        return invalid('ledger_entry RPC answered with unvalidated data for a pinned validated index');
+    }
+    return Result.ok(undefined);
+}
+
+function parseDisabledValidator(
+    entry: unknown,
+    pinnedLedgerIndex: number,
+): Result<NegativeUnlEntryObservation, NegativeUnlRpcError> {
     const wrapped = asRecord(entry);
     const disabledValidator = wrapped === null ? null : asRecord(wrapped.DisabledValidator);
     if (disabledValidator === null) {
@@ -217,6 +249,10 @@ function parseDisabledValidator(entry: unknown): Result<NegativeUnlEntryObservat
     const firstLedgerSequenceNumber = toUintOrNull(disabledValidator.FirstLedgerSequence);
     if (firstLedgerSequenceNumber === null) {
         return invalid('DisabledValidator must include a valid FirstLedgerSequence');
+    }
+
+    if (firstLedgerSequenceNumber > pinnedLedgerIndex) {
+        return invalid('DisabledValidator FirstLedgerSequence must not exceed the pinned validated ledger index');
     }
 
     const firstLedgerSequence = parseLedgerIndex(firstLedgerSequenceNumber);

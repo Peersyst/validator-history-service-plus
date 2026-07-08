@@ -19,6 +19,11 @@ export interface JsonRpcPostArgs {
     readonly signal?: AbortSignal;
 }
 
+export interface JsonRpcRequestBody {
+    readonly method: string;
+    readonly params?: readonly object[];
+}
+
 // A ledger-state JSON-RPC response should be small. Anything near this bound is hostile.
 const MAX_RESPONSE_BYTES = 1_000_000;
 
@@ -26,7 +31,7 @@ export const defaultRequester: HttpRequester = (url, options) => request(url, op
 
 export async function postJsonRpcRoot(
     args: JsonRpcPostArgs,
-    body: unknown,
+    body: JsonRpcRequestBody,
     requester: HttpRequester = defaultRequester,
 ): Promise<Result<Record<string, unknown>, JsonRpcRootError>> {
     const signal = composeAbortSignal(args.timeoutMs, args.signal);

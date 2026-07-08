@@ -1,6 +1,6 @@
 import { Result, parseAmendmentId, type AmendmentFeatureObservation } from '@vhs-plus/domain';
 import { asRecord, toNonEmptyStringOrNull } from '../value-parsers.ts';
-import { postJsonRpcRoot, type HttpRequester, type JsonRpcRootError } from './rpc.ts';
+import { postJsonRpcRoot, type HttpRequester, type JsonRpcRequestBody, type JsonRpcRootError } from './rpc.ts';
 
 export type FeatureRpcReason = 'feature_rpc_failed' | 'feature_rpc_invalid';
 
@@ -26,7 +26,7 @@ export async function fetchFeatureRpc(
     return parseFeatureResult(response.value);
 }
 
-function featureRequestBody(): Record<string, unknown> {
+function featureRequestBody(): JsonRpcRequestBody {
     return { method: 'feature', params: [{}] };
 }
 

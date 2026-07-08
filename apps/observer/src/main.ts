@@ -146,13 +146,6 @@ async function main(): Promise<void> {
         }),
     );
 
-    if (config.manifestRpcUrls.length === 0) {
-        logger.warn(
-            { module: 'observer' },
-            'negative-unl and amendment refresh disabled: no MANIFEST_RPC_URLS; tasks self-disable via runOnStart',
-        );
-    }
-
     scheduler.register(
         createNegativeUnlTask({
             rpcUrls: config.manifestRpcUrls,
