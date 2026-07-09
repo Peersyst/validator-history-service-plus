@@ -1,11 +1,14 @@
-import type { NodePublicKey } from '@vhs-plus/domain';
+import {
+    ledgerHashToString,
+    ledgerIndexToNumber,
+    type LedgerHash,
+    type LedgerIndex,
+    type NodePublicKey,
+} from '@vhs-plus/domain';
 
-// The agreed ledger index is agreed by a quorum of connections, not trusted from one node. With `size`
-// reporting connections the agreement threshold is k = 1 when size is 1, otherwise
-// k = max(2, ceil(size * QUORUM_FRACTION)). k encodes how many colluding connections it takes to move
-// the agreed index: the 10% fraction scales the threshold with the active set (10 nodes at 100
-// connections), the floor of 2 preserves two-independent-sources at small scale, and a single
-// connection degenerates to trusting the only vantage the observer has.
+// The index and hash have deliberately different trust rules. The index keeps the existing progress
+// order statistic, including one-source startup progress. A hash always needs
+// max(2, ceil(activeReporters * QUORUM_FRACTION)) independent node votes before persistence.
 const QUORUM_FRACTION = 0.1;
 
 // A lone node reporting a `ledgerClosed` this far past the agreed ledger index is worth signalling once
@@ -23,15 +26,25 @@ const FAR_FUTURE_LEDGER_LOG_GAP = 1024;
 // gate and cannot diverge.
 export const VALIDATION_AHEAD_SLACK_LEDGERS = 16;
 
+/** One parsed ledger branch report from a connected node. */
+export interface LedgerReport {
+    readonly ledgerIndex: LedgerIndex;
+    readonly ledgerHash: LedgerHash;
+}
+
 /**
- * The ledger quorum: the observer's chain-head trust policy. It agrees a ledger index across a quorum of
- * connected nodes (never trusting one), gates which ledger and validation facts are near enough to that
- * agreed index to persist, and flags a lone node reporting far past it. Observer-relative: this is the
- * index the observer's own connections agree on, not global network truth.
+ * The ledger quorum: the observer's chain-head trust policy. Index progress may initialize from one
+ * source and then self-heals through the active-set order statistic. Exact hashes always require the
+ * independent-source threshold before persistence. It also gates validation facts around the agreed
+ * index and flags a lone node reporting far past it. Observer-relative: this is what this observer's
+ * connections reported, not global network truth.
  */
 export interface LedgerQuorum {
-    /** Record the node's latest reported ledger index and recompute the agreed ledger index. */
-    report(node: NodePublicKey, ledgerIndex: number): void;
+    /**
+     * Record one node vote for an index/hash pair and recompute index progress. Returns true exactly once
+     * when this branch first reaches the current hash threshold and may be persisted.
+     */
+    report(node: NodePublicKey, report: LedgerReport): boolean;
     /** Drop a torn-down connection's report so a stale far-future value cannot keep corroborating. */
     evict(node: NodePublicKey): void;
     /** Full reset for stop(). */
@@ -43,11 +56,6 @@ export interface LedgerQuorum {
      * so a one-node startup report cannot permanently poison a clock before the quorum self-heals.
      */
     clockSafeAgreedLedgerIndex(): number | null;
-    /**
-     * True when a ledger fact's index is agreed, i.e. at or below the agreed index. False when there is
-     * no agreed index.
-     */
-    admitLedgerFact(ledgerIndex: number): boolean;
     /**
      * Partition-protection backstop for validation admission, not the admission owner. The converter's
      * stale and far-future pre-filters (see facts.ts) already decide admission in production, off the same
@@ -77,7 +85,14 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
     // value here, recomputed after every update, so a value installed while a liar dominated a tiny
     // startup quorum self-heals as more connections report. Entries are evicted when a connection is torn
     // down so a stale report cannot keep corroborating.
-    const reportedLedgerIndexes = new Map<NodePublicKey, number>();
+    const latestReportsByNode = new Map<NodePublicKey, { readonly ledgerIndex: number; readonly ledgerHash: string }>();
+    const hashVotesByLedgerIndex = new Map<
+        number,
+        {
+            readonly byNode: Map<NodePublicKey, string>;
+            readonly confirmedHashes: Set<string>;
+        }
+    >();
     let agreedLedgerIndex: number | null = null;
 
     /**
@@ -87,36 +102,99 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
      * the stale cutoff, which the deduper absorbs, so it is safe.
      */
     function recompute(): void {
-        const size = reportedLedgerIndexes.size;
+        const size = latestReportsByNode.size;
         if (size === 0) {
             return; // eviction leaves the last agreed index until the next report recomputes it
         }
         const k = size === 1 ? 1 : Math.max(2, Math.ceil(size * QUORUM_FRACTION));
-        const descending = [...reportedLedgerIndexes.values()].sort((a, b) => b - a);
+        const descending = [...latestReportsByNode.values()].map((report) => report.ledgerIndex).sort((a, b) => b - a);
         agreedLedgerIndex = descending[k - 1] ?? null;
     }
 
     function countReportsAtOrAbove(ledgerIndex: number): number {
         let count = 0;
-        for (const reportedLedgerIndex of reportedLedgerIndexes.values()) {
-            if (reportedLedgerIndex >= ledgerIndex) {
+        for (const report of latestReportsByNode.values()) {
+            if (report.ledgerIndex >= ledgerIndex) {
                 count += 1;
             }
         }
         return count;
     }
 
+    function pruneHashVotes(): void {
+        if (agreedLedgerIndex === null) {
+            return;
+        }
+        const oldest = agreedLedgerIndex - hotWindowLedgers;
+        const newest = agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS;
+        for (const ledgerIndex of hashVotesByLedgerIndex.keys()) {
+            if (ledgerIndex < oldest || ledgerIndex > newest) {
+                hashVotesByLedgerIndex.delete(ledgerIndex);
+            }
+        }
+    }
+
+    function hashThreshold(): number {
+        return Math.max(2, Math.ceil(latestReportsByNode.size * QUORUM_FRACTION));
+    }
+
     return {
-        report(node, ledgerIndex) {
-            reportedLedgerIndexes.set(node, ledgerIndex);
+        report(node, report) {
+            const ledgerIndex = ledgerIndexToNumber(report.ledgerIndex);
+            const ledgerHash = ledgerHashToString(report.ledgerHash);
+            latestReportsByNode.set(node, { ledgerIndex, ledgerHash });
             recompute();
+            pruneHashVotes();
+            if (
+                agreedLedgerIndex === null ||
+                ledgerIndex < agreedLedgerIndex - hotWindowLedgers ||
+                ledgerIndex > agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS
+            ) {
+                return false;
+            }
+            let votes = hashVotesByLedgerIndex.get(ledgerIndex);
+            if (votes === undefined) {
+                votes = { byNode: new Map(), confirmedHashes: new Set() };
+                hashVotesByLedgerIndex.set(ledgerIndex, votes);
+            }
+            // A first far-ahead report is kept only as that node's latest report, not in the bounded
+            // per-index window. If corroboration later moves the agreed index to it, rebuild those current
+            // votes here so the first reporter still counts without retaining arbitrary far indexes.
+            for (const [reportingNode, latest] of latestReportsByNode) {
+                if (latest.ledgerIndex === ledgerIndex) {
+                    votes.byNode.set(reportingNode, latest.ledgerHash);
+                }
+            }
+            votes.byNode.set(node, ledgerHash);
+            if (votes.confirmedHashes.has(ledgerHash)) {
+                return false;
+            }
+            let matchingVotes = 0;
+            for (const votedHash of votes.byNode.values()) {
+                if (votedHash === ledgerHash) {
+                    matchingVotes += 1;
+                }
+            }
+            if (matchingVotes < hashThreshold()) {
+                return false;
+            }
+            votes.confirmedHashes.add(ledgerHash);
+            return true;
         },
         evict(node) {
-            reportedLedgerIndexes.delete(node);
+            latestReportsByNode.delete(node);
+            for (const [ledgerIndex, votes] of hashVotesByLedgerIndex) {
+                votes.byNode.delete(node);
+                if (votes.byNode.size === 0 && votes.confirmedHashes.size === 0) {
+                    hashVotesByLedgerIndex.delete(ledgerIndex);
+                }
+            }
             recompute();
+            pruneHashVotes();
         },
         clear() {
-            reportedLedgerIndexes.clear();
+            latestReportsByNode.clear();
+            hashVotesByLedgerIndex.clear();
             agreedLedgerIndex = null;
         },
         agreedLedgerIndex() {
@@ -127,9 +205,6 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
                 return null;
             }
             return countReportsAtOrAbove(agreedLedgerIndex) >= 2 ? agreedLedgerIndex : null;
-        },
-        admitLedgerFact(ledgerIndex) {
-            return agreedLedgerIndex !== null && ledgerIndex <= agreedLedgerIndex;
         },
         admitValidation(ledgerIndex) {
             if (agreedLedgerIndex === null) {
@@ -155,8 +230,8 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
             if (ledgerIndex - agreedLedgerIndex <= FAR_FUTURE_LEDGER_LOG_GAP) {
                 return false;
             }
-            const previous = reportedLedgerIndexes.get(node);
-            if (previous !== undefined && previous - agreedLedgerIndex > FAR_FUTURE_LEDGER_LOG_GAP) {
+            const previous = latestReportsByNode.get(node);
+            if (previous !== undefined && previous.ledgerIndex - agreedLedgerIndex > FAR_FUTURE_LEDGER_LOG_GAP) {
                 return false; // this node was already far-future last time: do not re-signal the same liar
             }
             return true;

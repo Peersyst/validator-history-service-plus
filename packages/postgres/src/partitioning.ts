@@ -28,5 +28,5 @@ export function validationPartitionEnd(startLedger: number): number {
 export function validationPartitionDdl(startLedger: number): string {
     const name = validationPartitionName(startLedger);
     const end = validationPartitionEnd(startLedger);
-    return `create table if not exists "${name}" partition of "validation" for values from (${startLedger}) to (${end})`;
+    return `create table if not exists public."${name}" partition of public."validation" for values from (${startLedger}) to (${end})`;
 }

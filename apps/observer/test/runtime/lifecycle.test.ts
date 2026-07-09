@@ -1,18 +1,39 @@
 import { describe, it, expect, jest, afterEach } from '@jest/globals';
-import { Application, installSignalHandlers, type Component } from '../../src/runtime/lifecycle.ts';
+import {
+    Application,
+    ApplicationStopError,
+    installSignalHandlers,
+    type Component,
+    type ShutdownContext,
+} from '../../src/runtime/lifecycle.ts';
+import type { ErrorLogFields, Logger } from '../../src/runtime/logger.ts';
 import { silentLogger } from '../support/logger.ts';
 
-function recordingComponent(name: string, log: string[], opts?: { failStart?: boolean }): Component {
+function recordingComponent(name: string, log: string[]): Component {
     return {
         name,
         start: async () => {
-            if (opts?.failStart) {
-                throw new Error(`${name} start failed`);
-            }
             log.push(`start:${name}`);
         },
         stop: async () => {
             log.push(`stop:${name}`);
+        },
+    };
+}
+
+function recordingLogger(): { readonly logger: Logger; readonly errors: readonly ErrorLogFields[] } {
+    const errors: ErrorLogFields[] = [];
+    return {
+        errors,
+        logger: {
+            debug() {},
+            info() {},
+            warn(fields) {
+                errors.push(fields);
+            },
+            error(fields) {
+                errors.push(fields);
+            },
         },
     };
 }
@@ -29,19 +50,62 @@ describe('lifecycle', () => {
         expect(log).toEqual(['start:a', 'start:b', 'stop:b', 'stop:a']);
     });
 
-    it('start failure stops already-started components and rethrows', async () => {
+    it('start failure stops already-started components and rethrows the original error', async () => {
         const log: string[] = [];
+        const startupError = new Error('b start failed');
+        const failingStart: Component = {
+            name: 'b',
+            start: async () => {
+                throw startupError;
+            },
+            stop: async () => {},
+        };
         const app = new Application({
             logger: silentLogger,
-            components: [recordingComponent('a', log), recordingComponent('b', log, { failStart: true })],
+            components: [recordingComponent('a', log), failingStart],
         });
-        await expect(app.start()).rejects.toThrow(/b start failed/);
+        await expect(app.start()).rejects.toBe(startupError);
         expect(log).toEqual(['start:a', 'stop:a']);
     });
 
-    it('stop isolates a throwing component and still stops the rest, resolving', async () => {
+    it('tries every cleanup after a stop failure and still rethrows the original startup error', async () => {
+        const log: string[] = [];
+        const startupError = new Error('startup failed');
+        const failingStop: Component = {
+            name: 'b',
+            start: async () => {
+                log.push('start:b');
+            },
+            stop: async () => {
+                log.push('stop:b');
+                throw { _tag: 'WriterDrainFailed', unsafe: 'must not be logged' };
+            },
+        };
+        const failingStart: Component = {
+            name: 'c',
+            start: async () => {
+                throw startupError;
+            },
+            stop: async () => {},
+        };
+        const logs = recordingLogger();
+        const app = new Application({
+            logger: logs.logger,
+            components: [recordingComponent('a', log), failingStop, failingStart],
+        });
+
+        await expect(app.start()).rejects.toBe(startupError);
+
+        expect(log).toEqual(['start:a', 'start:b', 'stop:b', 'stop:a']);
+        expect(logs.errors.every((fields) => fields.err === undefined)).toBe(true);
+        expect(logs.errors).toContainEqual(
+            expect.objectContaining({ data: expect.objectContaining({ errorTag: 'WriterDrainFailed' }) }),
+        );
+    });
+
+    it('stop isolates a throwing component, stops the rest, and rejects with safe failure context', async () => {
         // The central shutdown ordering rule: the store, registered first, must close last even when
-        // another component throws in stop. stop swallows the error per-component and resolves.
+        // another component throws in stop. The application records that failure after stopping the rest.
         const log: string[] = [];
         const throwingStop = (name: string): Component => ({
             name,
@@ -57,9 +121,21 @@ describe('lifecycle', () => {
             components: [recordingComponent('a', log), throwingStop('b'), recordingComponent('c', log)],
         });
         await app.start();
-        await expect(app.stop()).resolves.toBeUndefined();
+        await expect(app.stop()).rejects.toEqual(
+            expect.objectContaining({
+                _tag: 'ApplicationStopFailed',
+                failures: [{ component: 'b', errorTag: 'Error' }],
+            }),
+        );
         // Reverse-order stop: c stops, b throws (no log), a still stops. a and c both ran.
         expect(log).toEqual(['start:a', 'start:b', 'start:c', 'stop:c', 'stop:a']);
+    });
+
+    it('uses the typed aggregate error for failed component shutdowns', () => {
+        const error = new ApplicationStopError([{ component: 'writer', errorTag: 'WriterDrainFailed' }]);
+
+        expect(error).toBeInstanceOf(Error);
+        expect(error.message).toBe('Application shutdown failed for 1 component: writer');
     });
 
     it('stop is idempotent', async () => {
@@ -72,6 +148,132 @@ describe('lifecycle', () => {
         await app.stop();
         await app.stop();
         expect(log).toEqual(['start:a', 'stop:a']);
+    });
+
+    it('shares one stop promise and one caller-owned signal between concurrent callers', async () => {
+        const firstController = new AbortController();
+        let seenSignal: AbortSignal | undefined;
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        const component: Component = {
+            name: 'gated',
+            start: async () => {},
+            stop: async ({ signal }) => {
+                seenSignal = signal;
+                await gate;
+            },
+        };
+        const app = new Application({ logger: silentLogger, components: [component] });
+        await app.start();
+
+        const first = app.stop({ signal: firstController.signal });
+        const second = app.stop({ signal: new AbortController().signal });
+
+        expect(second).toBe(first);
+        expect(seenSignal).toBe(firstController.signal);
+        release();
+        await first;
+    });
+});
+
+describe('startup failure cleanup deadlines', () => {
+    afterEach(() => {
+        jest.useRealTimers();
+    });
+
+    function failingStart(error: unknown): Component {
+        return {
+            name: 'failing-start',
+            start: async () => {
+                throw error;
+            },
+            stop: async () => {},
+        };
+    }
+
+    it('uses the default 43s grace to abort cleanup and preserves the startup error', async () => {
+        jest.useFakeTimers();
+        const startupError = new Error('startup failed');
+        let cleanupSignal: AbortSignal | undefined;
+        const waitsForAbort: Component = {
+            name: 'waits-for-abort',
+            start: async () => {},
+            stop: ({ signal }) => {
+                cleanupSignal = signal;
+                return new Promise<void>((resolve) =>
+                    signal.addEventListener('abort', () => resolve(), { once: true }),
+                );
+            },
+        };
+        const app = new Application({ logger: silentLogger, components: [waitsForAbort, failingStart(startupError)] });
+
+        const started = expect(app.start()).rejects.toBe(startupError);
+        await jest.advanceTimersByTimeAsync(42_999);
+        expect(cleanupSignal?.aborted).toBe(false);
+        await jest.advanceTimersByTimeAsync(1);
+
+        expect(cleanupSignal?.aborted).toBe(true);
+        expect(cleanupSignal?.reason).toEqual(expect.objectContaining({ _tag: 'StartupCleanupDeadlineExceeded' }));
+        await started;
+    });
+
+    it('stops waiting at the watchdog when a component ignores cancellation', async () => {
+        jest.useFakeTimers();
+        const startupError = new Error('startup failed');
+        let cleanupSignal: AbortSignal | undefined;
+        const stuck: Component = {
+            name: 'stuck',
+            start: async () => {},
+            stop: ({ signal }) => {
+                cleanupSignal = signal;
+                return new Promise<void>(() => undefined);
+            },
+        };
+        const app = new Application({
+            logger: silentLogger,
+            components: [stuck, failingStart(startupError)],
+            startupCleanup: { graceMs: 43, watchdogMs: 45 },
+        });
+
+        const started = expect(app.start()).rejects.toBe(startupError);
+        await jest.advanceTimersByTimeAsync(43);
+        expect(cleanupSignal?.aborted).toBe(true);
+        await jest.advanceTimersByTimeAsync(1);
+        await Promise.resolve();
+        await jest.advanceTimersByTimeAsync(1);
+
+        await started;
+    });
+
+    it('observes a cleanup rejection that arrives after the watchdog without logging the thrown value', async () => {
+        jest.useFakeTimers();
+        const startupError = new Error('startup failed');
+        const logs = recordingLogger();
+        const rejectsLate: Component = {
+            name: 'rejects-late',
+            start: async () => {},
+            stop: () =>
+                new Promise<void>((_resolve, reject) => {
+                    setTimeout(() => reject({ _tag: 'LateStopFailed', unsafe: 'must not be logged' }), 46);
+                }),
+        };
+        const app = new Application({
+            logger: logs.logger,
+            components: [rejectsLate, failingStart(startupError)],
+            startupCleanup: { graceMs: 43, watchdogMs: 45 },
+        });
+
+        const started = expect(app.start()).rejects.toBe(startupError);
+        await jest.advanceTimersByTimeAsync(45);
+        await started;
+        await jest.advanceTimersByTimeAsync(1);
+
+        expect(logs.errors.every((fields) => fields.err === undefined)).toBe(true);
+        expect(logs.errors).toContainEqual(
+            expect.objectContaining({ data: expect.objectContaining({ errorTag: 'LateStopFailed' }) }),
+        );
     });
 });
 
@@ -87,12 +289,10 @@ describe('installSignalHandlers', () => {
             handlers.set(String(event), handler as (signal: NodeJS.Signals) => void);
             return process;
         });
-        const exitSpy = jest
-            .spyOn(process, 'exit')
-            .mockImplementation(((code?: number): never => {
-                exitCodes.push(code);
-                return undefined as never;
-            }) as typeof process.exit);
+        const exitSpy = jest.spyOn(process, 'exit').mockImplementation(((code?: number): never => {
+            exitCodes.push(code);
+            return undefined as never;
+        }) as typeof process.exit);
         return {
             handlers,
             exitCodes,
@@ -107,7 +307,7 @@ describe('installSignalHandlers', () => {
         jest.useRealTimers();
     });
 
-    function fakeApp(stop: () => Promise<void>): Application {
+    function fakeApp(stop: (ctx?: ShutdownContext) => Promise<void>): Application {
         return { stop } as unknown as Application;
     }
 
@@ -154,12 +354,66 @@ describe('installSignalHandlers', () => {
             installSignalHandlers(
                 fakeApp(() => new Promise<void>(() => undefined)),
                 silentLogger,
-                { shutdownTimeoutMs: 10_000 },
+                { shutdownGraceMs: 9_000, shutdownWatchdogMs: 10_000 },
             );
             h.handlers.get('SIGTERM')?.('SIGTERM');
             expect(h.exitCodes).toEqual([]);
             jest.advanceTimersByTime(10_000);
             expect(h.exitCodes).toEqual([1]); // the watchdog timer fired and forced exit
+        } finally {
+            h.restore();
+        }
+    });
+
+    it('aborts cooperatively at 43 seconds and keeps a 45 second watchdog for stuck components', () => {
+        jest.useFakeTimers();
+        const h = harness();
+        let signal: AbortSignal | undefined;
+        try {
+            installSignalHandlers(
+                fakeApp((ctx) => {
+                    signal = ctx?.signal;
+                    return new Promise<void>(() => undefined);
+                }),
+                silentLogger,
+                { shutdownGraceMs: 43_000, shutdownWatchdogMs: 45_000 },
+            );
+            h.handlers.get('SIGTERM')?.('SIGTERM');
+
+            jest.advanceTimersByTime(42_999);
+            expect(signal?.aborted).toBe(false);
+            expect(h.exitCodes).toEqual([]);
+            jest.advanceTimersByTime(1);
+            expect(signal?.aborted).toBe(true);
+            expect(h.exitCodes).toEqual([]);
+            jest.advanceTimersByTime(1_999);
+            expect(h.exitCodes).toEqual([]);
+            jest.advanceTimersByTime(1);
+            expect(h.exitCodes).toEqual([1]);
+        } finally {
+            h.restore();
+        }
+    });
+
+    it('exits 1 when cancellation lets shutdown finish after the cooperative deadline', async () => {
+        jest.useFakeTimers();
+        const h = harness();
+        try {
+            installSignalHandlers(
+                fakeApp(
+                    (ctx) =>
+                        new Promise<void>((resolve) => {
+                            ctx?.signal.addEventListener('abort', () => resolve(), { once: true });
+                        }),
+                ),
+                silentLogger,
+            );
+            h.handlers.get('SIGTERM')?.('SIGTERM');
+
+            jest.advanceTimersByTime(43_000);
+            await Promise.resolve();
+
+            expect(h.exitCodes).toEqual([1]);
         } finally {
             h.restore();
         }

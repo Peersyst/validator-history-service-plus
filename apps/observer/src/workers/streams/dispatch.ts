@@ -132,10 +132,9 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
     }
 
     /**
-     * Ledger messages set the agreed ledger index, which is the k-th highest index the connected nodes
-     * report (the quorum rule). Ledger and validation fact gates use that value. The agreed ledger state
-     * uses the stricter clock-safe view so a one-node startup report cannot poison it before quorum self-heals.
-     * Rejection diagnostics from the converter always flow.
+     * Ledger messages update index progress and cast one node vote for their index/hash branch. Index
+     * progress can start from one source, while a ledger close is enqueued only on the transition where
+     * its hash reaches quorum. The agreed ledger state uses the stricter clock-safe index view.
      */
     function dispatchLedgerMessage(
         node: NodePublicKey,
@@ -153,12 +152,17 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
 
         const facts = toFacts(message, arrivalTime);
 
+        const ledgerFact = facts.find(
+            (fact): fact is FactForTable<'ledger'> => fact.table === 'ledger',
+        );
+        let branchConfirmed = false;
+
         // A ledger fact means the message passed network-id and hash validation. Only then does this
-        // node's report count toward the quorum and recompute the agreed ledger index. The far-future
+        // node's report count toward index progress and hash quorum. The far-future
         // signal is checked before the report overwrites the node's prior entry; the agreed index read
         // here is still the pre-report value the warn line quotes. A network-id or hash rejection produces
         // only a diagnostic, which still flows unconditionally below.
-        if (facts.some((fact) => fact.table === 'ledger')) {
+        if (ledgerFact !== undefined) {
             if (deps.ledgerQuorum.shouldWarnFarFuture(node, ledgerIndex)) {
                 deps.logger.warn(
                     {
@@ -172,7 +176,10 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                     'stream ledger far past agreed ledger index from a single node',
                 );
             }
-            deps.ledgerQuorum.report(node, ledgerIndex);
+            branchConfirmed = deps.ledgerQuorum.report(node, {
+                ledgerIndex: ledgerFact.payload.ledgerIndex,
+                ledgerHash: ledgerFact.payload.ledgerHash,
+            });
             const clockSafeAgreedLedgerIndex = deps.ledgerQuorum.clockSafeAgreedLedgerIndex();
             if (clockSafeAgreedLedgerIndex !== null) {
                 deps.agreedLedger.reportAgreedLedger({
@@ -183,13 +190,12 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
         }
 
         // Every non-ledger fact (rejection diagnostics) is enqueued unconditionally. The ledger fact is
-        // persisted only once its index is agreed, i.e. at or below the recomputed agreed index, so at
-        // least k connections have reported this far. Freshness marks the ledger stream only when the fact was
-        // actually enqueued.
+        // persisted only on the first transition where this exact index/hash branch reaches quorum.
+        // Freshness marks the ledger stream only when a confirmed branch was actually enqueued.
         let ledgerFactEnqueued = false;
         for (const fact of facts) {
             if (fact.table === 'ledger') {
-                if (deps.ledgerQuorum.admitLedgerFact(fact.payload.ledgerIndex)) {
+                if (branchConfirmed) {
                     deps.writer.enqueue(fact);
                     ledgerFactEnqueued = true;
                 }

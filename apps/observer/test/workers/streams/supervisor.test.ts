@@ -20,6 +20,7 @@ import { createLedgerQuorum } from '../../../src/workers/streams/ledger-quorum.t
 import type { ValidationVerifier } from '../../../src/workers/streams/facts.ts';
 import type { ManifestBackfill, SigningKeyResolver } from '../../../src/workers/streams/identity.ts';
 import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-manifest.ts';
+import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
 import type { StreamStore } from '../../../src/workers/streams/store.ts';
 
 // These supervisor tests craft synthetic validations with edited keys and ledger indices, which have
@@ -91,6 +92,18 @@ const signedManifest = {
     seq: 1,
     type: 'manifestReceived',
 } as const;
+
+function capturedSigningKeys(): SigningKeyResolverCache {
+    const cache = new SigningKeyResolverCache();
+    cache.seed([
+        {
+            signingKey: capturedValidation.validation_public_key,
+            masterKey: capturedValidation.master_key,
+            seq: 2,
+        },
+    ]);
+    return cache;
+}
 
 function candidate(
     node: string,
@@ -323,7 +336,7 @@ function harness(
         logger,
         expectedNetworkId: options.expectedNetworkId ?? 0,
         validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
-        signingKeys: options.signingKeys ?? { resolve: () => null, applyManifest: () => {} },
+        signingKeys: options.signingKeys ?? capturedSigningKeys(),
         manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
         verifyValidation: options.verifyValidation ?? acceptingVerifier,
     });
@@ -537,12 +550,12 @@ describe('stream supervisor', () => {
 
             h.store.releaseOpens();
             await h.settle();
-            connection.callbacks.onMessage(capturedLedgerClosed);
+            connection.callbacks.onMessage(signedManifest);
 
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
             expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
-            // The health tracker saw the dispatched ledger message.
-            expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).not.toBeNull();
+            // The health tracker saw the dispatched manifest message.
+            expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).manifestsStreamLastMsg).not.toBeNull();
 
             await h.supervisor.stop();
         } finally {
@@ -628,7 +641,7 @@ describe('stream supervisor', () => {
                 connectionFor(h.client, c.ip).callbacks.onMessage(capturedLedgerClosed);
             }
             const honestLedgerFacts = h.facts.filter((f) => f.table === 'ledger').length;
-            expect(honestLedgerFacts).toBe(11);
+            expect(honestLedgerFacts).toBe(1);
 
             // One node lies ten million ledgers ahead. A single far value is never the second highest, so
             // the watermark stays at the agreed index and no ledger fact carries the fake index.
@@ -667,7 +680,7 @@ describe('stream supervisor', () => {
             // Both nodes report the index: with two reporters k = 2 and the watermark settles at the agreed index.
             first.callbacks.onMessage(capturedLedgerClosed);
             second.callbacks.onMessage(capturedLedgerClosed);
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(2);
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
 
             // A real stall then jump. The first far-future report is uncorroborated: no ledger fact, and
             // the watermark stays at the agreed index because the far value is only the single highest.
@@ -708,7 +721,7 @@ describe('stream supervisor', () => {
             const base = capturedLedgerClosed.ledger_index;
             first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: base });
             second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: base });
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(2);
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
             const freshAtBase = h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg;
             expect(freshAtBase).not.toBeNull();
 
@@ -751,8 +764,8 @@ describe('stream supervisor', () => {
             const liar = connectionFor(h.client, '45.55.10.2');
             const fresh = connectionFor(h.client, '45.55.10.3');
 
-            honest.callbacks.onMessage(capturedLedgerClosed); // initializes the watermark at the agreed index
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+            honest.callbacks.onMessage(capturedLedgerClosed); // initializes index progress without hash confirmation
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
 
             // The liar reports far future. With two reporters k = 2 keeps the watermark at the agreed index.
             const fakeIndex = capturedLedgerClosed.ledger_index + 10_000_000;
@@ -794,14 +807,12 @@ describe('stream supervisor', () => {
             }
 
             h.throwOnNextEnqueue(new Error('writer queue is full'));
-            expect(() => connection.callbacks.onMessage(capturedLedgerClosed)).not.toThrow();
+            expect(() => connection.callbacks.onMessage('not json {')).not.toThrow();
             expect(h.errors.length).toBeGreaterThan(0);
             expect(connectedNodesOf(h.health)).toBe(1);
 
-            connection.callbacks.onMessage(capturedLedgerClosed);
-            // The first ledger fact was dropped with its message. The ledger dedup lives in
-            // Postgres, so the retry enqueues normally.
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+            connection.callbacks.onMessage('not json {');
+            expect(h.eventsOf('stream_message_rejected')).toHaveLength(1);
 
             await h.supervisor.stop();
         } finally {
@@ -848,7 +859,7 @@ describe('stream supervisor', () => {
             expect(connectedNodesOf(h.health)).toBe(1);
 
             connection.callbacks.onMessage(capturedLedgerClosed);
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
 
             await h.supervisor.stop();
         } finally {

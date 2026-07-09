@@ -1,6 +1,7 @@
 import { describe, it, expect } from '@jest/globals';
 import type { ErrorLogFields, Logger } from '../../src/runtime/logger.ts';
 import { HealthServer, type HealthInfo } from '../../src/runtime/health.ts';
+import type { ReadinessInfo } from '../../src/runtime/readiness.ts';
 import { silentLogger } from '../support/logger.ts';
 
 function capturingLogger(): { logger: Logger; errors: ErrorLogFields[] } {
@@ -23,15 +24,44 @@ const info = (): HealthInfo => ({
     network: 'mainnet',
 });
 
+const ready = (): Promise<ReadinessInfo> =>
+    Promise.resolve({
+        status: 'ready',
+        observedAt: '2026-07-10T12:00:00.000Z',
+        checks: {
+            database: { ready: true },
+            connectedNodes: { ready: true, count: 2, minimum: 2 },
+            ledgerStream: { ready: true, lastMessageAt: '2026-07-10T12:00:00.000Z' },
+            validationsStream: { ready: true, lastMessageAt: '2026-07-10T12:00:00.000Z' },
+        },
+    });
+
 describe('health-server', () => {
-    it('GET /healthz returns 200 with the health body, unknown path 404, and stop closes', async () => {
-        const server = new HealthServer({ logger: silentLogger, port: 0, info });
+    it('serves liveness independently, readiness by probe result, 404s unknown routes, and stops', async () => {
+        let readiness: ReadinessInfo = await ready();
+        const server = new HealthServer({ logger: silentLogger, port: 0, info, readiness: async () => readiness });
         await server.start();
         const base = `http://127.0.0.1:${server.port}`;
 
         const ok = await fetch(`${base}/healthz`);
         expect(ok.status).toBe(200);
         expect(await ok.json()).toEqual(info());
+
+        const readyResponse = await fetch(`${base}/readyz`);
+        expect(readyResponse.status).toBe(200);
+        expect(await readyResponse.json()).toEqual(readiness);
+
+        readiness = {
+            ...readiness,
+            status: 'not_ready',
+            checks: { ...readiness.checks, database: { ready: false } },
+        };
+        const unavailable = await fetch(`${base}/readyz`);
+        expect(unavailable.status).toBe(503);
+        expect(await unavailable.json()).toEqual(readiness);
+
+        const stillLive = await fetch(`${base}/healthz`);
+        expect(stillLive.status).toBe(200);
 
         const missing = await fetch(`${base}/nope`);
         expect(missing.status).toBe(404);
@@ -43,7 +73,7 @@ describe('health-server', () => {
 
     it('logs a server error emitted after listen instead of throwing it', async () => {
         const { logger, errors } = capturingLogger();
-        const server = new HealthServer({ logger, port: 0, info });
+        const server = new HealthServer({ logger, port: 0, info, readiness: ready });
         await server.start();
 
         // A post-listen 'error' event would be an unhandled error without a persistent listener.

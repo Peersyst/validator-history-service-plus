@@ -2,13 +2,17 @@ import { describe, it, expect } from '@jest/globals';
 import { MAX_FACT_ROWS_PER_INSERT } from '@vhs-plus/postgres';
 import { loadConfig } from '../../src/runtime/config.ts';
 
-// CRAWL_SEEDS and MANIFEST_RPC_URLS are mandatory, so cases that build a full config supply both.
-// Cases that exercise the seed or manifest parser set or omit those values to drive that check directly,
+// CRAWL_SEEDS, MANIFEST_RPC_URLS, and LEDGER_BACKFILL_RPC_URLS are mandatory, so full configs supply all.
+// Cases that exercise one mandatory parser set or omit values to drive that check directly,
 // and throw cases whose target validation runs before those parses can stay minimal.
-const baseEnv = { CRAWL_SEEDS: 'seed.example.com', MANIFEST_RPC_URLS: 'https://rpc.example' };
+const baseEnv = {
+    CRAWL_SEEDS: 'seed.example.com',
+    MANIFEST_RPC_URLS: 'https://rpc.example',
+    LEDGER_BACKFILL_RPC_URLS: 'https://archive-1.example,https://archive-2.example',
+};
 
 describe('config', () => {
-    it('applies defaults when only mandatory CRAWL_SEEDS and MANIFEST_RPC_URLS are set', () => {
+    it('applies defaults when all mandatory source lists are set', () => {
         const config = loadConfig({ ...baseEnv });
         expect(config.network).toBe('mainnet');
         expect(config.nodeEnv).toBe('development');
@@ -16,9 +20,20 @@ describe('config', () => {
         expect(config.healthPort).toBe(8080);
         expect(config.heartbeatIntervalMs).toBe(30000);
         expect(config.databaseUrl).toBe('postgres://vhs:vhs@localhost:55432/vhs_plus');
+        expect(config.postgresPoolMax).toBe(10);
+        expect(config.postgresIdleTimeoutMs).toBe(10000);
+        expect(config.postgresConnectTimeoutMs).toBe(5000);
+        expect(config.postgresQueryTimeoutMs).toBe(30000);
+        expect(config.postgresIdleInTransactionTimeoutMs).toBe(30000);
+        expect(config.postgresMaxLifetimeSeconds).toBe(300);
+        expect(config.postgresSsl).toEqual({ mode: 'disable' });
+        expect(config.readinessMinConnectedNodes).toBe(2);
+        expect(config.readinessStreamStaleMs).toBe(120000);
         expect(config.writerMaxBufferedFacts).toBe(100000);
         expect(config.writerBatchSize).toBe(1000);
         expect(config.writerFlushIntervalMs).toBe(1000);
+        expect(config.shutdownGraceMs).toBe(43000);
+        expect(config.shutdownWatchdogMs).toBe(45000);
         expect(typeof config.version).toBe('string');
         expect(config.crawlSeeds).toEqual([{ host: 'seed.example.com', port: undefined }]);
         expect(config.crawlIntervalMs).toBe(120000);
@@ -39,7 +54,10 @@ describe('config', () => {
         expect(config.compactionIntervalMs).toBe(300000);
         expect(config.rollupHourlyRetentionDays).toBe(7);
         expect(config.rollupDailyRetentionDays).toBe(0);
-        expect(config.opsRetentionDays).toBe(90);
+        expect(config.retentionDays).toBe(90);
+        expect(config.nodeCoverageRetentionDays).toBe(90);
+        expect(config.nodePeerListingRetentionDays).toBe(90);
+        expect(config.retentionIntervalMs).toBe(86400000);
         expect(config.unlPublishers.map((publisher) => publisher.name)).toEqual(['Ripple', 'XRPLF']);
         expect(config.unlRefreshIntervalMs).toBe(3600000);
         expect(config.unlFetchTimeoutMs).toBe(10000);
@@ -47,6 +65,9 @@ describe('config', () => {
         expect(config.manifestRpcUrls).toEqual(['https://rpc.example']);
         expect(config.manifestRpcMinIntervalMs).toBe(1000);
         expect(config.manifestRpcTimeoutMs).toBe(10000);
+        expect(config.ledgerBackfillRpcUrls).toEqual(['https://archive-1.example/', 'https://archive-2.example/']);
+        expect(config.ledgerBackfillTimeoutMs).toBe(10000);
+        expect(config.ledgerBackfillConcurrency).toBe(4);
         expect(config.negativeUnlCheckIntervalMs).toBe(5000);
         expect(config.negativeUnlRefreshGraceMs).toBe(30000);
         expect(config.amendmentRefreshIntervalMs).toBe(3600000);
@@ -65,6 +86,102 @@ describe('config', () => {
         expect(config.geoTargetRecencyMs).toBe(3 * 120000);
         expect(config.geoLookupTimeoutMs).toBe(10000);
         expect(config.geoConcurrency).toBe(4);
+    });
+
+    it('parses shutdown timing and keeps the watchdog after the cooperative deadline', () => {
+        const config = loadConfig({
+            ...baseEnv,
+            SHUTDOWN_GRACE_MS: '12000',
+            SHUTDOWN_WATCHDOG_MS: '13000',
+            POSTGRES_QUERY_TIMEOUT_MS: '11000',
+        });
+
+        expect(config.shutdownGraceMs).toBe(12000);
+        expect(config.shutdownWatchdogMs).toBe(13000);
+        expect(() => loadConfig({ ...baseEnv, SHUTDOWN_GRACE_MS: '13000', SHUTDOWN_WATCHDOG_MS: '13000' })).toThrow(
+            /SHUTDOWN_WATCHDOG_MS.*greater than SHUTDOWN_GRACE_MS/,
+        );
+    });
+
+    it('parses bounded Postgres pool and readiness settings', () => {
+        const config = loadConfig({
+            ...baseEnv,
+            POSTGRES_POOL_MAX: '20',
+            POSTGRES_IDLE_TIMEOUT_MS: '11000',
+            POSTGRES_CONNECT_TIMEOUT_MS: '6000',
+            POSTGRES_QUERY_TIMEOUT_MS: '12000',
+            POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS: '13000',
+            POSTGRES_MAX_LIFETIME_SECONDS: '600',
+            READINESS_MIN_CONNECTED_NODES: '4',
+            READINESS_STREAM_STALE_MS: '90000',
+        });
+
+        expect(config.postgresPoolMax).toBe(20);
+        expect(config.postgresIdleTimeoutMs).toBe(11000);
+        expect(config.postgresConnectTimeoutMs).toBe(6000);
+        expect(config.postgresQueryTimeoutMs).toBe(12000);
+        expect(config.postgresIdleInTransactionTimeoutMs).toBe(13000);
+        expect(config.postgresMaxLifetimeSeconds).toBe(600);
+        expect(config.readinessMinConnectedNodes).toBe(4);
+        expect(config.readinessStreamStaleMs).toBe(90000);
+    });
+
+    it('rejects invalid Postgres and readiness numbers and a query timeout that reaches shutdown grace', () => {
+        for (const name of [
+            'POSTGRES_POOL_MAX',
+            'POSTGRES_IDLE_TIMEOUT_MS',
+            'POSTGRES_CONNECT_TIMEOUT_MS',
+            'POSTGRES_QUERY_TIMEOUT_MS',
+            'POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS',
+            'POSTGRES_MAX_LIFETIME_SECONDS',
+            'READINESS_MIN_CONNECTED_NODES',
+            'READINESS_STREAM_STALE_MS',
+        ]) {
+            expect(() => loadConfig({ ...baseEnv, [name]: '0' })).toThrow(new RegExp(`Invalid ${name}`));
+        }
+        expect(() =>
+            loadConfig({ ...baseEnv, POSTGRES_QUERY_TIMEOUT_MS: '43000', SHUTDOWN_GRACE_MS: '43000' }),
+        ).toThrow(/POSTGRES_QUERY_TIMEOUT_MS.*less than SHUTDOWN_GRACE_MS/);
+        expect(() =>
+            loadConfig({ ...baseEnv, POSTGRES_CONNECT_TIMEOUT_MS: '43000', SHUTDOWN_GRACE_MS: '43000' }),
+        ).toThrow(/POSTGRES_CONNECT_TIMEOUT_MS.*less than SHUTDOWN_GRACE_MS/);
+    });
+
+    it('enforces explicit verify-full TLS with a CA in production', () => {
+        expect(() => loadConfig({ ...baseEnv, NODE_ENV: 'production' })).toThrow(
+            /POSTGRES_SSL_MODE.*production.*verify-full/,
+        );
+        expect(() => loadConfig({ ...baseEnv, NODE_ENV: 'production', POSTGRES_SSL_MODE: 'disable' })).toThrow(
+            /POSTGRES_SSL_MODE.*production.*verify-full/,
+        );
+        expect(() => loadConfig({ ...baseEnv, NODE_ENV: 'production', POSTGRES_SSL_MODE: 'require' })).toThrow(
+            /POSTGRES_SSL_MODE.*production.*verify-full/,
+        );
+        expect(() => loadConfig({ ...baseEnv, NODE_ENV: 'production', POSTGRES_SSL_MODE: 'verify-full' })).toThrow(
+            /POSTGRES_SSL_CA.*non-empty/,
+        );
+        expect(() =>
+            loadConfig({
+                ...baseEnv,
+                NODE_ENV: 'production',
+                POSTGRES_SSL_MODE: 'verify-full',
+                POSTGRES_SSL_CA: '   ',
+            }),
+        ).toThrow(/POSTGRES_SSL_CA.*non-empty/);
+
+        expect(
+            loadConfig({
+                ...baseEnv,
+                NODE_ENV: 'production',
+                POSTGRES_SSL_MODE: 'verify-full',
+                POSTGRES_SSL_CA: 'test-ca',
+            }).postgresSsl,
+        ).toEqual({ mode: 'verify-full', ca: 'test-ca' });
+    });
+
+    it('allows require without certificate verification only outside production', () => {
+        expect(loadConfig({ ...baseEnv, POSTGRES_SSL_MODE: 'require' }).postgresSsl).toEqual({ mode: 'require' });
+        expect(() => loadConfig({ ...baseEnv, POSTGRES_SSL_MODE: 'prefer' })).toThrow(/Invalid POSTGRES_SSL_MODE/);
     });
 
     it('derives probe and geo recency and probe reconcile defaults from the crawl interval', () => {
@@ -102,7 +219,9 @@ describe('config', () => {
         expect(() => loadConfig({ ...baseEnv, PROBE_CONNECT_COOLDOWN_MS: '-5' })).toThrow(
             /Invalid PROBE_CONNECT_COOLDOWN_MS/,
         );
-        expect(() => loadConfig({ ...baseEnv, PROBE_TARGET_RECENCY_MS: '0' })).toThrow(/Invalid PROBE_TARGET_RECENCY_MS/);
+        expect(() => loadConfig({ ...baseEnv, PROBE_TARGET_RECENCY_MS: '0' })).toThrow(
+            /Invalid PROBE_TARGET_RECENCY_MS/,
+        );
         expect(() => loadConfig({ ...baseEnv, PROBE_RECONCILE_INTERVAL_MS: 'x' })).toThrow(
             /Invalid PROBE_RECONCILE_INTERVAL_MS/,
         );
@@ -110,13 +229,14 @@ describe('config', () => {
     });
 
     it('rejects invalid geo numeric knobs', () => {
-        expect(() => loadConfig({ ...baseEnv, GEO_REFRESH_INTERVAL_MS: '0' })).toThrow(/Invalid GEO_REFRESH_INTERVAL_MS/);
+        expect(() => loadConfig({ ...baseEnv, GEO_REFRESH_INTERVAL_MS: '0' })).toThrow(
+            /Invalid GEO_REFRESH_INTERVAL_MS/,
+        );
         expect(() => loadConfig({ ...baseEnv, GEO_STALENESS_DAYS: '-1' })).toThrow(/Invalid GEO_STALENESS_DAYS/);
         expect(() => loadConfig({ ...baseEnv, GEO_TARGET_RECENCY_MS: 'abc' })).toThrow(/Invalid GEO_TARGET_RECENCY_MS/);
         expect(() => loadConfig({ ...baseEnv, GEO_LOOKUP_TIMEOUT_MS: '0' })).toThrow(/Invalid GEO_LOOKUP_TIMEOUT_MS/);
         expect(() => loadConfig({ ...baseEnv, GEO_CONCURRENCY: '1.5' })).toThrow(/Invalid GEO_CONCURRENCY/);
     });
-
 
     it('parses comma-separated stream ports and protocols', () => {
         const config = loadConfig({ ...baseEnv, STREAM_WS_PORTS: '443, 51233', STREAM_WS_PROTOCOLS: 'wss' });
@@ -171,20 +291,31 @@ describe('config', () => {
         );
     });
 
-    it('parses the compaction and rollup retention config', () => {
+    it('parses the compaction, rollup, and row-retention config', () => {
         const config = loadConfig({
             ...baseEnv,
             VALIDATION_HOT_WINDOW_LEDGERS: '2048',
             COMPACTION_INTERVAL_MS: '60000',
             ROLLUP_HOURLY_RETENTION_DAYS: '30',
             ROLLUP_DAILY_RETENTION_DAYS: '365',
-            OPS_RETENTION_DAYS: '14',
+            RETENTION_DAYS: '14',
+            NODE_COVERAGE_RETENTION_DAYS: '120',
+            NODE_PEER_LISTING_RETENTION_DAYS: '45',
+            RETENTION_INTERVAL_MS: '43200000',
         });
         expect(config.validationHotWindowLedgers).toBe(2048);
         expect(config.compactionIntervalMs).toBe(60000);
         expect(config.rollupHourlyRetentionDays).toBe(30);
         expect(config.rollupDailyRetentionDays).toBe(365);
-        expect(config.opsRetentionDays).toBe(14);
+        expect(config.retentionDays).toBe(14);
+        expect(config.nodeCoverageRetentionDays).toBe(120);
+        expect(config.nodePeerListingRetentionDays).toBe(45);
+        expect(config.retentionIntervalMs).toBe(43200000);
+    });
+
+    it('keeps OPS_RETENTION_DAYS as the backwards-compatible alias for RETENTION_DAYS', () => {
+        expect(loadConfig({ ...baseEnv, OPS_RETENTION_DAYS: '21' }).retentionDays).toBe(21);
+        expect(loadConfig({ ...baseEnv, OPS_RETENTION_DAYS: '21', RETENTION_DAYS: '14' }).retentionDays).toBe(14);
     });
 
     it('accepts VALIDATION_HOT_WINDOW_LEDGERS at the floor', () => {
@@ -215,7 +346,7 @@ describe('config', () => {
         );
     });
 
-    it('rejects non-positive compaction, rollup-hourly, and ops retention values', () => {
+    it('rejects non-positive compaction and rollup-hourly values, and a negative retention window', () => {
         expect(() => loadConfig({ ...baseEnv, COMPACTION_INTERVAL_MS: '0' })).toThrow(/Invalid COMPACTION_INTERVAL_MS/);
         expect(() => loadConfig({ ...baseEnv, ROLLUP_HOURLY_RETENTION_DAYS: '0' })).toThrow(
             /Invalid ROLLUP_HOURLY_RETENTION_DAYS/,
@@ -227,7 +358,17 @@ describe('config', () => {
             /must be at least 2 so a day is aggregated/,
         );
         expect(loadConfig({ ...baseEnv, ROLLUP_HOURLY_RETENTION_DAYS: '2' }).rollupHourlyRetentionDays).toBe(2);
-        expect(() => loadConfig({ ...baseEnv, OPS_RETENTION_DAYS: '-5' })).toThrow(/Invalid OPS_RETENTION_DAYS/);
+        expect(() => loadConfig({ ...baseEnv, RETENTION_DAYS: '-5' })).toThrow(/Invalid RETENTION_DAYS/);
+        // RETENTION_DAYS of 0 is the keep-forever escape hatch, not an error.
+        expect(loadConfig({ ...baseEnv, RETENTION_DAYS: '0' }).retentionDays).toBe(0);
+        expect(() => loadConfig({ ...baseEnv, NODE_COVERAGE_RETENTION_DAYS: '-5' })).toThrow(
+            /Invalid NODE_COVERAGE_RETENTION_DAYS/,
+        );
+        expect(loadConfig({ ...baseEnv, NODE_COVERAGE_RETENTION_DAYS: '0' }).nodeCoverageRetentionDays).toBe(0);
+        expect(() => loadConfig({ ...baseEnv, NODE_PEER_LISTING_RETENTION_DAYS: '-5' })).toThrow(
+            /Invalid NODE_PEER_LISTING_RETENTION_DAYS/,
+        );
+        expect(loadConfig({ ...baseEnv, NODE_PEER_LISTING_RETENTION_DAYS: '0' }).nodePeerListingRetentionDays).toBe(0);
     });
 
     it('rejects a negative or non-integer ROLLUP_DAILY_RETENTION_DAYS but accepts zero', () => {
@@ -278,6 +419,35 @@ describe('config', () => {
         expect(() => loadConfig({ CRAWL_SEEDS: 'seed.example.com', MANIFEST_RPC_URLS: ' , , ' })).toThrow(
             /Invalid MANIFEST_RPC_URLS/,
         );
+    });
+
+    it('requires at least two distinct ledger backfill URLs without falling back to manifest RPC', () => {
+        const withoutBackfill = { CRAWL_SEEDS: baseEnv.CRAWL_SEEDS, MANIFEST_RPC_URLS: baseEnv.MANIFEST_RPC_URLS };
+        expect(() => loadConfig(withoutBackfill)).toThrow(/Invalid LEDGER_BACKFILL_RPC_URLS/);
+        expect(() => loadConfig({ ...withoutBackfill, LEDGER_BACKFILL_RPC_URLS: '' })).toThrow(
+            /Invalid LEDGER_BACKFILL_RPC_URLS/,
+        );
+        expect(() => loadConfig({ ...withoutBackfill, LEDGER_BACKFILL_RPC_URLS: 'https://only.example' })).toThrow(
+            /at least two/,
+        );
+        expect(() =>
+            loadConfig({
+                ...withoutBackfill,
+                LEDGER_BACKFILL_RPC_URLS: 'https://same.example, https://same.example',
+            }),
+        ).toThrow(/URLs must be distinct/);
+        expect(() =>
+            loadConfig({
+                ...withoutBackfill,
+                LEDGER_BACKFILL_RPC_URLS: 'https://same.example, https://same.example/',
+            }),
+        ).toThrow(/URLs must be distinct/);
+        expect(() =>
+            loadConfig({
+                ...withoutBackfill,
+                LEDGER_BACKFILL_RPC_URLS: 'ftp://archive-a.example, https://archive-b.example',
+            }),
+        ).toThrow(/HTTP or HTTPS URL/);
     });
 
     it('parses CRAWL_SEEDS into host/port pairs', () => {
@@ -374,6 +544,9 @@ describe('config', () => {
             MANIFEST_RPC_URLS: 'https://rpc1.example, https://rpc2.example',
             MANIFEST_RPC_MIN_INTERVAL_MS: '12',
             MANIFEST_RPC_TIMEOUT_MS: '13',
+            LEDGER_BACKFILL_RPC_URLS: 'https://archive-a.example, https://archive-b.example',
+            LEDGER_BACKFILL_TIMEOUT_MS: '18',
+            LEDGER_BACKFILL_CONCURRENCY: '3',
             NEGATIVE_UNL_CHECK_INTERVAL_MS: '14',
             NEGATIVE_UNL_REFRESH_GRACE_MS: '15',
             AMENDMENT_REFRESH_INTERVAL_MS: '16',
@@ -389,6 +562,9 @@ describe('config', () => {
         expect(config.manifestRpcUrls).toEqual(['https://rpc1.example', 'https://rpc2.example']);
         expect(config.manifestRpcMinIntervalMs).toBe(12);
         expect(config.manifestRpcTimeoutMs).toBe(13);
+        expect(config.ledgerBackfillRpcUrls).toEqual(['https://archive-a.example/', 'https://archive-b.example/']);
+        expect(config.ledgerBackfillTimeoutMs).toBe(18);
+        expect(config.ledgerBackfillConcurrency).toBe(3);
         expect(config.negativeUnlCheckIntervalMs).toBe(14);
         expect(config.negativeUnlRefreshGraceMs).toBe(15);
         expect(config.amendmentRefreshIntervalMs).toBe(16);
@@ -401,6 +577,15 @@ describe('config', () => {
         );
         expect(() => loadConfig({ ...baseEnv, MANIFEST_RPC_TIMEOUT_MS: '-1' })).toThrow(
             /Invalid MANIFEST_RPC_TIMEOUT_MS/,
+        );
+    });
+
+    it('rejects non-positive ledger backfill timeout and concurrency', () => {
+        expect(() => loadConfig({ ...baseEnv, LEDGER_BACKFILL_TIMEOUT_MS: '0' })).toThrow(
+            /Invalid LEDGER_BACKFILL_TIMEOUT_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, LEDGER_BACKFILL_CONCURRENCY: '0' })).toThrow(
+            /Invalid LEDGER_BACKFILL_CONCURRENCY/,
         );
     });
 
@@ -526,6 +711,8 @@ describe('config', () => {
             HEALTH_PORT: '9090',
             HEARTBEAT_INTERVAL_MS: '5000',
             DATABASE_URL: 'postgres://u:p@db:5432/obs',
+            POSTGRES_SSL_MODE: 'verify-full',
+            POSTGRES_SSL_CA: 'test-ca',
             WRITER_MAX_BUFFERED_FACTS: '500',
             WRITER_BATCH_SIZE: '50',
             WRITER_FLUSH_INTERVAL_MS: '250',

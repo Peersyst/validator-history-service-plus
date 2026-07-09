@@ -1,10 +1,11 @@
 import { describe, expect, it } from '@jest/globals';
-import { Result, type NodePublicKey } from '@vhs-plus/domain';
+import { parseLedgerHash, parseLedgerIndex, Result, type NodePublicKey } from '@vhs-plus/domain';
 import { parseStreamMessage } from '@vhs-plus/xrpl';
 import { streamMessageToFacts, type ValidationVerifier } from '../../../src/workers/streams/facts.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
 import { createLedgerQuorum, VALIDATION_AHEAD_SLACK_LEDGERS } from '../../../src/workers/streams/ledger-quorum.ts';
-import type { ManifestBackfill, SigningKeyResolver } from '../../../src/workers/streams/identity.ts';
+import type { ManifestBackfill } from '../../../src/workers/streams/identity.ts';
+import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
 import { silentLogger } from '../../support/logger.ts';
 
 // The validation admission decision has two deliberate implementations: the converter pre-filter in
@@ -18,7 +19,7 @@ import { silentLogger } from '../../support/logger.ts';
 const arrivalTime = new Date('2026-07-01T21:00:00.000Z');
 
 // A captured validation reused from a real public node, with the ledger index rewritten per sweep step.
-// Its master_key attributes cleanly, so an admitted index always yields a validation fact.
+// Its signing mapping is seeded below as verified evidence, so an admitted index yields a validation fact.
 const capturedValidation = {
     cookie: '0',
     flags: 2147483648,
@@ -45,7 +46,14 @@ const acceptingVerifier: ValidationVerifier = (raw) =>
         serverVersion: null,
     });
 
-const nullSigningKeys: SigningKeyResolver = { resolve: () => null };
+const signingKeys = new SigningKeyResolverCache();
+signingKeys.seed([
+    {
+        signingKey: capturedValidation.validation_public_key,
+        masterKey: capturedValidation.master_key,
+        seq: 2,
+    },
+]);
 const acceptingBackfill: ManifestBackfill = { enqueue: () => true };
 
 // Admission per the real converter: an admitted index produces a validation fact; a stale or far-future
@@ -63,7 +71,7 @@ function converterAdmits(ledgerIndex: number, agreedLedgerIndex: number, validat
         expectedNetworkId: 0,
         agreedLedgerIndex,
         validationMaxLedgerLag,
-        signingKeys: nullSigningKeys,
+        signingKeys,
         manifestBackfill: acceptingBackfill,
         verifyValidation: acceptingVerifier,
     });
@@ -73,7 +81,15 @@ function converterAdmits(ledgerIndex: number, agreedLedgerIndex: number, validat
 // Admission per the real partition-protection gate. One report pins the agreed index (k = 1).
 function gateAdmits(ledgerIndex: number, agreedLedgerIndex: number, hotWindowLedgers: number): boolean {
     const quorum = createLedgerQuorum({ hotWindowLedgers });
-    quorum.report('N1' as NodePublicKey, agreedLedgerIndex);
+    const parsedIndex = parseLedgerIndex(agreedLedgerIndex);
+    const parsedHash = parseLedgerHash(capturedValidation.ledger_hash);
+    if (Result.isError(parsedIndex)) {
+        throw parsedIndex.error;
+    }
+    if (Result.isError(parsedHash)) {
+        throw parsedHash.error;
+    }
+    quorum.report('N1' as NodePublicKey, { ledgerIndex: parsedIndex.value, ledgerHash: parsedHash.value });
     return quorum.admitValidation(ledgerIndex) === 'admitted';
 }
 

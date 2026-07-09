@@ -234,6 +234,28 @@ describe('createUnlTask', () => {
         ]);
     });
 
+    it('propagates cancellation to the fetch and emits no diagnostic after shutdown', async () => {
+        const controller = new AbortController();
+        const r = recorder();
+        const logs = recordingLogger();
+        let seenSignal: AbortSignal | undefined;
+        const task = createUnlTask({
+            ...baseDeps(r, async (opts) => {
+                seenSignal = opts.signal;
+                controller.abort();
+                return Result.err(new FetchError('unl_fetch_failed'));
+            }),
+            logger: logs.logger,
+        });
+
+        await task.run({ ...ctx, signal: controller.signal });
+
+        expect(seenSignal).toBe(controller.signal);
+        expect(r.snapshots).toHaveLength(0);
+        expect(r.facts).toHaveLength(0);
+        expect(logs.warns).toHaveLength(0);
+    });
+
     it('rejects an expired snapshot: emits the diagnostic, does not store it, and does not warm the cache', async () => {
         const r = recorder();
         const logs = recordingLogger();

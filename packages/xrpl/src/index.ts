@@ -13,6 +13,7 @@ export type {
     RawCrawl,
     StreamEndpointCandidate,
 } from './crawl/types.ts';
+export type { NodePeerListingSnapshot } from '@vhs-plus/domain';
 export { rippleTimeToDate } from './time.ts';
 export { decodeValidatorManifest } from './manifest.ts';
 export { fetchManifestRpc, ManifestRpcError } from './manifest-rpc.ts';
@@ -23,6 +24,12 @@ export {
     type NegativeUnlRpcSnapshot,
 } from './rpc/negative-unl.ts';
 export { fetchFeatureRpc, FeatureRpcError } from './rpc/feature.ts';
+export {
+    fetchValidatedLedgerCloseRpc,
+    ValidatedLedgerCloseRpcError,
+    type ValidatedLedgerCloseRpcArgs,
+    type ValidatedLedgerCloseRpcReason,
+} from './rpc/validated-ledger-close.ts';
 export { collectPublicRpcResponses } from './rpc/rpc.ts';
 export type { PublicRpcEndpointFetch, PublicRpcResponseAttempt, PublicRpcResponseCollection } from './rpc/rpc.ts';
 export { fetchAndParseValidatorList } from './validator-list.ts';

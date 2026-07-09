@@ -1,70 +1,95 @@
 import { ledgerHashToString, ledgerIndexToNumber, type LedgerClose } from '@vhs-plus/domain';
 import { sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { ledger } from '../schema/index.ts';
+import { ledger, ledgerBranch } from '../schema/index.ts';
 
 // Row and operation types
 //
 export type LedgerInsert = typeof ledger.$inferInsert;
+export type LedgerBranchInsert = typeof ledgerBranch.$inferInsert;
 
 // Persistence projections
 //
-/** Persistence projection: a domain ledger close to its `ledger` insert row. */
-export function toLedgerRow(c: LedgerClose): LedgerInsert {
+/** Persistence projection from a confirmed branch to its canonical-ledger candidate row. */
+export function toLedgerRow(close: LedgerClose): LedgerInsert {
     return {
-        ledgerIndex: ledgerIndexToNumber(c.ledgerIndex),
-        ledgerHash: ledgerHashToString(c.ledgerHash),
-        closeTime: c.closeTime,
-        txnCount: c.txnCount,
+        ledgerIndex: ledgerIndexToNumber(close.ledgerIndex),
+        ledgerHash: ledgerHashToString(close.ledgerHash),
+        closeTime: close.closeTime,
+        txnCount: close.txnCount,
     };
 }
 
-// Primitive writes
-//
-export async function insertLedgers(db: Db, rows: LedgerInsert[]): Promise<void> {
-    const deduped = mergeLedgers(rows);
-    if (deduped.length === 0) return;
-    await db
-        .insert(ledger)
-        .values(deduped)
-        // Persisted-row half of the fork rule (mergeLedgers is the in-batch half): re-OR
-        // fork_detected and flag a hash mismatch against the already-stored row.
-        .onConflictDoUpdate({
-            target: ledger.ledgerIndex,
-            set: {
-                forkDetected: sql`${ledger.forkDetected} or excluded.fork_detected or ${ledger.ledgerHash} is distinct from excluded.ledger_hash`,
-            },
-        });
+/** Persistence projection from a confirmed branch to its immutable branch-history row. */
+export function toLedgerBranchRow(close: LedgerClose): LedgerBranchInsert {
+    return {
+        ledgerIndex: ledgerIndexToNumber(close.ledgerIndex),
+        ledgerHash: ledgerHashToString(close.ledgerHash),
+        closeTime: close.closeTime,
+        txnCount: close.txnCount,
+    };
 }
 
 // Write workflows and state transitions
 //
+/**
+ * Atomically retain confirmed ledger branches and establish the first branch per index as canonical.
+ * Exact replay is idempotent. A distinct retained branch raises `fork_detected` monotonically.
+ */
 export async function recordLedgerCloses(db: Db, closes: readonly LedgerClose[]): Promise<void> {
-    await insertLedgers(db, closes.map(toLedgerRow));
+    const branches = mergeLedgerBranches(closes.map(toLedgerBranchRow));
+    if (branches.length === 0) return;
+
+    await db.transaction(async (tx) => {
+        const canonicalCandidates = firstCanonicalCandidateByIndex(branches);
+        await tx.insert(ledger).values(canonicalCandidates).onConflictDoNothing({ target: ledger.ledgerIndex });
+        await tx
+            .insert(ledgerBranch)
+            .values(branches)
+            .onConflictDoNothing({ target: [ledgerBranch.ledgerIndex, ledgerBranch.ledgerHash] });
+
+        const indexes = canonicalCandidates.map((row) => row.ledgerIndex);
+        await tx.execute(sql`
+            update ledger as canonical
+            set fork_detected = true
+            where canonical.ledger_index in (${sql.join(
+                indexes.map((ledgerIndex) => sql`${ledgerIndex}`),
+                sql`, `,
+            )})
+              and exists (
+                  select 1
+                  from ledger_branch as branch
+                  where branch.ledger_index = canonical.ledger_index
+                    and branch.ledger_hash is distinct from canonical.ledger_hash
+              )
+        `);
+    });
 }
 
 // Private row builders and merge rules
 //
-// In-batch half of the fork rule (the onConflictDoUpdate in insertLedgers is the persisted-row half).
-// TS is the source of truth: a fork is the same ledger_index with a different ledger_hash. In-batch
-// fold and persisted-row merge are two scopes of one rule. The rule must remain a commutative,
-// idempotent fold so two-stage application is order-independent. The generated SQL migration is not
-// hand-edited. Pinned by the "in-batch conflicting hash" and "preserves the first canonical hash"
-// repository tests.
-function mergeLedgers(rows: LedgerInsert[]): LedgerInsert[] {
-    const merged = new Map<number, LedgerInsert>();
+function mergeLedgerBranches(rows: readonly LedgerBranchInsert[]): LedgerBranchInsert[] {
+    const merged = new Map<string, LedgerBranchInsert>();
     for (const row of rows) {
-        const existing = merged.get(row.ledgerIndex);
-        if (existing === undefined) {
-            merged.set(row.ledgerIndex, { ...row });
-            continue;
-        }
-        if (existing.ledgerHash !== row.ledgerHash) {
-            existing.forkDetected = true;
-        }
-        if (row.forkDetected === true) {
-            existing.forkDetected = true;
+        const key = `${row.ledgerIndex}\0${row.ledgerHash}`;
+        if (!merged.has(key)) {
+            merged.set(key, row);
         }
     }
     return Array.from(merged.values());
+}
+
+function firstCanonicalCandidateByIndex(branches: readonly LedgerBranchInsert[]): LedgerInsert[] {
+    const canonicalByIndex = new Map<number, LedgerInsert>();
+    for (const branch of branches) {
+        if (!canonicalByIndex.has(branch.ledgerIndex)) {
+            canonicalByIndex.set(branch.ledgerIndex, {
+                ledgerIndex: branch.ledgerIndex,
+                ledgerHash: branch.ledgerHash,
+                closeTime: branch.closeTime,
+                txnCount: branch.txnCount,
+            });
+        }
+    }
+    return Array.from(canonicalByIndex.values());
 }

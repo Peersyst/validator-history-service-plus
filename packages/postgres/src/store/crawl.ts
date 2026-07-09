@@ -1,4 +1,10 @@
-import { Result, type CrawlRunId, type CrawlRunResult, type NodeObservation } from '@vhs-plus/domain';
+import {
+    Result,
+    type CrawlRunId,
+    type CrawlRunResult,
+    type NodeObservation,
+    type NodePeerListingSnapshot,
+} from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
 import { PostgresOperationFailedError, type ObserverStoreError } from '../errors.ts';
 import { finishCrawlRun, startCrawlRun } from '../repositories/crawl.ts';
@@ -18,6 +24,7 @@ export interface PostgresCrawlStore {
     recordNodeObservations(
         observations: readonly NodeObservation[],
         directEndpoints: readonly DirectCrawlEndpoint[],
+        peerListings?: readonly NodePeerListingSnapshot[],
     ): Promise<Result<void, ObserverStoreError>>;
 }
 
@@ -41,8 +48,10 @@ export function createPostgresCrawlStore(db: Db): PostgresCrawlStore {
 
         // One crawl's node observations: compare version/state with latest persisted values, apply
         // coverage against its current epoch, and upsert direct endpoints in the same transaction.
-        recordNodeObservations(observations, directEndpoints) {
-            return runOp('recordNodeObservations', () => recordNodeObservationRows(db, observations, directEndpoints));
+        recordNodeObservations(observations, directEndpoints, peerListings = []) {
+            return runOp('recordNodeObservations', () =>
+                recordNodeObservationRows(db, observations, directEndpoints, peerListings),
+            );
         },
     };
 }

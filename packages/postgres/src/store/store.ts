@@ -5,10 +5,12 @@ import { createPostgresCompactionStore, type PostgresCompactionStore } from './c
 import { createPostgresCrawlStore, type PostgresCrawlStore } from './crawl.ts';
 import { createPostgresGeoStore, type PostgresGeoStore } from './geo.ts';
 import { createPostgresIdentityStore, type PostgresIdentityStore } from './identity.ts';
+import { createPostgresLedgerBackfillStore, type PostgresLedgerBackfillStore } from './ledger-backfill.ts';
 import { createPostgresProbeStore, type PostgresProbeStore } from './probe.ts';
+import { createPostgresRetentionStore, type PostgresRetentionStore } from './retention.ts';
 import { createPostgresStreamStore, type PostgresStreamStore } from './stream.ts';
 import { createPostgresUnlStore, type PostgresUnlStore } from './unl.ts';
-import { createDb, type CreateDbOptions } from '../db.ts';
+import { assertSupportedPostgresVersion, createDb, type CreateDbOptions } from '../db.ts';
 import { createPersistFactBatch } from '../fact-persistence.ts';
 
 /** Default raw `node_probe` hot window (1 hour) when the caller does not pass one. */
@@ -18,7 +20,7 @@ const DEFAULT_PROBE_HOT_WINDOW_MS = 3_600_000;
 export interface CreatePostgresStoreOptions extends CreateDbOptions {
     /** Raw `node_probe` hot window in ms, threaded into the fact-persistence admission guard and the probe drop. */
     readonly probeHotWindowMs?: number;
-    /** Injected clock for the probe admission guard and compaction drop boundary. Defaults to `() => new Date()`. */
+    /** Injected clock for validation diagnostics and probe admission/drop boundaries. */
     readonly now?: () => Date;
 }
 
@@ -34,9 +36,11 @@ export interface ObserverStore {
     readonly unl: PostgresUnlStore;
     readonly amendments: PostgresAmendmentStore;
     readonly identity: PostgresIdentityStore;
+    readonly ledgerBackfill: PostgresLedgerBackfillStore;
     readonly geo: PostgresGeoStore;
     readonly probe: PostgresProbeStore;
     readonly compaction: PostgresCompactionStore;
+    readonly retention: PostgresRetentionStore;
     close(): Promise<void>;
 }
 
@@ -49,7 +53,9 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
     return {
         // Force the lazy pool to open a connection so startup fails fast on an unreachable DB.
         async ping() {
-            await db.execute(sql`select 1`);
+            const result = await db.execute(sql`select current_setting('server_version_num') as server_version_num`);
+            const [row] = result.rows as unknown as ReadonlyArray<{ readonly server_version_num?: unknown }>;
+            assertSupportedPostgresVersion(row?.server_version_num);
         },
         persistFactBatch: createPersistFactBatch(db, { now, probeHotWindowMs }),
         crawl: createPostgresCrawlStore(db),
@@ -57,9 +63,11 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
         unl: createPostgresUnlStore(db),
         amendments: createPostgresAmendmentStore(db),
         identity: createPostgresIdentityStore(db),
+        ledgerBackfill: createPostgresLedgerBackfillStore(db),
         geo: createPostgresGeoStore(db),
         probe: createPostgresProbeStore(db),
         compaction: createPostgresCompactionStore(db, now),
+        retention: createPostgresRetentionStore(db),
         close,
     };
 }

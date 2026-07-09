@@ -12,6 +12,7 @@ export type UnlFetchError = Error & { readonly reason: string };
 export interface FetchUnlSnapshotsOptions extends ValidatorListPublisherConfig {
     readonly timeoutMs: number;
     readonly acceptedAt: Date;
+    readonly signal: AbortSignal;
 }
 
 export type FetchUnlSnapshots = (
@@ -50,7 +51,15 @@ async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void>
             return;
         }
         const acceptedAt = opts.now();
-        const parsed = await fetchUnlSnapshots({ ...publisher, timeoutMs: opts.timeoutMs, acceptedAt });
+        const parsed = await fetchUnlSnapshots({
+            ...publisher,
+            timeoutMs: opts.timeoutMs,
+            acceptedAt,
+            signal: ctx.signal,
+        });
+        if (ctx.signal.aborted) {
+            return;
+        }
         if (Result.isError(parsed)) {
             opts.logger.warn(
                 {
@@ -70,6 +79,9 @@ async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void>
             return;
         }
         for (const { snapshot, expired } of parsed.value) {
+            if (ctx.signal.aborted) {
+                return;
+            }
             if (expired) {
                 // An expired list is stale evidence, so it is a rejected fetch, not a flagged write: emit
                 // the rejection event and skip both the store write and cache warming for this blob. Other
@@ -84,7 +96,7 @@ async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void>
                 );
                 continue;
             }
-            await writeSnapshot(opts, snapshot, publisher.uri, acceptedAt);
+            await writeSnapshot(opts, snapshot, publisher.uri, acceptedAt, ctx.signal);
         }
     });
     await runLimited(workers, opts.concurrency);
@@ -95,8 +107,15 @@ async function writeSnapshot(
     snapshot: UnlSnapshotObservation,
     subject: string,
     observedAt: Date,
+    signal: AbortSignal,
 ): Promise<void> {
+    if (signal.aborted) {
+        return;
+    }
     const written = await opts.store.recordPublisherUnlSnapshot(snapshot);
+    if (signal.aborted) {
+        return;
+    }
     if (Result.isError(written)) {
         const reason = storeFailureReason(written.error);
         opts.logger.error(
@@ -146,4 +165,3 @@ function storeFailureReason(error: UnlStoreError): string {
     }
     return IdentityIngestionEventReason.unlStoreFailed;
 }
-

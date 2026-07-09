@@ -40,16 +40,30 @@ export interface TestDb {
 export async function startTestDb(): Promise<TestDb> {
     const container = await new PostgreSqlContainer('postgres:16-alpine').start();
     const connectionString = container.getConnectionUri();
-    const { db, close } = createDb(connectionString);
-    await applyMigrations(db);
-    return {
-        db,
-        connectionString,
-        stop: async () => {
-            await close();
-            await container.stop();
-        },
-    };
+    try {
+        const migration = createDb(connectionString, { purpose: 'migration' });
+        try {
+            await applyMigrations(migration.db);
+        } finally {
+            await migration.close();
+        }
+
+        const runtime = createDb(connectionString);
+        return {
+            db: runtime.db,
+            connectionString,
+            stop: async () => {
+                try {
+                    await runtime.close();
+                } finally {
+                    await container.stop();
+                }
+            },
+        };
+    } catch (error) {
+        await container.stop();
+        throw error;
+    }
 }
 
 // Assert a query rejects with a specific Postgres SQLSTATE (23503 FK, 23505 unique, 23514 check),
@@ -84,6 +98,24 @@ export async function ensureValidationPartition(db: Db, ledgerIndex: number): Pr
     await db.execute(sql.raw(validationPartitionDdl(start)));
 }
 
+/** Drop every runtime-created validation partition so raw-floor tests start from a clean layout. */
+export async function dropAllValidationPartitions(db: Db): Promise<void> {
+    const res = await db.execute(sql`
+        select c.relname as name
+        from pg_inherits i
+        join pg_class c on c.oid = i.inhrelid
+        join pg_class p on p.oid = i.inhparent
+        join pg_namespace n on n.oid = p.relnamespace
+        where n.nspname = 'public' and p.relname = 'validation'
+    `);
+    for (const row of res.rows) {
+        if (typeof row !== 'object' || row === null || !('name' in row) || typeof row.name !== 'string') {
+            throw new Error('validation partition catalog query returned an invalid row');
+        }
+        await db.execute(sql`drop table ${sql.identifier('public')}.${sql.identifier(row.name)}`);
+    }
+}
+
 // Create the node_probe hourly partition covering an instant. Tests that insert into node_probe
 // directly (bypassing recordNodeProbes, which creates partitions lazily) need it to exist first, or
 // tuple routing rejects the row.
@@ -93,6 +125,7 @@ export async function ensureProbePartition(db: Db, observedAt: Date): Promise<vo
 
 export async function truncateAll(db: Db): Promise<void> {
     await db.execute(sql`TRUNCATE TABLE
+        validation_retention_state,
         validation_rollup_hourly, validation_rollup_daily,
         node_probe_rollup_hourly, node_probe_rollup_daily,
         validation, validator_status, validator,
@@ -107,14 +140,18 @@ export async function truncateAll(db: Db): Promise<void> {
 // truncateAll empties partition data but leaves the child tables in place; probe partition/compaction
 // tests need a clean layout (zero partitions) so counts do not carry across cases.
 export async function dropAllProbePartitions(db: Db): Promise<void> {
-    const res = await db.execute(
-        sql`select c.relname as name
-            from pg_inherits i
-            join pg_class c on c.oid = i.inhrelid
-            join pg_class p on p.oid = i.inhparent
-            where p.relname = 'node_probe'`,
-    );
-    for (const row of res.rows as unknown as ReadonlyArray<{ name: string }>) {
-        await db.execute(sql.raw(`drop table if exists "${row.name}"`));
+    const res = await db.execute(sql`
+        select c.relname as name
+        from pg_inherits i
+        join pg_class c on c.oid = i.inhrelid
+        join pg_class p on p.oid = i.inhparent
+        join pg_namespace n on n.oid = p.relnamespace
+        where n.nspname = 'public' and p.relname = 'node_probe'
+    `);
+    for (const row of res.rows) {
+        if (typeof row !== 'object' || row === null || !('name' in row) || typeof row.name !== 'string') {
+            throw new Error('node probe partition catalog query returned an invalid row');
+        }
+        await db.execute(sql`drop table ${sql.identifier('public')}.${sql.identifier(row.name)}`);
     }
 }

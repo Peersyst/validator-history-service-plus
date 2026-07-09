@@ -8,7 +8,7 @@ import {
 } from '@vhs-plus/domain';
 import { and, eq, sql } from 'drizzle-orm';
 import pg from 'pg';
-import { pruneOps } from '../src/repositories/compaction.ts';
+import { pruneExpired, retentionPolicies } from '../src/repositories/retention.ts';
 import { runProbeCompaction } from '../src/repositories/probe-rollups.ts';
 import { probePartitionDdl, probePartitionStart } from '../src/probe-partitioning.ts';
 import type { Db } from '../src/db.ts';
@@ -29,7 +29,10 @@ const KEY = nodeKeyBytes(0x33);
 const STR = nodePublicKeyToString(KEY);
 
 async function seedNode(db: Db): Promise<void> {
-    await db.insert(node).values({ publicKey: STR, firstSeen: new Date('2026-01-01T00:00:00.000Z') }).onConflictDoNothing();
+    await db
+        .insert(node)
+        .values({ publicKey: STR, firstSeen: new Date('2026-01-01T00:00:00.000Z') })
+        .onConflictDoNothing();
 }
 
 // Insert a raw probe row directly into node_probe, creating its covering hour partition first. This
@@ -90,7 +93,10 @@ describeDb('probe compaction', () => {
         await seedProbe(h.db, { observedAt: '2026-06-01T05:11:00.000Z', result: 'handshake_failed', rttMs: null });
         await seedProbe(h.db, { observedAt: '2026-06-01T05:12:00.000Z', result: 'identity_mismatch', rttMs: null });
 
-        const summary = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T10:00:00.000Z') });
+        const summary = await runProbeCompaction(h.db, {
+            hotWindowMs: HOUR_MS,
+            now: new Date('2026-06-01T10:00:00.000Z'),
+        });
         expect(summary.hoursRolled).toBe(1);
 
         const rows = await h.db
@@ -126,7 +132,10 @@ describeDb('probe compaction', () => {
         await seedProbe(h.db, { observedAt: '2026-06-01T07:10:00.000Z', result: 'success', rttMs: 30 });
         await seedProbe(h.db, { observedAt: '2026-06-01T07:20:00.000Z', result: 'success', rttMs: 30 });
 
-        const first = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T10:00:00.000Z') });
+        const first = await runProbeCompaction(h.db, {
+            hotWindowMs: HOUR_MS,
+            now: new Date('2026-06-01T10:00:00.000Z'),
+        });
         expect(first.partitionsDropped).toBe(0);
         const afterFirst = firstRow(
             await h.db
@@ -155,7 +164,10 @@ describeDb('probe compaction', () => {
             await seedProbe(h.db, { observedAt: `2026-06-01T${hour}:15:00.000Z`, result: 'success', rttMs: 15 });
         }
 
-        const summary = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T10:00:00.000Z') });
+        const summary = await runProbeCompaction(h.db, {
+            hotWindowMs: HOUR_MS,
+            now: new Date('2026-06-01T10:00:00.000Z'),
+        });
         expect(summary.partitionsDropped).toBe(2); // 05:00 and 06:00
         expect(summary.partitionsSkippedOnLock).toBe(0);
 
@@ -175,7 +187,10 @@ describeDb('probe compaction', () => {
         await seedProbe(h.db, { observedAt: '2026-06-01T05:30:00.000Z', result: 'success', rttMs: 20 });
         await seedProbe(h.db, { observedAt: '2026-06-01T05:31:00.000Z', result: 'timeout', rttMs: null });
 
-        const summary = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-02T02:00:00.000Z') });
+        const summary = await runProbeCompaction(h.db, {
+            hotWindowMs: HOUR_MS,
+            now: new Date('2026-06-02T02:00:00.000Z'),
+        });
         expect(summary.hoursRolled).toBe(2);
         expect(summary.daysRolled).toBe(1);
 
@@ -217,17 +232,23 @@ describeDb('probe compaction', () => {
         // Only a single hour of "today"; with now just one hour later the day is not yet complete.
         await seedProbe(h.db, { observedAt: '2026-06-01T00:30:00.000Z', result: 'success', rttMs: 10 });
 
-        const summary = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T02:00:00.000Z') });
+        const summary = await runProbeCompaction(h.db, {
+            hotWindowMs: HOUR_MS,
+            now: new Date('2026-06-01T02:00:00.000Z'),
+        });
         expect(summary.daysRolled).toBe(0);
         expect(await h.db.select().from(nodeProbeRollupDaily)).toHaveLength(0);
     });
 
     it('no-ops on an empty layout', async () => {
-        const summary = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T10:00:00.000Z') });
+        const summary = await runProbeCompaction(h.db, {
+            hotWindowMs: HOUR_MS,
+            now: new Date('2026-06-01T10:00:00.000Z'),
+        });
         expect(summary).toEqual({ hoursRolled: 0, daysRolled: 0, partitionsDropped: 0, partitionsSkippedOnLock: 0 });
     });
 
-    describe('pruneOps prunes probe rollups with the existing retention knobs', () => {
+    describe('retention prunes probe rollups with the shared retention knobs', () => {
         it('deletes probe hourly/daily rollups past their retention and reports the counts', async () => {
             await seedNode(h.db);
             const recentHour = probePartitionStart(new Date());
@@ -256,13 +277,19 @@ describeDb('probe compaction', () => {
             ]);
             await h.db.insert(nodeProbeRollupDaily).values([{ nodePublicKey: STR, dayStart: ancientDay, ...zeros }]);
 
-            const summary = await pruneOps(h.db, {
-                opsRetentionDays: 90,
-                hourlyRetentionDays: 90,
-                dailyRetentionDays: 365,
-            });
-            expect(summary.probeHourlyRollupsDeleted).toBe(1);
-            expect(summary.probeDailyRollupsDeleted).toBe(1);
+            const outcomes = await pruneExpired(
+                h.db,
+                retentionPolicies({
+                    retention: 90,
+                    nodeCoverage: 90,
+                    nodePeerListing: 90,
+                    hourly: 90,
+                    daily: 365,
+                }),
+            );
+            const deleted = Object.fromEntries(outcomes.map((outcome) => [outcome.label, outcome.deleted]));
+            expect(deleted.node_probe_rollup_hourly).toBe(1);
+            expect(deleted.node_probe_rollup_daily).toBe(1);
 
             // The recent hourly row survived the hourly prune.
             const remaining = await h.db.select().from(nodeProbeRollupHourly);

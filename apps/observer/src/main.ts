@@ -1,3 +1,4 @@
+import { Result } from '@vhs-plus/domain';
 import { createPostgresStore } from '@vhs-plus/postgres';
 import {
     createCrawlFetcherHandle,
@@ -22,11 +23,14 @@ import { createSigningKeySeedComponent } from './workers/identity/seed.ts';
 import { createNegativeUnlTask } from './workers/negative-unl/task.ts';
 import { createUnlTask } from './workers/unl/task.ts';
 import { createCompactionTask } from './workers/compaction/task.ts';
+import { createLedgerBackfillService } from './workers/ledger-backfill/service.ts';
+import { createRetentionTask } from './workers/retention/task.ts';
 import { loadConfig } from './runtime/config.ts';
 import { HealthServer, type HealthInfo } from './runtime/health.ts';
 import { Application, installSignalHandlers, type Component } from './runtime/lifecycle.ts';
 import { createAgreedLedgerState } from './runtime/agreed-ledger.ts';
 import { createLogger } from './runtime/logger.ts';
+import { createReadinessProbe } from './runtime/readiness.ts';
 import { Scheduler } from './runtime/scheduler.ts';
 import { Writer } from './writer/writer.ts';
 
@@ -58,12 +62,35 @@ async function main(): Promise<void> {
         },
         probeHotWindowMs: config.probeHotWindowMs,
         now,
+        pool: {
+            max: config.postgresPoolMax,
+            idleTimeoutMillis: config.postgresIdleTimeoutMs,
+            connectionTimeoutMillis: config.postgresConnectTimeoutMs,
+            queryTimeoutMillis: config.postgresQueryTimeoutMs,
+            idleInTransactionTimeoutMillis: config.postgresIdleInTransactionTimeoutMs,
+            maxLifetimeSeconds: config.postgresMaxLifetimeSeconds,
+        },
+        ssl: config.postgresSsl,
     });
     const storeComponent: Component = {
         name: 'postgres',
         start: () => store.ping(),
         stop: () => store.close(),
     };
+    const ledgerBackfill = createLedgerBackfillService({
+        rpcUrls: config.ledgerBackfillRpcUrls,
+        timeoutMs: config.ledgerBackfillTimeoutMs,
+        concurrency: config.ledgerBackfillConcurrency,
+        store: {
+            recordLedgerCloses: async (closes) => {
+                const result = await store.ledgerBackfill.recordLedgerCloses(closes);
+                if (Result.isError(result)) {
+                    throw result.error;
+                }
+            },
+        },
+        logger,
+    });
 
     const writer = new Writer({
         persistFactBatch: store.persistFactBatch,
@@ -221,12 +248,26 @@ async function main(): Promise<void> {
     scheduler.register(
         createCompactionTask({
             store: store.compaction,
+            ledgerBackfill,
             intervalMs: config.compactionIntervalMs,
             hotWindowLedgers: config.validationHotWindowLedgers,
             probeHotWindowMs: config.probeHotWindowMs,
-            opsRetentionDays: config.opsRetentionDays,
-            hourlyRetentionDays: config.rollupHourlyRetentionDays,
-            dailyRetentionDays: config.rollupDailyRetentionDays,
+        }),
+    );
+
+    // Row-level time retention runs on its own daily cadence, separate from compaction: it trims aged flat-table
+    // rows, while compaction evicts whole partitions from the raw sample tables.
+    scheduler.register(
+        createRetentionTask({
+            store: store.retention,
+            intervalMs: config.retentionIntervalMs,
+            days: {
+                retention: config.retentionDays,
+                nodeCoverage: config.nodeCoverageRetentionDays,
+                nodePeerListing: config.nodePeerListingRetentionDays,
+                hourly: config.rollupHourlyRetentionDays,
+                daily: config.rollupDailyRetentionDays,
+            },
         }),
     );
 
@@ -261,11 +302,23 @@ async function main(): Promise<void> {
         network: config.network,
     });
 
-    const health = new HealthServer({ logger, port: config.healthPort, info });
+    const readiness = createReadinessProbe({
+        pingDatabase: () => store.ping(),
+        streamHealth,
+        minConnectedNodes: config.readinessMinConnectedNodes,
+        streamStaleMs: config.readinessStreamStaleMs,
+        version: config.version,
+        now,
+    });
+    const health = new HealthServer({ logger, port: config.healthPort, info, readiness });
 
     // Components start in this order and stop in reverse: the store is registered first so it closes last, letting the writer flush everything before Postgres shuts down. The signing-key cache is seeded before stream subscription, and scheduler stops before direct UNL writes can race shutdown. The probe supervisor sits after the writer and before the scheduler so, on stop, the scheduler halts first, then the probe supervisor closes its sockets and stops enqueuing probe rows, and only then does the writer drain.
     const app = new Application({
         logger,
+        startupCleanup: {
+            graceMs: config.shutdownGraceMs,
+            watchdogMs: config.shutdownWatchdogMs,
+        },
         components: [
             storeComponent,
             writer,
@@ -286,7 +339,10 @@ async function main(): Promise<void> {
         process.exit(1);
     }
 
-    installSignalHandlers(app, logger);
+    installSignalHandlers(app, logger, {
+        shutdownGraceMs: config.shutdownGraceMs,
+        shutdownWatchdogMs: config.shutdownWatchdogMs,
+    });
 }
 
 main().catch((error) => {

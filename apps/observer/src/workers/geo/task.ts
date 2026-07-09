@@ -43,6 +43,9 @@ async function runGeoRefresh(deps: GeoTaskDeps, ctx: TaskContext): Promise<void>
     const recencyCutoff = new Date(now.getTime() - deps.recencyMs);
 
     const loaded = await deps.store.loadGeoTargets({ stalenessCutoff, recencyCutoff });
+    if (ctx.signal.aborted) {
+        return;
+    }
     if (Result.isError(loaded)) {
         deps.logger.error(
             { module: 'geo', err: loaded.error, data: { reason: GeoRefreshRejectedReason.loadFailed } },
@@ -66,28 +69,39 @@ async function runGeoRefresh(deps: GeoTaskDeps, ctx: TaskContext): Promise<void>
                 if (ctx.signal.aborted) {
                     return;
                 }
-                await processGeoTarget(deps, geoLookup, target);
+                await processGeoTarget(deps, geoLookup, target, ctx.signal);
             }),
         ),
     );
 }
 
-async function processGeoTarget(deps: GeoTaskDeps, geoLookup: GeoLookup, target: GeoTarget): Promise<void> {
-    const result = await geoLookup.lookup(target.ip);
+async function processGeoTarget(
+    deps: GeoTaskDeps,
+    geoLookup: GeoLookup,
+    target: GeoTarget,
+    signal: AbortSignal,
+): Promise<void> {
+    const result = await geoLookup.lookup(target.ip, { signal });
+    if (signal.aborted || result.kind === 'cancelled') {
+        return;
+    }
     const at = deps.now();
     switch (result.kind) {
         case 'found':
-            await recordGeoReading(deps, target, result, at);
-            await markChecked(deps, target, at);
+            await recordGeoReading(deps, target, result, at, signal);
+            await markChecked(deps, target, at, signal);
             return;
         case 'not-found':
             // Permanent fact about the IP: stamp the check so the node backs off for the staleness window
             // instead of retrying every tick, and raise no diagnostic.
-            await markChecked(deps, target, at);
+            await markChecked(deps, target, at, signal);
             return;
         case 'error':
             // A hard lookup error may mean geo is down for every node, so back off AND raise a diagnostic.
-            await markChecked(deps, target, at);
+            await markChecked(deps, target, at, signal);
+            if (signal.aborted) {
+                return;
+            }
             deps.writer.enqueue(
                 makeGeoRefreshRejectedEvent({
                     observedAt: at,
@@ -104,7 +118,11 @@ async function recordGeoReading(
     target: GeoTarget,
     result: Extract<GeoLookupResult, { kind: 'found' }>,
     at: Date,
+    signal: AbortSignal,
 ): Promise<void> {
+    if (signal.aborted) {
+        return;
+    }
     const observation: NodeGeoObservation = {
         nodePublicKey: target.nodePublicKey,
         observedAt: at,
@@ -117,6 +135,9 @@ async function recordGeoReading(
         regionCode: result.reading.regionCode,
     };
     const written = await deps.store.recordNodeGeo(observation);
+    if (signal.aborted) {
+        return;
+    }
     if (Result.isError(written)) {
         emitStoreFailed(deps, target, at, written.error);
     }
@@ -124,8 +145,14 @@ async function recordGeoReading(
 
 // markGeoChecked runs on every lookup branch (found, not-found, error) so a no-change or failed reading
 // still records its check and backs off. A store failure here is the geo store_failed diagnostic.
-async function markChecked(deps: GeoTaskDeps, target: GeoTarget, at: Date): Promise<void> {
+async function markChecked(deps: GeoTaskDeps, target: GeoTarget, at: Date, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
+        return;
+    }
     const marked = await deps.store.markGeoChecked({ nodePublicKey: target.nodePublicKey, checkedAt: at });
+    if (signal.aborted) {
+        return;
+    }
     if (Result.isError(marked)) {
         emitStoreFailed(deps, target, at, marked.error);
     }
@@ -148,12 +175,12 @@ function emitStoreFailed(deps: GeoTaskDeps, target: GeoTarget, at: Date, err: Er
 function createRunCachedGeoLookup(inner: GeoLookup): GeoLookup {
     const byIp = new Map<string, Promise<GeoLookupResult>>();
     return {
-        lookup(ip) {
+        lookup(ip, opts) {
             const cached = byIp.get(ip);
             if (cached !== undefined) {
                 return cached;
             }
-            const result = inner.lookup(ip);
+            const result = inner.lookup(ip, opts);
             byIp.set(ip, result);
             return result;
         },

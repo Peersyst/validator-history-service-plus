@@ -1,5 +1,11 @@
 import { observationProvenanceReplaces } from '@vhs-plus/domain';
-import type { CrawlIncompleteReason, CrawlResult, NodeObservation, NodePublicKey } from '@vhs-plus/domain';
+import type {
+    CrawlIncompleteReason,
+    CrawlResult,
+    NodeObservation,
+    NodePeerListingSnapshot,
+    NodePublicKey,
+} from '@vhs-plus/domain';
 import { isPublicIp, toIPv4Address } from '../ip.ts';
 import { ledgerInRange, parseCompleteLedgers } from './ledger-range.ts';
 import { createSemaphore } from './semaphore.ts';
@@ -28,6 +34,7 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
     const seen = new Set<string>(); // normalized keys whose own /crawl was fetched and verified
     const scheduledEndpoints = new Set<string>();
     const observations = new Map<string, NodeObservation>();
+    const peerListings = new Map<string, NodePeerListingSnapshot>();
     const streamCandidates = new Map<string, StreamEndpointCandidate>();
     // Direct, probeable endpoints: only nodes the observer reached first-hand at a public IP, keyed by
     // node public key. A listed second-hand peer never lands here.
@@ -139,6 +146,23 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
         }
         seen.add(selfKey);
         recordDirect(selfKey, res.node.thisNode, at);
+        const listedNodePublicKeys = new Set<NodePublicKey>();
+        for (const peer of res.node.peers) {
+            const peerKey = deps.normalizeKey(peer.publicKey);
+            if (peerKey !== null && peerKey !== selfKey) {
+                listedNodePublicKeys.add(peerKey);
+            }
+        }
+        // This snapshot is independent from discovery policy below: an out-of-range peer is still an
+        // irreducible observer-relative edge even though it is not recorded as discovered or recursed.
+        const existingListing = peerListings.get(selfKey);
+        if (existingListing === undefined || at.getTime() >= existingListing.observedAt.getTime()) {
+            peerListings.set(selfKey, {
+                sourceNodePublicKey: selfKey,
+                listedNodePublicKeys: [...listedNodePublicKeys],
+                observedAt: at,
+            });
+        }
         if (origin === 'peer') {
             // Peer-origin hosts came through reachableEndpoint, so they are public IPs discovered
             // by this crawl. Seed hosts are configuration, not discovery, and are never candidates.
@@ -163,6 +187,7 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
 
     return {
         observations: [...observations.values()],
+        peerListings: [...peerListings.values()],
         nodesDiscovered: observations.size,
         result: crawlResult(seedStatuses),
         failedFetches,

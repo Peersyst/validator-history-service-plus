@@ -1,16 +1,11 @@
 import { Result } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
 import type { ObserverStoreError } from '../errors.ts';
-import {
-    pruneOps,
-    runValidationCompaction,
-    type OpsPruneSummary,
-    type ValidationCompactionSummary,
-} from '../repositories/compaction.ts';
+import { runValidationCompaction, type ValidationCompactionSummary } from '../repositories/compaction.ts';
 import { runProbeCompaction, type ProbeCompactionSummary } from '../repositories/probe-rollups.ts';
 import { runOp } from './op.ts';
 
-/** The retention-facing Postgres write surface, driven directly from a scheduler tick. */
+/** The compaction-facing Postgres write surface: partition drops and rollup aggregation, driven from a scheduler tick. */
 export interface PostgresCompactionStore {
     runValidationCompaction(opts: {
         readonly hotWindowLedgers: number;
@@ -18,11 +13,6 @@ export interface PostgresCompactionStore {
     runProbeCompaction(opts: {
         readonly hotWindowMs: number;
     }): Promise<Result<ProbeCompactionSummary, ObserverStoreError>>;
-    pruneOps(opts: {
-        readonly opsRetentionDays: number;
-        readonly hourlyRetentionDays: number;
-        readonly dailyRetentionDays: number;
-    }): Promise<Result<OpsPruneSummary, ObserverStoreError>>;
 }
 
 /**
@@ -36,9 +26,6 @@ export function createPostgresCompactionStore(db: Db, now: () => Date): Postgres
         },
         runProbeCompaction(opts) {
             return runOp('runProbeCompaction', () => runProbeCompaction(db, { hotWindowMs: opts.hotWindowMs, now: now() }));
-        },
-        pruneOps(opts) {
-            return runOp('pruneOps', () => pruneOps(db, opts));
         },
     };
 }

@@ -102,6 +102,59 @@ describe('crawl', () => {
         expect(nodes.get('E')).toMatchObject({ direct: true });
         // observed_at is the per-node fetch time from the injected clock.
         expect(nodes.get('S')?.observedAt.toISOString()).toBe('2026-05-01T00:00:00.000Z');
+
+        const listings = new Map(data.peerListings.map((snapshot) => [snapshot.sourceNodePublicKey, snapshot]));
+        expect(listings.get(identityKey('S'))?.listedNodePublicKeys).toEqual(['A', 'B', 'C']);
+        expect(listings.get(identityKey('A'))?.listedNodePublicKeys).toEqual(['S', 'E']);
+        expect(listings.get(identityKey('E'))?.listedNodePublicKeys).toEqual([]);
+        // C stays outside discovery because of its ledger range, while still remaining an irreducible
+        // edge listed by the directly crawled source.
+        expect(nodes.has('C')).toBe(false);
+    });
+
+    it('normalizes and deduplicates listed identities without emitting invalid or self edges', async () => {
+        const source: RawCrawl = {
+            thisNode: server('S', '100-200'),
+            peers: [
+                { publicKey: 'p', ip: null, port: null, completeLedgers: '500000-600000', version: null },
+                { publicKey: 'P', ip: null, port: null, completeLedgers: '500000-600000', version: null },
+                { publicKey: 'invalid', ip: null, port: null, completeLedgers: '100-200', version: null },
+                { publicKey: 's', ip: null, port: null, completeLedgers: '100-200', version: null },
+            ],
+        };
+        const data = await crawl([{ host: 'seed' }], {
+            ...deps(async () => ({ ok: true, node: source, peerPort: 51235 })),
+            normalizeKey: (raw) => (raw === 'invalid' ? null : (raw.toUpperCase() as NodePublicKey)),
+        });
+
+        expect(data.peerListings).toEqual([
+            { sourceNodePublicKey: 'S', listedNodePublicKeys: ['P'], observedAt: now() },
+        ]);
+        expect([...byKey(data).keys()]).toEqual(['S']);
+    });
+
+    it('keeps the latest authoritative listing snapshot when two endpoints resolve to the same source', async () => {
+        // A regressive injected clock makes completion order disagree with observation time. The later
+        // completion must not replace the newer direct observation for the same canonical source.
+        const seenAt = [new Date('2026-05-01T00:00:01.000Z'), new Date('2026-05-01T00:00:00.000Z')];
+        const nodes: Record<string, RawCrawl> = {
+            first: {
+                thisNode: server('S', '100-200'),
+                peers: [{ publicKey: 'A', ip: null, port: null, completeLedgers: '100-200', version: null }],
+            },
+            second: {
+                thisNode: server('S', '100-200'),
+                peers: [{ publicKey: 'B', ip: null, port: null, completeLedgers: '100-200', version: null }],
+            },
+        };
+        const data = await crawl([{ host: 'first' }, { host: 'second' }], {
+            ...deps(async (host) => ({ ok: true, node: nodes[host]!, peerPort: 51235 })),
+            now: () => seenAt.shift()!,
+        });
+
+        expect(data.peerListings).toEqual([
+            { sourceNodePublicKey: 'S', listedNodePublicKeys: ['A'], observedAt: new Date('2026-05-01T00:00:01.000Z') },
+        ]);
     });
 
     it('reports success with a failed-fetch count when a peer is unreachable', async () => {

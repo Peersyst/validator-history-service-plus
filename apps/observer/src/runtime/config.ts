@@ -1,7 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { parsePublisherMasterPublicKey, Result } from '@vhs-plus/domain';
-import { MAX_FACT_ROWS_PER_INSERT, VALIDATION_PARTITION_LEDGERS } from '@vhs-plus/postgres';
+import {
+    MAX_FACT_ROWS_PER_INSERT,
+    VALIDATION_PARTITION_LEDGERS,
+    type PostgresSslOptions,
+} from '@vhs-plus/postgres';
 import type { CrawlSeed, ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import type { LogLevel } from './logger.ts';
 
@@ -12,9 +16,20 @@ export interface Config {
     healthPort: number; // HEALTH_PORT (default 8080)
     heartbeatIntervalMs: number; // HEARTBEAT_INTERVAL_MS (default 30000)
     databaseUrl: string; // DATABASE_URL (default local docker-compose)
+    postgresPoolMax: number; // POSTGRES_POOL_MAX (default 10)
+    postgresIdleTimeoutMs: number; // POSTGRES_IDLE_TIMEOUT_MS (default 10000)
+    postgresConnectTimeoutMs: number; // POSTGRES_CONNECT_TIMEOUT_MS (default 5000)
+    postgresQueryTimeoutMs: number; // POSTGRES_QUERY_TIMEOUT_MS (default 30000), client and statement deadline
+    postgresIdleInTransactionTimeoutMs: number; // POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS (default 30000)
+    postgresMaxLifetimeSeconds: number; // POSTGRES_MAX_LIFETIME_SECONDS (default 300)
+    postgresSsl: PostgresSslOptions; // POSTGRES_SSL_MODE and POSTGRES_SSL_CA
+    readinessMinConnectedNodes: number; // READINESS_MIN_CONNECTED_NODES (default 2)
+    readinessStreamStaleMs: number; // READINESS_STREAM_STALE_MS (default 120000)
     writerMaxBufferedFacts: number; // WRITER_MAX_BUFFERED_FACTS (default 100000), emergency queue limit before dropping oldest samples
     writerBatchSize: number; // WRITER_BATCH_SIZE (default 1000), queue depth that triggers an immediate flush
     writerFlushIntervalMs: number; // WRITER_FLUSH_INTERVAL_MS (default 1000), flush cadence regardless of size
+    shutdownGraceMs: number; // SHUTDOWN_GRACE_MS (default 43000), cooperative cancellation deadline
+    shutdownWatchdogMs: number; // SHUTDOWN_WATCHDOG_MS (default 45000), hard process-exit deadline
     crawlSeeds: CrawlSeed[]; // CRAWL_SEEDS, comma-separated host[:port] or [ipv6][:port]
     crawlIntervalMs: number; // CRAWL_INTERVAL_MS (default 120000)
     crawlConcurrency: number; // CRAWL_CONCURRENCY (default 50), max concurrent /crawl fetches
@@ -34,7 +49,10 @@ export interface Config {
     compactionIntervalMs: number; // COMPACTION_INTERVAL_MS (default 300000)
     rollupHourlyRetentionDays: number; // ROLLUP_HOURLY_RETENTION_DAYS (default 7, floor 2 so the daily aggregation never races the prune)
     rollupDailyRetentionDays: number; // ROLLUP_DAILY_RETENTION_DAYS (default 0, 0 keeps forever)
-    opsRetentionDays: number; // OPS_RETENTION_DAYS (default 90)
+    retentionDays: number; // RETENTION_DAYS (default 90, 0 keeps forever), row-retention window for the flat ops and operational tables
+    nodeCoverageRetentionDays: number; // NODE_COVERAGE_RETENTION_DAYS (default 90, 0 keeps closed epochs forever)
+    nodePeerListingRetentionDays: number; // NODE_PEER_LISTING_RETENTION_DAYS (default 90, 0 keeps closed intervals forever)
+    retentionIntervalMs: number; // RETENTION_INTERVAL_MS (default 86400000, daily), row-retention worker cadence
     unlPublishers: readonly ValidatorListPublisherConfig[]; // UNL_PUBLISHERS JSON, defaults to mainnet Ripple and XRPLF
     unlRefreshIntervalMs: number; // UNL_REFRESH_INTERVAL_MS (default 3600000)
     unlFetchTimeoutMs: number; // UNL_FETCH_TIMEOUT_MS (default 10000)
@@ -42,6 +60,9 @@ export interface Config {
     manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mandatory
     manifestRpcMinIntervalMs: number; // MANIFEST_RPC_MIN_INTERVAL_MS (default 1000)
     manifestRpcTimeoutMs: number; // MANIFEST_RPC_TIMEOUT_MS (default 10000), per-request manifest RPC fetch timeout
+    ledgerBackfillRpcUrls: readonly string[]; // LEDGER_BACKFILL_RPC_URLS, at least two distinct archive-capable URLs
+    ledgerBackfillTimeoutMs: number; // LEDGER_BACKFILL_TIMEOUT_MS (default 10000)
+    ledgerBackfillConcurrency: number; // LEDGER_BACKFILL_CONCURRENCY (default 4), global request ceiling
     negativeUnlCheckIntervalMs: number; // NEGATIVE_UNL_CHECK_INTERVAL_MS, alias NEGATIVE_UNL_REFRESH_INTERVAL_MS (default 5000)
     negativeUnlRefreshGraceMs: number; // NEGATIVE_UNL_REFRESH_GRACE_MS, alias NEGATIVE_UNL_GRACE_PERIOD_MS (default 30000)
     amendmentRefreshIntervalMs: number; // AMENDMENT_REFRESH_INTERVAL_MS (default 3600000)
@@ -93,6 +114,31 @@ function parseDatabaseUrl(value: string | undefined): string {
     return value;
 }
 
+function parsePostgresSsl(
+    nodeEnv: string,
+    modeValue: string | undefined,
+    caValue: string | undefined,
+): PostgresSslOptions {
+    if (nodeEnv === 'production' && modeValue !== 'verify-full') {
+        throw new Error('Invalid POSTGRES_SSL_MODE, production requires explicit verify-full');
+    }
+
+    const mode = modeValue ?? 'disable';
+    if (mode !== 'disable' && mode !== 'require' && mode !== 'verify-full') {
+        throw new Error(`Invalid POSTGRES_SSL_MODE '${mode}', expected one of: disable, require, verify-full`);
+    }
+    if (mode === 'require') {
+        return { mode };
+    }
+    if (mode === 'verify-full') {
+        if (caValue === undefined || caValue.trim() === '') {
+            throw new Error('Invalid POSTGRES_SSL_CA, verify-full requires a non-empty CA');
+        }
+        return { mode, ca: caValue };
+    }
+    return { mode };
+}
+
 const LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error'];
 
 function parseLogLevel(value: string | undefined): LogLevel {
@@ -127,6 +173,19 @@ function parsePositiveIntWithAlias(
         return parsePositiveInt(name, value, fallback);
     }
     return parsePositiveInt(aliasName, aliasValue, fallback);
+}
+
+function parseNonNegativeIntWithAlias(
+    name: string,
+    value: string | undefined,
+    aliasName: string,
+    aliasValue: string | undefined,
+    fallback: number,
+): number {
+    if (value !== undefined) {
+        return parseNonNegativeInt(name, value, fallback);
+    }
+    return parseNonNegativeInt(aliasName, aliasValue, fallback);
 }
 
 function parseNonNegativeInt(name: string, value: string | undefined, fallback: number): number {
@@ -332,6 +391,34 @@ function parseManifestRpcUrls(value: string | undefined): readonly string[] {
     return urls;
 }
 
+function parseLedgerBackfillRpcUrls(value: string | undefined): readonly string[] {
+    const urls =
+        value === undefined
+            ? []
+            : value
+                  .split(',')
+                  .map((entry) => entry.trim())
+                  .filter((entry) => entry !== '');
+    if (urls.length < 2) {
+        throw new Error('Invalid LEDGER_BACKFILL_RPC_URLS, expected at least two comma-separated URLs');
+    }
+    const canonicalUrls = urls.map((url) => {
+        try {
+            const parsed = new URL(url);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                throw new Error('unsupported protocol');
+            }
+            return parsed.toString();
+        } catch {
+            throw new Error('Invalid LEDGER_BACKFILL_RPC_URLS, every entry must be an HTTP or HTTPS URL');
+        }
+    });
+    if (new Set(canonicalUrls).size !== canonicalUrls.length) {
+        throw new Error('Invalid LEDGER_BACKFILL_RPC_URLS, URLs must be distinct');
+    }
+    return canonicalUrls;
+}
+
 function readVersion(): string {
     const pkgUrl = new URL('../../package.json', import.meta.url);
     const raw: unknown = JSON.parse(readFileSync(pkgUrl, 'utf8'));
@@ -343,6 +430,7 @@ function readVersion(): string {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     const network = parseNetwork(env.NETWORK);
+    const nodeEnv = env.NODE_ENV ?? 'development';
     const writerMaxBufferedFacts = parsePositiveInt('WRITER_MAX_BUFFERED_FACTS', env.WRITER_MAX_BUFFERED_FACTS, 100000);
     const writerBatchSize = parsePositiveInt('WRITER_BATCH_SIZE', env.WRITER_BATCH_SIZE, 1000);
     if (writerBatchSize > writerMaxBufferedFacts) {
@@ -435,17 +523,75 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             `Invalid PROBE_PONG_TIMEOUT_MS '${probePongTimeoutMs}', must be less than PROBE_PING_INTERVAL_MS '${probePingIntervalMs}' so a pong times out before the next ping`,
         );
     }
+    const shutdownGraceMs = parsePositiveInt('SHUTDOWN_GRACE_MS', env.SHUTDOWN_GRACE_MS, 43_000);
+    const shutdownWatchdogMs = parsePositiveInt('SHUTDOWN_WATCHDOG_MS', env.SHUTDOWN_WATCHDOG_MS, 45_000);
+    if (shutdownWatchdogMs <= shutdownGraceMs) {
+        throw new Error(
+            `Invalid SHUTDOWN_WATCHDOG_MS '${shutdownWatchdogMs}', must be greater than SHUTDOWN_GRACE_MS '${shutdownGraceMs}'`,
+        );
+    }
+    const postgresQueryTimeoutMs = parsePositiveInt(
+        'POSTGRES_QUERY_TIMEOUT_MS',
+        env.POSTGRES_QUERY_TIMEOUT_MS,
+        30_000,
+    );
+    if (postgresQueryTimeoutMs >= shutdownGraceMs) {
+        throw new Error(
+            `Invalid POSTGRES_QUERY_TIMEOUT_MS '${postgresQueryTimeoutMs}', must be less than SHUTDOWN_GRACE_MS '${shutdownGraceMs}'`,
+        );
+    }
+    const postgresConnectTimeoutMs = parsePositiveInt(
+        'POSTGRES_CONNECT_TIMEOUT_MS',
+        env.POSTGRES_CONNECT_TIMEOUT_MS,
+        5_000,
+    );
+    if (postgresConnectTimeoutMs >= shutdownGraceMs) {
+        throw new Error(
+            `Invalid POSTGRES_CONNECT_TIMEOUT_MS '${postgresConnectTimeoutMs}', must be less than SHUTDOWN_GRACE_MS '${shutdownGraceMs}'`,
+        );
+    }
 
     return {
         network,
-        nodeEnv: env.NODE_ENV ?? 'development',
+        nodeEnv,
         logLevel: parseLogLevel(env.LOG_LEVEL),
         healthPort: parsePort('HEALTH_PORT', env.HEALTH_PORT, 8080),
         heartbeatIntervalMs: parsePositiveInt('HEARTBEAT_INTERVAL_MS', env.HEARTBEAT_INTERVAL_MS, 30000),
         databaseUrl: parseDatabaseUrl(env.DATABASE_URL),
+        postgresPoolMax: parsePositiveInt('POSTGRES_POOL_MAX', env.POSTGRES_POOL_MAX, 10),
+        postgresIdleTimeoutMs: parsePositiveInt(
+            'POSTGRES_IDLE_TIMEOUT_MS',
+            env.POSTGRES_IDLE_TIMEOUT_MS,
+            10_000,
+        ),
+        postgresConnectTimeoutMs,
+        postgresQueryTimeoutMs,
+        postgresIdleInTransactionTimeoutMs: parsePositiveInt(
+            'POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS',
+            env.POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS,
+            30_000,
+        ),
+        postgresMaxLifetimeSeconds: parsePositiveInt(
+            'POSTGRES_MAX_LIFETIME_SECONDS',
+            env.POSTGRES_MAX_LIFETIME_SECONDS,
+            300,
+        ),
+        postgresSsl: parsePostgresSsl(nodeEnv, env.POSTGRES_SSL_MODE, env.POSTGRES_SSL_CA),
+        readinessMinConnectedNodes: parsePositiveInt(
+            'READINESS_MIN_CONNECTED_NODES',
+            env.READINESS_MIN_CONNECTED_NODES,
+            2,
+        ),
+        readinessStreamStaleMs: parsePositiveInt(
+            'READINESS_STREAM_STALE_MS',
+            env.READINESS_STREAM_STALE_MS,
+            120_000,
+        ),
         writerMaxBufferedFacts,
         writerBatchSize,
         writerFlushIntervalMs: parsePositiveInt('WRITER_FLUSH_INTERVAL_MS', env.WRITER_FLUSH_INTERVAL_MS, 1000),
+        shutdownGraceMs,
+        shutdownWatchdogMs,
         crawlSeeds: parseCrawlSeeds(env.CRAWL_SEEDS),
         crawlIntervalMs,
         crawlConcurrency: parsePositiveInt('CRAWL_CONCURRENCY', env.CRAWL_CONCURRENCY, 50),
@@ -473,7 +619,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             env.ROLLUP_DAILY_RETENTION_DAYS,
             0,
         ),
-        opsRetentionDays: parsePositiveInt('OPS_RETENTION_DAYS', env.OPS_RETENTION_DAYS, 90),
+        retentionDays: parseNonNegativeIntWithAlias(
+            'RETENTION_DAYS',
+            env.RETENTION_DAYS,
+            'OPS_RETENTION_DAYS',
+            env.OPS_RETENTION_DAYS,
+            90,
+        ),
+        nodeCoverageRetentionDays: parseNonNegativeInt(
+            'NODE_COVERAGE_RETENTION_DAYS',
+            env.NODE_COVERAGE_RETENTION_DAYS,
+            90,
+        ),
+        nodePeerListingRetentionDays: parseNonNegativeInt(
+            'NODE_PEER_LISTING_RETENTION_DAYS',
+            env.NODE_PEER_LISTING_RETENTION_DAYS,
+            90,
+        ),
+        retentionIntervalMs: parsePositiveInt('RETENTION_INTERVAL_MS', env.RETENTION_INTERVAL_MS, 86400000),
         unlPublishers,
         unlRefreshIntervalMs: parsePositiveInt('UNL_REFRESH_INTERVAL_MS', env.UNL_REFRESH_INTERVAL_MS, 3600000),
         unlFetchTimeoutMs: parsePositiveInt('UNL_FETCH_TIMEOUT_MS', env.UNL_FETCH_TIMEOUT_MS, 10000),
@@ -485,6 +648,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             1000,
         ),
         manifestRpcTimeoutMs: parsePositiveInt('MANIFEST_RPC_TIMEOUT_MS', env.MANIFEST_RPC_TIMEOUT_MS, 10000),
+        ledgerBackfillRpcUrls: parseLedgerBackfillRpcUrls(env.LEDGER_BACKFILL_RPC_URLS),
+        ledgerBackfillTimeoutMs: parsePositiveInt(
+            'LEDGER_BACKFILL_TIMEOUT_MS',
+            env.LEDGER_BACKFILL_TIMEOUT_MS,
+            10000,
+        ),
+        ledgerBackfillConcurrency: parsePositiveInt(
+            'LEDGER_BACKFILL_CONCURRENCY',
+            env.LEDGER_BACKFILL_CONCURRENCY,
+            4,
+        ),
         negativeUnlCheckIntervalMs: parsePositiveIntWithAlias(
             'NEGATIVE_UNL_CHECK_INTERVAL_MS',
             env.NEGATIVE_UNL_CHECK_INTERVAL_MS,

@@ -13,17 +13,28 @@ import {
     type NodePublicKey,
 } from '@vhs-plus/domain';
 import type { FactForTable } from '@vhs-plus/facts';
+import { sql } from 'drizzle-orm';
 import { createPostgresStore, type ObserverStore } from '../src/index.ts';
-import { describeDb, dropAllProbePartitions, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
+import {
+    describeDb,
+    dropAllValidationPartitions,
+    dropAllProbePartitions,
+    firstRow,
+    startTestDb,
+    truncateAll,
+    type TestDb,
+} from './support/pg.ts';
 import {
     amendmentVote,
     collectorEvent,
     ledger,
+    ledgerBranch,
     manifest,
     node,
     nodeProbe,
     observerStatus,
     validation,
+    validationRetentionState,
     validator,
     validatorStatus,
 } from '../src/schema/index.ts';
@@ -66,11 +77,11 @@ const ledgerFact = (): FactForTable<'ledger'> => ({
     },
 });
 
-const validationFact = (): FactForTable<'validation'> => ({
+const validationFact = (index = 10): FactForTable<'validation'> => ({
     table: 'validation',
     payload: {
         validatorMasterKey: validatorKey(),
-        ledgerIndex: ledgerIndex(10),
+        ledgerIndex: ledgerIndex(index),
         ledgerHash: ledgerHash(canonicalLedgerHash),
         status: 'full',
         signingTime: null,
@@ -201,6 +212,7 @@ describeDb('persist fact batch', () => {
 
     afterEach(async () => {
         await truncateAll(h.db);
+        await dropAllValidationPartitions(h.db);
         await dropAllProbePartitions(h.db);
     });
 
@@ -216,13 +228,50 @@ describeDb('persist fact batch', () => {
         await persistFactBatch({ table: 'ledger', facts: [ledgerFact()] });
 
         expect(await h.db.select().from(ledger)).toHaveLength(1);
+        expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
     });
 
     it('routes validation facts, keeping the earliest validator anchor', async () => {
         await persistFactBatch({ table: 'validation', facts: [validationFact()] });
+        await persistFactBatch({ table: 'validation', facts: [validationFact()] });
 
         expect(await h.db.select().from(validator)).toHaveLength(1);
         expect(await h.db.select().from(validation)).toHaveLength(1);
+    });
+
+    it('rejects one stale validation batch atomically without recreating a partition below the raw floor', async () => {
+        const admissionTime = new Date('2026-06-27T00:00:00.000Z');
+        await h.db.insert(validationRetentionState).values({ rawFloorLedgerIndex: 512 });
+        const scoped = createPostgresStore(h.connectionString, { now: () => admissionTime });
+
+        try {
+            await scoped.persistFactBatch({
+                table: 'validation',
+                facts: [validationFact(10), validationFact(11), validationFact(512)],
+            });
+        } finally {
+            await scoped.close();
+        }
+
+        expect(await h.db.select().from(validation)).toEqual([expect.objectContaining({ ledgerIndex: 512 })]);
+        const partitions = await h.db.execute(sql`
+            select
+                to_regclass('public.validation_p0') is not null as stale_partition,
+                to_regclass('public.validation_p512') is not null as retained_partition
+        `);
+        expect(partitions.rows).toEqual([
+            expect.objectContaining({ stale_partition: false, retained_partition: true }),
+        ]);
+        expect(await h.db.select().from(collectorEvent)).toEqual([
+            expect.objectContaining({
+                observedAt: admissionTime,
+                kind: 'validation_rejected',
+                subject: null,
+                ledgerIndex: 11,
+                reason: 'below_raw_floor',
+                count: 2,
+            }),
+        ]);
     });
 
     it('routes collector_event facts (the writer backpressure path) to the event log', async () => {
@@ -277,7 +326,10 @@ describeDb('persist fact batch', () => {
         expect(await h.db.select().from(node)).toHaveLength(1);
         const rows = await h.db.select().from(nodeProbe);
         expect(rows).toHaveLength(1);
-        expect(firstRow(rows)).toMatchObject({ nodePublicKey: nodePublicKeyToString(fact.payload.nodePublicKey), result: 'success' });
+        expect(firstRow(rows)).toMatchObject({
+            nodePublicKey: nodePublicKeyToString(fact.payload.nodePublicKey),
+            result: 'success',
+        });
     });
 
     it('no-ops on an empty node_probe batch (no rows, no partitions)', async () => {

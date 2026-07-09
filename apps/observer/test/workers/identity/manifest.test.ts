@@ -64,6 +64,7 @@ function createQueue(args: {
     readonly now: () => Date;
     readonly minIntervalMs?: number;
     readonly rpcUrls?: readonly string[];
+    readonly logger?: Logger;
 }) {
     const facts: Fact[] = [];
     const cache = new SigningKeyResolverCache();
@@ -73,7 +74,7 @@ function createQueue(args: {
         timeoutMs: 10,
         writer: { enqueue: (fact) => facts.push(fact) },
         cache,
-        logger: silentLogger,
+        logger: args.logger ?? silentLogger,
         now: args.now,
         fetchManifest: args.fetchManifest,
     });
@@ -221,6 +222,82 @@ describe('ManifestBackfillQueue', () => {
         await stopped;
 
         expect(factsWhenStopResolved).toBe(1);
+    });
+
+    it('propagates shutdown abort and suppresses a successful result that arrives after cancellation', async () => {
+        jest.useFakeTimers();
+        const controller = new AbortController();
+        let seenSignal: AbortSignal | undefined;
+        let resolveFetch: (() => void) | undefined;
+        let warnings = 0;
+        let errors = 0;
+        const logger: Logger = {
+            ...silentLogger,
+            warn: () => {
+                warnings++;
+            },
+            error: () => {
+                errors++;
+            },
+        };
+        const fetchManifest: ManifestFetcher = async (args) => {
+            seenSignal = args.signal;
+            return new Promise((resolve) => {
+                resolveFetch = () => resolve(Result.ok(decodedManifest()));
+            });
+        };
+        const { cache, facts, queue } = createQueue({ fetchManifest, logger, now: () => new Date(0) });
+
+        await queue.start();
+        expect(queue.enqueue(signingKey())).toBe(true);
+        await jest.advanceTimersByTimeAsync(0);
+        const stopped = queue.stop({ signal: controller.signal });
+        controller.abort(new Error('shutdown deadline'));
+
+        expect(seenSignal?.aborted).toBe(true);
+        resolveFetch?.();
+        await stopped;
+
+        expect(facts).toHaveLength(0);
+        expect(cache.resolve(signingKey())).toBeNull();
+        expect(warnings).toBe(0);
+        expect(errors).toBe(0);
+        expect(queue.enqueue(secondSigningKey())).toBe(false);
+    });
+
+    it('owns an abort rejection and does not try the next RPC endpoint or log it as a failure', async () => {
+        jest.useFakeTimers();
+        const controller = new AbortController();
+        const urls: string[] = [];
+        let warnings = 0;
+        let errors = 0;
+        const logger: Logger = {
+            ...silentLogger,
+            warn: () => {
+                warnings++;
+            },
+            error: () => {
+                errors++;
+            },
+        };
+        const fetchManifest: ManifestFetcher = async (args) => {
+            urls.push(args.url);
+            return new Promise((_resolve, reject) => {
+                args.signal?.addEventListener('abort', () => reject(new Error('fetch aborted')), { once: true });
+            });
+        };
+        const { queue } = createQueue({ fetchManifest, logger, now: () => new Date(0) });
+
+        await queue.start();
+        expect(queue.enqueue(signingKey())).toBe(true);
+        await jest.advanceTimersByTimeAsync(0);
+        const stopped = queue.stop({ signal: controller.signal });
+        controller.abort();
+
+        await expect(stopped).resolves.toBeUndefined();
+        expect(urls).toEqual(['https://s1.example.test']);
+        expect(warnings).toBe(0);
+        expect(errors).toBe(0);
     });
 
     it('persists a successful manifest and warms the cache', async () => {

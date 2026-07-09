@@ -1,4 +1,4 @@
-import type { CrawlRunId, CrawlRunResult, NodeObservation, Result } from '@vhs-plus/domain';
+import type { CrawlRunId, CrawlRunResult, NodeObservation, NodePeerListingSnapshot, Result } from '@vhs-plus/domain';
 import type { DirectEndpoint } from '@vhs-plus/xrpl';
 
 /** Tagged crawl-store failure surfaced by the crawl worker. */
@@ -18,5 +18,6 @@ export interface CrawlStore {
     recordNodeObservations(
         observations: readonly NodeObservation[],
         directEndpoints: readonly DirectEndpoint[],
+        peerListings: readonly NodePeerListingSnapshot[],
     ): Promise<Result<void, CrawlStoreError>>;
 }

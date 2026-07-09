@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
+import { distinctCount, isLockTimeoutError } from './compaction-helpers.ts';
 import { probePartitionStart, retainedRawLowerBound } from '../probe-partitioning.ts';
 
 // Row and operation types
@@ -262,21 +263,4 @@ function parseTimestampBound(literal: string): Date {
         throw new Error(`unparseable timestamp partition bound: ${literal}`);
     }
     return parsed;
-}
-
-function isLockTimeoutError(err: unknown): boolean {
-    let cursor: unknown = err;
-    while (cursor != null && typeof cursor === 'object') {
-        if ((cursor as { code?: unknown }).code === '55P03') return true;
-        cursor = (cursor as { cause?: unknown }).cause;
-    }
-    return false;
-}
-
-function distinctCount(rows: readonly unknown[], key: string): number {
-    const seen = new Set<string>();
-    for (const row of rows) {
-        seen.add(String((row as Record<string, unknown>)[key]));
-    }
-    return seen.size;
 }

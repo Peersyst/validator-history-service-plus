@@ -1,8 +1,10 @@
 import {
+    Result,
     decideValidatorStatusTransitions,
     keepEarliestFirstSeenByKey,
     ledgerHashToString,
     ledgerIndexToNumber,
+    parseLedgerIndex,
     validatorMasterPublicKeyToString,
     type ValidationObservation,
     type ValidatorMasterPublicKey,
@@ -10,19 +12,30 @@ import {
     type ValidatorStatusObservation,
     type ValidatorStatusTransition,
 } from '@vhs-plus/domain';
-import { IdentityIngestionEventReason, identityIngestionRejection, type CollectorEvent } from '@vhs-plus/facts';
+import {
+    IdentityIngestionEventReason,
+    identityIngestionRejection,
+    validationRetentionRejection,
+    type CollectorEvent,
+} from '@vhs-plus/facts';
 import { and, desc, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { validationPartitionDdl, validationPartitionName, validationPartitionStart } from '../partitioning.ts';
 import { validation, validator, validatorStatus } from '../schema/index.ts';
 import { partitionByPersistedConflict } from './conflict-partition.ts';
 import { recordCollectorEvents } from './ops.ts';
+import { acquireValidationRetentionSharedLock, loadValidationRawFloor } from './validation-retention.ts';
 
 // Row and operation types
 //
 export type ValidatorInsert = typeof validator.$inferInsert;
 export type ValidationInsert = typeof validation.$inferInsert;
 export type ValidatorStatusInsert = typeof validatorStatus.$inferInsert;
+
+/** Time context for a validation admission batch, read once by the caller's injected clock. */
+export interface ValidationAdmissionOptions {
+    readonly observedAt: Date;
+}
 
 // Persistence projections
 //
@@ -68,7 +81,25 @@ export async function insertValidatorIdentities(db: Db, rows: ValidatorInsert[])
     await db.insert(validator).values(rows).onConflictDoNothing();
 }
 
-export async function insertValidations(db: Db, rows: ValidationInsert[]): Promise<void> {
+/** Admit and merge primitive validation rows behind the shared raw-retention fence. */
+export async function insertValidations(
+    db: Db,
+    rows: readonly ValidationInsert[],
+    opts: ValidationAdmissionOptions,
+): Promise<void> {
+    if (rows.length === 0) return;
+    await db.transaction(async (tx) => {
+        await acquireValidationRetentionSharedLock(tx);
+        const rawFloorLedgerIndex = await loadValidationRawFloor(tx);
+        const admission = admitValidationRows(rows, rawFloorLedgerIndex, opts.observedAt);
+        await insertRetainedValidations(tx, admission.accepted);
+        if (admission.rejection !== null) {
+            await recordCollectorEvents(tx, [admission.rejection]);
+        }
+    });
+}
+
+async function insertRetainedValidations(db: Db, rows: readonly ValidationInsert[]): Promise<void> {
     const deduped = mergeValidations(rows);
     if (deduped.length === 0) return;
     // The validation table is range-partitioned on ledger_index, so a covering partition must exist
@@ -95,14 +126,25 @@ export async function insertValidations(db: Db, rows: ValidationInsert[]): Promi
 
 // Write workflows and state transitions
 //
+/** Persist a writer batch after applying the shared raw-floor admission decision atomically. */
 export async function recordValidationObservations(
     db: Db,
     observations: readonly ValidationObservation[],
+    opts: ValidationAdmissionOptions,
 ): Promise<void> {
     if (observations.length === 0) return;
     await db.transaction(async (tx) => {
-        await insertValidatorIdentities(tx, toValidationValidatorAnchors(observations));
-        await insertValidations(tx, observations.map(toValidationRow));
+        await acquireValidationRetentionSharedLock(tx);
+        const rawFloorLedgerIndex = await loadValidationRawFloor(tx);
+        const acceptedObservations = observations.filter(
+            (observation) => ledgerIndexToNumber(observation.ledgerIndex) >= rawFloorLedgerIndex,
+        );
+        const admission = admitValidationRows(observations.map(toValidationRow), rawFloorLedgerIndex, opts.observedAt);
+        await insertValidatorIdentities(tx, toValidationValidatorAnchors(acceptedObservations));
+        await insertRetainedValidations(tx, admission.accepted);
+        if (admission.rejection !== null) {
+            await recordCollectorEvents(tx, [admission.rejection]);
+        }
     });
 }
 
@@ -255,7 +297,7 @@ function validatorStatusConflictKey(masterKey: string, flagLedgerIndex: number):
 // scopes of one rule. The rule must remain a commutative, idempotent fold so two-stage application
 // is order-independent. The generated SQL migration is not hand-edited. Pinned by the "promotes
 // partial to full" and "folds in-batch duplicates" tests.
-function mergeValidations(rows: ValidationInsert[]): ValidationInsert[] {
+function mergeValidations(rows: readonly ValidationInsert[]): ValidationInsert[] {
     const merged = new Map<string, ValidationInsert>();
     for (const row of rows) {
         const key = `${row.validatorMasterKey}\0${row.ledgerIndex}\0${row.ledgerHash}`;
@@ -269,4 +311,38 @@ function mergeValidations(rows: ValidationInsert[]): ValidationInsert[] {
         }
     }
     return Array.from(merged.values());
+}
+
+function admitValidationRows(
+    rows: readonly ValidationInsert[],
+    rawFloorLedgerIndex: number,
+    observedAt: Date,
+): { readonly accepted: ValidationInsert[]; readonly rejection: CollectorEvent | null } {
+    const accepted: ValidationInsert[] = [];
+    let rejectedCount = 0;
+    let highestRejectedLedgerIndex = 0;
+    for (const row of rows) {
+        if (row.ledgerIndex >= rawFloorLedgerIndex) {
+            accepted.push(row);
+            continue;
+        }
+        rejectedCount += 1;
+        highestRejectedLedgerIndex = Math.max(highestRejectedLedgerIndex, row.ledgerIndex);
+    }
+    if (rejectedCount === 0) {
+        return { accepted, rejection: null };
+    }
+
+    const parsedLedgerIndex = parseLedgerIndex(highestRejectedLedgerIndex);
+    if (Result.isError(parsedLedgerIndex)) {
+        throw new Error('validation admission produced an invalid rejected ledger index');
+    }
+    return {
+        accepted,
+        rejection: validationRetentionRejection({
+            observedAt,
+            ledgerIndex: parsedLedgerIndex.value,
+            count: rejectedCount,
+        }),
+    };
 }

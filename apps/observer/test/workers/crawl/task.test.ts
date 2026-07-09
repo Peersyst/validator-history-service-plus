@@ -1,5 +1,12 @@
 import { describe, it, expect } from '@jest/globals';
-import { parseCrawlRunId, Result, type CrawlRunId, type NodeObservation, type NodePublicKey } from '@vhs-plus/domain';
+import {
+    parseCrawlRunId,
+    Result,
+    type CrawlRunId,
+    type NodeObservation,
+    type NodePeerListingSnapshot,
+    type NodePublicKey,
+} from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
 import type { CrawlFetcher, DirectEndpoint, RawCrawl } from '@vhs-plus/xrpl';
 import { createCrawlTask } from '../../../src/workers/crawl/task.ts';
@@ -46,6 +53,7 @@ function recorder() {
     const calls: string[] = [];
     const observations: Array<readonly NodeObservation[]> = [];
     const directEndpoints: Array<readonly DirectEndpoint[]> = [];
+    const peerListings: Array<readonly NodePeerListingSnapshot[]> = [];
     const store: CrawlStore = {
         startCrawl: async () => {
             calls.push('start');
@@ -55,9 +63,10 @@ function recorder() {
             calls.push(`end:${args.result}`);
             return Result.ok();
         },
-        recordNodeObservations: async (obs, direct) => {
+        recordNodeObservations: async (obs, direct, listings) => {
             observations.push(obs);
             directEndpoints.push(direct);
+            peerListings.push(listings);
             return Result.ok();
         },
     };
@@ -67,6 +76,7 @@ function recorder() {
         calls,
         observations,
         directEndpoints,
+        peerListings,
         writer: { enqueue: (fact: Fact) => facts.push(fact) },
         store,
     };
@@ -114,6 +124,7 @@ describe('createCrawlTask', () => {
         expect(r.observations[0]).toMatchObject([
             { direct: true, oldestLedger: 100, newestLedger: 200, version: '2.0.0' },
         ]);
+        expect(r.peerListings[0]).toEqual([{ sourceNodePublicKey: 'S', listedNodePublicKeys: [], observedAt: now() }]);
     });
 
     it('passes discovered direct endpoints to recordNodeObservations', async () => {

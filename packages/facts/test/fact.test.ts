@@ -17,7 +17,9 @@ import {
     IdentityIngestionEventReason,
     NegativeUnlReadRejectedReason,
     ProbeRejectedReason,
+    ValidationRejectedReason,
     identityIngestionRejection,
+    validationRetentionRejection,
     makeBackpressureEvent,
     makeAmendmentRefreshRejectedEvent,
     makeCrawlIncompleteEvent,
@@ -316,6 +318,22 @@ describe('fact', () => {
         expect(nullLedgerFact.payload.count).toBeNull();
         expect(absentLedgerFact.payload.ledgerIndex).toBeNull();
         expect(absentLedgerFact.payload.count).toBeNull();
+    });
+
+    it('builds aggregate validation retention rejection payloads with stable ledger context', () => {
+        const observedAt = new Date('2026-06-27T00:00:00.000Z');
+        const index = ledgerIndex(511);
+
+        const payload = validationRetentionRejection({ observedAt, ledgerIndex: index, count: 3 });
+
+        expect(ValidationRejectedReason.belowRawFloor).toBe('below_raw_floor');
+        expect(payload).toEqual({
+            observedAt,
+            kind: 'validation_rejected',
+            ledgerIndex: index,
+            reason: 'below_raw_floor',
+            count: 3,
+        });
     });
 
     it('builds amendment refresh rejected events with nullable subjects and counts', () => {

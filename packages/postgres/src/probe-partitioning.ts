@@ -35,7 +35,7 @@ export function probePartitionDdl(hourStart: Date): string {
     const name = probePartitionName(hourStart);
     const from = hourStart.toISOString();
     const to = probePartitionEnd(hourStart).toISOString();
-    return `create table if not exists "${name}" partition of "node_probe" for values from ('${from}') to ('${to}')`;
+    return `create table if not exists public."${name}" partition of public."node_probe" for values from ('${from}') to ('${to}')`;
 }
 
 /**

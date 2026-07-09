@@ -1,6 +1,17 @@
-import { crawlRunResults } from '@vhs-plus/domain';
+import type { CrawlRunResult } from '@vhs-plus/domain';
 import { sql } from 'drizzle-orm';
 import { pgTable, text, bigint, bigserial, integer, timestamp, index, uniqueIndex, check } from 'drizzle-orm/pg-core';
+
+// Keep the schema loadable by drizzle-kit without requiring a CommonJS-compatible runtime export from domain.
+const crawlRunResultCoverage = {
+    success: true,
+    timeout: true,
+    error: true,
+    interrupted: true,
+} as const satisfies Record<CrawlRunResult, true>;
+// SAFETY: the exact, non-empty object literal above is checked exhaustively against CrawlRunResult,
+// so Object.keys returns only CrawlRunResult values and satisfies Drizzle's non-empty enum tuple.
+const crawlRunResults = Object.keys(crawlRunResultCoverage) as [CrawlRunResult, ...CrawlRunResult[]];
 
 // Domain-owned literals, not runtime input. raw keeps the generated CHECK constraint literal.
 const crawlRunResultSqlList = sql.raw(crawlRunResults.map((result) => `'${result}'`).join(', '));

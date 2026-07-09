@@ -56,6 +56,38 @@ describeDb('schema constraints', () => {
         expect(rows).toEqual([]);
     });
 
+    it('bootstraps the complete fresh-only baseline and both partitioned parents', async () => {
+        const result = await h.db.execute(sql`
+            select
+                to_regclass('public.ledger_branch') is not null as ledger_branch,
+                to_regclass('public.node_peer_listing') is not null as node_peer_listing,
+                to_regclass('public.node_peer_listing_current') is not null as node_peer_listing_current,
+                to_regclass('public.validation_retention_state') is not null as validation_retention_state,
+                to_regclass('public.validation_rollup_hourly') is not null as validation_rollup_hourly,
+                to_regclass('public.validation_rollup_daily') is not null as validation_rollup_daily,
+                pg_get_partkeydef('public.validation'::regclass) = 'RANGE (ledger_index)' as validation_partitioned,
+                pg_get_partkeydef('public.node_probe'::regclass) = 'RANGE (observed_at)' as node_probe_partitioned,
+                not exists (
+                    select 1 from information_schema.columns
+                    where table_schema = 'public' and table_name = 'amendment_status' and column_name = 'supported'
+                ) as amendment_supported_absent
+        `);
+
+        expect(result.rows).toEqual([
+            {
+                ledger_branch: true,
+                node_peer_listing: true,
+                node_peer_listing_current: true,
+                validation_retention_state: true,
+                validation_rollup_hourly: true,
+                validation_rollup_daily: true,
+                validation_partitioned: true,
+                node_probe_partitioned: true,
+                amendment_supported_absent: true,
+            },
+        ]);
+    });
+
     it('rejects a validation for an unknown validator (anchor-first contract)', async () => {
         await ensureValidationPartition(h.db, 100);
         await expectRejectsWithCode(
@@ -125,17 +157,20 @@ describeDb('schema constraints', () => {
     it('rejects a validation_rollup_hourly row with a negative count (validation_rollup_hourly_counts_nonneg)', async () => {
         // Rollup rows carry a FK to validator(master_key), so the anchor must exist for the row to
         // reach the CHECK rather than fail on the FK. Rollup tables are not partitioned, so no
-        // partition setup is needed. Every count is notNull, so all 12 are supplied and only one is
+        // partition setup is needed. Every count is notNull, so all 14 are supplied and only one is
         // driven negative to trip the backstop.
         await h.db.insert(validator).values({ masterKey: 'V9', firstSeen: new Date() }).onConflictDoNothing();
         await expectRejectsWithCode(
             h.db.insert(validationRollupHourly).values({
                 validatorMasterKey: 'V9',
                 hourStart: new Date('2026-04-01T00:00:00.000Z'),
-                signedFull: -1,
-                signedPartial: 0,
+                opportunityCount: -1,
+                signedInWindow: 0,
+                lateFullOnly: 0,
+                partialOnly: 0,
+                canonicalFullObserved: 0,
+                canonicalPartialOnlyObserved: 0,
                 divergent: 0,
-                ledgersObserved: 0,
                 arrLt500ms: 0,
                 arrLt1s: 0,
                 arrLt2s: 0,
@@ -143,7 +178,6 @@ describeDb('schema constraints', () => {
                 arrLt8s: 0,
                 arrLt30s: 0,
                 arrGte30s: 0,
-                arrUnknown: 0,
             }),
             '23514', // check_violation (validation_rollup_hourly_counts_nonneg)
         );

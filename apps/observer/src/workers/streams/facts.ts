@@ -133,23 +133,6 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         return [];
     }
 
-    const validationManifest = decodeValidationManifest(raw, ctx);
-    const attribution = resolveValidatorMasterKey(raw, validationManifest, {
-        signingKeys: ctx.signingKeys,
-        manifestBackfill: ctx.manifestBackfill,
-        rejectValidation: (reason) => reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, reason),
-    });
-    if (attribution.kind === 'rejected') {
-        if (validationManifest.kind === 'rejected') {
-            return [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, validationManifest.reason), ...attribution.facts];
-        }
-        // A signature-verified manifest is authoritative identity evidence and must not be dropped
-        // silently just because the validation itself could not be attributed.
-        return validationManifest.kind === 'verified'
-            ? [{ table: 'manifest', payload: validationManifest.manifest }, ...attribution.facts]
-            : attribution.facts;
-    }
-
     const ledgerHash = parseLedgerHash(raw.ledgerHash.toUpperCase());
     if (Result.isError(ledgerHash)) {
         return [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, 'invalid_ledger_hash')];
@@ -167,6 +150,8 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     // Pruning is anchored to the agreed ledger index, never to this message's own unauthenticated index.
     const accepted = ctx.deduper.firstSeen(dedupKey, ctx.agreedLedgerIndex ?? null);
     if (!accepted) {
+        const cachedMasterKey = ctx.signingKeys.resolve(raw.validationPublicKey)?.masterKey ?? null;
+        const validationManifest = decodeValidationManifest(raw, ctx, cachedMasterKey);
         return validationManifest.kind === 'verified'
             ? [{ table: 'manifest', payload: validationManifest.manifest }]
             : [];
@@ -179,14 +164,34 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     // ~130 verifies (~0.35s). To keep the forged-first-arrival guarantee, a copy that wins the dedup
     // slot but fails verification is evicted, so an honest copy of the same validation can still land.
     // Processing is synchronous per message, so the evict-and-reject completes before any later copy
-    // is handled: a forgery never masks the honest copy's arrival timing. Attached manifests get the
-    // same budget protection ahead of this point: decodeValidationManifest short-circuits its decode on
-    // an O(1) signing-key cache hit, so relayed copies do not re-pay the manifest signature verifies.
+    // is handled: a forgery never masks the honest copy's arrival timing. Attached manifests are decoded
+    // only after this verification. Duplicate validations may still contribute an independently verified
+    // manifest, without paying another validation signature verify.
     const verify = ctx.verifyValidation ?? verifyValidationSignature;
     const verified = verify(raw);
     if (Result.isError(verified)) {
         ctx.deduper.evict(dedupKey);
         return [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, verified.error.reason)];
+    }
+
+    const cachedMasterKey = ctx.signingKeys.resolve(raw.validationPublicKey)?.masterKey ?? null;
+    const validationManifest = decodeValidationManifest(raw, ctx, cachedMasterKey);
+    const attribution = resolveValidatorMasterKey(raw, validationManifest, cachedMasterKey);
+    if (attribution.kind !== 'accepted') {
+        ctx.deduper.evict(dedupKey);
+        const facts: Fact[] = [];
+        if (validationManifest.kind === 'verified') {
+            facts.push({ table: 'manifest', payload: validationManifest.manifest });
+        } else if (validationManifest.kind === 'rejected') {
+            facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, validationManifest.reason));
+        }
+        if (attribution.kind === 'unresolved') {
+            ctx.manifestBackfill.enqueue(raw.validationPublicKey);
+            facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, 'unresolved_signing_key'));
+            return facts;
+        }
+        facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, attribution.reason));
+        return facts;
     }
 
     // Consume the authenticated signing time from the verified blob, not the untrusted JSON echo.
@@ -386,7 +391,11 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
     return [{ table: 'manifest', payload: manifestObservation }];
 }
 
-function decodeValidationManifest(raw: RawValidationMessage, ctx: ConvertContext): ValidationManifestEvidence {
+function decodeValidationManifest(
+    raw: RawValidationMessage,
+    ctx: ConvertContext,
+    cachedMasterKey: ValidatorMasterPublicKey | null,
+): ValidationManifestEvidence {
     if (raw.manifest === null) {
         return { kind: 'none' };
     }
@@ -398,7 +407,7 @@ function decodeValidationManifest(raw: RawValidationMessage, ctx: ConvertContext
     // evidence and adds nothing. A genuine key rotation arrives under a NEW signing key that misses the
     // cache, so it still decodes and verifies below. This keeps attached-manifest crypto off the same
     // per-window CPU budget the post-dedup validation verify protects.
-    if (ctx.signingKeys.resolve(raw.validationPublicKey)) {
+    if (cachedMasterKey !== null) {
         return { kind: 'none' };
     }
     const decoded = decodeValidatorManifest(raw.manifest, { verifySignatures: true });

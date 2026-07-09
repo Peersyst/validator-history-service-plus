@@ -33,14 +33,12 @@ const queuedFactTables = [
     nodeProbe,
     observerStatus,
 ];
-const widestFactRowColumns = Math.max(
-    ...queuedFactTables.map((table) => Object.keys(getTableColumns(table)).length),
-);
+const widestFactRowColumns = Math.max(...queuedFactTables.map((table) => Object.keys(getTableColumns(table)).length));
 export const MAX_FACT_ROWS_PER_INSERT = Math.floor(65535 / widestFactRowColumns);
 
-/** Time and retention config the probe persistence path needs, injected so it stays testable. */
+/** Time and retention context used by sample admission paths, injected so they stay testable. */
 export interface PersistFactBatchOptions {
-    /** Injected clock. `node_probe` reads this once per batch for its raw-retention admission guard. */
+    /** Injected clock, read once by validation diagnostics and node-probe admission. */
     readonly now: () => Date;
     /** Raw `node_probe` hot window in ms, feeding the shared retained-raw lower bound. */
     readonly probeHotWindowMs: number;
@@ -62,6 +60,7 @@ export function createPersistFactBatch(db: Db, opts: PersistFactBatchOptions): P
                 return recordValidationObservations(
                     db,
                     batch.facts.map((f) => f.payload),
+                    { observedAt: opts.now() },
                 );
             case 'collector_event':
                 return recordCollectorEvents(

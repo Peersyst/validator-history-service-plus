@@ -1,15 +1,12 @@
--- "validation" (by ledger_index) and "node_probe" (by observed_at) are declaratively range
--- partitioned. drizzle-kit cannot express PARTITION BY in a pgTable declaration, so the partitioned
--- shape is added here by hand. The TS schema in src/schema/validators.ts and src/schema/nodes.ts
--- stays unpartitioned: drizzle-kit generate diffs TS against its stored snapshot (never the live
--- database), so the unpartitioned declarations and these partitioned tables coexist without producing
--- spurious future diffs, and drizzle query building keeps working against the logical shape.
--- Consequence: drizzle-kit push and drizzle-kit pull must never run against this database; both
--- reconcile TS against the live catalog and would try to undo the partitioning. Only drizzle-kit
--- generate (snapshot diff) is safe. Range partitions are not declared here; they are created lazily by
--- the persistence layer (recordValidationObservations -> insertValidations, 512 ledgers per partition
--- aligned to multiples of 512; recordNodeProbes -> ensureProbePartitions, one UTC-hour partition per
--- distinct hour in a batch), so an insert never fails for want of one.
+-- Fresh-only preproduction baseline. Current environments are recreated from this schema instead of
+-- upgraded from earlier migration histories. Once a persistent database exists, evolve it only with
+-- forward migrations. Do not squash that history into another baseline.
+--
+-- `validation` and `node_probe` are range-partitioned manually because Drizzle's pgTable schema cannot
+-- express PARTITION BY. The TypeScript declarations and snapshot intentionally remain logically
+-- unpartitioned, so `drizzle-kit generate` is permitted, while `drizzle-kit push` and `pull` are not:
+-- they compare against the live catalog and would attempt to undo this physical contract. Runtime code
+-- creates child partitions lazily (512-ledger validation ranges and one-hour node-probe ranges).
 CREATE TABLE "validation" (
 	"validator_master_key" text NOT NULL,
 	"ledger_index" bigint NOT NULL,
@@ -34,13 +31,58 @@ CREATE TABLE "validator_status" (
 	CONSTRAINT "validator_status_master_key_changed_at_pk" PRIMARY KEY("master_key","changed_at")
 );
 --> statement-breakpoint
+CREATE TABLE "node_probe_rollup_daily" (
+	"node_public_key" text NOT NULL,
+	"day_start" timestamp with time zone NOT NULL,
+	"rtt_lt_10ms" integer NOT NULL,
+	"rtt_lt_25ms" integer NOT NULL,
+	"rtt_lt_50ms" integer NOT NULL,
+	"rtt_lt_100ms" integer NOT NULL,
+	"rtt_lt_250ms" integer NOT NULL,
+	"rtt_lt_500ms" integer NOT NULL,
+	"rtt_lt_1s" integer NOT NULL,
+	"rtt_gte_1s" integer NOT NULL,
+	"sum_rtt_ms" bigint NOT NULL,
+	"success_count" integer NOT NULL,
+	"timeout_count" integer NOT NULL,
+	"connect_failed_count" integer NOT NULL,
+	"handshake_failed_count" integer NOT NULL,
+	"identity_mismatch_count" integer NOT NULL,
+	CONSTRAINT "node_probe_rollup_daily_node_public_key_day_start_pk" PRIMARY KEY("node_public_key","day_start"),
+	CONSTRAINT "node_probe_rollup_daily_counts_nonneg" CHECK ("node_probe_rollup_daily"."rtt_lt_10ms" >= 0 and "node_probe_rollup_daily"."rtt_lt_25ms" >= 0 and "node_probe_rollup_daily"."rtt_lt_50ms" >= 0 and "node_probe_rollup_daily"."rtt_lt_100ms" >= 0 and "node_probe_rollup_daily"."rtt_lt_250ms" >= 0 and "node_probe_rollup_daily"."rtt_lt_500ms" >= 0 and "node_probe_rollup_daily"."rtt_lt_1s" >= 0 and "node_probe_rollup_daily"."rtt_gte_1s" >= 0 and "node_probe_rollup_daily"."sum_rtt_ms" >= 0 and "node_probe_rollup_daily"."success_count" >= 0 and "node_probe_rollup_daily"."timeout_count" >= 0 and "node_probe_rollup_daily"."connect_failed_count" >= 0 and "node_probe_rollup_daily"."handshake_failed_count" >= 0 and "node_probe_rollup_daily"."identity_mismatch_count" >= 0)
+);
+--> statement-breakpoint
+CREATE TABLE "node_probe_rollup_hourly" (
+	"node_public_key" text NOT NULL,
+	"hour_start" timestamp with time zone NOT NULL,
+	"rtt_lt_10ms" integer NOT NULL,
+	"rtt_lt_25ms" integer NOT NULL,
+	"rtt_lt_50ms" integer NOT NULL,
+	"rtt_lt_100ms" integer NOT NULL,
+	"rtt_lt_250ms" integer NOT NULL,
+	"rtt_lt_500ms" integer NOT NULL,
+	"rtt_lt_1s" integer NOT NULL,
+	"rtt_gte_1s" integer NOT NULL,
+	"sum_rtt_ms" bigint NOT NULL,
+	"success_count" integer NOT NULL,
+	"timeout_count" integer NOT NULL,
+	"connect_failed_count" integer NOT NULL,
+	"handshake_failed_count" integer NOT NULL,
+	"identity_mismatch_count" integer NOT NULL,
+	CONSTRAINT "node_probe_rollup_hourly_node_public_key_hour_start_pk" PRIMARY KEY("node_public_key","hour_start"),
+	CONSTRAINT "node_probe_rollup_hourly_counts_nonneg" CHECK ("node_probe_rollup_hourly"."rtt_lt_10ms" >= 0 and "node_probe_rollup_hourly"."rtt_lt_25ms" >= 0 and "node_probe_rollup_hourly"."rtt_lt_50ms" >= 0 and "node_probe_rollup_hourly"."rtt_lt_100ms" >= 0 and "node_probe_rollup_hourly"."rtt_lt_250ms" >= 0 and "node_probe_rollup_hourly"."rtt_lt_500ms" >= 0 and "node_probe_rollup_hourly"."rtt_lt_1s" >= 0 and "node_probe_rollup_hourly"."rtt_gte_1s" >= 0 and "node_probe_rollup_hourly"."sum_rtt_ms" >= 0 and "node_probe_rollup_hourly"."success_count" >= 0 and "node_probe_rollup_hourly"."timeout_count" >= 0 and "node_probe_rollup_hourly"."connect_failed_count" >= 0 and "node_probe_rollup_hourly"."handshake_failed_count" >= 0 and "node_probe_rollup_hourly"."identity_mismatch_count" >= 0)
+);
+--> statement-breakpoint
 CREATE TABLE "validation_rollup_daily" (
 	"validator_master_key" text NOT NULL,
 	"day_start" timestamp with time zone NOT NULL,
-	"signed_full" integer NOT NULL,
-	"signed_partial" integer NOT NULL,
+	"opportunity_count" integer NOT NULL,
+	"signed_in_window" integer NOT NULL,
+	"late_full_only" integer NOT NULL,
+	"partial_only" integer NOT NULL,
+	"canonical_full_observed" integer NOT NULL,
+	"canonical_partial_only_observed" integer NOT NULL,
 	"divergent" integer NOT NULL,
-	"ledgers_observed" integer NOT NULL,
 	"arr_lt_500ms" integer NOT NULL,
 	"arr_lt_1s" integer NOT NULL,
 	"arr_lt_2s" integer NOT NULL,
@@ -48,17 +90,21 @@ CREATE TABLE "validation_rollup_daily" (
 	"arr_lt_8s" integer NOT NULL,
 	"arr_lt_30s" integer NOT NULL,
 	"arr_gte_30s" integer NOT NULL,
-	"arr_unknown" integer NOT NULL,
-	CONSTRAINT "validation_rollup_daily_validator_master_key_day_start_pk" PRIMARY KEY("validator_master_key","day_start")
+	CONSTRAINT "validation_rollup_daily_validator_master_key_day_start_pk" PRIMARY KEY("validator_master_key","day_start"),
+	CONSTRAINT "validation_rollup_daily_counts_nonneg" CHECK ("validation_rollup_daily"."opportunity_count" >= 0 and "validation_rollup_daily"."signed_in_window" >= 0 and "validation_rollup_daily"."late_full_only" >= 0 and "validation_rollup_daily"."partial_only" >= 0 and "validation_rollup_daily"."canonical_full_observed" >= 0 and "validation_rollup_daily"."canonical_partial_only_observed" >= 0 and "validation_rollup_daily"."divergent" >= 0 and "validation_rollup_daily"."arr_lt_500ms" >= 0 and "validation_rollup_daily"."arr_lt_1s" >= 0 and "validation_rollup_daily"."arr_lt_2s" >= 0 and "validation_rollup_daily"."arr_lt_4s" >= 0 and "validation_rollup_daily"."arr_lt_8s" >= 0 and "validation_rollup_daily"."arr_lt_30s" >= 0 and "validation_rollup_daily"."arr_gte_30s" >= 0),
+	CONSTRAINT "validation_rollup_daily_classification_consistent" CHECK ("validation_rollup_daily"."canonical_full_observed" = "validation_rollup_daily"."signed_in_window" + "validation_rollup_daily"."late_full_only" and "validation_rollup_daily"."canonical_full_observed" + "validation_rollup_daily"."partial_only" <= "validation_rollup_daily"."opportunity_count" and "validation_rollup_daily"."canonical_full_observed" + "validation_rollup_daily"."canonical_partial_only_observed" <= "validation_rollup_daily"."opportunity_count" and "validation_rollup_daily"."divergent" <= "validation_rollup_daily"."opportunity_count" and "validation_rollup_daily"."arr_lt_500ms" + "validation_rollup_daily"."arr_lt_1s" + "validation_rollup_daily"."arr_lt_2s" + "validation_rollup_daily"."arr_lt_4s" + "validation_rollup_daily"."arr_lt_8s" + "validation_rollup_daily"."arr_lt_30s" + "validation_rollup_daily"."arr_gte_30s" = "validation_rollup_daily"."canonical_full_observed")
 );
 --> statement-breakpoint
 CREATE TABLE "validation_rollup_hourly" (
 	"validator_master_key" text NOT NULL,
 	"hour_start" timestamp with time zone NOT NULL,
-	"signed_full" integer NOT NULL,
-	"signed_partial" integer NOT NULL,
+	"opportunity_count" integer NOT NULL,
+	"signed_in_window" integer NOT NULL,
+	"late_full_only" integer NOT NULL,
+	"partial_only" integer NOT NULL,
+	"canonical_full_observed" integer NOT NULL,
+	"canonical_partial_only_observed" integer NOT NULL,
 	"divergent" integer NOT NULL,
-	"ledgers_observed" integer NOT NULL,
 	"arr_lt_500ms" integer NOT NULL,
 	"arr_lt_1s" integer NOT NULL,
 	"arr_lt_2s" integer NOT NULL,
@@ -66,8 +112,9 @@ CREATE TABLE "validation_rollup_hourly" (
 	"arr_lt_8s" integer NOT NULL,
 	"arr_lt_30s" integer NOT NULL,
 	"arr_gte_30s" integer NOT NULL,
-	"arr_unknown" integer NOT NULL,
-	CONSTRAINT "validation_rollup_hourly_validator_master_key_hour_start_pk" PRIMARY KEY("validator_master_key","hour_start")
+	CONSTRAINT "validation_rollup_hourly_validator_master_key_hour_start_pk" PRIMARY KEY("validator_master_key","hour_start"),
+	CONSTRAINT "validation_rollup_hourly_counts_nonneg" CHECK ("validation_rollup_hourly"."opportunity_count" >= 0 and "validation_rollup_hourly"."signed_in_window" >= 0 and "validation_rollup_hourly"."late_full_only" >= 0 and "validation_rollup_hourly"."partial_only" >= 0 and "validation_rollup_hourly"."canonical_full_observed" >= 0 and "validation_rollup_hourly"."canonical_partial_only_observed" >= 0 and "validation_rollup_hourly"."divergent" >= 0 and "validation_rollup_hourly"."arr_lt_500ms" >= 0 and "validation_rollup_hourly"."arr_lt_1s" >= 0 and "validation_rollup_hourly"."arr_lt_2s" >= 0 and "validation_rollup_hourly"."arr_lt_4s" >= 0 and "validation_rollup_hourly"."arr_lt_8s" >= 0 and "validation_rollup_hourly"."arr_lt_30s" >= 0 and "validation_rollup_hourly"."arr_gte_30s" >= 0),
+	CONSTRAINT "validation_rollup_hourly_classification_consistent" CHECK ("validation_rollup_hourly"."canonical_full_observed" = "validation_rollup_hourly"."signed_in_window" + "validation_rollup_hourly"."late_full_only" and "validation_rollup_hourly"."canonical_full_observed" + "validation_rollup_hourly"."partial_only" <= "validation_rollup_hourly"."opportunity_count" and "validation_rollup_hourly"."canonical_full_observed" + "validation_rollup_hourly"."canonical_partial_only_observed" <= "validation_rollup_hourly"."opportunity_count" and "validation_rollup_hourly"."divergent" <= "validation_rollup_hourly"."opportunity_count" and "validation_rollup_hourly"."arr_lt_500ms" + "validation_rollup_hourly"."arr_lt_1s" + "validation_rollup_hourly"."arr_lt_2s" + "validation_rollup_hourly"."arr_lt_4s" + "validation_rollup_hourly"."arr_lt_8s" + "validation_rollup_hourly"."arr_lt_30s" + "validation_rollup_hourly"."arr_gte_30s" = "validation_rollup_hourly"."canonical_full_observed")
 );
 --> statement-breakpoint
 CREATE TABLE "ledger" (
@@ -76,6 +123,15 @@ CREATE TABLE "ledger" (
 	"ledger_hash" text NOT NULL,
 	"txn_count" integer NOT NULL,
 	"fork_detected" boolean DEFAULT false NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE "ledger_branch" (
+	"ledger_index" bigint NOT NULL,
+	"ledger_hash" text NOT NULL,
+	"close_time" timestamp with time zone NOT NULL,
+	"txn_count" integer NOT NULL,
+	CONSTRAINT "ledger_branch_ledger_index_ledger_hash_pk" PRIMARY KEY("ledger_index","ledger_hash"),
+	CONSTRAINT "ledger_branch_txn_count_nonneg" CHECK ("ledger_branch"."txn_count" >= 0)
 );
 --> statement-breakpoint
 CREATE TABLE "amendment" (
@@ -88,7 +144,6 @@ CREATE TABLE "amendment_status" (
 	"amendment_id" text NOT NULL,
 	"changed_at" timestamp with time zone NOT NULL,
 	"enabled" boolean,
-	"supported" boolean,
 	CONSTRAINT "amendment_status_amendment_id_changed_at_pk" PRIMARY KEY("amendment_id","changed_at")
 );
 --> statement-breakpoint
@@ -139,12 +194,15 @@ CREATE TABLE "node_coverage" (
 	"ledger_count" bigint,
 	"last_seen_at" timestamp with time zone NOT NULL,
 	"superseded_at" timestamp with time zone,
-	CONSTRAINT "node_coverage_node_public_key_epoch_start_pk" PRIMARY KEY("node_public_key","epoch_start")
+	CONSTRAINT "node_coverage_node_public_key_epoch_start_pk" PRIMARY KEY("node_public_key","epoch_start"),
+	CONSTRAINT "node_coverage_superseded_order" CHECK ("node_coverage"."superseded_at" is null or "node_coverage"."superseded_at" >= "node_coverage"."epoch_start"),
+	CONSTRAINT "node_coverage_span_shape" CHECK (("node_coverage"."oldest_ledger" is null) = ("node_coverage"."ledger_ranges" is null))
 );
 --> statement-breakpoint
 CREATE TABLE "node_geo" (
 	"node_public_key" text NOT NULL,
 	"changed_at" timestamp with time zone NOT NULL,
+	"ip" text NOT NULL,
 	"lat" double precision NOT NULL,
 	"lon" double precision NOT NULL,
 	"country" text,
@@ -152,6 +210,18 @@ CREATE TABLE "node_geo" (
 	"region" text,
 	"region_code" text,
 	CONSTRAINT "node_geo_node_public_key_changed_at_pk" PRIMARY KEY("node_public_key","changed_at")
+);
+--> statement-breakpoint
+CREATE TABLE "node_peer_listing" (
+	"source_node_public_key" text NOT NULL,
+	"listed_node_public_key" text NOT NULL,
+	"epoch_start" timestamp with time zone NOT NULL,
+	"last_seen_at" timestamp with time zone NOT NULL,
+	"superseded_at" timestamp with time zone,
+	CONSTRAINT "node_peer_listing_source_node_public_key_listed_node_public_key_epoch_start_pk" PRIMARY KEY("source_node_public_key","listed_node_public_key","epoch_start"),
+	CONSTRAINT "node_peer_listing_distinct_nodes" CHECK ("node_peer_listing"."source_node_public_key" <> "node_peer_listing"."listed_node_public_key"),
+	CONSTRAINT "node_peer_listing_seen_order" CHECK ("node_peer_listing"."last_seen_at" >= "node_peer_listing"."epoch_start"),
+	CONSTRAINT "node_peer_listing_superseded_order" CHECK ("node_peer_listing"."superseded_at" is null or "node_peer_listing"."superseded_at" >= "node_peer_listing"."last_seen_at")
 );
 --> statement-breakpoint
 CREATE TABLE "node_probe" (
@@ -175,6 +245,14 @@ CREATE TABLE "node_version" (
 	"version" text NOT NULL,
 	"direct" boolean DEFAULT true NOT NULL,
 	CONSTRAINT "node_version_node_public_key_changed_at_pk" PRIMARY KEY("node_public_key","changed_at")
+);
+--> statement-breakpoint
+CREATE TABLE "node_endpoint" (
+	"node_public_key" text PRIMARY KEY NOT NULL,
+	"ip" text NOT NULL,
+	"port" integer NOT NULL,
+	"last_seen" timestamp with time zone NOT NULL,
+	"last_geo_check_at" timestamp with time zone
 );
 --> statement-breakpoint
 CREATE TABLE "negative_unl" (
@@ -260,10 +338,21 @@ CREATE TABLE "observer_status" (
 	"version" text
 );
 --> statement-breakpoint
+CREATE TABLE "validation_retention_state" (
+	"singleton" boolean PRIMARY KEY DEFAULT true NOT NULL,
+	"raw_floor_ledger_index" bigint DEFAULT 0 NOT NULL,
+	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "validation_retention_state_singleton" CHECK ("validation_retention_state"."singleton" = true),
+	CONSTRAINT "validation_retention_state_floor_nonneg" CHECK ("validation_retention_state"."raw_floor_ledger_index" >= 0)
+);
+--> statement-breakpoint
 ALTER TABLE "validation" ADD CONSTRAINT "validation_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "validator_status" ADD CONSTRAINT "validator_status_master_key_validator_master_key_fk" FOREIGN KEY ("master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_probe_rollup_daily" ADD CONSTRAINT "node_probe_rollup_daily_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_probe_rollup_hourly" ADD CONSTRAINT "node_probe_rollup_hourly_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "validation_rollup_daily" ADD CONSTRAINT "validation_rollup_daily_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "validation_rollup_hourly" ADD CONSTRAINT "validation_rollup_hourly_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "ledger_branch" ADD CONSTRAINT "ledger_branch_ledger_index_ledger_ledger_index_fk" FOREIGN KEY ("ledger_index") REFERENCES "public"."ledger"("ledger_index") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "amendment_status" ADD CONSTRAINT "amendment_status_amendment_id_amendment_amendment_id_fk" FOREIGN KEY ("amendment_id") REFERENCES "public"."amendment"("amendment_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "amendment_vote" ADD CONSTRAINT "amendment_vote_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "amendment_vote" ADD CONSTRAINT "amendment_vote_amendment_id_amendment_amendment_id_fk" FOREIGN KEY ("amendment_id") REFERENCES "public"."amendment"("amendment_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
@@ -271,9 +360,12 @@ ALTER TABLE "manifest" ADD CONSTRAINT "manifest_master_key_validator_master_key_
 ALTER TABLE "node_connection_session" ADD CONSTRAINT "node_connection_session_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_coverage" ADD CONSTRAINT "node_coverage_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_geo" ADD CONSTRAINT "node_geo_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_peer_listing" ADD CONSTRAINT "node_peer_listing_source_node_public_key_node_public_key_fk" FOREIGN KEY ("source_node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_peer_listing" ADD CONSTRAINT "node_peer_listing_listed_node_public_key_node_public_key_fk" FOREIGN KEY ("listed_node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_probe" ADD CONSTRAINT "node_probe_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_state" ADD CONSTRAINT "node_state_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_version" ADD CONSTRAINT "node_version_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "node_endpoint" ADD CONSTRAINT "node_endpoint_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "negative_unl" ADD CONSTRAINT "negative_unl_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "publisher_manifest" ADD CONSTRAINT "publisher_manifest_publisher_id_publisher_publisher_id_fk" FOREIGN KEY ("publisher_id") REFERENCES "public"."publisher"("publisher_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "unl_list" ADD CONSTRAINT "unl_list_publisher_id_publisher_publisher_id_fk" FOREIGN KEY ("publisher_id") REFERENCES "public"."publisher"("publisher_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
@@ -284,9 +376,12 @@ ALTER TABLE "unl_list_entry" ADD CONSTRAINT "unl_list_entry_validator_master_key
 CREATE INDEX "validation_ledger_brin" ON "validation" USING brin ("ledger_index");--> statement-breakpoint
 CREATE UNIQUE INDEX "validator_status_one_per_flag" ON "validator_status" USING btree ("master_key","flag_ledger_index");--> statement-breakpoint
 CREATE INDEX "validator_status_flag_idx" ON "validator_status" USING btree ("flag_ledger_index");--> statement-breakpoint
+CREATE INDEX "node_probe_rollup_daily_day_brin" ON "node_probe_rollup_daily" USING brin ("day_start");--> statement-breakpoint
+CREATE INDEX "node_probe_rollup_hourly_hour_brin" ON "node_probe_rollup_hourly" USING brin ("hour_start");--> statement-breakpoint
 CREATE INDEX "validation_rollup_daily_day_brin" ON "validation_rollup_daily" USING brin ("day_start");--> statement-breakpoint
 CREATE INDEX "validation_rollup_hourly_hour_brin" ON "validation_rollup_hourly" USING brin ("hour_start");--> statement-breakpoint
 CREATE INDEX "ledger_close_brin" ON "ledger" USING brin ("close_time");--> statement-breakpoint
+CREATE INDEX "ledger_branch_close_brin" ON "ledger_branch" USING brin ("close_time");--> statement-breakpoint
 CREATE UNIQUE INDEX "amendment_vote_one_per_flag" ON "amendment_vote" USING btree ("validator_master_key","amendment_id","flag_ledger_index");--> statement-breakpoint
 CREATE INDEX "amendment_vote_flag_idx" ON "amendment_vote" USING btree ("flag_ledger_index","amendment_id");--> statement-breakpoint
 CREATE INDEX "manifest_signing_key_idx" ON "manifest" USING btree ("signing_key") WHERE "manifest"."signing_key" is not null;--> statement-breakpoint
@@ -294,10 +389,16 @@ CREATE INDEX "node_connection_session_opened_brin" ON "node_connection_session" 
 CREATE INDEX "node_connection_session_closed" ON "node_connection_session" USING btree ("closed_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "node_connection_session_one_open" ON "node_connection_session" USING btree ("node_public_key") WHERE "node_connection_session"."closed_at" is null;--> statement-breakpoint
 CREATE UNIQUE INDEX "node_coverage_one_current" ON "node_coverage" USING btree ("node_public_key") WHERE "node_coverage"."superseded_at" is null;--> statement-breakpoint
+CREATE INDEX "node_coverage_superseded_brin" ON "node_coverage" USING brin ("superseded_at");--> statement-breakpoint
+CREATE UNIQUE INDEX "node_peer_listing_one_current" ON "node_peer_listing" USING btree ("source_node_public_key","listed_node_public_key") WHERE "node_peer_listing"."superseded_at" is null;--> statement-breakpoint
+CREATE INDEX "node_peer_listing_current_listed" ON "node_peer_listing" USING btree ("listed_node_public_key","source_node_public_key") WHERE "node_peer_listing"."superseded_at" is null;--> statement-breakpoint
+CREATE INDEX "node_peer_listing_superseded" ON "node_peer_listing" USING btree ("superseded_at");--> statement-breakpoint
 CREATE INDEX "node_probe_observed_brin" ON "node_probe" USING brin ("observed_at");--> statement-breakpoint
+CREATE INDEX "node_state_changed_brin" ON "node_state" USING brin ("changed_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "negative_unl_one_open" ON "negative_unl" USING btree ("validator_master_key") WHERE "negative_unl"."disabled_to_index" is null;--> statement-breakpoint
 CREATE UNIQUE INDEX "unl_list_blob_unique" ON "unl_list" USING btree ("publisher_id","blob_sha256");--> statement-breakpoint
 CREATE INDEX "unl_list_window_idx" ON "unl_list" USING btree ("publisher_id","effective_time","expiration_time");--> statement-breakpoint
 CREATE INDEX "unl_list_entry_validator_idx" ON "unl_list_entry" USING btree ("validator_master_key");--> statement-breakpoint
 CREATE INDEX "collector_event_observed_brin" ON "collector_event" USING brin ("observed_at");--> statement-breakpoint
-CREATE UNIQUE INDEX "crawl_run_one_open" ON "crawl_run" USING btree ((1)) WHERE "crawl_run"."finished_at" is null;
+CREATE UNIQUE INDEX "crawl_run_one_open" ON "crawl_run" USING btree ((1)) WHERE "crawl_run"."finished_at" is null;--> statement-breakpoint
+CREATE VIEW "public"."node_peer_listing_current" AS (select "source_node_public_key", "listed_node_public_key", "epoch_start", "last_seen_at" from "node_peer_listing" where "node_peer_listing"."superseded_at" is null);

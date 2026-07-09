@@ -8,7 +8,12 @@ import {
 } from '@vhs-plus/domain';
 import type { Fact, FactBatch, FactForTable, PersistFactBatch } from '@vhs-plus/facts';
 import type { Logger } from '../../src/runtime/logger.ts';
-import { Writer, WriterQueueFullError } from '../../src/writer/writer.ts';
+import {
+    Writer,
+    WriterDrainError,
+    WriterNotAcceptingError,
+    WriterQueueFullError,
+} from '../../src/writer/writer.ts';
 import { silentLogger } from '../support/logger.ts';
 
 const flush = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
@@ -358,6 +363,104 @@ describe('writer', () => {
         expect(calls).toHaveLength(1);
         const [call] = calls;
         expect(call?.facts).toHaveLength(1);
+    });
+
+    it('retries requeued facts during stop until the queue is empty', async () => {
+        let attempts = 0;
+        const persistFactBatch: PersistFactBatch = async () => {
+            attempts++;
+            if (attempts === 1) {
+                throw new Error('transient database failure');
+            }
+        };
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            drainRetryDelayMs: 1,
+        });
+        await writer.start();
+        writer.enqueue(ledgerFact(1));
+
+        await writer.stop();
+
+        expect(attempts).toBe(2);
+    });
+
+    it('rejects shutdown with the pending fact count when cancellation expires', async () => {
+        const controller = new AbortController();
+        let attempted = false;
+        const writer = new Writer({
+            persistFactBatch: async () => {
+                attempted = true;
+                throw new Error('database unavailable');
+            },
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            drainRetryDelayMs: 60_000,
+        });
+        await writer.start();
+        writer.enqueue(ledgerFact(1));
+
+        const stopped = writer.stop({ signal: controller.signal });
+        await flush();
+        expect(attempted).toBe(true);
+        controller.abort(new Error('shutdown budget exhausted'));
+
+        await expect(stopped).rejects.toEqual(
+            expect.objectContaining({
+                _tag: 'WriterDrainFailed',
+                queuedFacts: 1,
+                attempts: 1,
+                lastErrorTag: 'Error',
+            }),
+        );
+        expect(() => writer.enqueue(ledgerFact(2))).toThrow(WriterNotAcceptingError);
+        const error = await stopped.catch((cause: unknown) => cause);
+        expect(error).toBeInstanceOf(WriterDrainError);
+        expect(error).not.toHaveProperty('cause');
+    });
+
+    it('shares concurrent stop calls and drains a fact accepted during an active flush', async () => {
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let first = true;
+        const persisted: number[] = [];
+        const writer = new Writer({
+            persistFactBatch: async (batch) => {
+                if (first) {
+                    first = false;
+                    await gate;
+                }
+                if (batch.table === 'ledger') {
+                    persisted.push(...batch.facts.map((fact) => Number(fact.payload.ledgerIndex)));
+                }
+            },
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            drainRetryDelayMs: 1,
+        });
+        await writer.start();
+        writer.enqueue(ledgerFact(1));
+        const activeFlush = writer.flush();
+        writer.enqueue(ledgerFact(2));
+
+        const firstStop = writer.stop();
+        const secondStop = writer.stop();
+        expect(secondStop).toBe(firstStop);
+        release();
+
+        await activeFlush;
+        await firstStop;
+        expect(persisted).toEqual([1, 2]);
     });
 
     it('isolates persistence failures per table', async () => {

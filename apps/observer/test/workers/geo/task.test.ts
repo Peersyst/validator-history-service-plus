@@ -136,6 +136,36 @@ describe('createGeoTask', () => {
         expect(event.payload.subject).toBeNull();
     });
 
+    it('emits no load diagnostic when cancellation wins the target-load race', async () => {
+        const controller = new AbortController();
+        const { writer, events } = makeWriter();
+        let resolveLoad: (result: Awaited<ReturnType<GeoStore['loadGeoTargets']>>) => void = () => undefined;
+        let errors = 0;
+        const store: GeoStore = {
+            loadGeoTargets: async () =>
+                new Promise((resolve) => {
+                    resolveLoad = resolve;
+                }),
+            recordNodeGeo: async () => Result.ok(undefined),
+            markGeoChecked: async () => Result.ok(undefined),
+        };
+        const task = createGeoTask(
+            baseDeps({
+                store,
+                writer,
+                logger: { ...silentLogger, error: () => void errors++ },
+            }),
+        );
+
+        const run = task.run(ctx(controller.signal));
+        controller.abort();
+        resolveLoad(Result.err(storeError()));
+        await run;
+
+        expect(events).toHaveLength(0);
+        expect(errors).toBe(0);
+    });
+
     it('records geo and then marks checked on a found reading', async () => {
         const key = nodeKey(2);
         const { store, calls } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }] });
@@ -189,6 +219,53 @@ describe('createGeoTask', () => {
         expect(reasonsOf(events)).toEqual(['store_failed']);
     });
 
+    it('emits no store diagnostic or checked write when cancellation wins a record race', async () => {
+        const controller = new AbortController();
+        const key = nodeKey(3);
+        const calls: StoreCalls = { loadArgs: [], recorded: [], checked: [] };
+        let resolveRecord: (result: Awaited<ReturnType<GeoStore['recordNodeGeo']>>) => void = () => undefined;
+        let recordStarted: () => void = () => undefined;
+        const started = new Promise<void>((resolve) => {
+            recordStarted = resolve;
+        });
+        const store: GeoStore = {
+            loadGeoTargets: async () => Result.ok([{ nodePublicKey: key, ip: '9.9.9.9' }]),
+            recordNodeGeo: async (observation) => {
+                calls.recorded.push(observation);
+                recordStarted();
+                return new Promise((resolve) => {
+                    resolveRecord = resolve;
+                });
+            },
+            markGeoChecked: async (args) => {
+                calls.checked.push(args);
+                return Result.ok(undefined);
+            },
+        };
+        const { writer, events } = makeWriter();
+        let errors = 0;
+        const lookup: GeoLookup = {
+            lookup: async () => ({
+                kind: 'found',
+                reading: { lat: 1, lon: 2, country: null, countryCode: null, region: null, regionCode: null },
+            }),
+        };
+        const task = createGeoTask(
+            baseDeps({ store, writer, geoLookup: lookup, logger: { ...silentLogger, error: () => void errors++ } }),
+        );
+
+        const run = task.run(ctx(controller.signal));
+        await started;
+        controller.abort();
+        resolveRecord(Result.err(storeError()));
+        await run;
+
+        expect(calls.recorded).toHaveLength(1);
+        expect(calls.checked).toHaveLength(0);
+        expect(events).toHaveLength(0);
+        expect(errors).toBe(0);
+    });
+
     it('emits store_failed when markGeoChecked fails', async () => {
         const key = nodeKey(4);
         const { store } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }], markFails: true });
@@ -230,16 +307,18 @@ describe('createGeoTask', () => {
         expect(event.payload.subject).toBe(nodePublicKeyToString(key));
     });
 
-    it('honors abort between targets', async () => {
+    it('propagates abort into a lookup and performs no writes after observing cancellation', async () => {
         const controller = new AbortController();
         const targets = [1, 2, 3].map((n) => ({ nodePublicKey: nodeKey(n), ip: `10.0.0.${n}` }));
         const { store, calls } = makeStore({ targets });
         // The first lookup cancels the run; concurrency 1 means the remaining targets are processed
         // sequentially after it, so they must see the abort and skip their lookups.
         const ips: string[] = [];
+        let seenSignal: AbortSignal | undefined;
         const lookup: GeoLookup = {
-            async lookup(ip) {
+            async lookup(ip, opts) {
                 ips.push(ip);
+                seenSignal = opts?.signal;
                 controller.abort();
                 return { kind: 'not-found' };
             },
@@ -248,7 +327,9 @@ describe('createGeoTask', () => {
 
         await task.run(ctx(controller.signal));
         expect(ips).toHaveLength(1);
-        expect(calls.checked).toHaveLength(1);
+        expect(seenSignal).toBe(controller.signal);
+        expect(calls.recorded).toHaveLength(0);
+        expect(calls.checked).toHaveLength(0);
     });
 
     it('bounds concurrency with the configured limit', async () => {

@@ -59,9 +59,6 @@ importers:
       '@vhs-plus/xrpl':
         specifier: workspace:*
         version: link:../../packages/xrpl
-      ipwhois-node:
-        specifier: ^1.2.1
-        version: 1.2.1
       pino:
         specifier: ^10.3.1
         version: 10.3.1
@@ -2070,10 +2067,6 @@ packages:
 
   inherits@2.0.4:
     resolution: {integrity: sha512-k/vGaX4/Yla3WzyMCvTQOXYeIHvqOKtnqBduzTHpzpQZzAskKMhZ2K+EnBiSM9zGSoIFeMpXKxa4dYeZIQqewQ==}
-
-  ipwhois-node@1.2.1:
-    resolution: {integrity: sha512-Obrk88OKBvwgoesfF6nw1Hgvm7DxPlzITOUepPh8yWqk1M85u7comYKeN9KEbNqSy6QHUfb6UGq2n3Bi9u/EdQ==}
-    engines: {node: '>=18'}
 
   is-arrayish@0.2.1:
     resolution: {integrity: sha512-zz06S8t0ozoDXMG+ube26zeCTNXcKIPJZJi8hBrF4idCLms4CG9QtK7qBl1boi5ODzFpjswb5JPmHCbMpjaYzg==}
@@ -4786,8 +4779,6 @@ snapshots:
       wrappy: 1.0.2
 
   inherits@2.0.4: {}
-
-  ipwhois-node@1.2.1: {}
 
   is-arrayish@0.2.1: {}
 

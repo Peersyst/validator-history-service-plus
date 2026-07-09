@@ -12,6 +12,7 @@ export * from './node-connection-session.ts';
 export * from './node-coverage.ts';
 export * from './node-geo.ts';
 export * from './node-observation.ts';
+export * from './node-peer-listing.ts';
 export * from './node-probe.ts';
 export * from './observer-status.ts';
 export * from './provenance.ts';

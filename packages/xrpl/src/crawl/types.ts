@@ -1,4 +1,10 @@
-import type { CrawlIncompleteReason, CrawlResult, NodeObservation, NodePublicKey } from '@vhs-plus/domain';
+import type {
+    CrawlIncompleteReason,
+    CrawlResult,
+    NodeObservation,
+    NodePeerListingSnapshot,
+    NodePublicKey,
+} from '@vhs-plus/domain';
 
 /** The directly-crawled node's server block. Raw key (base58). Metrics already coerced to numbers. */
 export interface CrawlServer {
@@ -77,6 +83,7 @@ export interface CrawlDeps {
 /** Output of one crawl run. */
 export interface CrawlData {
     readonly observations: readonly NodeObservation[];
+    readonly peerListings: readonly NodePeerListingSnapshot[];
     readonly nodesDiscovered: number;
     readonly result: CrawlResult;
     readonly failedFetches: number;

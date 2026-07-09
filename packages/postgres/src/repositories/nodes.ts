@@ -17,6 +17,7 @@ import {
     type NodeGeoLatest,
     type NodeGeoObservation,
     type NodeObservation,
+    type NodePeerListingSnapshot,
     type NodeProbeObservation,
     type NodePublicKey,
 } from '@vhs-plus/domain';
@@ -34,6 +35,7 @@ import {
     nodeVersion,
 } from '../schema/index.ts';
 import { upsertNodeEndpoints, type DirectCrawlEndpoint, type NodeEndpointInsert } from './endpoints.ts';
+import { applyNodePeerListingSnapshots } from './node-peer-listings.ts';
 import { recordCollectorEvents } from './ops.ts';
 
 // Row and operation types
@@ -162,22 +164,31 @@ export async function closeOpenNodeConnectionSessions(
 // Write workflows and state transitions
 //
 /**
- * Apply one crawl's node observations as one node-coverage write, and upsert the direct endpoints in
- * the same transaction so identities, coverage, and endpoints commit together. Version and state
- * changelog rows are appended only when they differ from the latest persisted value, ledger coverage is
- * applied against the current open coverage epoch, and only direct endpoints (first-hand public IPs) are
- * stored (the FK requires the node identity row this path just inserted).
+ * Apply one crawl's node observations, direct endpoints, and successful direct-crawl peer snapshots in
+ * one transaction. Peer targets are anchored even when discovery policy excluded their observations.
+ * Version and state changelogs are appended only when changed, coverage is applied against its current
+ * epoch, and only first-hand direct endpoints are stored.
  */
 export async function recordNodeObservations(
     db: Db,
     observations: readonly NodeObservation[],
     directEndpoints: readonly DirectCrawlEndpoint[] = [],
+    peerListings: readonly NodePeerListingSnapshot[] = [],
 ): Promise<void> {
-    if (observations.length === 0) return;
+    if (observations.length === 0 && peerListings.length === 0) return;
     await db.transaction(async (tx) => {
         await insertNodeIdentities(
             tx,
-            toNodeAnchors(observations.map((o) => ({ nodePublicKey: o.publicKey, observedAt: o.observedAt }))),
+            toNodeAnchors([
+                ...observations.map((o) => ({ nodePublicKey: o.publicKey, observedAt: o.observedAt })),
+                ...peerListings.flatMap((snapshot) => [
+                    { nodePublicKey: snapshot.sourceNodePublicKey, observedAt: snapshot.observedAt },
+                    ...snapshot.listedNodePublicKeys.map((nodePublicKey) => ({
+                        nodePublicKey,
+                        observedAt: snapshot.observedAt,
+                    })),
+                ]),
+            ]),
         );
 
         const keys = [...new Set(observations.map((o) => nodePublicKeyToString(o.publicKey)))];
@@ -185,6 +196,7 @@ export async function recordNodeObservations(
 
         await appendNodeVersions(tx, changedNodeVersionRows(observations, latest.versions));
         await appendNodeStates(tx, changedNodeStateRows(observations, latest.states));
+        await applyNodePeerListingSnapshots(tx, peerListings);
         await applyNodeCoverage(tx, observations.map(toCoverageObservation));
         // Endpoints are anchored by the identity insert above, so they must be upserted after it.
         await upsertNodeEndpoints(tx, toNodeEndpointRows(observations, directEndpoints));

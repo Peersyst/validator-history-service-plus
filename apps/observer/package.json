@@ -16,7 +16,6 @@
         "@vhs-plus/facts": "workspace:*",
         "@vhs-plus/postgres": "workspace:*",
         "@vhs-plus/xrpl": "workspace:*",
-        "ipwhois-node": "^1.2.1",
         "pino": "^10.3.1"
     },
     "devDependencies": {

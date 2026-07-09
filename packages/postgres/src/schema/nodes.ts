@@ -11,8 +11,9 @@ import {
     index,
     uniqueIndex,
     check,
+    pgView,
 } from 'drizzle-orm/pg-core';
-import { sql } from 'drizzle-orm';
+import { isNull, sql } from 'drizzle-orm';
 
 export const node = pgTable('node', {
     publicKey: text('public_key').primaryKey(),
@@ -67,7 +68,11 @@ export const nodeState = pgTable(
         changedAt: timestamp('changed_at', { withTimezone: true }).notNull(),
         serverState: text('server_state').notNull(),
     },
-    (t) => [primaryKey({ columns: [t.nodePublicKey, t.changedAt] })],
+    (t) => [
+        primaryKey({ columns: [t.nodePublicKey, t.changedAt] }),
+        // Retention prunes by changed_at across every node, so the PK's node-first order cannot support it.
+        index('node_state_changed_brin').using('brin', t.changedAt),
+    ],
 );
 
 // One current coverage row per node (updated in place every crawl) plus a new row per prune event.
@@ -93,6 +98,9 @@ export const nodeCoverage = pgTable(
         uniqueIndex('node_coverage_one_current')
             .on(t.nodePublicKey)
             .where(sql`${t.supersededAt} is null`),
+        // Retention prunes closed epochs by superseded_at across every node. Epoch rows are written in
+        // chronological order, so a compact BRIN supports the range cutoff without duplicating the table.
+        index('node_coverage_superseded_brin').using('brin', t.supersededAt),
         // A row is only ever superseded by a later observation, so a supersede that predates its own
         // epoch fails loudly here, the same interval backstop `node_connection_session` uses.
         check('node_coverage_superseded_order', sql`${t.supersededAt} is null or ${t.supersededAt} >= ${t.epochStart}`),
@@ -103,6 +111,53 @@ export const nodeCoverage = pgTable(
         // independent nullability, so a node reporting one without the other is a legitimate shape.
         check('node_coverage_span_shape', sql`(${t.oldestLedger} is null) = (${t.ledgerRanges} is null)`),
     ],
+);
+
+// Observer-relative adjacency history from successful direct `/crawl` responses. Each source -> listed
+// identity pair has at most one open interval. An empty successful snapshot closes every currently open
+// edge for that source; an unseen or failed source produces no snapshot and therefore changes nothing.
+export const nodePeerListing = pgTable(
+    'node_peer_listing',
+    {
+        sourceNodePublicKey: text('source_node_public_key')
+            .notNull()
+            .references(() => node.publicKey),
+        listedNodePublicKey: text('listed_node_public_key')
+            .notNull()
+            .references(() => node.publicKey),
+        epochStart: timestamp('epoch_start', { withTimezone: true }).notNull(),
+        lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).notNull(),
+        supersededAt: timestamp('superseded_at', { withTimezone: true }),
+    },
+    (t) => [
+        primaryKey({ columns: [t.sourceNodePublicKey, t.listedNodePublicKey, t.epochStart] }),
+        uniqueIndex('node_peer_listing_one_current')
+            .on(t.sourceNodePublicKey, t.listedNodePublicKey)
+            .where(sql`${t.supersededAt} is null`),
+        index('node_peer_listing_current_listed')
+            .on(t.listedNodePublicKey, t.sourceNodePublicKey)
+            .where(sql`${t.supersededAt} is null`),
+        index('node_peer_listing_superseded').on(t.supersededAt),
+        check('node_peer_listing_distinct_nodes', sql`${t.sourceNodePublicKey} <> ${t.listedNodePublicKey}`),
+        check('node_peer_listing_seen_order', sql`${t.lastSeenAt} >= ${t.epochStart}`),
+        check(
+            'node_peer_listing_superseded_order',
+            sql`${t.supersededAt} is null or ${t.supersededAt} >= ${t.lastSeenAt}`,
+        ),
+    ],
+);
+
+/** Current observer-relative topology, derived from open listing intervals rather than cached separately. */
+export const nodePeerListingCurrent = pgView('node_peer_listing_current').as((qb) =>
+    qb
+        .select({
+            sourceNodePublicKey: nodePeerListing.sourceNodePublicKey,
+            listedNodePublicKey: nodePeerListing.listedNodePublicKey,
+            epochStart: nodePeerListing.epochStart,
+            lastSeenAt: nodePeerListing.lastSeenAt,
+        })
+        .from(nodePeerListing)
+        .where(isNull(nodePeerListing.supersededAt)),
 );
 
 // One interval row per usable WebSocket connection to a node. The open-session rule is keyed

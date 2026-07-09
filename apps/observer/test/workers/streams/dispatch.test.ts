@@ -15,6 +15,7 @@ import { createLedgerQuorum } from '../../../src/workers/streams/ledger-quorum.t
 import type { ValidationVerifier } from '../../../src/workers/streams/facts.ts';
 import type { ManifestBackfill, SigningKeyResolver } from '../../../src/workers/streams/identity.ts';
 import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-manifest.ts';
+import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
 
 // These dispatch tests craft synthetic validations with edited keys and ledger indices, which have no
 // matching signed blob, so they stub verification. A real verifier decodes signingTime, amendments, and
@@ -98,6 +99,18 @@ function manifestQueueFullError(): WriterQueueFullError {
     return new WriterQueueFullError({ table: 'manifest', shape: 'changelog', queuedFacts: 1, maxBufferedFacts: 1 });
 }
 
+function capturedSigningKeys(): SigningKeyResolverCache {
+    const cache = new SigningKeyResolverCache();
+    cache.seed([
+        {
+            signingKey: capturedValidation.validation_public_key,
+            masterKey: capturedValidation.master_key,
+            seq: 2,
+        },
+    ]);
+    return cache;
+}
+
 // Direct unit harness for the message dispatcher: no fake socket, no session lifecycle. arrivalTime is
 // supplied per send from the injected clock, mirroring the supervisor's onMessage callback, which passes
 // deps.now() into dispatch.
@@ -161,7 +174,7 @@ function dispatchHarness(
         logger,
         expectedNetworkId: options.expectedNetworkId ?? 0,
         validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
-        signingKeys: options.signingKeys ?? { resolve: () => null, applyManifest: () => {} },
+        signingKeys: options.signingKeys ?? capturedSigningKeys(),
         manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
         verifyValidation: options.verifyValidation ?? acceptingVerifier,
     });
@@ -196,8 +209,13 @@ describe('message dispatch', () => {
         expect(health().validationsStreamLastMsg).toBeNull();
         expect(health().manifestsStreamLastMsg).toBeNull();
 
-        // A ledger message initializes the agreed index (k = 1) and marks only the ledger stream fresh.
+        // One ledger source advances index progress but cannot confirm or persist its hash.
         h.send('N1', capturedLedgerClosed);
+        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
+        expect(health().ledgerStreamLastMsg).toBeNull();
+
+        // The second independent source confirms the same branch and marks only the ledger stream fresh.
+        h.send('N2', capturedLedgerClosed);
         expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
         expect(health().ledgerStreamLastMsg).not.toBeNull();
         expect(health().validationsStreamLastMsg).toBeNull();
@@ -244,7 +262,7 @@ describe('message dispatch', () => {
         h.send('N1', { ...capturedValidation, ledger_index: '105307000' });
         h.send('N1', capturedValidation);
 
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
         expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
         expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
     });
@@ -274,10 +292,10 @@ describe('message dispatch', () => {
         // as stale, so the hot-window bounds are the only thing under test.
         const h = dispatchHarness({ validationMaxLedgerLag: 10_000_000, validationHotWindowLedgers: 1024 });
 
-        // One connection (k = 1) sets the watermark to the agreed index.
+        // One connection advances index progress without confirming the ledger hash.
         const agreedIndex = capturedLedgerClosed.ledger_index;
         h.send('N1', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
 
         const validationAt = (index: number) => ({ ...capturedValidation, ledger_index: String(index) });
 
@@ -309,14 +327,13 @@ describe('message dispatch', () => {
         expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).validationsStreamLastMsg).not.toBeNull();
     });
 
-    it('a single reporter initializes the agreed ledger index and writes its first ledger fact', () => {
+    it('a single reporter initializes index progress without persisting an unconfirmed hash', () => {
         const h = dispatchHarness({ validationMaxLedgerLag: 256 });
 
-        // With one reporter k degenerates to 1: the observer trusts the only vantage it has, so the first
-        // ledger initializes the watermark and its fact is written.
+        // One source is sufficient for the validation window, but never for canonical hash persistence.
         h.send('N1', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
-        expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).not.toBeNull();
+        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
+        expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).toBeNull();
 
         // A validation at that agreed index clears the stale cutoff keyed on the initialized watermark.
         h.send('N1', capturedValidation);
@@ -383,7 +400,7 @@ describe('message dispatch', () => {
         // Both nodes report the index: with two reporters k = 2 and the watermark settles at the agreed index.
         h.send('N1', capturedLedgerClosed);
         h.send('N2', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(2);
+        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
 
         // A real stall then jump. The first far-future report is uncorroborated: no ledger fact, and the
         // watermark stays at the agreed index because the far value is only the single highest.
@@ -427,7 +444,7 @@ describe('message dispatch', () => {
 
         // Initialize at the real index so a later bad index cannot be confused with first-message init.
         h.send('N1', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
 
         h.send('N1', { ...capturedLedgerClosed, ledger_index: capturedLedgerClosed.ledger_index + 0.5 });
         h.send('N1', { ...capturedLedgerClosed, ledger_index: -5 });
@@ -435,7 +452,7 @@ describe('message dispatch', () => {
         // A fractional or negative ledger_index is rejected at the parser boundary before the watermark
         // guard sees it, so neither produced a ledger fact and neither advanced the watermark. The reject
         // carries the parser reason keyed on the stream type.
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
         const rejected = h.eventsOf('stream_message_rejected');
         expect(rejected).toHaveLength(2);
         expect(rejected[0]).toMatchObject({ payload: { subject: 'ledgerClosed', reason: 'invalid_ledger_index' } });
@@ -469,13 +486,11 @@ describe('message dispatch', () => {
         const h = dispatchHarness();
 
         h.throwOnNextEnqueue(new Error('writer queue is full'));
-        expect(() => h.send('N1', capturedLedgerClosed)).not.toThrow();
+        expect(() => h.send('N1', 'not json {')).not.toThrow();
         expect(h.errors.length).toBeGreaterThan(0);
 
-        h.send('N1', capturedLedgerClosed);
-        // The first ledger fact was dropped with its message. The ledger dedup lives in Postgres, so the
-        // retry enqueues normally.
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+        h.send('N1', 'not json {');
+        expect(h.eventsOf('stream_message_rejected')).toHaveLength(1);
     });
 
     it('applies a verified manifest only after its fact is accepted by the writer', () => {
@@ -609,7 +624,7 @@ describe('message dispatch', () => {
 
         const validationWithoutManifest = {
             ...capturedValidation,
-            master_key: signedManifestFixture.masterKey,
+            master_key: signedManifestFixture.signingKey,
             validation_public_key: signedManifestFixture.signingKey,
         };
         const validationWithManifest = { ...validationWithoutManifest, manifest: signedManifestFixture.manifest };

@@ -97,7 +97,11 @@ async function runCrawlWork(deps: RunCrawlDeps, ctx: TaskContext, crawlId: Crawl
             ledgerRangeThreshold: deps.ledgerRangeThreshold,
         });
 
-        const recorded = await deps.store.recordNodeObservations(data.observations, data.directEndpoints);
+        const recorded = await deps.store.recordNodeObservations(
+            data.observations,
+            data.directEndpoints,
+            data.peerListings,
+        );
         if (Result.isError(recorded)) {
             throw recorded.error;
         }

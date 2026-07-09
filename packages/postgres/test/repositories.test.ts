@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, afterEach } from '@jest/glob
 import {
     parseAmendmentId,
     parseCrawlRunId,
+    parseLedgerHash,
     parseLedgerIndex,
     parseManifestSequence,
     parsePublisherMasterPublicKey,
@@ -31,7 +32,7 @@ import {
 } from './support/pg.ts';
 import { validationPartitionName } from '../src/partitioning.ts';
 import type { Db } from '../src/db.ts';
-import * as validators from '../src/repositories/validators.ts';
+import * as validationRepository from '../src/repositories/validators.ts';
 import * as manifests from '../src/repositories/manifests.ts';
 import * as ledgers from '../src/repositories/ledgers.ts';
 import * as amendments from '../src/repositories/amendments.ts';
@@ -46,6 +47,7 @@ import {
     amendmentStatus,
     publisher,
     ledger,
+    ledgerBranch,
     validation,
     validatorStatus,
     amendmentVote,
@@ -65,6 +67,15 @@ import {
     crawlRun,
     collectorEvent,
 } from '../src/schema/index.ts';
+
+const validators = {
+    ...validationRepository,
+    insertValidations(db: Db, rows: Parameters<typeof validationRepository.insertValidations>[1]): Promise<void> {
+        return validationRepository.insertValidations(db, rows, {
+            observedAt: new Date('2026-04-01T00:00:00.000Z'),
+        });
+    },
+};
 
 function crawlRunId(value: number): CrawlRunId {
     const result = parseCrawlRunId(value);
@@ -116,6 +127,14 @@ function unlListSeq(value: number) {
 
 function ledgerIndex(value: number) {
     const result = parseLedgerIndex(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function ledgerHash(value: string) {
+    const result = parseLedgerHash(value);
     if (Result.isError(result)) {
         throw result.error;
     }
@@ -519,37 +538,124 @@ describeDb('repositories', () => {
             expect(rows[1]?.signingTime?.toISOString()).toBe('2026-01-01T00:00:02.000Z');
         });
 
-        it('insertLedgers is idempotent on ledger_index for the same hash', async () => {
-            const row = { ledgerIndex: 5, closeTime: new Date(), ledgerHash: 'H', txnCount: 3 };
-            await ledgers.insertLedgers(h.db, [row]);
-            await ledgers.insertLedgers(h.db, [{ ...row, txnCount: 99 }]);
+        it('recordLedgerCloses is idempotent for an exact branch replay', async () => {
+            const close = {
+                ledgerIndex: ledgerIndex(5),
+                closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                ledgerHash: ledgerHash('A'.repeat(64)),
+                txnCount: 3,
+            };
+            await ledgers.recordLedgerCloses(h.db, [close]);
+            await ledgers.recordLedgerCloses(h.db, [{ ...close, txnCount: 99 }]);
             const rows = await h.db.select().from(ledger);
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).txnCount).toBe(3); // first write wins
             expect(firstRow(rows).forkDetected).toBe(false);
+            const branches = await h.db.select().from(ledgerBranch);
+            expect(branches).toHaveLength(1);
+            expect(firstRow(branches).txnCount).toBe(3);
         });
 
-        it('insertLedgers preserves the first canonical hash and marks a conflicting hash as a fork', async () => {
-            await ledgers.insertLedgers(h.db, [
-                { ledgerIndex: 5, closeTime: new Date('2026-01-01T00:00:01.000Z'), ledgerHash: 'H1', txnCount: 3 },
+        it('preserves the first confirmed branch as canonical and retains a later fork', async () => {
+            await ledgers.recordLedgerCloses(h.db, [
+                {
+                    ledgerIndex: ledgerIndex(5),
+                    closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                    ledgerHash: ledgerHash('A'.repeat(64)),
+                    txnCount: 3,
+                },
             ]);
-            await ledgers.insertLedgers(h.db, [
-                { ledgerIndex: 5, closeTime: new Date('2026-01-01T00:00:02.000Z'), ledgerHash: 'H2', txnCount: 4 },
+            await ledgers.recordLedgerCloses(h.db, [
+                {
+                    ledgerIndex: ledgerIndex(5),
+                    closeTime: new Date('2026-01-01T00:00:02.000Z'),
+                    ledgerHash: ledgerHash('B'.repeat(64)),
+                    txnCount: 4,
+                },
             ]);
             const row = firstRow(await h.db.select().from(ledger));
-            expect(row.ledgerHash).toBe('H1');
+            expect(row.ledgerHash).toBe('A'.repeat(64));
             expect(row.txnCount).toBe(3);
             expect(row.forkDetected).toBe(true);
+            expect(await h.db.select().from(ledgerBranch)).toHaveLength(2);
         });
 
-        it('insertLedgers marks an in-batch conflicting hash as a fork', async () => {
-            await ledgers.insertLedgers(h.db, [
-                { ledgerIndex: 5, closeTime: new Date('2026-01-01T00:00:01.000Z'), ledgerHash: 'H1', txnCount: 3 },
-                { ledgerIndex: 5, closeTime: new Date('2026-01-01T00:00:02.000Z'), ledgerHash: 'H2', txnCount: 4 },
+        it('preserves input order when two confirmed branches share one writer batch', async () => {
+            await ledgers.recordLedgerCloses(h.db, [
+                {
+                    ledgerIndex: ledgerIndex(5),
+                    closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                    ledgerHash: ledgerHash('A'.repeat(64)),
+                    txnCount: 3,
+                },
+                {
+                    ledgerIndex: ledgerIndex(5),
+                    closeTime: new Date('2026-01-01T00:00:02.000Z'),
+                    ledgerHash: ledgerHash('B'.repeat(64)),
+                    txnCount: 4,
+                },
             ]);
             const row = firstRow(await h.db.select().from(ledger));
-            expect(row.ledgerHash).toBe('H1');
+            expect(row.ledgerHash).toBe('A'.repeat(64));
             expect(row.forkDetected).toBe(true);
+            expect(await h.db.select().from(ledgerBranch)).toHaveLength(2);
+        });
+
+        it('serializes concurrent first branches while retaining both', async () => {
+            const closeA = {
+                ledgerIndex: ledgerIndex(5),
+                closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                ledgerHash: ledgerHash('A'.repeat(64)),
+                txnCount: 3,
+            };
+            const closeB = {
+                ledgerIndex: ledgerIndex(5),
+                closeTime: new Date('2026-01-01T00:00:02.000Z'),
+                ledgerHash: ledgerHash('B'.repeat(64)),
+                txnCount: 4,
+            };
+
+            await Promise.all([ledgers.recordLedgerCloses(h.db, [closeA]), ledgers.recordLedgerCloses(h.db, [closeB])]);
+
+            const canonical = firstRow(await h.db.select().from(ledger));
+            expect([closeA.ledgerHash, closeB.ledgerHash]).toContain(canonical.ledgerHash);
+            expect(canonical.forkDetected).toBe(true);
+            expect(await h.db.select().from(ledgerBranch)).toHaveLength(2);
+        });
+
+        it('rolls back the canonical candidate when a branch insert fails', async () => {
+            const valid = {
+                ledgerIndex: ledgerIndex(5),
+                closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                ledgerHash: ledgerHash('A'.repeat(64)),
+                txnCount: 3,
+            };
+            const invalid = {
+                ledgerIndex: ledgerIndex(5),
+                closeTime: new Date('2026-01-01T00:00:02.000Z'),
+                ledgerHash: ledgerHash('B'.repeat(64)),
+                txnCount: -1,
+            };
+
+            await expectRejectsWithCode(ledgers.recordLedgerCloses(h.db, [valid, invalid]), '23514');
+
+            expect(await h.db.select().from(ledger)).toHaveLength(0);
+            expect(await h.db.select().from(ledgerBranch)).toHaveLength(0);
+        });
+
+        it('cascades canonical ledger deletion to its retained branches', async () => {
+            await ledgers.recordLedgerCloses(h.db, [
+                {
+                    ledgerIndex: ledgerIndex(5),
+                    closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                    ledgerHash: ledgerHash('A'.repeat(64)),
+                    txnCount: 3,
+                },
+            ]);
+
+            await h.db.delete(ledger);
+
+            expect(await h.db.select().from(ledgerBranch)).toHaveLength(0);
         });
     });
 

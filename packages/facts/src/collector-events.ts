@@ -75,6 +75,30 @@ export const ProbeRejectedReason = {
 } as const;
 export type ProbeRejectedReason = (typeof ProbeRejectedReason)[keyof typeof ProbeRejectedReason];
 
+/** Stable persistence rejection when a validation batch arrives below the committed raw floor. */
+export const ValidationRejectedReason = {
+    belowRawFloor: 'below_raw_floor',
+} as const;
+export type ValidationRejectedReason = (typeof ValidationRejectedReason)[keyof typeof ValidationRejectedReason];
+
+/**
+ * Build the aggregate diagnostic payload for one validation batch rejected by the raw-retention fence.
+ * `ledgerIndex` is the highest rejected index, the closest stale ledger to the committed floor.
+ */
+export function validationRetentionRejection(args: {
+    readonly observedAt: Date;
+    readonly ledgerIndex: LedgerIndex;
+    readonly count: number;
+}): CollectorEvent {
+    return {
+        observedAt: args.observedAt,
+        kind: 'validation_rejected',
+        ledgerIndex: args.ledgerIndex,
+        reason: ValidationRejectedReason.belowRawFloor,
+        count: args.count,
+    };
+}
+
 /**
  * Build the diagnostic fact the writer emits after dropping sample facts under backpressure. It
  * stays `sample`-shaped because it is best-effort telemetry, not product history, so it remains

@@ -3,14 +3,10 @@ import { pgTable, text, integer, bigint, timestamp, primaryKey, index, check } f
 import { validator } from './validators.ts';
 import { node } from './nodes.ts';
 
-// The single sanctioned derived-data exception. Every other current-state, agreement, or scoring
-// figure is derived in SQL from irreducible facts, but raw validations are dropped by partition
-// retention, so their per-validator, per-hour tally is the irreducible fact that survives the drop.
-// Each column is a decomposable integer count, never a ratio, rate, or score: agreement and miss
-// figures stay derivable in SQL by combining these counts with UNL membership. The BRIN on
-// hour_start keeps retention deletes and time scans cheap, as it does for collector_event.
-// The arr_* buckets count only status='full' validations against their matched ledger close, since
-// partial validations have no arrival breakdown by design.
+// The single sanctioned derived-data exception. Raw validations are dropped by partition retention,
+// so the per-validator opportunity classification survives as decomposable counts. Missed and
+// agreement remain derived: missed = opportunity_count - signed_in_window, agreement is their ratio.
+// Arrival buckets classify the first canonical full validation for each validator/ledger opportunity.
 export const validationRollupHourly = pgTable(
     'validation_rollup_hourly',
     {
@@ -18,10 +14,13 @@ export const validationRollupHourly = pgTable(
             .notNull()
             .references(() => validator.masterKey),
         hourStart: timestamp('hour_start', { withTimezone: true }).notNull(),
-        signedFull: integer('signed_full').notNull(),
-        signedPartial: integer('signed_partial').notNull(),
+        opportunityCount: integer('opportunity_count').notNull(),
+        signedInWindow: integer('signed_in_window').notNull(),
+        lateFullOnly: integer('late_full_only').notNull(),
+        partialOnly: integer('partial_only').notNull(),
+        canonicalFullObserved: integer('canonical_full_observed').notNull(),
+        canonicalPartialOnlyObserved: integer('canonical_partial_only_observed').notNull(),
         divergent: integer('divergent').notNull(),
-        ledgersObserved: integer('ledgers_observed').notNull(),
         arrLt500ms: integer('arr_lt_500ms').notNull(),
         arrLt1s: integer('arr_lt_1s').notNull(),
         arrLt2s: integer('arr_lt_2s').notNull(),
@@ -29,24 +28,23 @@ export const validationRollupHourly = pgTable(
         arrLt8s: integer('arr_lt_8s').notNull(),
         arrLt30s: integer('arr_lt_30s').notNull(),
         arrGte30s: integer('arr_gte_30s').notNull(),
-        arrUnknown: integer('arr_unknown').notNull(),
     },
     (t) => [
         primaryKey({ columns: [t.validatorMasterKey, t.hourStart] }),
         index('validation_rollup_hourly_hour_brin').using('brin', t.hourStart),
-        // Every column is a decomposable tally, so a negative value can only come from a rollup
-        // subtraction underflowing, which would silently corrupt every SQL agreement/miss derivation.
         check(
             'validation_rollup_hourly_counts_nonneg',
-            sql`${t.signedFull} >= 0 and ${t.signedPartial} >= 0 and ${t.divergent} >= 0 and ${t.ledgersObserved} >= 0 and ${t.arrLt500ms} >= 0 and ${t.arrLt1s} >= 0 and ${t.arrLt2s} >= 0 and ${t.arrLt4s} >= 0 and ${t.arrLt8s} >= 0 and ${t.arrLt30s} >= 0 and ${t.arrGte30s} >= 0 and ${t.arrUnknown} >= 0`,
+            sql`${t.opportunityCount} >= 0 and ${t.signedInWindow} >= 0 and ${t.lateFullOnly} >= 0 and ${t.partialOnly} >= 0 and ${t.canonicalFullObserved} >= 0 and ${t.canonicalPartialOnlyObserved} >= 0 and ${t.divergent} >= 0 and ${t.arrLt500ms} >= 0 and ${t.arrLt1s} >= 0 and ${t.arrLt2s} >= 0 and ${t.arrLt4s} >= 0 and ${t.arrLt8s} >= 0 and ${t.arrLt30s} >= 0 and ${t.arrGte30s} >= 0`,
+        ),
+        check(
+            'validation_rollup_hourly_classification_consistent',
+            sql`${t.canonicalFullObserved} = ${t.signedInWindow} + ${t.lateFullOnly} and ${t.canonicalFullObserved} + ${t.partialOnly} <= ${t.opportunityCount} and ${t.canonicalFullObserved} + ${t.canonicalPartialOnlyObserved} <= ${t.opportunityCount} and ${t.divergent} <= ${t.opportunityCount} and ${t.arrLt500ms} + ${t.arrLt1s} + ${t.arrLt2s} + ${t.arrLt4s} + ${t.arrLt8s} + ${t.arrLt30s} + ${t.arrGte30s} = ${t.canonicalFullObserved}`,
         ),
     ],
 );
 
-// Daily twin of validation_rollup_hourly with the same decomposable-count contract. Same surviving
-// fact, coarser time key: the day-grained tally that outlives raw validation retention.
-// The arr_* buckets count only status='full' validations against their matched ledger close, since
-// partial validations have no arrival breakdown by design.
+// Daily twin of validation_rollup_hourly. Every column is the sum of complete hourly rows, so no ratio
+// or non-decomposable statistic is materialized.
 export const validationRollupDaily = pgTable(
     'validation_rollup_daily',
     {
@@ -54,10 +52,13 @@ export const validationRollupDaily = pgTable(
             .notNull()
             .references(() => validator.masterKey),
         dayStart: timestamp('day_start', { withTimezone: true }).notNull(),
-        signedFull: integer('signed_full').notNull(),
-        signedPartial: integer('signed_partial').notNull(),
+        opportunityCount: integer('opportunity_count').notNull(),
+        signedInWindow: integer('signed_in_window').notNull(),
+        lateFullOnly: integer('late_full_only').notNull(),
+        partialOnly: integer('partial_only').notNull(),
+        canonicalFullObserved: integer('canonical_full_observed').notNull(),
+        canonicalPartialOnlyObserved: integer('canonical_partial_only_observed').notNull(),
         divergent: integer('divergent').notNull(),
-        ledgersObserved: integer('ledgers_observed').notNull(),
         arrLt500ms: integer('arr_lt_500ms').notNull(),
         arrLt1s: integer('arr_lt_1s').notNull(),
         arrLt2s: integer('arr_lt_2s').notNull(),
@@ -65,16 +66,17 @@ export const validationRollupDaily = pgTable(
         arrLt8s: integer('arr_lt_8s').notNull(),
         arrLt30s: integer('arr_lt_30s').notNull(),
         arrGte30s: integer('arr_gte_30s').notNull(),
-        arrUnknown: integer('arr_unknown').notNull(),
     },
     (t) => [
         primaryKey({ columns: [t.validatorMasterKey, t.dayStart] }),
         index('validation_rollup_daily_day_brin').using('brin', t.dayStart),
-        // Every column is a decomposable tally, so a negative value can only come from a rollup
-        // subtraction underflowing, which would silently corrupt every SQL agreement/miss derivation.
         check(
             'validation_rollup_daily_counts_nonneg',
-            sql`${t.signedFull} >= 0 and ${t.signedPartial} >= 0 and ${t.divergent} >= 0 and ${t.ledgersObserved} >= 0 and ${t.arrLt500ms} >= 0 and ${t.arrLt1s} >= 0 and ${t.arrLt2s} >= 0 and ${t.arrLt4s} >= 0 and ${t.arrLt8s} >= 0 and ${t.arrLt30s} >= 0 and ${t.arrGte30s} >= 0 and ${t.arrUnknown} >= 0`,
+            sql`${t.opportunityCount} >= 0 and ${t.signedInWindow} >= 0 and ${t.lateFullOnly} >= 0 and ${t.partialOnly} >= 0 and ${t.canonicalFullObserved} >= 0 and ${t.canonicalPartialOnlyObserved} >= 0 and ${t.divergent} >= 0 and ${t.arrLt500ms} >= 0 and ${t.arrLt1s} >= 0 and ${t.arrLt2s} >= 0 and ${t.arrLt4s} >= 0 and ${t.arrLt8s} >= 0 and ${t.arrLt30s} >= 0 and ${t.arrGte30s} >= 0`,
+        ),
+        check(
+            'validation_rollup_daily_classification_consistent',
+            sql`${t.canonicalFullObserved} = ${t.signedInWindow} + ${t.lateFullOnly} and ${t.canonicalFullObserved} + ${t.partialOnly} <= ${t.opportunityCount} and ${t.canonicalFullObserved} + ${t.canonicalPartialOnlyObserved} <= ${t.opportunityCount} and ${t.divergent} <= ${t.opportunityCount} and ${t.arrLt500ms} + ${t.arrLt1s} + ${t.arrLt2s} + ${t.arrLt4s} + ${t.arrLt8s} + ${t.arrLt30s} + ${t.arrGte30s} = ${t.canonicalFullObserved}`,
         ),
     ],
 );

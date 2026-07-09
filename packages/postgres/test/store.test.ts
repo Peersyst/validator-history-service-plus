@@ -23,6 +23,7 @@ import {
     collectorEvent,
     crawlRun,
     ledger,
+    ledgerBranch,
     node,
     nodeConnectionSession,
     nodeState,
@@ -222,7 +223,23 @@ describeDb('observer store', () => {
         await store.persistFactBatch({ table: 'ledger', facts: [ledgerFact(payload)] });
 
         expect(await h.db.select().from(ledger)).toHaveLength(1);
+        expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
         expect(await h.db.select().from(validation)).toHaveLength(0);
+    });
+
+    it('exposes a direct Result-safe ledger-backfill persistence seam', async () => {
+        const close = {
+            ledgerIndex: ledgerIndex(10),
+            ledgerHash: ledgerHash('A'.repeat(64)),
+            closeTime: new Date('2026-01-01T00:00:01.000Z'),
+            txnCount: 3,
+        };
+
+        const result = await store.ledgerBackfill.recordLedgerCloses([close]);
+
+        expect(Result.isOk(result)).toBe(true);
+        expect(await h.db.select().from(ledger)).toHaveLength(1);
+        expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
     });
 
     it('persists validation facts and creates validator anchors', async () => {
@@ -812,25 +829,24 @@ describeDb('observer store', () => {
         });
     });
 
-    it('compaction store wraps a successful ops prune in a Result.ok summary', async () => {
-        const result = await store.compaction.pruneOps({
-            opsRetentionDays: 90,
-            hourlyRetentionDays: 90,
-            dailyRetentionDays: 90,
+    it('retention store wraps a successful prune pass in a Result.ok of per-table outcomes', async () => {
+        const result = await store.retention.pruneExpired({
+            retention: 90,
+            nodeCoverage: 90,
+            nodePeerListing: 90,
+            hourly: 90,
+            daily: 90,
         });
 
         expect(Result.isOk(result)).toBe(true);
         if (Result.isError(result)) {
             throw result.error;
         }
-        // Nothing to prune on the freshly truncated store, so every deletion count is zero.
-        expect(result.value).toEqual({
-            collectorEventsDeleted: 0,
-            observerStatusDeleted: 0,
-            hourlyRollupsDeleted: 0,
-            dailyRollupsDeleted: 0,
-            probeHourlyRollupsDeleted: 0,
-            probeDailyRollupsDeleted: 0,
-        });
+        // Nothing to prune on the freshly truncated store, so every table reports zero deletions, and the
+        // registry covers the operational tables that previously grew unbounded.
+        expect(result.value.every((outcome) => outcome.deleted === 0)).toBe(true);
+        expect(result.value.map((outcome) => outcome.label)).toEqual(
+            expect.arrayContaining(['ledger', 'crawl_run', 'node_connection_session', 'node_coverage']),
+        );
     });
 });

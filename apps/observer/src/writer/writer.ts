@@ -7,7 +7,7 @@ import {
     type FactShape,
     type PersistFactBatch,
 } from '@vhs-plus/facts';
-import type { Component } from '../runtime/lifecycle.ts';
+import type { Component, ShutdownContext } from '../runtime/lifecycle.ts';
 import type { Logger } from '../runtime/logger.ts';
 
 export interface FactWriter {
@@ -37,6 +37,34 @@ export class WriterQueueFullError extends Error {
     }
 }
 
+/** Raised when a producer tries to enqueue after writer shutdown has begun. */
+export class WriterNotAcceptingError extends Error {
+    readonly _tag = 'WriterNotAccepting' as const;
+    readonly state: 'stopping' | 'stopped';
+
+    constructor(state: 'stopping' | 'stopped') {
+        super(`Writer is not accepting facts while ${state}`);
+        this.name = 'WriterNotAcceptingError';
+        this.state = state;
+    }
+}
+
+/** Raised when shutdown cancellation expires before the writer queue is durably empty. */
+export class WriterDrainError extends Error {
+    readonly _tag = 'WriterDrainFailed' as const;
+    readonly queuedFacts: number;
+    readonly attempts: number;
+    readonly lastErrorTag: string;
+
+    constructor(args: { readonly queuedFacts: number; readonly attempts: number; readonly lastErrorTag: string }) {
+        super('Writer could not drain before shutdown cancellation');
+        this.name = 'WriterDrainError';
+        this.queuedFacts = args.queuedFacts;
+        this.attempts = args.attempts;
+        this.lastErrorTag = args.lastErrorTag;
+    }
+}
+
 /** Construction options for {@link Writer}. `now` is an injectable clock for drop-event timestamps. */
 export interface WriterOptions {
     readonly persistFactBatch: PersistFactBatch;
@@ -44,10 +72,12 @@ export interface WriterOptions {
     readonly maxBufferedFacts: number; // emergency queue limit before dropping oldest samples
     readonly batchSize: number; // queue depth that triggers an immediate flush
     readonly flushIntervalMs: number; // flush cadence regardless of size
+    readonly drainRetryDelayMs?: number; // delay between shutdown retry attempts (default 100ms)
     readonly now?: () => Date; // injectable clock for drop-event timestamps
 }
 
 type FactTable = Fact['table'];
+type WriterState = 'idle' | 'running' | 'stopping' | 'stopped';
 
 // Consecutive per-table flush failures before the writer escalates that table as stalled. Small so a real
 // outage surfaces quickly, but above the transient-retry noise floor so one flaky flush stays quiet.
@@ -71,6 +101,7 @@ export class Writer implements Component, FactWriter {
     private readonly maxBufferedFacts: number;
     private readonly batchSize: number;
     private readonly flushIntervalMs: number;
+    private readonly drainRetryDelayMs: number;
     private readonly now: () => Date;
 
     private queue: Fact[] = [];
@@ -80,7 +111,10 @@ export class Writer implements Component, FactWriter {
     private readonly flushFailureStreaks = new Map<FactTable, number>();
     private timer?: NodeJS.Timeout | undefined;
     private flushing?: Promise<void> | undefined;
-    private running = false;
+    private state: WriterState = 'idle';
+    private stopPromise: Promise<void> | undefined;
+    private drainAttempts = 0;
+    private lastFlushErrorTag: string | undefined;
 
     constructor(opts: WriterOptions) {
         this.persistFactBatch = opts.persistFactBatch;
@@ -88,10 +122,14 @@ export class Writer implements Component, FactWriter {
         this.maxBufferedFacts = opts.maxBufferedFacts;
         this.batchSize = opts.batchSize;
         this.flushIntervalMs = opts.flushIntervalMs;
+        this.drainRetryDelayMs = opts.drainRetryDelayMs ?? 100;
         this.now = opts.now ?? (() => new Date());
     }
 
     enqueue(fact: Fact): void {
+        if (this.state === 'stopping' || this.state === 'stopped') {
+            throw new WriterNotAcceptingError(this.state);
+        }
         if (
             this.queue.length >= this.maxBufferedFacts &&
             shapeByTable[fact.table] === 'changelog' &&
@@ -122,23 +160,40 @@ export class Writer implements Component, FactWriter {
     }
 
     async start(): Promise<void> {
-        this.running = true;
+        if (this.state !== 'idle') {
+            throw new Error(`Writer cannot start while ${this.state}`);
+        }
+        this.state = 'running';
         // Detached periodic flush: rejection-safe for the same reason as enqueue (flushGroup catches
         // every persistence failure), so the interval callback never sees a rejected promise.
         this.timer = setInterval(() => void this.flush(), this.flushIntervalMs);
     }
 
-    async stop(): Promise<void> {
-        if (!this.running) {
-            return;
+    /** Stop accepting facts and retry persistence until the queue is empty or cancellation expires. */
+    stop(ctx?: ShutdownContext): Promise<void> {
+        if (this.stopPromise !== undefined) {
+            return this.stopPromise;
         }
-        this.running = false;
+        this.state = 'stopping';
         if (this.timer) {
             clearInterval(this.timer);
             this.timer = undefined;
         }
-        await this.flushing; // let any in-flight flush settle
-        await this.flush(); // final drain
+        const signal = ctx?.signal ?? new AbortController().signal;
+        this.stopPromise = this.drain(signal).then(
+            () => {
+                this.state = 'stopped';
+            },
+            (cause: unknown) => {
+                this.state = 'stopped';
+                throw new WriterDrainError({
+                    queuedFacts: this.queue.length,
+                    attempts: this.drainAttempts,
+                    lastErrorTag: this.lastFlushErrorTag ?? safeErrorTag(cause),
+                });
+            },
+        );
+        return this.stopPromise;
     }
 
     /**
@@ -158,6 +213,23 @@ export class Writer implements Component, FactWriter {
         });
         this.flushing = run;
         return run;
+    }
+
+    private async drain(signal: AbortSignal): Promise<void> {
+        while (this.flushing !== undefined || this.queue.length > 0 || this.droppedSinceFlush > 0) {
+            if (signal.aborted) {
+                throw signal.reason;
+            }
+
+            const flush = this.flushing ?? this.flush();
+            this.drainAttempts++;
+            await waitForPromiseOrAbort(flush, signal);
+
+            if (this.flushing === undefined && this.queue.length === 0 && this.droppedSinceFlush === 0) {
+                return;
+            }
+            await waitForDelayOrAbort(this.drainRetryDelayMs, signal);
+        }
     }
 
     private async doFlush(): Promise<void> {
@@ -204,6 +276,7 @@ export class Writer implements Component, FactWriter {
                 await this.persistFactBatch(toFactBatch({ table: group.table, facts: chunk }));
             } catch (error) {
                 failed.push(...group.facts.slice(start));
+                this.lastFlushErrorTag = safeErrorTag(error);
                 const streak = (this.flushFailureStreaks.get(group.table) ?? 0) + 1;
                 this.flushFailureStreaks.set(group.table, streak);
                 this.logger.error(
@@ -284,6 +357,62 @@ export class Writer implements Component, FactWriter {
         );
         throw error;
     }
+}
+
+function waitForPromiseOrAbort(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
+        return Promise.reject(signal.reason);
+    }
+    return new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => {
+            cleanup();
+            reject(signal.reason);
+        };
+        const cleanup = (): void => signal.removeEventListener('abort', onAbort);
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+            () => {
+                cleanup();
+                resolve();
+            },
+            (cause: unknown) => {
+                cleanup();
+                reject(cause);
+            },
+        );
+    });
+}
+
+function waitForDelayOrAbort(delayMs: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
+        return Promise.reject(signal.reason);
+    }
+    return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+            cleanup();
+            resolve();
+        }, delayMs);
+        const onAbort = (): void => {
+            clearTimeout(timer);
+            cleanup();
+            reject(signal.reason);
+        };
+        const cleanup = (): void => signal.removeEventListener('abort', onAbort);
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+function safeErrorTag(error: unknown): string {
+    if (typeof error === 'object' && error !== null && '_tag' in error) {
+        const tag = error._tag;
+        if (typeof tag === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(tag)) {
+            return tag;
+        }
+    }
+    if (error instanceof Error && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(error.name)) {
+        return error.name;
+    }
+    return 'UnknownError';
 }
 
 function appendGroupedFact(groups: FactGroup[], fact: Fact): void {
