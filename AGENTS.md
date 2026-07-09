@@ -310,6 +310,7 @@ Clean code in this repo means clear ownership and small seams, not lots of abstr
 - Use branded primitives for domain values, not wrapper classes, unless existing code shows otherwise.
 - Use `readonly` for public data shapes and option objects.
 - Use explicit names that say what layer you are in, for example `parseX`, `normalizeX`, `toXRow`, `recordX`, `createX`.
+- Use simple, direct, real names. Do not use clever names, metaphors, jokes, puns, or cute abstractions. Prefer names that describe the actual product concept, data, action, or layer behavior.
 - Keep pure projections separate from writes.
 - Keep boundary parsing separate from domain decisions.
 - Throw for programmer errors and startup invariants. Return `Result` or stable rejection values for expected invalid input.
