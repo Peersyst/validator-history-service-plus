@@ -80,7 +80,7 @@ export async function loadProbeTargets(
 
 /**
  * Nodes to geolocate: never checked or checked before `stalenessCutoff`, AND still recently seen. The
- * recency clause stops a node that vanished from the network from consuming a rate-limited GeoLite2
+ * recency clause stops a node that vanished from the network from consuming a rate-limited GeoIP
  * lookup every stalenessDays forever (node_endpoint is current-only and never pruned).
  */
 export async function loadGeoTargets(

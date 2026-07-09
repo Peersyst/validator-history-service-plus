@@ -7,7 +7,7 @@ import {
 } from '@vhs-plus/xrpl';
 import { createAmendmentRefreshTask } from './workers/amendments/task.ts';
 import { createCrawlTask } from './workers/crawl/task.ts';
-import { createMaxmindGeoLookup } from './geo/geo-lookup.ts';
+import { createIpwhoisGeoLookup } from './geo/geo-lookup.ts';
 import { createGeoTask } from './workers/geo/task.ts';
 import { ProbeSupervisor } from './workers/ping/supervisor.ts';
 import { createStreamCandidateRegistry } from './workers/streams/registry.ts';
@@ -241,19 +241,9 @@ async function main(): Promise<void> {
         }),
     );
 
-    // Geo self-disables when either MaxMind credential is absent: build the real lookup only when both
-    // are present, otherwise pass null so createMaxmindGeoLookup is never called without credentials.
-    const geoLookup =
-        config.maxmindUser !== null && config.maxmindKey !== null
-            ? createMaxmindGeoLookup({
-                  user: config.maxmindUser,
-                  key: config.maxmindKey,
-                  timeoutMs: config.geoLookupTimeoutMs,
-              })
-            : null;
+    const geoLookup = createIpwhoisGeoLookup({ timeoutMs: config.geoLookupTimeoutMs });
     scheduler.register(
         createGeoTask({
-            enabled: geoLookup !== null,
             intervalMs: config.geoRefreshIntervalMs,
             stalenessDays: config.geoStalenessDays,
             recencyMs: config.geoTargetRecencyMs,

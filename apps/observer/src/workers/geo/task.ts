@@ -9,17 +9,13 @@ import type { GeoStore } from './store.ts';
 const MILLIS_PER_DAY = 86_400_000;
 
 export interface GeoTaskDeps {
-    // false when MaxMind credentials are absent -> the task self-disables (no runOnStart, run returns early).
-    readonly enabled: boolean;
     readonly intervalMs: number;
     readonly stalenessDays: number;
     // Drop nodes not seen within this window from geo lookups (the loadGeoTargets recency clause), so a
-    // vanished node cannot burn a rate-limited GeoLite2 lookup every staleness window forever.
+    // vanished node cannot burn a rate-limited GeoIP lookup every staleness window forever.
     readonly recencyMs: number;
     readonly concurrency: number;
-    // Non-null iff enabled. Packet 06 must not build a lookup with null credentials; an enabled task with
-    // a null lookup is a programmer error caught at construction.
-    readonly geoLookup: GeoLookup | null;
+    readonly geoLookup: GeoLookup;
     readonly store: GeoStore;
     readonly writer: FactWriter;
     readonly logger: Logger;
@@ -32,32 +28,16 @@ interface GeoTarget {
 }
 
 export function createGeoTask(deps: GeoTaskDeps): ScheduledTask {
-    // Enabled without a lookup is a wiring bug: fail fast at construction rather than at the first tick.
-    if (deps.enabled && deps.geoLookup === null) {
-        throw new Error('geo task enabled without a geoLookup');
-    }
-    if (!deps.enabled) {
-        deps.logger.warn(
-            { module: 'geo', data: { reason: 'disabled' } },
-            'geo refresh disabled: no MaxMind credentials configured',
-        );
-    }
-
     return {
         name: 'geo-refresh',
         intervalMs: deps.intervalMs,
-        runOnStart: deps.enabled,
+        runOnStart: true,
         run: (ctx) => runGeoRefresh(deps, ctx),
     };
 }
 
 async function runGeoRefresh(deps: GeoTaskDeps, ctx: TaskContext): Promise<void> {
-    // The scheduler still ticks a disabled task on its interval; the run is the authoritative gate.
-    const geoLookup = deps.geoLookup;
-    if (!deps.enabled || geoLookup === null) {
-        return;
-    }
-
+    const geoLookup = createRunCachedGeoLookup(deps.geoLookup);
     const now = deps.now();
     const stalenessCutoff = new Date(now.getTime() - deps.stalenessDays * MILLIS_PER_DAY);
     const recencyCutoff = new Date(now.getTime() - deps.recencyMs);
@@ -163,6 +143,21 @@ function emitStoreFailed(deps: GeoTaskDeps, target: GeoTarget, at: Date, err: Er
             reason: GeoRefreshRejectedReason.storeFailed,
         }),
     );
+}
+
+function createRunCachedGeoLookup(inner: GeoLookup): GeoLookup {
+    const byIp = new Map<string, Promise<GeoLookupResult>>();
+    return {
+        lookup(ip) {
+            const cached = byIp.get(ip);
+            if (cached !== undefined) {
+                return cached;
+            }
+            const result = inner.lookup(ip);
+            byIp.set(ip, result);
+            return result;
+        },
+    };
 }
 
 /** A counting semaphore bounding concurrent lookups. Local copy of the xrpl crawl semaphore, which is

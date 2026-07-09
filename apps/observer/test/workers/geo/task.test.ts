@@ -79,12 +79,15 @@ function scriptedLookup(script: (ip: string) => GeoLookupResult): { lookup: GeoL
 
 function baseDeps(over: Partial<GeoTaskDeps>): GeoTaskDeps {
     return {
-        enabled: true,
         intervalMs: 60_000,
         stalenessDays: 7,
         recencyMs: 3_600_000,
         concurrency: 4,
-        geoLookup: null,
+        geoLookup: {
+            async lookup() {
+                return { kind: 'not-found' };
+            },
+        },
         store: makeStore({}).store,
         writer: makeWriter().writer,
         logger: silentLogger,
@@ -103,26 +106,12 @@ const reasonsOf = (events: readonly Fact[]): string[] =>
         .map((e) => String(e.payload.reason));
 
 describe('createGeoTask', () => {
-    it('throws at construction when enabled without a geoLookup', () => {
-        expect(() => createGeoTask(baseDeps({ enabled: true, geoLookup: null }))).toThrow(/geoLookup/);
-    });
-
-    it('is disabled with runOnStart false and does not load targets or look up', async () => {
-        const { store, calls } = makeStore({ targets: [{ nodePublicKey: nodeKey(1), ip: '1.1.1.1' }] });
-        const { lookup, ips } = scriptedLookup(() => ({ kind: 'not-found' }));
-        const task = createGeoTask(baseDeps({ enabled: false, geoLookup: lookup, store }));
-
-        expect(task.runOnStart).toBe(false);
-        await task.run(ctx());
-        expect(calls.loadArgs).toHaveLength(0);
-        expect(ips).toHaveLength(0);
-    });
-
     it('computes stalenessCutoff and recencyCutoff from injected now', async () => {
         const { store, calls } = makeStore({ targets: [] });
         const { lookup } = scriptedLookup(() => ({ kind: 'not-found' }));
         const task = createGeoTask(baseDeps({ geoLookup: lookup, store, stalenessDays: 7, recencyMs: 3_600_000 }));
 
+        expect(task.runOnStart).toBe(true);
         await task.run(ctx());
         expect(calls.loadArgs).toHaveLength(1);
         expect(calls.loadArgs[0]).toEqual({
@@ -162,6 +151,27 @@ describe('createGeoTask', () => {
         expect(calls.recorded[0]).toMatchObject({ nodePublicKey: key, ip: '9.9.9.9', lat: 1, lon: 2, observedAt: now() });
         expect(calls.checked).toEqual([{ nodePublicKey: key, checkedAt: now() }]);
         expect(events).toHaveLength(0);
+    });
+
+    it('deduplicates duplicate IP lookups within one refresh run', async () => {
+        const first = nodeKey(7);
+        const second = nodeKey(8);
+        const { store, calls } = makeStore({
+            targets: [
+                { nodePublicKey: first, ip: '9.9.9.9' },
+                { nodePublicKey: second, ip: '9.9.9.9' },
+            ],
+        });
+        const { lookup, ips } = scriptedLookup(() => ({
+            kind: 'found',
+            reading: { lat: 1, lon: 2, country: 'US', countryCode: 'US', region: 'OR', regionCode: 'OR' },
+        }));
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, concurrency: 2 }));
+
+        await task.run(ctx());
+        expect(ips).toEqual(['9.9.9.9']);
+        expect(calls.recorded.map((o) => o.nodePublicKey)).toEqual([first, second]);
+        expect(calls.checked).toHaveLength(2);
     });
 
     it('emits store_failed on recordNodeGeo failure and still marks checked', async () => {

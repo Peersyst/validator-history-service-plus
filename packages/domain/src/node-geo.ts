@@ -6,7 +6,7 @@ import type { NodePublicKey } from './values/node-public-key.ts';
  * One GeoIP reading resolved for a node at one crawl. Keys on canonical `NodePublicKey`, never
  * validator identity. `ip` is the crawled IP the reading was resolved from: connection context, never
  * identity. The adapter is responsible for never producing an observation without `lat`/`lon` (the
- * persisted columns are not null); `country`/`region` fields are null when MaxMind did not resolve them.
+ * persisted columns are not null); `country`/`region` fields are null when GeoIP did not resolve them.
  */
 export interface NodeGeoObservation {
     readonly nodePublicKey: NodePublicKey;
@@ -24,7 +24,7 @@ export interface NodeGeoObservation {
 export type NodeGeoLatest = Omit<NodeGeoObservation, 'nodePublicKey' | 'observedAt'> | null;
 
 /**
- * Coordinate epsilon in degrees (~11 m at the equator). MaxMind can return slightly different floats
+ * Coordinate epsilon in degrees (~11 m at the equator). GeoIP can return slightly different floats
  * for the same place across lookups, so coordinate drift within this bound is floating noise, not a
  * change, and must not append a spurious row.
  */

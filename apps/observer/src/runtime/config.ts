@@ -55,8 +55,6 @@ export interface Config {
     probeTargetRecencyMs: number; // PROBE_TARGET_RECENCY_MS (default 3 * crawlIntervalMs)
     probeReconcileIntervalMs: number; // PROBE_RECONCILE_INTERVAL_MS (default crawlIntervalMs)
     probeHotWindowMs: number; // PROBE_HOT_WINDOW_MS (default 3600000), raw node_probe retained-raw window
-    maxmindUser: string | null; // MAXMIND_USER (empty/absent self-disables geo)
-    maxmindKey: string | null; // MAXMIND_KEY (empty/absent self-disables geo)
     geoRefreshIntervalMs: number; // GEO_REFRESH_INTERVAL_MS (default 3600000)
     geoStalenessDays: number; // GEO_STALENESS_DAYS (default 6)
     geoTargetRecencyMs: number; // GEO_TARGET_RECENCY_MS (default 3 * crawlIntervalMs)
@@ -166,13 +164,6 @@ function parseOptionalNonNegativeInt(name: string, value: string | undefined, fa
         throw new Error(`Invalid ${name} '${value}', expected a non-negative integer`);
     }
     return parsed;
-}
-
-// Undefined, empty, and whitespace-only all map to null. Geo credentials use this so an absent or blank
-// MaxMind user/key self-disables geo (null) rather than failing startup, unlike the numeric knobs.
-function parseOptionalString(value: string | undefined): string | null {
-    const trimmed = value?.trim();
-    return trimmed === undefined || trimmed === '' ? null : trimmed;
 }
 
 function defaultNetworkId(network: string): number | null {
@@ -526,8 +517,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             crawlIntervalMs,
         ),
         probeHotWindowMs: parsePositiveInt('PROBE_HOT_WINDOW_MS', env.PROBE_HOT_WINDOW_MS, 3600000),
-        maxmindUser: parseOptionalString(env.MAXMIND_USER),
-        maxmindKey: parseOptionalString(env.MAXMIND_KEY),
         geoRefreshIntervalMs: parsePositiveInt('GEO_REFRESH_INTERVAL_MS', env.GEO_REFRESH_INTERVAL_MS, 3600000),
         geoStalenessDays: parsePositiveInt('GEO_STALENESS_DAYS', env.GEO_STALENESS_DAYS, 6),
         geoTargetRecencyMs: parsePositiveInt('GEO_TARGET_RECENCY_MS', env.GEO_TARGET_RECENCY_MS, 3 * crawlIntervalMs),

@@ -60,8 +60,6 @@ describe('config', () => {
         expect(config.probeTargetRecencyMs).toBe(3 * 120000);
         expect(config.probeReconcileIntervalMs).toBe(120000);
         expect(config.probeHotWindowMs).toBe(3600000);
-        expect(config.maxmindUser).toBeNull();
-        expect(config.maxmindKey).toBeNull();
         expect(config.geoRefreshIntervalMs).toBe(3600000);
         expect(config.geoStalenessDays).toBe(6);
         expect(config.geoTargetRecencyMs).toBe(3 * 120000);
@@ -119,22 +117,6 @@ describe('config', () => {
         expect(() => loadConfig({ ...baseEnv, GEO_CONCURRENCY: '1.5' })).toThrow(/Invalid GEO_CONCURRENCY/);
     });
 
-    it('self-disables geo (null credentials) for absent, empty, or whitespace MaxMind values without throwing', () => {
-        expect(loadConfig({ ...baseEnv }).maxmindUser).toBeNull();
-        const empty = loadConfig({ ...baseEnv, MAXMIND_USER: '', MAXMIND_KEY: '   ' });
-        expect(empty.maxmindUser).toBeNull();
-        expect(empty.maxmindKey).toBeNull();
-    });
-
-    it('trims and keeps MaxMind credentials only when both are present (geo enabled iff both set)', () => {
-        const enabled = loadConfig({ ...baseEnv, MAXMIND_USER: '  user123 ', MAXMIND_KEY: ' key456 ' });
-        expect(enabled.maxmindUser).toBe('user123');
-        expect(enabled.maxmindKey).toBe('key456');
-        // The enabled expression main.ts uses is (user !== null && key !== null); one missing credential disables.
-        const onlyUser = loadConfig({ ...baseEnv, MAXMIND_USER: 'user123' });
-        expect(onlyUser.maxmindUser).toBe('user123');
-        expect(onlyUser.maxmindKey).toBeNull();
-    });
 
     it('parses comma-separated stream ports and protocols', () => {
         const config = loadConfig({ ...baseEnv, STREAM_WS_PORTS: '443, 51233', STREAM_WS_PROTOCOLS: 'wss' });
