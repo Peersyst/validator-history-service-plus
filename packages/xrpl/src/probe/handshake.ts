@@ -60,14 +60,14 @@ export function buildUpgradeRequest(args: {
 /** Result of parsing the peer's handshake response head. */
 export type HandshakeOutcome =
     | { readonly kind: 'accepted'; readonly serverPublicKey: NodePublicKey }
-    | { readonly kind: 'peer-full'; readonly peerIps: readonly string[] }
+    | { readonly kind: 'peer-full' }
     | { readonly kind: 'rejected'; readonly reason: string };
 
 /**
  * Parse the response head. On 101 the server `Public-Key` must equal `expectedKey` and the response
  * `Session-Signature` must verify over the same mix; any failure is `rejected` with reason
- * `identity_mismatch`, so a success RTT is never attributed to the wrong node. HTTP 503 is `peer-full`
- * with any advertised `peer-ips`; every other status is `rejected`.
+ * `identity_mismatch`, so a success RTT is never attributed to the wrong node. HTTP 503 is `peer-full`,
+ * every other status is `rejected`.
  */
 export function parseHandshakeResponse(args: {
     readonly responseHead: string;
@@ -81,7 +81,8 @@ export function parseHandshakeResponse(args: {
     }
     const { statusCode, headers } = parsed;
     if (statusCode === 503) {
-        return { kind: 'peer-full', peerIps: parsePeerIps(headers['peer-ips']) };
+        // Ignore the peer-ips rippled redirects us to in the 503 body, they overlap with our own crawl.
+        return { kind: 'peer-full' };
     }
     if (statusCode !== 101) {
         return { kind: 'rejected', reason: `http_${statusCode}` };
@@ -171,14 +172,3 @@ function parseResponseHead(responseHead: string): { readonly statusCode: number;
 }
 
 type HeaderMap = Record<string, string>;
-
-/** Parse a comma-separated `Peer-IPs` header value into a trimmed, non-empty list. */
-function parsePeerIps(value: string | undefined): readonly string[] {
-    if (value === undefined) {
-        return [];
-    }
-    return value
-        .split(',')
-        .map((entry) => entry.trim())
-        .filter((entry) => entry.length > 0);
-}

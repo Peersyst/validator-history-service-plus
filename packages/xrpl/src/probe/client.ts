@@ -6,7 +6,8 @@ import * as tls from 'node:tls';
 import { encodeNodePublic } from 'ripple-address-codec';
 import type { NodePublicKey } from '@vhs-plus/domain';
 import { buildUpgradeRequest, computeSessionSignature, parseHandshakeResponse, type HandshakeKeypair } from './handshake.ts';
-import { decodeFrame, encodePingFrame, encodePongFrame, PT_PING, PT_PONG } from './frame.ts';
+import { encodePingFrame, encodePongFrame } from './frame.ts';
+import { createFrameReader, type FrameReader } from './frame-reader.ts';
 
 /** TCP or TLS connection failed before an accepted handshake. */
 export class ProbeConnectError extends Error {
@@ -113,7 +114,7 @@ class PeerProbeAttempt {
     private connectTimer: NodeJS.Timeout | undefined;
     private handshakeTimer: NodeJS.Timeout | undefined;
     private responseBuffer = Buffer.alloc(0);
-    private frameBuffer = Buffer.alloc(0);
+    private frameReader: FrameReader | undefined;
     private finished: Uint8Array = Buffer.alloc(0);
     private peerFinished: Uint8Array = Buffer.alloc(0);
     private seq = 0;
@@ -198,8 +199,9 @@ class PeerProbeAttempt {
             return;
         }
         if (this.phase === 'upgraded') {
-            this.frameBuffer = Buffer.concat([this.frameBuffer, chunk]);
-            this.processFrames();
+            // Stream-drain: the reader skips large peer frames without buffering and surfaces pongs
+            // immediately. It never awaits Postgres, so this data handler stays cheap and non-blocking.
+            this.frameReader?.push(chunk);
         }
     };
 
@@ -223,11 +225,18 @@ class PeerProbeAttempt {
             this.clearTimers();
             this.settled = true;
             this.phase = 'upgraded';
+            this.frameReader = createFrameReader({
+                // rippled disconnects an unanswered ping after ~60s, so reply with the same seq.
+                onPing: (seq) => this.socket.write(encodePongFrame(seq)),
+                onPong: (seq) => this.pongCb(seq),
+                onError: (err) => this.handleProtocolError(err),
+            });
             this.args.signal.removeEventListener('abort', this.handleAbort);
             this.resolve(this.connectedProbe());
             // Frame bytes that trailed the response head are the start of the post-upgrade stream.
-            this.frameBuffer = Buffer.from(rest);
-            this.processFrames();
+            if (rest.length > 0) {
+                this.frameReader.push(Buffer.from(rest));
+            }
             return;
         }
         if (outcome.kind === 'peer-full') {
@@ -235,32 +244,6 @@ class PeerProbeAttempt {
             return;
         }
         this.failHandshake(new ProbeHandshakeError(outcome.reason, `handshake rejected: ${outcome.reason}`));
-    }
-
-    private processFrames(): void {
-        try {
-            for (;;) {
-                const decoded = decodeFrame(this.frameBuffer);
-                if (decoded.kind === 'need-more') {
-                    return;
-                }
-                const consumed = decoded.bytesConsumed ?? 0;
-                if (consumed <= 0) {
-                    return;
-                }
-                this.frameBuffer = this.frameBuffer.subarray(consumed);
-                if (decoded.kind === 'ping' && decoded.seq !== null) {
-                    if (decoded.pingType === PT_PING) {
-                        // rippled disconnects an unanswered ping after ~60s, so reply with the same seq.
-                        this.socket.write(encodePongFrame(decoded.seq));
-                    } else if (decoded.pingType === PT_PONG) {
-                        this.pongCb(decoded.seq);
-                    }
-                }
-            }
-        } catch (error) {
-            this.handleProtocolError(error instanceof Error ? error : new Error(String(error)));
-        }
     }
 
     private handleProtocolError(err: Error): void {

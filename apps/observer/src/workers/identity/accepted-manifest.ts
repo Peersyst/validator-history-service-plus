@@ -19,9 +19,9 @@ interface FactSink {
  * attribution. Any other fact is enqueued unchanged, so per-fact callers need no manifest
  * special-casing of their own.
  *
- * The same invariant has a second, transactional owner: the UNL snapshot path (writeSnapshot in
+ * The same rule has a second, transactional owner: the UNL snapshot path (writeSnapshot in
  * workers/unl/task.ts) warms the cache only after its store write succeeds. Reordering either side
- * breaks the invariant, keep both in mind.
+ * breaks the rule, keep both in mind.
  */
 export function enqueueFactThenWarmCache(writer: FactSink, cache: ManifestCacheSink, fact: Fact): void {
     writer.enqueue(fact);

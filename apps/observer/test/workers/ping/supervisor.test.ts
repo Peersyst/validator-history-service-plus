@@ -129,8 +129,6 @@ function baseDeps(over: Partial<ProbeSupervisorDeps>): ProbeSupervisorDeps {
         random: () => 0.5, // midpoint jitter -> delay === pingIntervalMs unless overridden
         pingIntervalMs: 15_000,
         pongTimeoutMs: 1_000,
-        connectTimeoutMs: 5_000,
-        handshakeTimeoutMs: 5_000,
         maxConnections: 100,
         connectCooldownMs: 900_000,
         targetRecencyMs: 3_600_000,

@@ -85,7 +85,7 @@ function validationPublicKeyAsMasterKey(raw: RawValidationMessage): ValidatorMas
 // Attribute to the master proven by verified evidence (the signing-key cache or a verified manifest).
 // A valid wire master_key that diverges from it only feeds the post-dedup mismatch diagnostic, never
 // the attribution; a null, invalid, or matching claim yields a clean accept. Shared by the cache and
-// manifest branches so the "verified evidence wins, the claim only annotates" invariant cannot diverge
+// manifest branches so the "verified evidence wins, the claim only annotates" rule cannot diverge
 // between them.
 function acceptWithVerifiedMaster(raw: RawValidationMessage, verifiedMasterKey: ValidatorMasterPublicKey): Attribution {
     if (raw.masterKey !== null) {

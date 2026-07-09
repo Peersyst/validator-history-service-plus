@@ -73,7 +73,7 @@ export const nodeState = pgTable(
 // One current coverage row per node (updated in place every crawl) plus a new row per prune event.
 // `oldest_ledger`/`ledger_ranges` define the epoch. `newest_ledger`/`ledger_count`/`last_seen_at`
 // are refreshed in place and carry the liveness signal. The partial unique index enforces one open
-// row per node, the same one-open-row invariant `negative_unl` uses.
+// row per node, the same one-open-row rule `negative_unl` uses.
 export const nodeCoverage = pgTable(
     'node_coverage',
     {
@@ -105,7 +105,7 @@ export const nodeCoverage = pgTable(
     ],
 );
 
-// One interval row per usable WebSocket connection to a node. The open-session invariant is keyed
+// One interval row per usable WebSocket connection to a node. The open-session rule is keyed
 // by canonical node public key. `endpoint_url` is connection context only, never identity. Open
 // rows have `closed_at`, `close_reason`, and `close_code` all null. Closed rows always carry a
 // reason from the fixed vocabulary: 'close', 'error', 'observer_shutdown', 'observer_restart',

@@ -34,7 +34,7 @@ export function parseLedgerHash(input: unknown): Result<LedgerHash, InvalidLedge
         return Result.err(invalidLedgerHash(input, 'invalid_format'));
     }
 
-    // SAFETY: canonicalLedgerHashPattern establishes the LedgerHash invariant before casting.
+    // SAFETY: canonicalLedgerHashPattern establishes the LedgerHash rule before casting.
     return Result.ok(input as LedgerHash);
 }
 

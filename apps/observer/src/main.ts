@@ -145,8 +145,6 @@ async function main(): Promise<void> {
         now,
         pingIntervalMs: config.probePingIntervalMs,
         pongTimeoutMs: config.probePongTimeoutMs,
-        connectTimeoutMs: config.probeConnectTimeoutMs,
-        handshakeTimeoutMs: config.probeHandshakeTimeoutMs,
         maxConnections: config.probeMaxConnections,
         connectCooldownMs: config.probeConnectCooldownMs,
         targetRecencyMs: config.probeTargetRecencyMs,

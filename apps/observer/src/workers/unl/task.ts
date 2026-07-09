@@ -114,7 +114,7 @@ async function writeSnapshot(
         'unl snapshot recorded',
     );
     // Accept-then-warm, transactional flavor: the cache warms only after the snapshot write above
-    // returned ok, and the early return on error skips it. Same invariant as enqueueFactThenWarmCache
+    // returned ok, and the early return on error skips it. Same rule as enqueueFactThenWarmCache
     // in workers/identity/accepted-manifest.ts, which owns it for the queued-fact paths.
     for (const entry of snapshot.entries) {
         if (entry.manifest === null) {

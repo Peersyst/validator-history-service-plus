@@ -10,9 +10,16 @@ export const PT_PING = 0;
 export const PT_PONG = 1;
 
 /** The 6-byte uncompressed XRPL peer frame header: 4-byte payload length + 2-byte message type. */
-const HEADER_BYTES = 6;
+export const HEADER_BYTES = 6;
 /** High bit of the first length byte flags a compressed frame; we never advertise compression. */
 const COMPRESSED_FLAG = 0x80;
+/**
+ * rippled's `parseMessageHeader` accepts an uncompressed frame only when `(byte0 & 0xFC) == 0`: the top
+ * 6 header bits are reserved and must be zero. The low 26 bits are the payload length, so a valid
+ * uncompressed frame is always under `kMaximumMessageSize` (64 MiB); a set reserved bit is corruption
+ * or a lost frame boundary, not a real length.
+ */
+const RESERVED_HEADER_BITS = 0xfc;
 
 /** A malformed or unsupported (e.g. compressed) probe frame. Thrown from {@link decodeFrame}. */
 export class ProbeFrameError extends Error {
@@ -48,21 +55,42 @@ export type DecodedFrame =
     | { readonly kind: 'need-more' };
 
 /**
+ * Parse a 6-byte uncompressed frame header (`buf` must hold at least {@link HEADER_BYTES}) into its
+ * payload length and message type. Throws {@link ProbeFrameError} on a compressed frame (high bit of
+ * byte 0, per rippled `parseMessageHeader`, which switches to a 10-byte compressed header we never
+ * negotiate) and on any frame whose reserved top 6 header bits are not all zero. Rejecting the reserved
+ * bits rather than masking them turns a lost frame boundary into a clean protocol error the caller can
+ * close and retry on, instead of silently reading a garbage length. Because the 26-bit length cannot
+ * express 64 MiB or more, a header that survives this check is always under rippled's
+ * `kMaximumMessageSize`; anything larger necessarily sets a reserved bit and is rejected here.
+ */
+export function parseFrameHeader(buf: Buffer): { readonly payloadLength: number; readonly messageType: number } {
+    const flags = buf.readUInt8(0);
+    if ((flags & COMPRESSED_FLAG) !== 0) {
+        throw new ProbeFrameError('compressed frame received but compression is not advertised');
+    }
+    if ((flags & RESERVED_HEADER_BITS) !== 0) {
+        throw new ProbeFrameError('invalid uncompressed frame header: reserved length bits set');
+    }
+    // Reserved top 6 bits verified zero above, so the full 32-bit read is the 26-bit payload length.
+    const payloadLength = buf.readUInt32BE(0);
+    const messageType = buf.readUInt16BE(4);
+    return { payloadLength, messageType };
+}
+
+/**
  * Decode one frame from the front of `buf`. Returns `bytesConsumed` on `ping`/`other` so the caller can
  * advance its read buffer; `need-more` when the header or payload is not fully buffered yet. Throws
- * {@link ProbeFrameError} on a compressed frame (high bit set) since compression is never advertised.
- * `TMPing` is decoded by scanning protobuf fields by tag, tolerating and skipping unknown fields.
+ * {@link ProbeFrameError} via {@link parseFrameHeader} on a compressed or reserved-bit header. `TMPing`
+ * is decoded by scanning protobuf fields by tag, tolerating and skipping unknown fields. This buffers a
+ * whole frame before yielding; the post-upgrade probe stream is drained incrementally by the streaming
+ * frame reader instead, so this stays a pure single-frame codec for tests and one-shot decoding.
  */
 export function decodeFrame(buf: Buffer): DecodedFrame & { readonly bytesConsumed?: number } {
     if (buf.length < HEADER_BYTES) {
         return { kind: 'need-more' };
     }
-    if ((buf.readUInt8(0) & COMPRESSED_FLAG) !== 0) {
-        throw new ProbeFrameError('compressed frame received but compression is not advertised');
-    }
-    // Only the low 26 bits are the payload length; the top 6 bits are flags (all zero when uncompressed).
-    const payloadLength = buf.readUInt32BE(0) & 0x03ffffff;
-    const messageType = buf.readUInt16BE(4);
+    const { payloadLength, messageType } = parseFrameHeader(buf);
     const frameLength = HEADER_BYTES + payloadLength;
     if (buf.length < frameLength) {
         return { kind: 'need-more' };
@@ -76,7 +104,7 @@ export function decodeFrame(buf: Buffer): DecodedFrame & { readonly bytesConsume
 }
 
 /** Read `TMPing.type` (field 1) and `TMPing.seq` (field 2), skipping unknown fields (forward-compatible). */
-function decodeTMPing(payload: Buffer): { readonly pingType: 0 | 1; readonly seq: number | null } {
+export function decodeTMPing(payload: Buffer): { readonly pingType: 0 | 1; readonly seq: number | null } {
     let offset = 0;
     let pingType: 0 | 1 = PT_PING;
     let seq: number | null = null;

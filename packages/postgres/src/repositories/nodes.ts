@@ -261,7 +261,7 @@ export async function recordNodeProbes(
  * deployment owns the database and the supervisor never opens a node already in its active map.
  * Without closing the stale row, a lost close would block that node's reconnection until observer
  * restart. The superseded id is returned so the caller can log and emit a diagnostic event. The
- * partial unique index stays the invariant backstop inside the transaction.
+ * partial unique index stays the integrity backstop inside the transaction.
  */
 export async function openNodeConnectionSession(
     db: Db,

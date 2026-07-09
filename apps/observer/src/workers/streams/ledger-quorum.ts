@@ -55,7 +55,7 @@ export interface LedgerQuorum {
      * outside the hot window can ever reach the ledger-range partitioned table and target a partition the
      * observer must not create. `'no_agreed_ledger_index'` before any quorum forms (reachable, brief at
      * startup), `'outside_hot_window'` outside `[agreed - hotWindowLedgers, agreed + slack]` (reachable
-     * only if the converter pre-filter regresses or the config invariant lag <= hotWindow changes),
+     * only if the converter pre-filter regresses or the config rule lag <= hotWindow changes),
      * `'admitted'` otherwise.
      */
     admitValidation(ledgerIndex: number): 'admitted' | 'no_agreed_ledger_index' | 'outside_hot_window';
@@ -143,7 +143,7 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
             ) {
                 // Backstop verdict: unreachable under any legal config. The converter pre-filter already
                 // dropped anything below agreed - lag (config pins lag <= hotWindow) or above agreed +
-                // slack, so this fires only if that pre-filter regresses or the config invariant changes.
+                // slack, so this fires only if that pre-filter regresses or the config rule changes.
                 return 'outside_hot_window';
             }
             return 'admitted';

@@ -104,6 +104,14 @@ function harness(opts: { connectTimeoutMs?: number; handshakeTimeoutMs?: number 
     return { connect: () => client.connect(args), args, socketRef, accepted101, responseWith };
 }
 
+/** Build a 6-byte peer-frame header for a message type and payload length. */
+function frameHeader(messageType: number, payloadLength: number): Buffer {
+    const header = Buffer.alloc(6);
+    header.writeUInt32BE(payloadLength, 0);
+    header.writeUInt16BE(messageType, 4);
+    return header;
+}
+
 describe('createXrplPeerProbeClient', () => {
     it('resolves ConnectedPeerProbe on a scripted 101 and pings/pongs', async () => {
         const h = harness();
@@ -134,6 +142,55 @@ describe('createXrplPeerProbeClient', () => {
 
         socket.receive(encodePingFrame(9));
         expect(socket.writes.at(-1)).toEqual(encodePongFrame(9));
+    });
+
+    it('decodes a pong and answers an inbound ptPING that trail a huge skipped non-ping frame', async () => {
+        const h = harness();
+        const promise = h.connect();
+        const socket = h.socketRef.socket!;
+        socket.secureConnect();
+        socket.receive(h.accepted101);
+        const probe = await promise;
+
+        const pongs: number[] = [];
+        probe.onPong((seq) => pongs.push(seq));
+        const seq = probe.ping();
+        const writesAfterPing = socket.writes.length;
+
+        // A rippled peer's large post-upgrade frame arrives first, split across chunks, then the pong for
+        // our ping and an inbound ptPING. The old whole-frame buffering held these behind the big frame
+        // (and burned the event loop copying it); the streaming reader must surface both immediately.
+        const bigLen = 5 * 1024 * 1024;
+        socket.receive(frameHeader(2, bigLen));
+        const filler = Buffer.alloc(64 * 1024);
+        for (let sent = 0; sent < bigLen; sent += filler.length) {
+            const take = Math.min(filler.length, bigLen - sent);
+            socket.receive(take === filler.length ? filler : filler.subarray(0, take));
+        }
+        socket.receive(encodePongFrame(seq));
+        socket.receive(encodePingFrame(3));
+
+        expect(pongs).toEqual([seq]);
+        // The only write after our ping is the ptPONG reply to the inbound ptPING, nothing buffered or lost.
+        expect(socket.writes.at(-1)).toEqual(encodePongFrame(3));
+        expect(socket.writes.length).toBe(writesAfterPing + 1);
+    });
+
+    it('tears down the socket and reports onError on a compressed post-upgrade frame', async () => {
+        const h = harness();
+        const promise = h.connect();
+        const socket = h.socketRef.socket!;
+        socket.secureConnect();
+        socket.receive(h.accepted101);
+        const probe = await promise;
+
+        let error: Error | undefined;
+        probe.onError((err) => {
+            error = err;
+        });
+        socket.receive(Buffer.from([0x80, 0x00, 0x00, 0x04, 0x00, 0x03, 0x08, 0x00, 0x10, 0x00]));
+        expect(error).toBeInstanceOf(Error);
+        expect(socket.destroyed).toBe(true);
     });
 
     it('rejects ProbeConnectError on connect timeout', async () => {

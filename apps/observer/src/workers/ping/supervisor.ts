@@ -25,8 +25,6 @@ export interface ProbeSupervisorDeps {
     readonly random?: () => number;
     readonly pingIntervalMs: number;
     readonly pongTimeoutMs: number;
-    readonly connectTimeoutMs: number;
-    readonly handshakeTimeoutMs: number;
     readonly maxConnections: number;
     readonly connectCooldownMs: number;
     readonly targetRecencyMs: number;
@@ -68,8 +66,7 @@ interface ProbeEntry {
  * (`idle | connecting | active | cooldown`), mirroring the stream supervisor. It loads recent direct
  * endpoints, opens persistent peer-protocol connections, pings each on a jittered interval, and emits
  * every probe outcome as a droppable `node_probe` sample fact through the writer queue. No socket
- * callback ever awaits Postgres (invariant 2): pong/close/error handlers only touch in-memory state and
- * enqueue.
+ * callback ever awaits Postgres: pong/close/error handlers only touch in-memory state and enqueue.
  */
 export class ProbeSupervisor implements Component {
     readonly name = 'probe-supervisor';

@@ -104,7 +104,7 @@ export const unlListEntry = pgTable(
 );
 
 // A validator appears at most once in the on-ledger NegativeUNL object, so at most one interval
-// may be open at a time. The partial unique index enforces that invariant and lets the writer
+// may be open at a time. The partial unique index enforces that rule and lets the writer
 // close the open interval by (validator) alone.
 export const negativeUnl = pgTable(
     'negative_unl',

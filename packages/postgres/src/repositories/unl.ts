@@ -136,7 +136,7 @@ export async function openNegativeUnl(db: Db, rows: NegativeUnlInsert[]): Promis
         .onConflictDoNothing({ target: [negativeUnl.validatorMasterKey, negativeUnl.disabledFromIndex] });
 }
 
-// Closes the validator's single open interval. The one-open invariant makes from_index unnecessary.
+// Closes the validator's single open interval. The one-open rule makes from_index unnecessary.
 export async function closeNegativeUnl(
     db: Db,
     args: Pick<NegativeUnlInsert, 'validatorMasterKey'> & { disabledToIndex: number; disabledToTime: Date | null },

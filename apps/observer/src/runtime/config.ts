@@ -65,7 +65,7 @@ export interface Config {
 
 const DEFAULT_DATABASE_URL = 'postgres://vhs:vhs@localhost:55432/vhs_plus';
 
-// Floor for the raw validation hot window, in ledgers. See the validation in loadConfig for the invariant.
+// Floor for the raw validation hot window, in ledgers. See the validation in loadConfig for the rule.
 const VALIDATION_HOT_WINDOW_MIN_LEDGERS = 1024;
 
 // A genuinely absent variable keeps its default (dev convenience). A present-but-empty or whitespace
@@ -384,7 +384,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         validationHotWindowLedgers < VALIDATION_HOT_WINDOW_MIN_LEDGERS ||
         validationHotWindowLedgers % VALIDATION_PARTITION_LEDGERS !== 0
     ) {
-        // Two invariants guard compaction correctness. Alignment: a window that is not a multiple of the
+        // Two rules guard compaction correctness. Alignment: a window that is not a multiple of the
         // partition size would place its lower edge inside a partition, so compaction could not drop a
         // fully-aged partition without cutting into still-hot data. Floor: hourly rollups only compact a
         // clock hour once the retained raw span (window to 2x window) fully covers it, so the span must
@@ -426,6 +426,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     const unlPublishers = parseUnlPublishers(env.UNL_PUBLISHERS, network);
     // Hoisted because probe/geo target-recency and probe reconcile defaults derive from the crawl cadence.
     const crawlIntervalMs = parsePositiveInt('CRAWL_INTERVAL_MS', env.CRAWL_INTERVAL_MS, 120000);
+    // Hoisted to cross-check: a pong must be able to time out before the node's next ping, so each ping
+    // records its own outcome instead of leaving in-flight pings to pile up on one connection.
+    const probePingIntervalMs = parsePositiveInt('PROBE_PING_INTERVAL_MS', env.PROBE_PING_INTERVAL_MS, 15000);
+    const probePongTimeoutMs = parsePositiveInt('PROBE_PONG_TIMEOUT_MS', env.PROBE_PONG_TIMEOUT_MS, 10000);
+    if (probePongTimeoutMs >= probePingIntervalMs) {
+        throw new Error(
+            `Invalid PROBE_PONG_TIMEOUT_MS '${probePongTimeoutMs}', must be less than PROBE_PING_INTERVAL_MS '${probePingIntervalMs}' so a pong times out before the next ping`,
+        );
+    }
 
     return {
         network,
@@ -500,8 +509,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             env.LEDGER_STATE_RPC_TIMEOUT_MS,
             10000,
         ),
-        probePingIntervalMs: parsePositiveInt('PROBE_PING_INTERVAL_MS', env.PROBE_PING_INTERVAL_MS, 15000),
-        probePongTimeoutMs: parsePositiveInt('PROBE_PONG_TIMEOUT_MS', env.PROBE_PONG_TIMEOUT_MS, 10000),
+        probePingIntervalMs,
+        probePongTimeoutMs,
         probeConnectTimeoutMs: parsePositiveInt('PROBE_CONNECT_TIMEOUT_MS', env.PROBE_CONNECT_TIMEOUT_MS, 10000),
         probeHandshakeTimeoutMs: parsePositiveInt('PROBE_HANDSHAKE_TIMEOUT_MS', env.PROBE_HANDSHAKE_TIMEOUT_MS, 10000),
         probeMaxConnections: parsePositiveInt('PROBE_MAX_CONNECTIONS', env.PROBE_MAX_CONNECTIONS, 150),

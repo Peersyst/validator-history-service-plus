@@ -10,7 +10,7 @@ import { silentLogger } from '../../support/logger.ts';
 // The validation admission decision has two deliberate implementations: the converter pre-filter in
 // facts.ts (isStaleValidationLedger / isFarFutureValidationLedger, using validationMaxLedgerLag and
 // VALIDATION_AHEAD_SLACK_LEDGERS) and the partition-protection backstop admitValidation in
-// ledger-quorum.ts (using hotWindowLedgers and the same slack constant). A boot-time config invariant
+// ledger-quorum.ts (using hotWindowLedgers and the same slack constant). A boot-time config rule
 // (validationMaxLedgerLag <= hotWindowLedgers) keeps them consistent. This test sweeps ledger indexes
 // across both boundaries and asserts the converter admits a SUBSET of what the gate admits, so the gate
 // can never reject something the converter already let through.
@@ -79,7 +79,7 @@ function gateAdmits(ledgerIndex: number, agreedLedgerIndex: number, hotWindowLed
 
 const AGREED = 100_000;
 
-// Legal pairs under the config invariant validationMaxLedgerLag <= hotWindowLedgers, including the
+// Legal pairs under the config rule validationMaxLedgerLag <= hotWindowLedgers, including the
 // equal boundary where the two admission windows coincide.
 const legalPairs: ReadonlyArray<{ readonly lag: number; readonly hotWindow: number }> = [
     { lag: 1, hotWindow: 1 },
@@ -94,7 +94,7 @@ describe('validation admission window', () => {
     it.each(legalPairs)(
         'converter pre-filter admits a subset of admitValidation (lag=$lag, hotWindow=$hotWindow)',
         ({ lag, hotWindow }) => {
-            expect(lag).toBeLessThanOrEqual(hotWindow); // the config invariant this sweep assumes
+            expect(lag).toBeLessThanOrEqual(hotWindow); // the config rule this sweep assumes
 
             // Sweep well past both lower boundaries (agreed - hotWindow, agreed - lag) and the shared
             // upper boundary (agreed + slack).

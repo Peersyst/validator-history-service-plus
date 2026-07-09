@@ -132,17 +132,15 @@ describe('parseHandshakeResponse', () => {
         expect(outcome).toEqual({ kind: 'rejected', reason: 'identity_mismatch' });
     });
 
-    it('returns peer-full on 503 and parses peer-ips', () => {
+    it('returns peer-full on 503', () => {
         const { canonicalKey } = peerIdentity();
         const outcome = parseHandshakeResponse({
-            responseHead: response('HTTP/1.1 503 Service Unavailable', {
-                'Peer-IPs': '1.2.3.4:51235, 5.6.7.8:2459',
-            }),
+            responseHead: response('HTTP/1.1 503 Service Unavailable', {}),
             expectedKey: canonicalKey,
             finished,
             peerFinished,
         });
-        expect(outcome).toEqual({ kind: 'peer-full', peerIps: ['1.2.3.4:51235', '5.6.7.8:2459'] });
+        expect(outcome).toEqual({ kind: 'peer-full' });
     });
 
     it('rejects any other status', () => {

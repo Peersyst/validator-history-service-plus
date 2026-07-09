@@ -40,7 +40,7 @@ describe('lifecycle', () => {
     });
 
     it('stop isolates a throwing component and still stops the rest, resolving', async () => {
-        // The central shutdown invariant: the store, registered first, must close last even when
+        // The central shutdown ordering rule: the store, registered first, must close last even when
         // another component throws in stop. stop swallows the error per-component and resolves.
         const log: string[] = [];
         const throwingStop = (name: string): Component => ({

@@ -141,6 +141,15 @@ describe('config', () => {
         ).toThrow(/Invalid STREAM_ATTEMPT_BACKOFF_MAX_MS/);
     });
 
+    it('rejects a probe pong timeout at or above the ping interval', () => {
+        expect(() =>
+            loadConfig({ ...baseEnv, PROBE_PING_INTERVAL_MS: '10000', PROBE_PONG_TIMEOUT_MS: '10000' }),
+        ).toThrow(/Invalid PROBE_PONG_TIMEOUT_MS/);
+        expect(() =>
+            loadConfig({ ...baseEnv, PROBE_PING_INTERVAL_MS: '10000', PROBE_PONG_TIMEOUT_MS: '15000' }),
+        ).toThrow(/Invalid PROBE_PONG_TIMEOUT_MS/);
+    });
+
     it('parses network id and validation ledger lag filters', () => {
         const config = loadConfig({
             ...baseEnv,
