@@ -1,0 +1,264 @@
+import { describe, expect, it } from '@jest/globals';
+import {
+    Result,
+    nodePublicKeyToString,
+    parseNodePublicKey,
+    type NodeGeoObservation,
+    type NodePublicKey,
+} from '@vhs-plus/domain';
+import type { Fact } from '@vhs-plus/facts';
+import type { FactWriter } from '../../../src/writer/writer.ts';
+import type { GeoLookup, GeoLookupResult } from '../../../src/geo/geo-lookup.ts';
+import { createGeoTask, type GeoTaskDeps } from '../../../src/workers/geo/task.ts';
+import type { GeoStore, GeoStoreError } from '../../../src/workers/geo/store.ts';
+import { silentLogger } from '../../support/logger.ts';
+
+const now = (): Date => new Date('2026-07-09T12:00:00.000Z');
+
+function nodeKey(fill: number): NodePublicKey {
+    const bytes = new Uint8Array(33).fill(fill);
+    bytes[0] = 0x02;
+    const parsed = parseNodePublicKey(Buffer.from(bytes).toString('base64'));
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
+
+function storeError(): GeoStoreError {
+    return Object.assign(new Error('store fail'), { _tag: 'PostgresOperationFailed' as const });
+}
+
+interface StoreCalls {
+    readonly loadArgs: { stalenessCutoff: Date; recencyCutoff: Date }[];
+    readonly recorded: NodeGeoObservation[];
+    readonly checked: { nodePublicKey: NodePublicKey; checkedAt: Date }[];
+}
+
+function makeStore(opts: {
+    targets?: readonly { nodePublicKey: NodePublicKey; ip: string }[];
+    loadFails?: boolean;
+    recordFails?: boolean;
+    markFails?: boolean;
+}): { store: GeoStore; calls: StoreCalls } {
+    const calls: StoreCalls = { loadArgs: [], recorded: [], checked: [] };
+    const store: GeoStore = {
+        async loadGeoTargets(args) {
+            calls.loadArgs.push(args);
+            return opts.loadFails ? Result.err(storeError()) : Result.ok(opts.targets ?? []);
+        },
+        async recordNodeGeo(observation) {
+            calls.recorded.push(observation);
+            return opts.recordFails ? Result.err(storeError()) : Result.ok(undefined);
+        },
+        async markGeoChecked(args) {
+            calls.checked.push(args);
+            return opts.markFails ? Result.err(storeError()) : Result.ok(undefined);
+        },
+    };
+    return { store, calls };
+}
+
+function makeWriter(): { writer: FactWriter; events: Fact[] } {
+    const events: Fact[] = [];
+    return { writer: { enqueue: (fact) => events.push(fact) }, events };
+}
+
+function scriptedLookup(script: (ip: string) => GeoLookupResult): { lookup: GeoLookup; ips: string[] } {
+    const ips: string[] = [];
+    return {
+        lookup: {
+            async lookup(ip) {
+                ips.push(ip);
+                return script(ip);
+            },
+        },
+        ips,
+    };
+}
+
+function baseDeps(over: Partial<GeoTaskDeps>): GeoTaskDeps {
+    return {
+        enabled: true,
+        intervalMs: 60_000,
+        stalenessDays: 7,
+        recencyMs: 3_600_000,
+        concurrency: 4,
+        geoLookup: null,
+        store: makeStore({}).store,
+        writer: makeWriter().writer,
+        logger: silentLogger,
+        now,
+        ...over,
+    };
+}
+
+function ctx(signal = new AbortController().signal) {
+    return { task: 'geo-refresh', signal, logger: silentLogger };
+}
+
+const reasonsOf = (events: readonly Fact[]): string[] =>
+    events
+        .filter((e): e is Extract<Fact, { table: 'collector_event' }> => e.table === 'collector_event')
+        .map((e) => String(e.payload.reason));
+
+describe('createGeoTask', () => {
+    it('throws at construction when enabled without a geoLookup', () => {
+        expect(() => createGeoTask(baseDeps({ enabled: true, geoLookup: null }))).toThrow(/geoLookup/);
+    });
+
+    it('is disabled with runOnStart false and does not load targets or look up', async () => {
+        const { store, calls } = makeStore({ targets: [{ nodePublicKey: nodeKey(1), ip: '1.1.1.1' }] });
+        const { lookup, ips } = scriptedLookup(() => ({ kind: 'not-found' }));
+        const task = createGeoTask(baseDeps({ enabled: false, geoLookup: lookup, store }));
+
+        expect(task.runOnStart).toBe(false);
+        await task.run(ctx());
+        expect(calls.loadArgs).toHaveLength(0);
+        expect(ips).toHaveLength(0);
+    });
+
+    it('computes stalenessCutoff and recencyCutoff from injected now', async () => {
+        const { store, calls } = makeStore({ targets: [] });
+        const { lookup } = scriptedLookup(() => ({ kind: 'not-found' }));
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, stalenessDays: 7, recencyMs: 3_600_000 }));
+
+        await task.run(ctx());
+        expect(calls.loadArgs).toHaveLength(1);
+        expect(calls.loadArgs[0]).toEqual({
+            stalenessCutoff: new Date('2026-07-02T12:00:00.000Z'), // now - 7 days
+            recencyCutoff: new Date('2026-07-09T11:00:00.000Z'), // now - 1 hour
+        });
+    });
+
+    it('emits load_failed and starts no lookups when target load fails', async () => {
+        const { store } = makeStore({ loadFails: true });
+        const { lookup, ips } = scriptedLookup(() => ({ kind: 'not-found' }));
+        const { writer, events } = makeWriter();
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
+
+        await task.run(ctx());
+        expect(ips).toHaveLength(0);
+        expect(reasonsOf(events)).toEqual(['load_failed']);
+        const [event] = events;
+        if (event === undefined || event.table !== 'collector_event') {
+            throw new Error('expected a collector_event');
+        }
+        expect(event.payload.subject).toBeNull();
+    });
+
+    it('records geo and then marks checked on a found reading', async () => {
+        const key = nodeKey(2);
+        const { store, calls } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }] });
+        const { lookup } = scriptedLookup(() => ({
+            kind: 'found',
+            reading: { lat: 1, lon: 2, country: 'US', countryCode: 'US', region: 'OR', regionCode: 'OR' },
+        }));
+        const { writer, events } = makeWriter();
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
+
+        await task.run(ctx());
+        expect(calls.recorded).toHaveLength(1);
+        expect(calls.recorded[0]).toMatchObject({ nodePublicKey: key, ip: '9.9.9.9', lat: 1, lon: 2, observedAt: now() });
+        expect(calls.checked).toEqual([{ nodePublicKey: key, checkedAt: now() }]);
+        expect(events).toHaveLength(0);
+    });
+
+    it('emits store_failed on recordNodeGeo failure and still marks checked', async () => {
+        const key = nodeKey(3);
+        const { store, calls } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }], recordFails: true });
+        const { lookup } = scriptedLookup(() => ({
+            kind: 'found',
+            reading: { lat: 1, lon: 2, country: null, countryCode: null, region: null, regionCode: null },
+        }));
+        const { writer, events } = makeWriter();
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
+
+        await task.run(ctx());
+        expect(calls.checked).toHaveLength(1); // markGeoChecked still attempted after record failure
+        expect(reasonsOf(events)).toEqual(['store_failed']);
+    });
+
+    it('emits store_failed when markGeoChecked fails', async () => {
+        const key = nodeKey(4);
+        const { store } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }], markFails: true });
+        const { lookup } = scriptedLookup(() => ({ kind: 'not-found' }));
+        const { writer, events } = makeWriter();
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
+
+        await task.run(ctx());
+        expect(reasonsOf(events)).toEqual(['store_failed']);
+    });
+
+    it('only marks checked and emits no diagnostic on not-found', async () => {
+        const key = nodeKey(5);
+        const { store, calls } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }] });
+        const { lookup } = scriptedLookup(() => ({ kind: 'not-found' }));
+        const { writer, events } = makeWriter();
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
+
+        await task.run(ctx());
+        expect(calls.recorded).toHaveLength(0);
+        expect(calls.checked).toEqual([{ nodePublicKey: key, checkedAt: now() }]);
+        expect(events).toHaveLength(0);
+    });
+
+    it('marks checked and emits lookup_failed on a lookup error', async () => {
+        const key = nodeKey(6);
+        const { store, calls } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }] });
+        const { lookup } = scriptedLookup(() => ({ kind: 'error', message: 'geo down' }));
+        const { writer, events } = makeWriter();
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
+
+        await task.run(ctx());
+        expect(calls.checked).toHaveLength(1);
+        expect(reasonsOf(events)).toEqual(['lookup_failed']);
+        const [event] = events;
+        if (event === undefined || event.table !== 'collector_event') {
+            throw new Error('expected a collector_event');
+        }
+        expect(event.payload.subject).toBe(nodePublicKeyToString(key));
+    });
+
+    it('honors abort between targets', async () => {
+        const controller = new AbortController();
+        const targets = [1, 2, 3].map((n) => ({ nodePublicKey: nodeKey(n), ip: `10.0.0.${n}` }));
+        const { store, calls } = makeStore({ targets });
+        // The first lookup cancels the run; concurrency 1 means the remaining targets are processed
+        // sequentially after it, so they must see the abort and skip their lookups.
+        const ips: string[] = [];
+        const lookup: GeoLookup = {
+            async lookup(ip) {
+                ips.push(ip);
+                controller.abort();
+                return { kind: 'not-found' };
+            },
+        };
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, concurrency: 1 }));
+
+        await task.run(ctx(controller.signal));
+        expect(ips).toHaveLength(1);
+        expect(calls.checked).toHaveLength(1);
+    });
+
+    it('bounds concurrency with the configured limit', async () => {
+        const targets = [1, 2, 3, 4, 5, 6].map((n) => ({ nodePublicKey: nodeKey(n), ip: `10.0.0.${n}` }));
+        const { store, calls } = makeStore({ targets });
+        let active = 0;
+        let maxActive = 0;
+        const lookup: GeoLookup = {
+            async lookup() {
+                active += 1;
+                maxActive = Math.max(maxActive, active);
+                await new Promise((resolve) => setTimeout(resolve, 5));
+                active -= 1;
+                return { kind: 'not-found' };
+            },
+        };
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, concurrency: 2 }));
+
+        await task.run(ctx());
+        expect(maxActive).toBeLessThanOrEqual(2);
+        expect(calls.checked).toHaveLength(6); // every target still processed
+    });
+});

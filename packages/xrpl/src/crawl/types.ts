@@ -23,9 +23,9 @@ export interface RawCrawl {
     readonly peers: readonly CrawlPeer[];
 }
 
-/** Result of fetching+parsing one node's `/crawl`. */
+/** Result of fetching+parsing one node's `/crawl`. `peerPort` is the peer port that answered. */
 export type CrawlFetchResult =
-    | { readonly ok: true; readonly node: RawCrawl }
+    | { readonly ok: true; readonly node: RawCrawl; readonly peerPort: number }
     | { readonly ok: false; readonly reason: CrawlIncompleteReason };
 
 /** The injected fetch seam: resolve one node's `/crawl`. `port` undefined means "guess the port". */
@@ -51,6 +51,19 @@ export interface StreamEndpointCandidate {
     readonly source: 'direct' | 'listed';
 }
 
+/**
+ * One direct, probeable node endpoint discovered by a crawl: the node's own key, the public IP the
+ * observer reached it at, and the peer port that answered `/crawl`. Only direct (first-hand) endpoints
+ * are surfaced; a listed second-hand peer is never a direct endpoint, since not-direct means the
+ * observer could not contact it. The IP and port are connection context, never node identity, and the
+ * `peerPort` is a `/crawl` peer port, never a stream WebSocket port.
+ */
+export interface DirectEndpoint {
+    readonly nodePublicKey: NodePublicKey;
+    readonly ip: string;
+    readonly peerPort: number;
+}
+
 /** Inputs for one crawl run. */
 export interface CrawlDeps {
     readonly fetchCrawl: CrawlFetcher;
@@ -68,4 +81,5 @@ export interface CrawlData {
     readonly result: CrawlResult;
     readonly failedFetches: number;
     readonly streamCandidates: readonly StreamEndpointCandidate[];
+    readonly directEndpoints: readonly DirectEndpoint[];
 }

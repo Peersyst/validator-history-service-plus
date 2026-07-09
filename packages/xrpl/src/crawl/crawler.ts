@@ -9,6 +9,7 @@ import type {
     CrawlPeer,
     CrawlSeed,
     CrawlServer,
+    DirectEndpoint,
     RawCrawl,
     StreamEndpointCandidate,
 } from './types.ts';
@@ -28,6 +29,9 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
     const scheduledEndpoints = new Set<string>();
     const observations = new Map<string, NodeObservation>();
     const streamCandidates = new Map<string, StreamEndpointCandidate>();
+    // Direct, probeable endpoints: only nodes the observer reached first-hand at a public IP, keyed by
+    // node public key. A listed second-hand peer never lands here.
+    const directEndpoints = new Map<string, DirectEndpoint>();
     const semaphore = createSemaphore(deps.concurrency);
     let failedFetches = 0;
 
@@ -43,6 +47,12 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
             return;
         }
         streamCandidates.set(key, { nodePublicKey: key, ip, source });
+    };
+
+    // Record a direct endpoint for a first-hand-reached node at a public IP. A direct fetch is
+    // authoritative, so a re-sighting overwrites. `peerPort` is the `/crawl` peer port that answered.
+    const recordDirectEndpoint = (key: NodePublicKey, ip: string, peerPort: number): void => {
+        directEndpoints.set(key, { nodePublicKey: key, ip, peerPort });
     };
 
     // Record this node's own server block. A direct fetch always wins, so it overwrites any prior listing.
@@ -134,6 +144,14 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
             // by this crawl. Seed hosts are configuration, not discovery, and are never candidates.
             recordCandidate(selfKey, host, 'direct');
         }
+        // A first-hand-reached node at a public IP is directly probeable. Peer-origin hosts are always
+        // public IPs (reachableEndpoint gated them). A seed-origin host is recorded only when the seed
+        // literal is itself a public IP: there is no DNS resolver here, so a hostname seed has no IP to
+        // store until it is rediscovered as a peer. Direct endpoints stay separate from stream
+        // candidates, so a public-IP seed being a probe target does not make it a stream candidate.
+        if (isPublicIp(host)) {
+            recordDirectEndpoint(selfKey, host, res.peerPort);
+        }
 
         // The semaphore slot is already released, so awaiting the children cannot deadlock.
         const children = scanPeers(res.node, at);
@@ -149,6 +167,7 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
         result: crawlResult(seedStatuses),
         failedFetches,
         streamCandidates: [...streamCandidates.values()],
+        directEndpoints: [...directEndpoints.values()],
     };
 }
 

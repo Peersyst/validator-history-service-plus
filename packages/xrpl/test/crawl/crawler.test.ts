@@ -69,7 +69,7 @@ const graph: Record<string, RawCrawl> = {
 
 const graphFetcher: CrawlFetcher = async (host) => {
     const node = graph[host];
-    return node ? { ok: true, node } : { ok: false, reason: 'error' };
+    return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
 };
 
 const deps = (fetchCrawl: CrawlFetcher) => ({
@@ -140,7 +140,7 @@ describe('crawl', () => {
         const fetcher: CrawlFetcher = async (host) => {
             visited.push(host);
             const node = privateGraph[host];
-            return node ? { ok: true, node } : { ok: false, reason: 'error' };
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
         };
         const data = await crawl([{ host: 'seed', port: 51235 }], deps(fetcher));
 
@@ -191,7 +191,7 @@ describe('crawl', () => {
         };
         const fetcher: CrawlFetcher = async (host) => {
             const node = shadowGraph[host];
-            return node ? { ok: true, node } : { ok: false, reason: 'error' };
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
         };
         const data = await crawl([{ host: 'seed', port: 51235 }], deps(fetcher));
         const p = byKey(data).get('P');
@@ -239,7 +239,7 @@ describe('crawl', () => {
                 return { ok: false, reason: 'timeout' };
             }
             const node = shadowGraph[host];
-            return node ? { ok: true, node } : { ok: false, reason: 'error' };
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
         };
 
         const data = await crawl([{ host: 'seed', port: 51235 }], deps(fetcher));
@@ -277,7 +277,7 @@ describe('stream candidates', () => {
     function fetcherFor(nodes: Record<string, RawCrawl>): CrawlFetcher {
         return async (host) => {
             const node = nodes[host];
-            return node ? { ok: true, node } : { ok: false, reason: 'error' };
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
         };
     }
 
@@ -442,5 +442,51 @@ describe('stream candidates', () => {
         expect(candidates.get('A')).toEqual({ nodePublicKey: 'A', ip: '45.55.10.1', source: 'direct' });
         // L was only ever listed. The later sighting (.11 via A) wins over the earlier one (.10).
         expect(candidates.get('L')).toEqual({ nodePublicKey: 'L', ip: '45.55.10.11', source: 'listed' });
+    });
+});
+
+describe('direct endpoints', () => {
+    function directByKey(data: Awaited<ReturnType<typeof crawl>>) {
+        return new Map(data.directEndpoints.map((e) => [e.nodePublicKey as string, e]));
+    }
+
+    it('records a direct endpoint per first-hand public peer, with the answering peer port', async () => {
+        const data = await crawl([{ host: 'seed', port: 51235 }], deps(graphFetcher));
+
+        const endpoints = directByKey(data);
+        // A and E were reached first-hand at public IPs. S came through a hostname seed (no IP to record),
+        // B is listed-only (no endpoint), C is out of range.
+        expect([...endpoints.keys()].sort()).toEqual(['A', 'E']);
+        expect(endpoints.get('A')).toEqual({ nodePublicKey: 'A', ip: '45.55.10.1', peerPort: 51235 });
+        expect(endpoints.get('E')).toEqual({ nodePublicKey: 'E', ip: '45.55.10.5', peerPort: 51235 });
+    });
+
+    it('records a direct endpoint for a public-IP seed literal', async () => {
+        const seedFetcher: CrawlFetcher = async (host) => {
+            const node = host === '45.55.10.50' ? { thisNode: server('S', '100-200'), peers: [] } : undefined;
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
+        };
+        const data = await crawl([{ host: '45.55.10.50', port: 51235 }], deps(seedFetcher));
+
+        expect(data.directEndpoints).toEqual([{ nodePublicKey: 'S', ip: '45.55.10.50', peerPort: 51235 }]);
+    });
+
+    it('records no direct endpoint for a hostname seed or a listed-only peer', async () => {
+        const hostnameSeedFetcher: CrawlFetcher = async (host) => {
+            const node =
+                host === 'seed.example.com'
+                    ? {
+                          thisNode: server('S', '100-200'),
+                          peers: [
+                              { publicKey: 'B', ip: null, port: null, completeLedgers: '100-200', version: '2.0.0' },
+                          ],
+                      }
+                    : undefined;
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
+        };
+        const data = await crawl([{ host: 'seed.example.com', port: 51235 }], deps(hostnameSeedFetcher));
+
+        // The hostname seed has no IP literal to record, and B is listed-only: no direct endpoints at all.
+        expect(data.directEndpoints).toEqual([]);
     });
 });

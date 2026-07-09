@@ -1,5 +1,6 @@
 import {
     decideNodeCoverage,
+    decideNodeGeoChange,
     firstObservationOrChanged,
     keepEarliestFirstSeenByKey,
     nodeConnectionSessionIdToNumber,
@@ -13,11 +14,16 @@ import {
     type NodeConnectionSessionStart,
     type NodeCoverageEpoch,
     type NodeCoverageObservation,
+    type NodeGeoLatest,
+    type NodeGeoObservation,
     type NodeObservation,
+    type NodeProbeObservation,
     type NodePublicKey,
 } from '@vhs-plus/domain';
+import { makeProbeRejectedEvent, ProbeRejectedReason } from '@vhs-plus/facts';
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
+import { probePartitionDdl, probePartitionName, probePartitionStart, retainedRawLowerBound } from '../probe-partitioning.ts';
 import {
     node,
     nodeConnectionSession,
@@ -27,6 +33,8 @@ import {
     nodeState,
     nodeVersion,
 } from '../schema/index.ts';
+import { upsertNodeEndpoints, type DirectCrawlEndpoint, type NodeEndpointInsert } from './endpoints.ts';
+import { recordCollectorEvents } from './ops.ts';
 
 // Row and operation types
 //
@@ -154,11 +162,17 @@ export async function closeOpenNodeConnectionSessions(
 // Write workflows and state transitions
 //
 /**
- * Apply one crawl's node observations as one node-coverage write. Version and state changelog rows
- * are appended only when they differ from the latest persisted value, while ledger coverage is
- * applied against the current open coverage epoch.
+ * Apply one crawl's node observations as one node-coverage write, and upsert the direct endpoints in
+ * the same transaction so identities, coverage, and endpoints commit together. Version and state
+ * changelog rows are appended only when they differ from the latest persisted value, ledger coverage is
+ * applied against the current open coverage epoch, and only direct endpoints (first-hand public IPs) are
+ * stored (the FK requires the node identity row this path just inserted).
  */
-export async function recordNodeObservations(db: Db, observations: readonly NodeObservation[]): Promise<void> {
+export async function recordNodeObservations(
+    db: Db,
+    observations: readonly NodeObservation[],
+    directEndpoints: readonly DirectCrawlEndpoint[] = [],
+): Promise<void> {
     if (observations.length === 0) return;
     await db.transaction(async (tx) => {
         await insertNodeIdentities(
@@ -172,6 +186,71 @@ export async function recordNodeObservations(db: Db, observations: readonly Node
         await appendNodeVersions(tx, changedNodeVersionRows(observations, latest.versions));
         await appendNodeStates(tx, changedNodeStateRows(observations, latest.states));
         await applyNodeCoverage(tx, observations.map(toCoverageObservation));
+        // Endpoints are anchored by the identity insert above, so they must be upserted after it.
+        await upsertNodeEndpoints(tx, toNodeEndpointRows(observations, directEndpoints));
+    });
+}
+
+/**
+ * Record one node geo reading. In one transaction: anchor the identity (FK backstop, a probe/stream can
+ * see a node before a crawl retry persists it), read the node's latest geo row, apply
+ * {@link decideNodeGeoChange}, and append only when it is a change (no latest, IP change, or geo change).
+ * `markGeoChecked` is a separate call so a no-change reading still stamps its check.
+ */
+export async function recordNodeGeo(db: Db, observation: NodeGeoObservation): Promise<void> {
+    await db.transaction(async (tx) => {
+        await insertNodeIdentities(
+            tx,
+            toNodeAnchors([{ nodePublicKey: observation.nodePublicKey, observedAt: observation.observedAt }]),
+        );
+        const latest = await loadLatestNodeGeo(tx, nodePublicKeyToString(observation.nodePublicKey));
+        if (!decideNodeGeoChange(latest, observation).append) return;
+        await appendNodeGeo(tx, [toNodeGeoRow(observation)]);
+    });
+}
+
+/**
+ * Persist one batch of probe sample rows. Anchors node identities, drops any observation older than the
+ * retained-raw lower bound (the shared boundary from probe-partitioning, the same one the compaction drop
+ * uses, so the guard can never admit a row the drop already removed), ensures a partition per distinct
+ * covering hour, then inserts. Stale drops are recorded as `stale_observation` collector events directly
+ * (not re-enqueued through the writer). Insert stays idempotent on (node_public_key, observed_at): a
+ * same-ms collision keeps the first row. Empty batch returns early.
+ */
+export async function recordNodeProbes(
+    db: Db,
+    observations: readonly NodeProbeObservation[],
+    opts: { readonly now: Date; readonly hotWindowMs: number },
+): Promise<void> {
+    if (observations.length === 0) return;
+    const lowerBound = retainedRawLowerBound(opts.now, opts.hotWindowMs);
+    const admitted: NodeProbeObservation[] = [];
+    const stale: NodeProbeObservation[] = [];
+    for (const observation of observations) {
+        // Admit at or after the boundary; anything strictly older targets an already-dropped partition.
+        if (observation.observedAt.getTime() < lowerBound.getTime()) {
+            stale.push(observation);
+        } else {
+            admitted.push(observation);
+        }
+    }
+    await db.transaction(async (tx) => {
+        if (stale.length > 0) {
+            await recordCollectorEvents(
+                tx,
+                stale.map((observation) => staleProbeEvent(observation, opts.now)),
+            );
+        }
+        if (admitted.length === 0) return;
+        await insertNodeIdentities(
+            tx,
+            toNodeAnchors(admitted.map((o) => ({ nodePublicKey: o.nodePublicKey, observedAt: o.observedAt }))),
+        );
+        await ensureProbePartitions(
+            tx,
+            admitted.map((o) => o.observedAt),
+        );
+        await insertNodeProbe(tx, admitted.map(toNodeProbeRow));
     });
 }
 
@@ -344,8 +423,99 @@ async function applyNodeCoverage(db: Db, observations: readonly NodeCoverageObse
         });
 }
 
+/** The node's latest persisted geo row in the shape {@link decideNodeGeoChange} compares, or null. */
+async function loadLatestNodeGeo(db: Db, key: string): Promise<NodeGeoLatest> {
+    const rows = await db
+        .select({
+            ip: nodeGeo.ip,
+            lat: nodeGeo.lat,
+            lon: nodeGeo.lon,
+            country: nodeGeo.country,
+            countryCode: nodeGeo.countryCode,
+            region: nodeGeo.region,
+            regionCode: nodeGeo.regionCode,
+        })
+        .from(nodeGeo)
+        .where(eq(nodeGeo.nodePublicKey, key))
+        .orderBy(desc(nodeGeo.changedAt))
+        .limit(1);
+    return rows[0] ?? null;
+}
+
+/**
+ * Create every hourly partition covering a probe batch before insert, deduped by hour. A batch can
+ * straddle an hour boundary at the flush cadence, so more than one may be needed. The `to_regclass`
+ * catalog probe is the only cache: nothing is held across calls, so a restart stays correct, and a warm
+ * hour is one probe and zero DDL.
+ */
+async function ensureProbePartitions(db: Db, observedAts: readonly Date[]): Promise<void> {
+    const starts = new Map<number, Date>();
+    for (const observedAt of observedAts) {
+        const start = probePartitionStart(observedAt);
+        starts.set(start.getTime(), start);
+    }
+    for (const start of starts.values()) {
+        const name = probePartitionName(start);
+        const probe = await db.execute(sql`select to_regclass(${`public.${name}`}) as reg`);
+        const reg = (probe.rows[0] as { reg: string | null } | undefined)?.reg;
+        if (reg != null) continue;
+        await db.execute(sql.raw(probePartitionDdl(start)));
+    }
+}
+
 // Private row builders and merge rules
 //
+/** Build the endpoint upsert rows for the direct endpoints, timing each by its node's observation. */
+function toNodeEndpointRows(
+    observations: readonly NodeObservation[],
+    directEndpoints: readonly DirectCrawlEndpoint[],
+): NodeEndpointInsert[] {
+    if (directEndpoints.length === 0) return [];
+    const observedAtByKey = new Map(observations.map((o) => [nodePublicKeyToString(o.publicKey), o.observedAt]));
+    const fallbackSeen = observations.reduce(
+        (latest, o) => (o.observedAt.getTime() > latest.getTime() ? o.observedAt : latest),
+        observations[0]!.observedAt,
+    );
+    return directEndpoints.map((endpoint) => {
+        const key = nodePublicKeyToString(endpoint.nodePublicKey);
+        return { nodePublicKey: key, ip: endpoint.ip, port: endpoint.peerPort, lastSeen: observedAtByKey.get(key) ?? fallbackSeen };
+    });
+}
+
+/** Persistence projection: a domain geo observation to its `node_geo` insert row. */
+function toNodeGeoRow(o: NodeGeoObservation): NodeGeoInsert {
+    return {
+        nodePublicKey: nodePublicKeyToString(o.nodePublicKey),
+        changedAt: o.observedAt,
+        ip: o.ip,
+        lat: o.lat,
+        lon: o.lon,
+        country: o.country,
+        countryCode: o.countryCode,
+        region: o.region,
+        regionCode: o.regionCode,
+    };
+}
+
+/** Persistence projection: a domain probe observation to its `node_probe` insert row. */
+function toNodeProbeRow(o: NodeProbeObservation): NodeProbeInsert {
+    return {
+        nodePublicKey: nodePublicKeyToString(o.nodePublicKey),
+        observedAt: o.observedAt,
+        rttMs: o.rttMs,
+        result: o.result,
+    };
+}
+
+/** The stale-drop diagnostic payload for a probe observation the admission guard rejected. */
+function staleProbeEvent(o: NodeProbeObservation, at: Date) {
+    return makeProbeRejectedEvent({
+        observedAt: at,
+        subject: nodePublicKeyToString(o.nodePublicKey),
+        reason: ProbeRejectedReason.staleObservation,
+    }).payload;
+}
+
 function changedNodeVersionRows(
     observations: readonly NodeObservation[],
     latestVersions: ReadonlyMap<string, LatestNodeVersion>,

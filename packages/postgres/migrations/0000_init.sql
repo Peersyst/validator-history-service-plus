@@ -1,13 +1,15 @@
--- "validation" is declaratively partitioned by ledger_index. drizzle-kit cannot express PARTITION BY
--- in a pgTable declaration, so the partitioned shape is added here by hand. The TS schema in
--- src/schema/validators.ts stays unpartitioned: drizzle-kit generate diffs TS against its stored
--- snapshot (never the live database), so the unpartitioned declaration and this partitioned table
--- coexist without producing spurious future diffs, and drizzle query building keeps working against
--- the logical shape. Consequence: drizzle-kit push and drizzle-kit pull must never run against this
--- database; both reconcile TS against the live catalog and would try to undo the partitioning. Only
--- drizzle-kit generate (snapshot diff) is safe. Range partitions are not declared here; they are
--- created lazily by the persistence layer (recordValidationObservations -> insertValidations),
--- 512 ledgers per partition aligned to multiples of 512, so an insert never fails for want of one.
+-- "validation" (by ledger_index) and "node_probe" (by observed_at) are declaratively range
+-- partitioned. drizzle-kit cannot express PARTITION BY in a pgTable declaration, so the partitioned
+-- shape is added here by hand. The TS schema in src/schema/validators.ts and src/schema/nodes.ts
+-- stays unpartitioned: drizzle-kit generate diffs TS against its stored snapshot (never the live
+-- database), so the unpartitioned declarations and these partitioned tables coexist without producing
+-- spurious future diffs, and drizzle query building keeps working against the logical shape.
+-- Consequence: drizzle-kit push and drizzle-kit pull must never run against this database; both
+-- reconcile TS against the live catalog and would try to undo the partitioning. Only drizzle-kit
+-- generate (snapshot diff) is safe. Range partitions are not declared here; they are created lazily by
+-- the persistence layer (recordValidationObservations -> insertValidations, 512 ledgers per partition
+-- aligned to multiples of 512; recordNodeProbes -> ensureProbePartitions, one UTC-hour partition per
+-- distinct hour in a batch), so an insert never fails for want of one.
 CREATE TABLE "validation" (
 	"validator_master_key" text NOT NULL,
 	"ledger_index" bigint NOT NULL,
@@ -158,7 +160,7 @@ CREATE TABLE "node_probe" (
 	"rtt_ms" integer,
 	"result" text NOT NULL,
 	CONSTRAINT "node_probe_node_public_key_observed_at_pk" PRIMARY KEY("node_public_key","observed_at")
-);
+) PARTITION BY RANGE ("observed_at");
 --> statement-breakpoint
 CREATE TABLE "node_state" (
 	"node_public_key" text NOT NULL,

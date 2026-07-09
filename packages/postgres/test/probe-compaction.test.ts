@@ -1,0 +1,273 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it } from '@jest/globals';
+import {
+    nodePublicKeyToString,
+    parseNodePublicKey,
+    Result,
+    type NodePublicKey,
+    type ProbeResult,
+} from '@vhs-plus/domain';
+import { and, eq, sql } from 'drizzle-orm';
+import pg from 'pg';
+import { pruneOps } from '../src/repositories/compaction.ts';
+import { runProbeCompaction } from '../src/repositories/probe-rollups.ts';
+import { probePartitionDdl, probePartitionStart } from '../src/probe-partitioning.ts';
+import type { Db } from '../src/db.ts';
+import { node, nodeProbeRollupDaily, nodeProbeRollupHourly } from '../src/schema/index.ts';
+import { describeDb, dropAllProbePartitions, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
+
+function nodeKeyBytes(fillByte: number): NodePublicKey {
+    const bytes = new Uint8Array(33).fill(fillByte);
+    bytes[0] = 0x02;
+    const parsed = parseNodePublicKey(Buffer.from(bytes).toString('base64'));
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
+
+const KEY = nodeKeyBytes(0x33);
+const STR = nodePublicKeyToString(KEY);
+
+async function seedNode(db: Db): Promise<void> {
+    await db.insert(node).values({ publicKey: STR, firstSeen: new Date('2026-01-01T00:00:00.000Z') }).onConflictDoNothing();
+}
+
+// Insert a raw probe row directly into node_probe, creating its covering hour partition first. This
+// bypasses the recordNodeProbes admission guard so compaction fixtures can place rows in old hours.
+async function seedProbe(
+    db: Db,
+    args: { readonly observedAt: string; readonly result: ProbeResult; readonly rttMs: number | null },
+): Promise<void> {
+    const observedAt = new Date(args.observedAt);
+    await db.execute(sql.raw(probePartitionDdl(probePartitionStart(observedAt))));
+    await db.execute(
+        sql`insert into node_probe (node_public_key, observed_at, rtt_ms, result)
+            values (${STR}, ${observedAt}, ${args.rttMs}, ${args.result})`,
+    );
+}
+
+async function probePartitionNames(db: Db): Promise<string[]> {
+    const res = await db.execute(
+        sql`select c.relname as name
+            from pg_inherits i join pg_class c on c.oid = i.inhrelid
+            join pg_class p on p.oid = i.inhparent
+            where p.relname = 'node_probe' order by c.relname`,
+    );
+    return (res.rows as unknown as ReadonlyArray<{ name: string }>).map((r) => r.name);
+}
+
+const HOUR_MS = 3_600_000;
+
+describeDb('probe compaction', () => {
+    let h: TestDb;
+
+    beforeAll(async () => {
+        h = await startTestDb();
+    }, 120_000);
+
+    afterEach(async () => {
+        await truncateAll(h.db);
+        await dropAllProbePartitions(h.db);
+    });
+
+    afterAll(async () => {
+        await h.stop();
+    });
+
+    it('rolls up every histogram bucket, success count, failure counts, and sum_rtt_ms for a complete hour', async () => {
+        await seedNode(h.db);
+        // Hour 05:00, one probe per bucket plus each failure kind. Distinct minutes keep the PK unique.
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:01:00.000Z', result: 'success', rttMs: 5 });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:02:00.000Z', result: 'success', rttMs: 20 });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:03:00.000Z', result: 'success', rttMs: 40 });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:04:00.000Z', result: 'success', rttMs: 80 });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:05:00.000Z', result: 'success', rttMs: 150 });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:06:00.000Z', result: 'success', rttMs: 400 });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:07:00.000Z', result: 'success', rttMs: 700 });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:08:00.000Z', result: 'success', rttMs: 1500 });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:09:00.000Z', result: 'timeout', rttMs: null });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:10:00.000Z', result: 'connect_failed', rttMs: null });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:11:00.000Z', result: 'handshake_failed', rttMs: null });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:12:00.000Z', result: 'identity_mismatch', rttMs: null });
+
+        const summary = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T10:00:00.000Z') });
+        expect(summary.hoursRolled).toBe(1);
+
+        const rows = await h.db
+            .select()
+            .from(nodeProbeRollupHourly)
+            .where(
+                and(
+                    eq(nodeProbeRollupHourly.nodePublicKey, STR),
+                    eq(nodeProbeRollupHourly.hourStart, new Date('2026-06-01T05:00:00.000Z')),
+                ),
+            );
+        expect(firstRow(rows)).toMatchObject({
+            rttLt10ms: 1,
+            rttLt25ms: 1,
+            rttLt50ms: 1,
+            rttLt100ms: 1,
+            rttLt250ms: 1,
+            rttLt500ms: 1,
+            rttLt1s: 1,
+            rttGte1s: 1,
+            sumRttMs: 5 + 20 + 40 + 80 + 150 + 400 + 700 + 1500,
+            successCount: 8,
+            timeoutCount: 1,
+            connectFailedCount: 1,
+            handshakeFailedCount: 1,
+            identityMismatchCount: 1,
+        });
+    });
+
+    it('replace-upserts a late raw row into a still-present buffer partition before it drops', async () => {
+        await seedNode(h.db);
+        // Hour 07:00 is a buffer partition for now=10:00, hotWindow=1h (dropBound = 07:00), so it survives.
+        await seedProbe(h.db, { observedAt: '2026-06-01T07:10:00.000Z', result: 'success', rttMs: 30 });
+        await seedProbe(h.db, { observedAt: '2026-06-01T07:20:00.000Z', result: 'success', rttMs: 30 });
+
+        const first = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T10:00:00.000Z') });
+        expect(first.partitionsDropped).toBe(0);
+        const afterFirst = firstRow(
+            await h.db
+                .select()
+                .from(nodeProbeRollupHourly)
+                .where(eq(nodeProbeRollupHourly.hourStart, new Date('2026-06-01T07:00:00.000Z'))),
+        );
+        expect(afterFirst.successCount).toBe(2);
+
+        // A late probe lands in the still-present 07:00 partition; the next roll recomputes (not do-nothing).
+        await seedProbe(h.db, { observedAt: '2026-06-01T07:30:00.000Z', result: 'success', rttMs: 30 });
+        await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T10:00:00.000Z') });
+        const afterSecond = firstRow(
+            await h.db
+                .select()
+                .from(nodeProbeRollupHourly)
+                .where(eq(nodeProbeRollupHourly.hourStart, new Date('2026-06-01T07:00:00.000Z'))),
+        );
+        expect(afterSecond.successCount).toBe(3);
+    });
+
+    it('keeps two complete hourly buffer partitions and never drops the hot-window partition', async () => {
+        await seedNode(h.db);
+        // now=10:00, hotWindow=1h -> aggregateUpper=09:00, dropBound=07:00. Partitions strictly < 07:00 drop.
+        for (const hour of ['05', '06', '07', '08', '09', '10']) {
+            await seedProbe(h.db, { observedAt: `2026-06-01T${hour}:15:00.000Z`, result: 'success', rttMs: 15 });
+        }
+
+        const summary = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T10:00:00.000Z') });
+        expect(summary.partitionsDropped).toBe(2); // 05:00 and 06:00
+        expect(summary.partitionsSkippedOnLock).toBe(0);
+
+        // 07:00 and 08:00 are the two retained buffer partitions; 09:00 (hot window) and 10:00 (now) stay.
+        expect(await probePartitionNames(h.db)).toEqual([
+            'node_probe_p2026060107',
+            'node_probe_p2026060108',
+            'node_probe_p2026060109',
+            'node_probe_p2026060110',
+        ]);
+    });
+
+    it('sums a day from hourly rollups and tolerates missing hours (observer downtime)', async () => {
+        await seedNode(h.db);
+        // Day 2026-06-01 with data only in hours 00:00 and 05:00; hours 01-04 are downtime gaps.
+        await seedProbe(h.db, { observedAt: '2026-06-01T00:30:00.000Z', result: 'success', rttMs: 10 });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:30:00.000Z', result: 'success', rttMs: 20 });
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:31:00.000Z', result: 'timeout', rttMs: null });
+
+        const summary = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-02T02:00:00.000Z') });
+        expect(summary.hoursRolled).toBe(2);
+        expect(summary.daysRolled).toBe(1);
+
+        const daily = await h.db
+            .select()
+            .from(nodeProbeRollupDaily)
+            .where(eq(nodeProbeRollupDaily.dayStart, new Date('2026-06-01T00:00:00.000Z')));
+        expect(firstRow(daily)).toMatchObject({ successCount: 2, timeoutCount: 1, sumRttMs: 30 });
+    });
+
+    it('counts a partition drop skipped when the DROP cannot take its lock in time', async () => {
+        await seedNode(h.db);
+        // One droppable partition (05:00 < dropBound 07:00 for now=10:00).
+        await seedProbe(h.db, { observedAt: '2026-06-01T05:15:00.000Z', result: 'success', rttMs: 15 });
+
+        // A concurrent transaction holds AccessShare on node_probe, so the DROP's AccessExclusive on the
+        // parent blocks past the 2s lock_timeout and the run counts the skip instead of dropping.
+        const blocker = new pg.Client({ connectionString: h.connectionString });
+        await blocker.connect();
+        try {
+            await blocker.query('begin');
+            await blocker.query('select 1 from node_probe');
+            const summary = await runProbeCompaction(h.db, {
+                hotWindowMs: HOUR_MS,
+                now: new Date('2026-06-01T10:00:00.000Z'),
+            });
+            expect(summary.partitionsSkippedOnLock).toBe(1);
+            expect(summary.partitionsDropped).toBe(0);
+            // The roll still committed before the drop was attempted.
+            expect(summary.hoursRolled).toBe(1);
+        } finally {
+            await blocker.query('rollback');
+            await blocker.end();
+        }
+    }, 20_000);
+
+    it('never emits a premature daily row for a day still inside the hot window', async () => {
+        await seedNode(h.db);
+        // Only a single hour of "today"; with now just one hour later the day is not yet complete.
+        await seedProbe(h.db, { observedAt: '2026-06-01T00:30:00.000Z', result: 'success', rttMs: 10 });
+
+        const summary = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T02:00:00.000Z') });
+        expect(summary.daysRolled).toBe(0);
+        expect(await h.db.select().from(nodeProbeRollupDaily)).toHaveLength(0);
+    });
+
+    it('no-ops on an empty layout', async () => {
+        const summary = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T10:00:00.000Z') });
+        expect(summary).toEqual({ hoursRolled: 0, daysRolled: 0, partitionsDropped: 0, partitionsSkippedOnLock: 0 });
+    });
+
+    describe('pruneOps prunes probe rollups with the existing retention knobs', () => {
+        it('deletes probe hourly/daily rollups past their retention and reports the counts', async () => {
+            await seedNode(h.db);
+            const recentHour = probePartitionStart(new Date());
+            const ancientHour = new Date('2000-01-01T00:00:00.000Z');
+            const ancientDay = new Date('2000-01-01T00:00:00.000Z');
+
+            const zeros = {
+                rttLt10ms: 0,
+                rttLt25ms: 0,
+                rttLt50ms: 0,
+                rttLt100ms: 0,
+                rttLt250ms: 0,
+                rttLt500ms: 0,
+                rttLt1s: 0,
+                rttGte1s: 0,
+                sumRttMs: 0,
+                successCount: 0,
+                timeoutCount: 0,
+                connectFailedCount: 0,
+                handshakeFailedCount: 0,
+                identityMismatchCount: 0,
+            };
+            await h.db.insert(nodeProbeRollupHourly).values([
+                { nodePublicKey: STR, hourStart: ancientHour, ...zeros },
+                { nodePublicKey: STR, hourStart: recentHour, ...zeros },
+            ]);
+            await h.db.insert(nodeProbeRollupDaily).values([{ nodePublicKey: STR, dayStart: ancientDay, ...zeros }]);
+
+            const summary = await pruneOps(h.db, {
+                opsRetentionDays: 90,
+                hourlyRetentionDays: 90,
+                dailyRetentionDays: 365,
+            });
+            expect(summary.probeHourlyRollupsDeleted).toBe(1);
+            expect(summary.probeDailyRollupsDeleted).toBe(1);
+
+            // The recent hourly row survived the hourly prune.
+            const remaining = await h.db.select().from(nodeProbeRollupHourly);
+            expect(remaining).toHaveLength(1);
+            expect(firstRow(remaining).hourStart).toEqual(recentHour);
+        });
+    });
+});

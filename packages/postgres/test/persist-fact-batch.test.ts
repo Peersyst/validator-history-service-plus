@@ -1,22 +1,27 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import {
+    nodePublicKeyToString,
     parseLedgerHash,
     parseLedgerIndex,
     parseAmendmentId,
     parseManifestSequence,
+    parseNodePublicKey,
     parseValidatorMasterPublicKey,
     parseValidatorSigningPublicKey,
     parseXrplServerVersion,
     Result,
+    type NodePublicKey,
 } from '@vhs-plus/domain';
 import type { FactForTable } from '@vhs-plus/facts';
 import { createPostgresStore, type ObserverStore } from '../src/index.ts';
-import { describeDb, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
+import { describeDb, dropAllProbePartitions, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
 import {
     amendmentVote,
     collectorEvent,
     ledger,
     manifest,
+    node,
+    nodeProbe,
     observerStatus,
     validation,
     validator,
@@ -161,6 +166,28 @@ const collectorEventFact = (): FactForTable<'collector_event'> => ({
     },
 });
 
+function probeKey(): NodePublicKey {
+    const bytes = new Uint8Array(33).fill(0x44);
+    bytes[0] = 0x02;
+    const parsed = parseNodePublicKey(Buffer.from(bytes).toString('base64'));
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
+
+// The default store uses the real clock and a 1h probe hot window, so the probe observation must be
+// recent to clear the raw-retention admission guard: a fresh probe carries the current instant.
+const probeFact = (): FactForTable<'node_probe'> => ({
+    table: 'node_probe',
+    payload: {
+        nodePublicKey: probeKey(),
+        observedAt: new Date(),
+        rttMs: 42,
+        result: 'success',
+    },
+});
+
 describeDb('persist fact batch', () => {
     let h: TestDb;
     let store: ObserverStore;
@@ -174,6 +201,7 @@ describeDb('persist fact batch', () => {
 
     afterEach(async () => {
         await truncateAll(h.db);
+        await dropAllProbePartitions(h.db);
     });
 
     afterAll(async () => {
@@ -240,5 +268,20 @@ describeDb('persist fact batch', () => {
         const rows = await h.db.select().from(observerStatus);
         expect(rows).toHaveLength(1);
         expect(firstRow(rows).connectedNodes).toBe(5);
+    });
+
+    it('routes node_probe facts to the probe write path, creating the node anchor', async () => {
+        const fact = probeFact();
+        await persistFactBatch({ table: 'node_probe', facts: [fact] });
+
+        expect(await h.db.select().from(node)).toHaveLength(1);
+        const rows = await h.db.select().from(nodeProbe);
+        expect(rows).toHaveLength(1);
+        expect(firstRow(rows)).toMatchObject({ nodePublicKey: nodePublicKeyToString(fact.payload.nodePublicKey), result: 'success' });
+    });
+
+    it('no-ops on an empty node_probe batch (no rows, no partitions)', async () => {
+        await persistFactBatch({ table: 'node_probe', facts: [] });
+        expect(await h.db.select().from(nodeProbe)).toHaveLength(0);
     });
 });

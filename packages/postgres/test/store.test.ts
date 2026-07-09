@@ -533,32 +533,38 @@ describeDb('observer store', () => {
 
     it('crawl store writes node history and suppresses unchanged changelog rows', async () => {
         const key = nodeKeyBytes(3);
-        await store.crawl.recordNodeObservations([
-            {
-                publicKey: key,
-                observedAt: new Date('2026-03-01T00:00:01.000Z'),
-                direct: true,
-                version: '2.0.0',
-                serverState: 'full',
-                oldestLedger: 100,
-                newestLedger: 200,
-                ledgerRanges: 1,
-                ledgerCount: 101,
-            },
-        ]);
-        await store.crawl.recordNodeObservations([
-            {
-                publicKey: key,
-                observedAt: new Date('2026-03-01T00:00:02.000Z'),
-                direct: true,
-                version: '2.0.0',
-                serverState: 'full',
-                oldestLedger: 100,
-                newestLedger: 240,
-                ledgerRanges: 1,
-                ledgerCount: 141,
-            },
-        ]);
+        await store.crawl.recordNodeObservations(
+            [
+                {
+                    publicKey: key,
+                    observedAt: new Date('2026-03-01T00:00:01.000Z'),
+                    direct: true,
+                    version: '2.0.0',
+                    serverState: 'full',
+                    oldestLedger: 100,
+                    newestLedger: 200,
+                    ledgerRanges: 1,
+                    ledgerCount: 101,
+                },
+            ],
+            [],
+        );
+        await store.crawl.recordNodeObservations(
+            [
+                {
+                    publicKey: key,
+                    observedAt: new Date('2026-03-01T00:00:02.000Z'),
+                    direct: true,
+                    version: '2.0.0',
+                    serverState: 'full',
+                    oldestLedger: 100,
+                    newestLedger: 240,
+                    ledgerRanges: 1,
+                    ledgerCount: 141,
+                },
+            ],
+            [],
+        );
 
         expect(await h.db.select().from(node)).toHaveLength(1);
         expect(await h.db.select().from(nodeVersion)).toHaveLength(1);
@@ -569,25 +575,64 @@ describeDb('observer store', () => {
         const broken = createPostgresStore(h.connectionString);
         await broken.close();
 
-        const recorded = await broken.crawl.recordNodeObservations([
-            {
-                publicKey: nodeKeyBytes(9),
-                observedAt: new Date('2026-03-01T00:00:01.000Z'),
-                direct: true,
-                version: '2.0.0',
-                serverState: 'full',
-                oldestLedger: 100,
-                newestLedger: 200,
-                ledgerRanges: 1,
-                ledgerCount: 101,
-            },
-        ]);
+        const recorded = await broken.crawl.recordNodeObservations(
+            [
+                {
+                    publicKey: nodeKeyBytes(9),
+                    observedAt: new Date('2026-03-01T00:00:01.000Z'),
+                    direct: true,
+                    version: '2.0.0',
+                    serverState: 'full',
+                    oldestLedger: 100,
+                    newestLedger: 200,
+                    ledgerRanges: 1,
+                    ledgerCount: 101,
+                },
+            ],
+            [],
+        );
 
         expect(Result.isError(recorded)).toBe(true);
         if (!Result.isError(recorded)) {
             throw new Error('expected record to fail');
         }
         expect(recorded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'recordNodeObservations' });
+    });
+
+    it('geo store wraps unexpected recordNodeGeo failures in a tagged error', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const recorded = await broken.geo.recordNodeGeo({
+            nodePublicKey: nodeKeyBytes(10),
+            observedAt: new Date('2026-06-01T00:00:00.000Z'),
+            ip: '1.1.1.1',
+            lat: 1,
+            lon: 2,
+            country: 'US',
+            countryCode: 'US',
+            region: 'OR',
+            regionCode: 'OR',
+        });
+
+        expect(Result.isError(recorded)).toBe(true);
+        if (!Result.isError(recorded)) {
+            throw new Error('expected geo record to fail');
+        }
+        expect(recorded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'recordNodeGeo' });
+    });
+
+    it('probe store wraps unexpected loadProbeTargets failures in a tagged error', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const loaded = await broken.probe.loadProbeTargets({ recencyCutoff: new Date('2026-06-01T00:00:00.000Z') });
+
+        expect(Result.isError(loaded)).toBe(true);
+        if (!Result.isError(loaded)) {
+            throw new Error('expected probe load to fail');
+        }
+        expect(loaded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'loadProbeTargets' });
     });
 
     it('startCrawl closes an orphaned open run as interrupted then opens a new one; endCrawl closes it by id', async () => {
@@ -784,6 +829,8 @@ describeDb('observer store', () => {
             observerStatusDeleted: 0,
             hourlyRollupsDeleted: 0,
             dailyRollupsDeleted: 0,
+            probeHourlyRollupsDeleted: 0,
+            probeDailyRollupsDeleted: 0,
         });
     });
 });

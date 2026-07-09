@@ -75,6 +75,9 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
         case 'amendment_vote':
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
+        case 'node_probe':
+            calls.push({ table: batch.table, facts: [...batch.facts] });
+            break;
         case 'observer_status':
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;

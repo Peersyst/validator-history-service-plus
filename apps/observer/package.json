@@ -12,6 +12,7 @@
         "clean": "rimraf dist"
     },
     "dependencies": {
+        "@maxmind/geoip2-node": "^6.3.4",
         "@vhs-plus/domain": "workspace:*",
         "@vhs-plus/facts": "workspace:*",
         "@vhs-plus/postgres": "workspace:*",

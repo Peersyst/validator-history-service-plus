@@ -2,6 +2,7 @@ import type {
     AmendmentVoteSetObservation,
     LedgerClose,
     ManifestObservation,
+    NodeProbeObservation,
     ObserverStatusObservation,
     ValidationObservation,
     ValidatorStatusObservation,
@@ -28,6 +29,7 @@ type FactPayloadByTable = {
     readonly manifest: ManifestObservation;
     readonly validator_status: ValidatorStatusObservation;
     readonly amendment_vote: AmendmentVoteSetObservation;
+    readonly node_probe: NodeProbeObservation;
     readonly observer_status: ObserverStatusObservation;
     readonly collector_event: CollectorEvent;
 };
@@ -45,6 +47,7 @@ export const shapeByTable: Record<FactTable, FactShape> = {
     manifest: 'changelog',
     validator_status: 'changelog',
     amendment_vote: 'changelog',
+    node_probe: 'sample',
     observer_status: 'sample',
     collector_event: 'sample',
 };

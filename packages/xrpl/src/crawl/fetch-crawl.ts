@@ -56,7 +56,7 @@ export function createCrawlFetcher(opts: { readonly httpGet: HttpGet; readonly t
                 const json = await httpGet(`https://${hostForUrl(host)}:${candidate}/crawl`, composite);
                 const node = parseCrawlResponse(json);
                 if (node !== null) {
-                    return { ok: true, node };
+                    return { ok: true, node, peerPort: candidate };
                 }
             } catch (error) {
                 if (signal.aborted) {

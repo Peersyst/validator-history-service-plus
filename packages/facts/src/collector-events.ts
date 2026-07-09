@@ -51,6 +51,31 @@ export type AmendmentRefreshRejectedReason =
     (typeof AmendmentRefreshRejectedReason)[keyof typeof AmendmentRefreshRejectedReason];
 
 /**
+ * Stable reasons the geo-refresh worker reports: a lookup error (`lookup_failed`, geo may be down for
+ * every node), a store write failure (`store_failed`), or a target-load failure (`load_failed`).
+ */
+export const GeoRefreshRejectedReason = {
+    lookupFailed: 'lookup_failed',
+    storeFailed: 'store_failed',
+    loadFailed: 'load_failed',
+} as const;
+export type GeoRefreshRejectedReason = (typeof GeoRefreshRejectedReason)[keyof typeof GeoRefreshRejectedReason];
+
+/**
+ * Stable reasons the probe path reports as diagnostics rather than latency/identity result rows: a peer
+ * that is up but full (`peer_full`, 503), an active-connection protocol or socket error
+ * (`protocol_error`), a target-load failure (`load_failed`), or an observation dropped by the
+ * raw-retention admission guard (`stale_observation`).
+ */
+export const ProbeRejectedReason = {
+    peerFull: 'peer_full',
+    protocolError: 'protocol_error',
+    loadFailed: 'load_failed',
+    staleObservation: 'stale_observation',
+} as const;
+export type ProbeRejectedReason = (typeof ProbeRejectedReason)[keyof typeof ProbeRejectedReason];
+
+/**
  * Build the diagnostic fact the writer emits after dropping sample facts under backpressure. It
  * stays `sample`-shaped because it is best-effort telemetry, not product history, so it remains
  * eligible for the same memory fuse it reports on. `reason` stays groupable, while `count` carries
@@ -138,6 +163,53 @@ export function makeAmendmentRefreshRejectedEvent(args: {
             subject: args.subject,
             reason: args.reason,
             count: args.count ?? null,
+        },
+    };
+}
+
+/**
+ * Build the diagnostic fact for a geo-refresh outcome the worker could not carry through: a lookup
+ * error, a store write failure, or a target-load failure. Its own `kind` keeps geo failures a distinct
+ * series. `subject` is the node public key or IP when attributable, else null; `count` is reserved for
+ * batched failures.
+ */
+export function makeGeoRefreshRejectedEvent(args: {
+    readonly observedAt: Date;
+    readonly subject: string | null;
+    readonly reason: GeoRefreshRejectedReason;
+    readonly count?: number | null;
+}): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        payload: {
+            observedAt: args.observedAt,
+            kind: 'geo_refresh_rejected',
+            subject: args.subject,
+            reason: args.reason,
+            count: args.count ?? null,
+        },
+    };
+}
+
+/**
+ * Build the diagnostic fact for a probe outcome that is not a latency/identity result row: a peer that
+ * is up but full (503), an active-connection protocol or socket error, a target-load failure, or an
+ * observation dropped by the raw-retention admission guard. Its own `kind` keeps probe diagnostics
+ * separate from the `node_probe` result rows. `subject` is the node public key or IP when attributable,
+ * else null.
+ */
+export function makeProbeRejectedEvent(args: {
+    readonly observedAt: Date;
+    readonly subject: string | null;
+    readonly reason: ProbeRejectedReason;
+}): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        payload: {
+            observedAt: args.observedAt,
+            kind: 'probe_rejected',
+            subject: args.subject,
+            reason: args.reason,
         },
     };
 }

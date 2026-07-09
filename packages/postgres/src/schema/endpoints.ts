@@ -1,0 +1,19 @@
+import { pgTable, text, integer, timestamp } from 'drizzle-orm/pg-core';
+import { node } from './nodes.ts';
+
+// One current endpoint row per node, existing ONLY for direct nodes (nodes the observer reached
+// first-hand at a public IP via /crawl). Listed second-hand peers are never stored: not-direct means
+// the observer could not contact it. `ip`/`port` and `last_seen` are connection context owned by the
+// crawl path; `last_geo_check_at` is owned by the geo worker. The two writers must never clobber each
+// other's columns: the crawl upsert sets ip/port/last_seen (and resets last_geo_check_at only on an IP
+// change), the geo worker stamps last_geo_check_at only. `port` is the peer port that answered /crawl
+// (2459 or 51235), never a stream WebSocket port. Current-only and never pruned.
+export const nodeEndpoint = pgTable('node_endpoint', {
+    nodePublicKey: text('node_public_key')
+        .primaryKey()
+        .references(() => node.publicKey),
+    ip: text('ip').notNull(),
+    port: integer('port').notNull(),
+    lastSeen: timestamp('last_seen', { withTimezone: true }).notNull(),
+    lastGeoCheckAt: timestamp('last_geo_check_at', { withTimezone: true }), // null = never geolocated
+});

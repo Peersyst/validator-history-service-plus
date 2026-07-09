@@ -51,6 +51,89 @@ describe('config', () => {
         expect(config.negativeUnlRefreshGraceMs).toBe(30000);
         expect(config.amendmentRefreshIntervalMs).toBe(3600000);
         expect(config.ledgerStateRpcTimeoutMs).toBe(10000);
+        expect(config.probePingIntervalMs).toBe(15000);
+        expect(config.probePongTimeoutMs).toBe(10000);
+        expect(config.probeConnectTimeoutMs).toBe(10000);
+        expect(config.probeHandshakeTimeoutMs).toBe(10000);
+        expect(config.probeMaxConnections).toBe(150);
+        expect(config.probeConnectCooldownMs).toBe(900000);
+        expect(config.probeTargetRecencyMs).toBe(3 * 120000);
+        expect(config.probeReconcileIntervalMs).toBe(120000);
+        expect(config.probeHotWindowMs).toBe(3600000);
+        expect(config.maxmindUser).toBeNull();
+        expect(config.maxmindKey).toBeNull();
+        expect(config.geoRefreshIntervalMs).toBe(3600000);
+        expect(config.geoStalenessDays).toBe(6);
+        expect(config.geoTargetRecencyMs).toBe(3 * 120000);
+        expect(config.geoLookupTimeoutMs).toBe(10000);
+        expect(config.geoConcurrency).toBe(4);
+    });
+
+    it('derives probe and geo recency and probe reconcile defaults from the crawl interval', () => {
+        const config = loadConfig({ ...baseEnv, CRAWL_INTERVAL_MS: '90000' });
+        expect(config.probeReconcileIntervalMs).toBe(90000); // crawlIntervalMs
+        expect(config.probeTargetRecencyMs).toBe(3 * 90000); // 3 * crawlIntervalMs
+        expect(config.geoTargetRecencyMs).toBe(3 * 90000); // 3 * crawlIntervalMs
+    });
+
+    it('honors explicit probe and geo overrides over the crawl-derived defaults', () => {
+        const config = loadConfig({
+            ...baseEnv,
+            CRAWL_INTERVAL_MS: '90000',
+            PROBE_RECONCILE_INTERVAL_MS: '45000',
+            PROBE_TARGET_RECENCY_MS: '111111',
+            GEO_TARGET_RECENCY_MS: '222222',
+            PROBE_HOT_WINDOW_MS: '7200000',
+        });
+        expect(config.probeReconcileIntervalMs).toBe(45000);
+        expect(config.probeTargetRecencyMs).toBe(111111);
+        expect(config.geoTargetRecencyMs).toBe(222222);
+        expect(config.probeHotWindowMs).toBe(7200000);
+    });
+
+    it('rejects invalid probe numeric knobs', () => {
+        expect(() => loadConfig({ ...baseEnv, PROBE_PING_INTERVAL_MS: '0' })).toThrow(/Invalid PROBE_PING_INTERVAL_MS/);
+        expect(() => loadConfig({ ...baseEnv, PROBE_PONG_TIMEOUT_MS: '-1' })).toThrow(/Invalid PROBE_PONG_TIMEOUT_MS/);
+        expect(() => loadConfig({ ...baseEnv, PROBE_CONNECT_TIMEOUT_MS: 'abc' })).toThrow(
+            /Invalid PROBE_CONNECT_TIMEOUT_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, PROBE_HANDSHAKE_TIMEOUT_MS: '1.5' })).toThrow(
+            /Invalid PROBE_HANDSHAKE_TIMEOUT_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, PROBE_MAX_CONNECTIONS: '0' })).toThrow(/Invalid PROBE_MAX_CONNECTIONS/);
+        expect(() => loadConfig({ ...baseEnv, PROBE_CONNECT_COOLDOWN_MS: '-5' })).toThrow(
+            /Invalid PROBE_CONNECT_COOLDOWN_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, PROBE_TARGET_RECENCY_MS: '0' })).toThrow(/Invalid PROBE_TARGET_RECENCY_MS/);
+        expect(() => loadConfig({ ...baseEnv, PROBE_RECONCILE_INTERVAL_MS: 'x' })).toThrow(
+            /Invalid PROBE_RECONCILE_INTERVAL_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, PROBE_HOT_WINDOW_MS: '0' })).toThrow(/Invalid PROBE_HOT_WINDOW_MS/);
+    });
+
+    it('rejects invalid geo numeric knobs', () => {
+        expect(() => loadConfig({ ...baseEnv, GEO_REFRESH_INTERVAL_MS: '0' })).toThrow(/Invalid GEO_REFRESH_INTERVAL_MS/);
+        expect(() => loadConfig({ ...baseEnv, GEO_STALENESS_DAYS: '-1' })).toThrow(/Invalid GEO_STALENESS_DAYS/);
+        expect(() => loadConfig({ ...baseEnv, GEO_TARGET_RECENCY_MS: 'abc' })).toThrow(/Invalid GEO_TARGET_RECENCY_MS/);
+        expect(() => loadConfig({ ...baseEnv, GEO_LOOKUP_TIMEOUT_MS: '0' })).toThrow(/Invalid GEO_LOOKUP_TIMEOUT_MS/);
+        expect(() => loadConfig({ ...baseEnv, GEO_CONCURRENCY: '1.5' })).toThrow(/Invalid GEO_CONCURRENCY/);
+    });
+
+    it('self-disables geo (null credentials) for absent, empty, or whitespace MaxMind values without throwing', () => {
+        expect(loadConfig({ ...baseEnv }).maxmindUser).toBeNull();
+        const empty = loadConfig({ ...baseEnv, MAXMIND_USER: '', MAXMIND_KEY: '   ' });
+        expect(empty.maxmindUser).toBeNull();
+        expect(empty.maxmindKey).toBeNull();
+    });
+
+    it('trims and keeps MaxMind credentials only when both are present (geo enabled iff both set)', () => {
+        const enabled = loadConfig({ ...baseEnv, MAXMIND_USER: '  user123 ', MAXMIND_KEY: ' key456 ' });
+        expect(enabled.maxmindUser).toBe('user123');
+        expect(enabled.maxmindKey).toBe('key456');
+        // The enabled expression main.ts uses is (user !== null && key !== null); one missing credential disables.
+        const onlyUser = loadConfig({ ...baseEnv, MAXMIND_USER: 'user123' });
+        expect(onlyUser.maxmindUser).toBe('user123');
+        expect(onlyUser.maxmindKey).toBeNull();
     });
 
     it('parses comma-separated stream ports and protocols', () => {

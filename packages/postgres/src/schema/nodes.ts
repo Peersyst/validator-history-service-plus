@@ -26,6 +26,9 @@ export const nodeGeo = pgTable(
             .notNull()
             .references(() => node.publicKey),
         changedAt: timestamp('changed_at', { withTimezone: true }).notNull(),
+        // The crawled IP this reading was resolved from: connection context, never identity. A new row
+        // is appended when the IP changes even if the resolved location is identical (see decideNodeGeoChange).
+        ip: text('ip').notNull(),
         lat: doublePrecision('lat').notNull(),
         lon: doublePrecision('lon').notNull(),
         country: text('country'),
@@ -134,6 +137,11 @@ export const nodeConnectionSession = pgTable(
     ],
 );
 
+// One observer-relative probe (observer -> node RTT) per row. Same pattern as `validation`:
+// `0000_init.sql` declares this table `PARTITION BY RANGE ("observed_at")` by hand (drizzle-kit cannot
+// express PARTITION BY), and the TS schema stays the logical unpartitioned shape. Hourly range
+// partitions are created lazily by the persistence layer (recordNodeProbes -> ensure partitions).
+// `rtt_ms` is non-null only for result='success'.
 export const nodeProbe = pgTable(
     'node_probe',
     {

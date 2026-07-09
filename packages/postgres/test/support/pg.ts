@@ -6,6 +6,7 @@ import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { createDb, type Db } from '../../src/db.ts';
 import { validationPartitionDdl, validationPartitionStart } from '../../src/partitioning.ts';
+import { probePartitionDdl, probePartitionStart } from '../../src/probe-partitioning.ts';
 
 const migrationsFolder = fileURLToPath(new URL('../../migrations', import.meta.url));
 
@@ -83,13 +84,37 @@ export async function ensureValidationPartition(db: Db, ledgerIndex: number): Pr
     await db.execute(sql.raw(validationPartitionDdl(start)));
 }
 
+// Create the node_probe hourly partition covering an instant. Tests that insert into node_probe
+// directly (bypassing recordNodeProbes, which creates partitions lazily) need it to exist first, or
+// tuple routing rejects the row.
+export async function ensureProbePartition(db: Db, observedAt: Date): Promise<void> {
+    await db.execute(sql.raw(probePartitionDdl(probePartitionStart(observedAt))));
+}
+
 export async function truncateAll(db: Db): Promise<void> {
     await db.execute(sql`TRUNCATE TABLE
         validation_rollup_hourly, validation_rollup_daily,
+        node_probe_rollup_hourly, node_probe_rollup_daily,
         validation, validator_status, validator,
         amendment_vote, amendment_status, manifest, amendment,
-        node_geo, node_version, node_state, node_coverage, node_probe, node_connection_session, node,
+        node_geo, node_version, node_state, node_coverage, node_probe, node_endpoint, node_connection_session, node,
         unl_list_entry, unl_list, negative_unl, publisher,
         ledger, observer_status, crawl_run, collector_event
         RESTART IDENTITY CASCADE`);
+}
+
+// Drop every lazily-created node_probe range partition, mirroring how validation partitions are reset.
+// truncateAll empties partition data but leaves the child tables in place; probe partition/compaction
+// tests need a clean layout (zero partitions) so counts do not carry across cases.
+export async function dropAllProbePartitions(db: Db): Promise<void> {
+    const res = await db.execute(
+        sql`select c.relname as name
+            from pg_inherits i
+            join pg_class c on c.oid = i.inhrelid
+            join pg_class p on p.oid = i.inhparent
+            where p.relname = 'node_probe'`,
+    );
+    for (const row of res.rows as unknown as ReadonlyArray<{ name: string }>) {
+        await db.execute(sql.raw(`drop table if exists "${row.name}"`));
+    }
 }

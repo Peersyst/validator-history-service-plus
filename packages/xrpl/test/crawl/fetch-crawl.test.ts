@@ -47,6 +47,19 @@ describe('createCrawlFetcher', () => {
         expect(calls).toEqual(['https://host:2459/crawl', 'https://host:51235/crawl']);
     });
 
+    it('surfaces the candidate port that answered', async () => {
+        const httpGet: HttpGet = async (url) => {
+            // 2459 refuses, so the answering port is the 51235 fallback.
+            if (url.includes(':2459')) {
+                throw new Error('refused');
+            }
+            return validBody;
+        };
+        const fetcher = createCrawlFetcher({ httpGet });
+        const res = await fetcher('host', undefined, new AbortController().signal);
+        expect(res).toMatchObject({ ok: true, peerPort: 51235 });
+    });
+
     it('falls through to the next default port when a 2xx body is not a usable crawl', async () => {
         // A 2459 response that parses to null (unusable crawl body) must not short-circuit the loop:
         // the fetcher keeps guessing and succeeds on 51235, in that order.

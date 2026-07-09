@@ -1,7 +1,15 @@
 import { createPostgresStore } from '@vhs-plus/postgres';
-import { createCrawlFetcherHandle, createXrplStreamClient } from '@vhs-plus/xrpl';
+import {
+    createCrawlFetcherHandle,
+    createXrplPeerProbeClient,
+    createXrplStreamClient,
+    generateProbeKeypair,
+} from '@vhs-plus/xrpl';
 import { createAmendmentRefreshTask } from './workers/amendments/task.ts';
 import { createCrawlTask } from './workers/crawl/task.ts';
+import { createMaxmindGeoLookup } from './geo/geo-lookup.ts';
+import { createGeoTask } from './workers/geo/task.ts';
+import { ProbeSupervisor } from './workers/ping/supervisor.ts';
 import { createStreamCandidateRegistry } from './workers/streams/registry.ts';
 import { createStreamHealth, createStreamHealthTask } from './workers/streams/health.ts';
 import { createMessageDispatch } from './workers/streams/dispatch.ts';
@@ -40,11 +48,16 @@ async function main(): Promise<void> {
 
     const startedAt = Date.now();
     const uptimeSeconds = (): number => Math.floor((Date.now() - startedAt) / 1000);
+    // One injected clock shared by the Postgres probe admission guard, probe compaction drop, and the
+    // geo/probe workers, so the wall-clock retention boundary is read from a single source.
+    const now = (): Date => new Date();
 
     const store = createPostgresStore(config.databaseUrl, {
         onPoolError: (error) => {
             logger.error({ module: 'postgres', err: error }, 'postgres pool idle client error');
         },
+        probeHotWindowMs: config.probeHotWindowMs,
+        now,
     });
     const storeComponent: Component = {
         name: 'postgres',
@@ -113,6 +126,31 @@ async function main(): Promise<void> {
         attemptBackoffMaxMs: config.streamAttemptBackoffMaxMs,
         reconcileIntervalMs: config.streamReconcileIntervalMs,
         connectConcurrency: config.streamConnectConcurrency,
+    });
+
+    // The probe supervisor is mandatory (no enable flag). One ephemeral node keypair is generated here
+    // and passed down so apps/observer never gains a ripple-* dependency.
+    const probeKeypair = generateProbeKeypair();
+    const probeClient = createXrplPeerProbeClient({
+        connectTimeoutMs: config.probeConnectTimeoutMs,
+        handshakeTimeoutMs: config.probeHandshakeTimeoutMs,
+    });
+    const probeSupervisor = new ProbeSupervisor({
+        client: probeClient,
+        store: store.probe,
+        writer,
+        keypair: probeKeypair.keypair,
+        expectedNetworkId: config.expectedNetworkId,
+        logger,
+        now,
+        pingIntervalMs: config.probePingIntervalMs,
+        pongTimeoutMs: config.probePongTimeoutMs,
+        connectTimeoutMs: config.probeConnectTimeoutMs,
+        handshakeTimeoutMs: config.probeHandshakeTimeoutMs,
+        maxConnections: config.probeMaxConnections,
+        connectCooldownMs: config.probeConnectCooldownMs,
+        targetRecencyMs: config.probeTargetRecencyMs,
+        reconcileIntervalMs: config.probeReconcileIntervalMs,
     });
 
     const scheduler = new Scheduler({ logger });
@@ -187,6 +225,7 @@ async function main(): Promise<void> {
             store: store.compaction,
             intervalMs: config.compactionIntervalMs,
             hotWindowLedgers: config.validationHotWindowLedgers,
+            probeHotWindowMs: config.probeHotWindowMs,
             opsRetentionDays: config.opsRetentionDays,
             hourlyRetentionDays: config.rollupHourlyRetentionDays,
             dailyRetentionDays: config.rollupDailyRetentionDays,
@@ -202,6 +241,31 @@ async function main(): Promise<void> {
         }),
     );
 
+    // Geo self-disables when either MaxMind credential is absent: build the real lookup only when both
+    // are present, otherwise pass null so createMaxmindGeoLookup is never called without credentials.
+    const geoLookup =
+        config.maxmindUser !== null && config.maxmindKey !== null
+            ? createMaxmindGeoLookup({
+                  user: config.maxmindUser,
+                  key: config.maxmindKey,
+                  timeoutMs: config.geoLookupTimeoutMs,
+              })
+            : null;
+    scheduler.register(
+        createGeoTask({
+            enabled: geoLookup !== null,
+            intervalMs: config.geoRefreshIntervalMs,
+            stalenessDays: config.geoStalenessDays,
+            recencyMs: config.geoTargetRecencyMs,
+            concurrency: config.geoConcurrency,
+            geoLookup,
+            store: store.geo,
+            writer,
+            logger,
+            now,
+        }),
+    );
+
     const info = (): HealthInfo => ({
         status: 'ok',
         uptimeSeconds: uptimeSeconds(),
@@ -211,7 +275,7 @@ async function main(): Promise<void> {
 
     const health = new HealthServer({ logger, port: config.healthPort, info });
 
-    // Components start in this order and stop in reverse: the store is registered first so it closes last, letting the writer flush everything before Postgres shuts down. The signing-key cache is seeded before stream subscription, and scheduler stops before direct UNL writes can race shutdown.
+    // Components start in this order and stop in reverse: the store is registered first so it closes last, letting the writer flush everything before Postgres shuts down. The signing-key cache is seeded before stream subscription, and scheduler stops before direct UNL writes can race shutdown. The probe supervisor sits after the writer and before the scheduler so, on stop, the scheduler halts first, then the probe supervisor closes its sockets and stops enqueuing probe rows, and only then does the writer drain.
     const app = new Application({
         logger,
         components: [
@@ -221,6 +285,7 @@ async function main(): Promise<void> {
             manifestBackfill,
             signingKeySeed,
             streamSupervisor,
+            probeSupervisor,
             scheduler,
             health,
         ],

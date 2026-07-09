@@ -1,7 +1,7 @@
 import { describe, it, expect } from '@jest/globals';
 import { parseCrawlRunId, Result, type CrawlRunId, type NodeObservation, type NodePublicKey } from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
-import type { CrawlFetcher, RawCrawl } from '@vhs-plus/xrpl';
+import type { CrawlFetcher, DirectEndpoint, RawCrawl } from '@vhs-plus/xrpl';
 import { createCrawlTask } from '../../../src/workers/crawl/task.ts';
 import type { CrawlStore } from '../../../src/workers/crawl/store.ts';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
@@ -45,6 +45,7 @@ function recorder() {
     const facts: Fact[] = [];
     const calls: string[] = [];
     const observations: Array<readonly NodeObservation[]> = [];
+    const directEndpoints: Array<readonly DirectEndpoint[]> = [];
     const store: CrawlStore = {
         startCrawl: async () => {
             calls.push('start');
@@ -54,8 +55,9 @@ function recorder() {
             calls.push(`end:${args.result}`);
             return Result.ok();
         },
-        recordNodeObservations: async (obs: readonly NodeObservation[]) => {
+        recordNodeObservations: async (obs, direct) => {
             observations.push(obs);
+            directEndpoints.push(direct);
             return Result.ok();
         },
     };
@@ -64,6 +66,7 @@ function recorder() {
         facts,
         calls,
         observations,
+        directEndpoints,
         writer: { enqueue: (fact: Fact) => facts.push(fact) },
         store,
     };
@@ -85,7 +88,7 @@ const baseDeps = (r: ReturnType<typeof recorder>, fetchCrawl: CrawlFetcher) => (
 const seedGraph: CrawlFetcher = async (host) => {
     const graph: Record<string, RawCrawl> = { seed: { thisNode: server('S'), peers: [] } };
     const node = graph[host];
-    return node ? { ok: true, node } : { ok: false, reason: 'error' };
+    return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
 };
 
 describe('createCrawlTask', () => {
@@ -111,6 +114,26 @@ describe('createCrawlTask', () => {
         expect(r.observations[0]).toMatchObject([
             { direct: true, oldestLedger: 100, newestLedger: 200, version: '2.0.0' },
         ]);
+    });
+
+    it('passes discovered direct endpoints to recordNodeObservations', async () => {
+        const r = recorder();
+        // A seed reached at a public IP is a direct endpoint: the crawler surfaces it with the peer port
+        // that answered /crawl, and the crawl worker threads it into the same persistence call.
+        const publicSeedGraph: CrawlFetcher = async (host) => {
+            const graph: Record<string, RawCrawl> = { '45.55.10.7': { thisNode: server('S'), peers: [] } };
+            const node = graph[host];
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
+        };
+        const task = createCrawlTask({
+            ...baseDeps(r, publicSeedGraph),
+            seeds: [{ host: '45.55.10.7', port: 51235 }],
+        });
+
+        await task.run(ctx);
+
+        expect(r.directEndpoints).toHaveLength(1);
+        expect(r.directEndpoints[0]).toMatchObject([{ nodePublicKey: 'S', ip: '45.55.10.7', peerPort: 51235 }]);
     });
 
     it('records observations every crawl without doing node-coverage change-gating', async () => {
@@ -149,7 +172,7 @@ describe('createCrawlTask', () => {
                 },
             };
             const node = graph[host];
-            return node ? { ok: true, node } : { ok: false, reason: 'error' };
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
         };
         const task = createCrawlTask({ ...baseDeps(r, withPeerGraph), onSuccessfulCrawl });
 

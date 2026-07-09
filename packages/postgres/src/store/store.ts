@@ -3,14 +3,24 @@ import { sql } from 'drizzle-orm';
 import { createPostgresAmendmentStore, type PostgresAmendmentStore } from './amendments.ts';
 import { createPostgresCompactionStore, type PostgresCompactionStore } from './compaction.ts';
 import { createPostgresCrawlStore, type PostgresCrawlStore } from './crawl.ts';
+import { createPostgresGeoStore, type PostgresGeoStore } from './geo.ts';
 import { createPostgresIdentityStore, type PostgresIdentityStore } from './identity.ts';
+import { createPostgresProbeStore, type PostgresProbeStore } from './probe.ts';
 import { createPostgresStreamStore, type PostgresStreamStore } from './stream.ts';
 import { createPostgresUnlStore, type PostgresUnlStore } from './unl.ts';
 import { createDb, type CreateDbOptions } from '../db.ts';
 import { createPersistFactBatch } from '../fact-persistence.ts';
 
+/** Default raw `node_probe` hot window (1 hour) when the caller does not pass one. */
+const DEFAULT_PROBE_HOT_WINDOW_MS = 3_600_000;
+
 /** Options for constructing the app-facing Postgres store. */
-export type CreatePostgresStoreOptions = CreateDbOptions;
+export interface CreatePostgresStoreOptions extends CreateDbOptions {
+    /** Raw `node_probe` hot window in ms, threaded into the fact-persistence admission guard and the probe drop. */
+    readonly probeHotWindowMs?: number;
+    /** Injected clock for the probe admission guard and compaction drop boundary. Defaults to `() => new Date()`. */
+    readonly now?: () => Date;
+}
 
 /**
  * The app-facing Postgres module. It exposes lifecycle methods plus the narrow persistence
@@ -24,6 +34,8 @@ export interface ObserverStore {
     readonly unl: PostgresUnlStore;
     readonly amendments: PostgresAmendmentStore;
     readonly identity: PostgresIdentityStore;
+    readonly geo: PostgresGeoStore;
+    readonly probe: PostgresProbeStore;
     readonly compaction: PostgresCompactionStore;
     close(): Promise<void>;
 }
@@ -31,19 +43,23 @@ export interface ObserverStore {
 /** Construct an {@link ObserverStore} backed by a lazy Postgres connection pool for the given URL. */
 export function createPostgresStore(connectionString: string, opts: CreatePostgresStoreOptions = {}): ObserverStore {
     const { db, close } = createDb(connectionString, opts);
+    const now = opts.now ?? (() => new Date());
+    const probeHotWindowMs = opts.probeHotWindowMs ?? DEFAULT_PROBE_HOT_WINDOW_MS;
 
     return {
         // Force the lazy pool to open a connection so startup fails fast on an unreachable DB.
         async ping() {
             await db.execute(sql`select 1`);
         },
-        persistFactBatch: createPersistFactBatch(db),
+        persistFactBatch: createPersistFactBatch(db, { now, probeHotWindowMs }),
         crawl: createPostgresCrawlStore(db),
         streams: createPostgresStreamStore(db),
         unl: createPostgresUnlStore(db),
         amendments: createPostgresAmendmentStore(db),
         identity: createPostgresIdentityStore(db),
-        compaction: createPostgresCompactionStore(db),
+        geo: createPostgresGeoStore(db),
+        probe: createPostgresProbeStore(db),
+        compaction: createPostgresCompactionStore(db, now),
         close,
     };
 }

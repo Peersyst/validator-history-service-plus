@@ -13,12 +13,16 @@ import {
 } from '@vhs-plus/domain';
 import {
     AmendmentRefreshRejectedReason,
+    GeoRefreshRejectedReason,
     IdentityIngestionEventReason,
     NegativeUnlReadRejectedReason,
+    ProbeRejectedReason,
     identityIngestionRejection,
     makeBackpressureEvent,
     makeAmendmentRefreshRejectedEvent,
     makeCrawlIncompleteEvent,
+    makeGeoRefreshRejectedEvent,
+    makeProbeRejectedEvent,
     makeIdentityIngestionRejectedEvent,
     makeNegativeUnlReadRejectedEvent,
     makeStreamConnectFailedEvent,
@@ -104,6 +108,7 @@ function serverVersion(value: string) {
 // Captured from the public validations stream of a real node.
 const capturedMasterKey = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
 const capturedSigningKey = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc';
+const capturedNodeKey = Buffer.from(new Uint8Array(33).fill(2)).toString('base64');
 
 describe('fact', () => {
     it('fact envelope is constructible and carries its fields', () => {
@@ -131,8 +136,76 @@ describe('fact', () => {
             manifest: 'changelog',
             validator_status: 'changelog',
             amendment_vote: 'changelog',
+            node_probe: 'sample',
             observer_status: 'sample',
             collector_event: 'sample',
+        });
+    });
+
+    it('node_probe facts are sample-shaped envelopes narrowed to NodeProbeObservation by their table', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const fact: FactForTable<'node_probe'> = {
+            table: 'node_probe',
+            payload: {
+                nodePublicKey: nodeKey(capturedNodeKey),
+                observedAt,
+                rttMs: 42,
+                result: 'success',
+            },
+        };
+
+        expect(fact.table).toBe('node_probe');
+        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact.payload.result).toBe('success');
+        expect(fact.payload.rttMs).toBe(42);
+    });
+
+    it('builds geo refresh rejected events with the reserved reason strings', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+
+        const fact = makeGeoRefreshRejectedEvent({
+            observedAt,
+            subject: '203.0.113.5',
+            reason: GeoRefreshRejectedReason.lookupFailed,
+        });
+
+        expect(fact.table).toBe('collector_event');
+        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'geo_refresh_rejected',
+            subject: '203.0.113.5',
+            reason: 'lookup_failed',
+            count: null,
+        });
+        expect(GeoRefreshRejectedReason).toEqual({
+            lookupFailed: 'lookup_failed',
+            storeFailed: 'store_failed',
+            loadFailed: 'load_failed',
+        });
+    });
+
+    it('builds probe rejected events with the reserved reason strings', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+
+        const fact = makeProbeRejectedEvent({
+            observedAt,
+            subject: nodeKey(capturedNodeKey),
+            reason: ProbeRejectedReason.peerFull,
+        });
+
+        expect(fact.table).toBe('collector_event');
+        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact.payload).toMatchObject({
+            observedAt,
+            kind: 'probe_rejected',
+            reason: 'peer_full',
+        });
+        expect(ProbeRejectedReason).toEqual({
+            peerFull: 'peer_full',
+            protocolError: 'protocol_error',
+            loadFailed: 'load_failed',
+            staleObservation: 'stale_observation',
         });
     });
 

@@ -1,7 +1,15 @@
 import { and, eq, gte, lt, max, min, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { VALIDATION_PARTITION_LEDGERS, validationPartitionEnd } from '../partitioning.ts';
-import { collectorEvent, ledger, observerStatus, validationRollupDaily, validationRollupHourly } from '../schema/index.ts';
+import {
+    collectorEvent,
+    ledger,
+    nodeProbeRollupDaily,
+    nodeProbeRollupHourly,
+    observerStatus,
+    validationRollupDaily,
+    validationRollupHourly,
+} from '../schema/index.ts';
 
 // Row and operation types
 //
@@ -31,6 +39,8 @@ export interface OpsPruneSummary {
     readonly observerStatusDeleted: number;
     readonly hourlyRollupsDeleted: number;
     readonly dailyRollupsDeleted: number;
+    readonly probeHourlyRollupsDeleted: number;
+    readonly probeDailyRollupsDeleted: number;
 }
 
 interface PartitionLayout {
@@ -141,6 +151,11 @@ export async function pruneOps(
     const hourlyRollups = await db
         .delete(validationRollupHourly)
         .where(lt(validationRollupHourly.hourStart, retentionCutoff(opts.hourlyRetentionDays)));
+    // Probe rollups reuse the existing hourly/daily retention knobs: nothing else deletes them, and the
+    // 2-day hourly floor guarantees a day rolls to daily before its hourly rows prune.
+    const probeHourlyRollups = await db
+        .delete(nodeProbeRollupHourly)
+        .where(lt(nodeProbeRollupHourly.hourStart, retentionCutoff(opts.hourlyRetentionDays)));
 
     // dailyRetentionDays of 0 keeps the daily rollup forever, so skip the delete entirely: a cutoff of
     // "older than now()" would otherwise wipe the whole table instead of keeping it.
@@ -152,12 +167,22 @@ export async function pruneOps(
                       .where(lt(validationRollupDaily.dayStart, retentionCutoff(opts.dailyRetentionDays)))
               ).rowCount ?? 0
             : 0;
+    const probeDailyRollupsDeleted =
+        opts.dailyRetentionDays > 0
+            ? (
+                  await db
+                      .delete(nodeProbeRollupDaily)
+                      .where(lt(nodeProbeRollupDaily.dayStart, retentionCutoff(opts.dailyRetentionDays)))
+              ).rowCount ?? 0
+            : 0;
 
     return {
         collectorEventsDeleted: collectorEvents.rowCount ?? 0,
         observerStatusDeleted: observerStatuses.rowCount ?? 0,
         hourlyRollupsDeleted: hourlyRollups.rowCount ?? 0,
         dailyRollupsDeleted,
+        probeHourlyRollupsDeleted: probeHourlyRollups.rowCount ?? 0,
+        probeDailyRollupsDeleted,
     };
 }
 

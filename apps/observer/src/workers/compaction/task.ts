@@ -13,6 +13,14 @@ export interface CompactionSummary {
     readonly partitionsSkippedOnLock: number;
 }
 
+/** The probe-compaction counters this worker logs. Mirrors the Postgres summary structurally. */
+export interface ProbeCompactionSummary {
+    readonly hoursRolled: number;
+    readonly daysRolled: number;
+    readonly partitionsDropped: number;
+    readonly partitionsSkippedOnLock: number;
+}
+
 /** The ops-prune counters this worker logs. Mirrors the Postgres summary structurally. */
 export interface PruneSummary {
     readonly collectorEventsDeleted: number;
@@ -30,6 +38,9 @@ export interface CompactionStore {
     runValidationCompaction(opts: {
         readonly hotWindowLedgers: number;
     }): Promise<Result<CompactionSummary, CompactionStoreError>>;
+    runProbeCompaction(opts: {
+        readonly hotWindowMs: number;
+    }): Promise<Result<ProbeCompactionSummary, CompactionStoreError>>;
     pruneOps(opts: {
         readonly opsRetentionDays: number;
         readonly hourlyRetentionDays: number;
@@ -41,6 +52,7 @@ export interface CompactionTaskDeps {
     readonly store: CompactionStore;
     readonly intervalMs: number;
     readonly hotWindowLedgers: number;
+    readonly probeHotWindowMs: number;
     readonly opsRetentionDays: number;
     readonly hourlyRetentionDays: number;
     readonly dailyRetentionDays: number;
@@ -58,10 +70,15 @@ export function createCompactionTask(deps: CompactionTaskDeps): ScheduledTask {
 }
 
 async function runCompaction(deps: CompactionTaskDeps, ctx: TaskContext): Promise<void> {
-    // The two steps are independent: a failed compaction must not block the prune, and vice versa.
-    // Each failure is logged and the next tick retries.
+    // The three steps are independent: each catches and logs its own failure and never blocks the next,
+    // so a validation-compaction failure cannot starve probe compaction, and a probe-compaction failure
+    // cannot starve the ops prune. The next tick retries.
     await runValidationCompaction(deps, ctx);
-    // A shutdown between the steps skips the prune so the scheduler stops promptly. Both steps are
+    if (ctx.signal.aborted) {
+        return;
+    }
+    await runProbeCompaction(deps, ctx);
+    // A shutdown between the steps skips the rest so the scheduler stops promptly. Every step is
     // idempotent and the runOnStart tick clears any backlog on next boot, so skipping is safe.
     if (ctx.signal.aborted) {
         return;
@@ -100,6 +117,38 @@ async function runValidationCompaction(deps: CompactionTaskDeps, ctx: TaskContex
         ctx.logger.warn(
             { module: 'compaction', data: { partitionsSkippedOnLock: summary.partitionsSkippedOnLock } },
             'validation compaction skipped partitions held by a reader lock',
+        );
+    }
+}
+
+async function runProbeCompaction(deps: CompactionTaskDeps, ctx: TaskContext): Promise<void> {
+    const result = await deps.store.runProbeCompaction({ hotWindowMs: deps.probeHotWindowMs });
+    if (Result.isError(result)) {
+        ctx.logger.error(
+            { module: 'compaction', err: result.error, data: { step: 'probe-compaction' } },
+            'probe compaction failed',
+        );
+        return;
+    }
+    const summary = result.value;
+    const active = summary.hoursRolled > 0 || summary.daysRolled > 0 || summary.partitionsDropped > 0;
+    const fields = {
+        module: 'compaction',
+        data: {
+            hoursRolled: summary.hoursRolled,
+            daysRolled: summary.daysRolled,
+            partitionsDropped: summary.partitionsDropped,
+        },
+    };
+    if (active) {
+        ctx.logger.info(fields, 'probe compaction complete');
+    } else {
+        ctx.logger.debug(fields, 'probe compaction complete');
+    }
+    if (summary.partitionsSkippedOnLock > 0) {
+        ctx.logger.warn(
+            { module: 'compaction', data: { partitionsSkippedOnLock: summary.partitionsSkippedOnLock } },
+            'probe compaction skipped partitions held by a reader lock',
         );
     }
 }

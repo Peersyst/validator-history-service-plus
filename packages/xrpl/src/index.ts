@@ -8,6 +8,7 @@ export type {
     CrawlData,
     CrawlFetcher,
     CrawlSeed,
+    DirectEndpoint,
     NormalizeKey,
     RawCrawl,
     StreamEndpointCandidate,
@@ -41,3 +42,12 @@ export { candidateStreamUrls } from './streams/endpoints.ts';
 export type { StreamEndpointDefaults } from './streams/endpoints.ts';
 export { createXrplStreamClient, StreamSubscribeError } from './streams/client.ts';
 export type { ConnectedXrplStream, XrplStreamClient } from './streams/client.ts';
+export { createXrplPeerProbeClient, ProbeConnectError, ProbeHandshakeError } from './probe/client.ts';
+export type {
+    ConnectedPeerProbe,
+    XrplPeerProbeClient,
+    XrplPeerProbeClientOptions,
+    XrplPeerProbeConnectArgs,
+} from './probe/client.ts';
+export { generateProbeKeypair } from './probe/keypair.ts';
+export type { HandshakeKeypair } from './probe/handshake.ts';

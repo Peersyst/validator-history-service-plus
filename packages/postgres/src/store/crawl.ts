@@ -2,6 +2,7 @@ import { Result, type CrawlRunId, type CrawlRunResult, type NodeObservation } fr
 import type { Db } from '../db.ts';
 import { PostgresOperationFailedError, type ObserverStoreError } from '../errors.ts';
 import { finishCrawlRun, startCrawlRun } from '../repositories/crawl.ts';
+import type { DirectCrawlEndpoint } from '../repositories/endpoints.ts';
 import { recordNodeObservations as recordNodeObservationRows } from '../repositories/nodes.ts';
 import { runOp } from './op.ts';
 
@@ -14,7 +15,10 @@ export interface PostgresCrawlStore {
         readonly nodesDiscovered: number;
         readonly result: CrawlRunResult;
     }): Promise<Result<void, ObserverStoreError>>;
-    recordNodeObservations(observations: readonly NodeObservation[]): Promise<Result<void, ObserverStoreError>>;
+    recordNodeObservations(
+        observations: readonly NodeObservation[],
+        directEndpoints: readonly DirectCrawlEndpoint[],
+    ): Promise<Result<void, ObserverStoreError>>;
 }
 
 /** Build the concrete Postgres adapter for the crawl worker seam. */
@@ -35,10 +39,10 @@ export function createPostgresCrawlStore(db: Db): PostgresCrawlStore {
             }
         },
 
-        // One crawl's node observations: compare version/state with latest persisted values and
-        // apply coverage against its current epoch in the same node-coverage write path.
-        recordNodeObservations(observations) {
-            return runOp('recordNodeObservations', () => recordNodeObservationRows(db, observations));
+        // One crawl's node observations: compare version/state with latest persisted values, apply
+        // coverage against its current epoch, and upsert direct endpoints in the same transaction.
+        recordNodeObservations(observations, directEndpoints) {
+            return runOp('recordNodeObservations', () => recordNodeObservationRows(db, observations, directEndpoints));
         },
     };
 }

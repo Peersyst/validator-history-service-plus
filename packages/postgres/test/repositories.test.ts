@@ -20,7 +20,15 @@ import {
     type ValidatorMasterPublicKey,
 } from '@vhs-plus/domain';
 import { eq, isNull, sql } from 'drizzle-orm';
-import { startTestDb, describeDb, truncateAll, expectRejectsWithCode, firstRow, type TestDb } from './support/pg.ts';
+import {
+    startTestDb,
+    describeDb,
+    truncateAll,
+    ensureProbePartition,
+    expectRejectsWithCode,
+    firstRow,
+    type TestDb,
+} from './support/pg.ts';
 import { validationPartitionName } from '../src/partitioning.ts';
 import type { Db } from '../src/db.ts';
 import * as validators from '../src/repositories/validators.ts';
@@ -1255,6 +1263,7 @@ describeDb('repositories', () => {
                 {
                     nodePublicKey: 'N1',
                     changedAt: t1,
+                    ip: '1.1.1.1',
                     lat: 1,
                     lon: 2,
                     country: 'US',
@@ -1263,8 +1272,10 @@ describeDb('repositories', () => {
                     regionCode: 'OR',
                 },
             ]);
-            await nodes.appendNodeGeo(h.db, [{ nodePublicKey: 'N1', changedAt: t1, lat: 1, lon: 2 }]); // dup changed_at
-            await nodes.appendNodeGeo(h.db, [{ nodePublicKey: 'N1', changedAt: t2, lat: 9, lon: 9, country: 'DE' }]);
+            await nodes.appendNodeGeo(h.db, [{ nodePublicKey: 'N1', changedAt: t1, ip: '1.1.1.1', lat: 1, lon: 2 }]); // dup changed_at
+            await nodes.appendNodeGeo(h.db, [
+                { nodePublicKey: 'N1', changedAt: t2, ip: '2.2.2.2', lat: 9, lon: 9, country: 'DE' },
+            ]);
             const rows = await h.db.select().from(nodeGeo).orderBy(nodeGeo.changedAt);
             expect(rows).toHaveLength(2);
             const [first, second] = rows;
@@ -1523,6 +1534,9 @@ describeDb('repositories', () => {
 
         it('insertNodeProbe stores one row per probe', async () => {
             await nodes.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
+            // node_probe is range partitioned by observed_at; the raw insert primitive assumes its
+            // covering partition already exists (recordNodeProbes creates it, this direct test must not).
+            await ensureProbePartition(h.db, t('01'));
             await nodes.insertNodeProbe(h.db, [
                 { nodePublicKey: 'N1', observedAt: t('01'), rttMs: 12, result: 'success' },
                 { nodePublicKey: 'N1', observedAt: t('02'), rttMs: 15, result: 'success' },

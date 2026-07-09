@@ -6,6 +6,7 @@ import {
     type CompactionStore,
     type CompactionStoreError,
     type CompactionSummary,
+    type ProbeCompactionSummary,
     type PruneSummary,
 } from '../../../src/workers/compaction/task.ts';
 
@@ -23,6 +24,16 @@ function validationSummary(overrides: Partial<CompactionSummary> = {}): Compacti
         partitionsDropped: 0,
         partitionsSkippedOnLock: 0,
         recomputeSkipped: true,
+        ...overrides,
+    };
+}
+
+function probeSummary(overrides: Partial<ProbeCompactionSummary> = {}): ProbeCompactionSummary {
+    return {
+        hoursRolled: 0,
+        daysRolled: 0,
+        partitionsDropped: 0,
+        partitionsSkippedOnLock: 0,
         ...overrides,
     };
 }
@@ -59,6 +70,7 @@ function recordingLogger(): { readonly logger: Logger; readonly logs: CapturedLo
 interface RecordedStore {
     readonly store: CompactionStore;
     readonly validationCalls: Array<{ readonly hotWindowLedgers: number }>;
+    readonly probeCalls: Array<{ readonly hotWindowMs: number }>;
     readonly pruneCalls: Array<{
         readonly opsRetentionDays: number;
         readonly hourlyRetentionDays: number;
@@ -68,17 +80,24 @@ interface RecordedStore {
 
 function recorder(opts: {
     readonly validation: Result<CompactionSummary, CompactionStoreError>;
+    readonly probe?: Result<ProbeCompactionSummary, CompactionStoreError>;
     readonly prune: Result<PruneSummary, CompactionStoreError>;
 }): RecordedStore {
     const validationCalls: RecordedStore['validationCalls'] = [];
+    const probeCalls: RecordedStore['probeCalls'] = [];
     const pruneCalls: RecordedStore['pruneCalls'] = [];
     return {
         validationCalls,
+        probeCalls,
         pruneCalls,
         store: {
             runValidationCompaction: async (args) => {
                 validationCalls.push(args);
                 return opts.validation;
+            },
+            runProbeCompaction: async (args) => {
+                probeCalls.push(args);
+                return opts.probe ?? Result.ok(probeSummary());
             },
             pruneOps: async (args) => {
                 pruneCalls.push(args);
@@ -91,6 +110,7 @@ function recorder(opts: {
 const config = {
     intervalMs: 300000,
     hotWindowLedgers: 1024,
+    probeHotWindowMs: 3600000,
     opsRetentionDays: 90,
     hourlyRetentionDays: 30,
     dailyRetentionDays: 0,
@@ -125,6 +145,7 @@ describe('createCompactionTask', () => {
         await task.run(makeCtx(logs.logger));
 
         expect(r.validationCalls).toEqual([{ hotWindowLedgers: config.hotWindowLedgers }]);
+        expect(r.probeCalls).toEqual([{ hotWindowMs: config.probeHotWindowMs }]);
         expect(r.pruneCalls).toEqual([
             {
                 opsRetentionDays: config.opsRetentionDays,
@@ -134,6 +155,7 @@ describe('createCompactionTask', () => {
         ]);
         expect(logs.logs).toEqual([
             expect.objectContaining({ level: 'info', message: 'validation compaction complete' }),
+            expect.objectContaining({ level: 'debug', message: 'probe compaction complete' }),
             expect.objectContaining({ level: 'info', message: 'ops prune complete' }),
         ]);
     });
@@ -147,6 +169,7 @@ describe('createCompactionTask', () => {
 
         expect(logs.logs).toEqual([
             expect.objectContaining({ level: 'debug', message: 'validation compaction complete' }),
+            expect.objectContaining({ level: 'debug', message: 'probe compaction complete' }),
             expect.objectContaining({ level: 'debug', message: 'ops prune complete' }),
         ]);
         expect(logs.logs.some((log) => log.level === 'info')).toBe(false);
@@ -162,6 +185,7 @@ describe('createCompactionTask', () => {
 
         await task.run(makeCtx(logs.logger));
 
+        expect(r.probeCalls).toHaveLength(1); // a validation failure must not block probe compaction
         expect(r.pruneCalls).toHaveLength(1);
         expect(logs.logs).toEqual([
             expect.objectContaining({
@@ -169,6 +193,7 @@ describe('createCompactionTask', () => {
                 message: 'validation compaction failed',
                 fields: expect.objectContaining({ module: 'compaction' }),
             }),
+            expect.objectContaining({ level: 'debug', message: 'probe compaction complete' }),
             expect.objectContaining({ level: 'debug', message: 'ops prune complete' }),
         ]);
     });
@@ -185,6 +210,7 @@ describe('createCompactionTask', () => {
 
         expect(logs.logs).toEqual([
             expect.objectContaining({ level: 'debug', message: 'validation compaction complete' }),
+            expect.objectContaining({ level: 'debug', message: 'probe compaction complete' }),
             expect.objectContaining({
                 level: 'error',
                 message: 'ops prune failed',
@@ -193,14 +219,42 @@ describe('createCompactionTask', () => {
         ]);
     });
 
-    it('skips the prune when a shutdown aborts the signal during compaction', async () => {
+    it('logs the error and still prunes when probe compaction fails', async () => {
+        const r = recorder({
+            validation: Result.ok(validationSummary()),
+            probe: Result.err(storeError('probe compaction blew up')),
+            prune: Result.ok(pruneSummary()),
+        });
+        const logs = recordingLogger();
+        const task = createCompactionTask(taskDeps(r.store));
+
+        await task.run(makeCtx(logs.logger));
+
+        expect(r.pruneCalls).toHaveLength(1); // a probe-compaction failure must not block the prune
+        expect(logs.logs).toEqual([
+            expect.objectContaining({ level: 'debug', message: 'validation compaction complete' }),
+            expect.objectContaining({
+                level: 'error',
+                message: 'probe compaction failed',
+                fields: expect.objectContaining({ module: 'compaction' }),
+            }),
+            expect.objectContaining({ level: 'debug', message: 'ops prune complete' }),
+        ]);
+    });
+
+    it('skips probe compaction and the prune when a shutdown aborts the signal during compaction', async () => {
         const controller = new AbortController();
+        const probeCalls: RecordedStore['probeCalls'] = [];
         const pruneCalls: RecordedStore['pruneCalls'] = [];
         const store: CompactionStore = {
             runValidationCompaction: async () => {
-                // A shutdown lands mid-compaction; the worker must not start the prune afterward.
+                // A shutdown lands mid-compaction; the worker must not start the later steps afterward.
                 controller.abort();
                 return Result.ok(validationSummary());
+            },
+            runProbeCompaction: async (args) => {
+                probeCalls.push(args);
+                return Result.ok(probeSummary());
             },
             pruneOps: async (args) => {
                 pruneCalls.push(args);
@@ -212,10 +266,11 @@ describe('createCompactionTask', () => {
 
         await task.run({ task: ctxLoggerName, signal: controller.signal, logger: logs.logger });
 
+        expect(probeCalls).toHaveLength(0);
         expect(pruneCalls).toHaveLength(0);
     });
 
-    it('runs both steps when the signal is not aborted', async () => {
+    it('runs all three steps when the signal is not aborted', async () => {
         const r = recorder({ validation: Result.ok(validationSummary()), prune: Result.ok(pruneSummary()) });
         const logs = recordingLogger();
         const task = createCompactionTask(taskDeps(r.store));
@@ -223,6 +278,7 @@ describe('createCompactionTask', () => {
         await task.run(makeCtx(logs.logger));
 
         expect(r.validationCalls).toHaveLength(1);
+        expect(r.probeCalls).toHaveLength(1);
         expect(r.pruneCalls).toHaveLength(1);
     });
 

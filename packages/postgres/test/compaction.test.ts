@@ -682,6 +682,8 @@ describeDb('ops pruning', () => {
             observerStatusDeleted: 1,
             hourlyRollupsDeleted: 1,
             dailyRollupsDeleted: 0,
+            probeHourlyRollupsDeleted: 0,
+            probeDailyRollupsDeleted: 0,
         });
 
         expect(await db.select().from(collectorEvent)).toHaveLength(1);
