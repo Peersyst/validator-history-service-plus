@@ -1,5 +1,6 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import {
+    classifyManifestSequence,
     nodePublicKeyToString,
     parseLedgerHash,
     parseLedgerIndex,
@@ -14,7 +15,7 @@ import {
 } from '@vhs-plus/domain';
 import type { FactForTable } from '@vhs-plus/facts';
 import { sql } from 'drizzle-orm';
-import { createPostgresStore, type ObserverStore } from '../src/index.ts';
+import { createPostgresStore, MAX_FACT_ROWS_PER_INSERT, type ObserverStore } from '../src/index.ts';
 import {
     describeDb,
     dropAllValidationPartitions,
@@ -41,6 +42,11 @@ import {
 
 const observedAt = new Date('2026-06-26T00:00:00.000Z');
 const canonicalLedgerHash = 'A'.repeat(64);
+
+it('derives the insert ceiling from the widest queued fact schema', () => {
+    // The widest queued schemas have seven columns, so 9,362 rows use 65,534 bind parameters.
+    expect(MAX_FACT_ROWS_PER_INSERT).toBe(9_362);
+});
 
 function ledgerIndex(value: number) {
     const result = parseLedgerIndex(value);
@@ -102,19 +108,23 @@ const manifestSeq = (value: number) => {
     if (Result.isError(result)) {
         throw result.error;
     }
-    return result.value;
+    const classified = classifyManifestSequence(result.value);
+    if (classified.revoked) {
+        throw new Error('manifest fact fixture must use an active sequence');
+    }
+    return classified.seq;
 };
 
 const manifestFact = (): FactForTable<'manifest'> => ({
     table: 'manifest',
     payload: {
+        evidence: 'claim',
         masterKey: validatorKey(),
         seq: manifestSeq(4),
         observedAt,
         signingKey: signingKey(),
         domain: null,
         revoked: false,
-        manifestHex: null,
     },
 });
 

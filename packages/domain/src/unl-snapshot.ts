@@ -21,7 +21,6 @@ export interface PublisherManifestObservation {
  */
 export interface UnlSnapshotEntryObservation {
     readonly validatorMasterKey: ValidatorMasterPublicKey;
-    readonly validatorManifestSeq: ManifestSequence | null;
     readonly manifest: DecodedManifestObservation | null;
 }
 

@@ -80,14 +80,15 @@ export class Scheduler implements Component {
         }
         const abortController = new AbortController();
         state.abortController = abortController;
-        const run = (async () => {
-            try {
-                await state.task.run({
+        const run = Promise.resolve()
+            .then(() =>
+                state.task.run({
                     task: state.task.name,
                     signal: abortController.signal,
                     logger: this.logger,
-                });
-            } catch (error) {
+                }),
+            )
+            .catch((error: unknown) => {
                 if (abortController.signal.aborted) {
                     this.logger.debug(
                         { module: 'scheduler', data: { task: state.task.name, errorTag: 'TaskCancelled' } },
@@ -99,13 +100,15 @@ export class Scheduler implements Component {
                     { module: 'scheduler', err: error, data: { task: state.task.name } },
                     'scheduled task failed',
                 );
-            } finally {
+            })
+            .finally(() => {
                 if (state.abortController === abortController) {
                     state.abortController = undefined;
                 }
-                state.inFlight = undefined;
-            }
-        })();
+                if (state.inFlight === run) {
+                    state.inFlight = undefined;
+                }
+            });
         state.inFlight = run;
     }
 }

@@ -1,5 +1,11 @@
 import { parseManifestSequence, parseValidatorSigningPublicKey, Result } from '@vhs-plus/domain';
-import { asRecord, toNumberOrNull, toStringOrNull, toUintOrNull } from '../value-parsers.ts';
+import { rippleTimeToDate } from '../time.ts';
+import {
+    asRecord,
+    toNonNegativeSafeIntegerDecimalOrNull,
+    toNonNegativeSafeIntegerNumberOrNull,
+    toStringOrNull,
+} from '../value-parsers.ts';
 import type { XrplStreamMessage } from './types.ts';
 
 /** Envelope type for any WebSocket command response, success or error, not a stream message. */
@@ -7,6 +13,7 @@ const RESPONSE_MESSAGE_TYPE = 'response';
 const VALIDATION_MESSAGE_TYPE = 'validationReceived';
 const MANIFEST_MESSAGE_TYPE = 'manifestReceived';
 const LEDGER_MESSAGE_TYPE = 'ledgerClosed';
+const MAX_UINT32 = 0xffffffff;
 
 /**
  * Outcome of structurally parsing one WebSocket frame. Response frames belong to the pre-subscribe
@@ -28,11 +35,11 @@ type ParsedNetworkId = { readonly kind: 'ok'; readonly value: number | null } | 
 
 function parseOptionalNetworkId(record: Record<string, unknown>): ParsedNetworkId {
     const raw = record.network_id;
-    if (raw === undefined || raw === null) {
+    if (raw === undefined) {
         return { kind: 'ok', value: null };
     }
-    const networkId = toNumberOrNull(raw);
-    if (networkId === null || !Number.isInteger(networkId) || networkId < 0) {
+    const networkId = toNonNegativeSafeIntegerNumberOrNull(raw);
+    if (networkId === null || networkId > MAX_UINT32) {
         return { kind: 'rejected' };
     }
     return { kind: 'ok', value: networkId };
@@ -72,17 +79,18 @@ function parseValidationMessage(record: Record<string, unknown>): ParseStreamMes
         return rejected('invalid_validation_public_key', VALIDATION_MESSAGE_TYPE);
     }
 
-    // The validations stream delivers ledger_index as a decimal string, unlike the ledger stream.
-    // A ledger index must be a non-negative safe integer: fractional, negative, or unsafe values are
-    // rejected here so downstream null handling never trusts a truncated or imprecise index.
-    const ledgerIndex = toUintOrNull(record.ledger_index);
-    if (ledgerIndex === null) {
+    // The validations stream delivers ledger_index as canonical decimal text, unlike the ledger stream.
+    const ledgerIndex = toNonNegativeSafeIntegerDecimalOrNull(record.ledger_index);
+    if (ledgerIndex === null || ledgerIndex > MAX_UINT32) {
         return rejected('invalid_ledger_index', VALIDATION_MESSAGE_TYPE);
     }
 
     const ledgerHash = toStringOrNull(record.ledger_hash);
     if (ledgerHash === null) {
         return rejected('missing_ledger_hash', VALIDATION_MESSAGE_TYPE);
+    }
+    if (typeof record.full !== 'boolean') {
+        return rejected('invalid_full', VALIDATION_MESSAGE_TYPE);
     }
 
     return {
@@ -94,7 +102,7 @@ function parseValidationMessage(record: Record<string, unknown>): ParseStreamMes
                 masterKey: toStringOrNull(record.master_key),
                 ledgerIndex,
                 ledgerHash,
-                full: record.full === true,
+                full: record.full,
                 manifest: toStringOrNull(record.manifest),
                 // The serialized signed STValidation blob. Honest rippled always includes it on the
                 // validations stream; the fact converter verifies it before trusting the message.
@@ -111,20 +119,20 @@ function parseLedgerMessage(record: Record<string, unknown>): ParseStreamMessage
         return rejected('invalid_network_id', LEDGER_MESSAGE_TYPE);
     }
 
-    const ledgerIndex = toUintOrNull(record.ledger_index);
-    if (ledgerIndex === null) {
+    const ledgerIndex = toNonNegativeSafeIntegerNumberOrNull(record.ledger_index);
+    if (ledgerIndex === null || ledgerIndex > MAX_UINT32) {
         return rejected('invalid_ledger_index', LEDGER_MESSAGE_TYPE);
     }
     const ledgerHash = toStringOrNull(record.ledger_hash);
     if (ledgerHash === null) {
         return rejected('missing_ledger_hash', LEDGER_MESSAGE_TYPE);
     }
-    const ledgerTime = toNumberOrNull(record.ledger_time);
-    if (ledgerTime === null) {
+    const ledgerTime = toNonNegativeSafeIntegerNumberOrNull(record.ledger_time);
+    if (ledgerTime === null || ledgerTime > MAX_UINT32 || !Number.isFinite(rippleTimeToDate(ledgerTime).getTime())) {
         return rejected('invalid_ledger_time', LEDGER_MESSAGE_TYPE);
     }
-    const txnCount = toNumberOrNull(record.txn_count);
-    if (txnCount === null) {
+    const txnCount = toNonNegativeSafeIntegerNumberOrNull(record.txn_count);
+    if (txnCount === null || txnCount > MAX_UINT32) {
         return rejected('invalid_txn_count', LEDGER_MESSAGE_TYPE);
     }
 
@@ -149,16 +157,44 @@ function parseManifestMessage(record: Record<string, unknown>): ParseStreamMessa
         return rejected('invalid_network_id', MANIFEST_MESSAGE_TYPE);
     }
 
+    if (record.manifest !== undefined) {
+        const manifest = toStringOrNull(record.manifest);
+        if (manifest === null || manifest.trim().length === 0) {
+            return rejected('invalid_manifest', MANIFEST_MESSAGE_TYPE);
+        }
+        const claimedSeq = parseManifestSequence(record.seq);
+        return {
+            kind: 'message',
+            message: {
+                type: 'manifest',
+                raw: {
+                    kind: 'blob',
+                    manifest,
+                    masterKey: toStringOrNull(record.master_key),
+                    seq: Result.isError(claimedSeq) ? null : claimedSeq.value,
+                    signingKey: toStringOrNull(record.signing_key),
+                    domain: toStringOrNull(record.domain),
+                    networkId: networkId.value,
+                },
+            },
+        };
+    }
+
     const masterKey = toStringOrNull(record.master_key);
     if (masterKey === null) {
         return rejected('missing_master_key', MANIFEST_MESSAGE_TYPE);
     }
-    // Brand seq through the domain parser so the UInt32 manifest-sequence rule has one owner and the
-    // wire parser is the single source of the invalid_seq rejection. Fractional, negative, unsafe, or
-    // above-UInt32 values never reach the manifest fact converter.
     const seq = parseManifestSequence(record.seq);
     if (Result.isError(seq)) {
         return rejected('invalid_seq', MANIFEST_MESSAGE_TYPE);
+    }
+    const signingKey = optionalStringField(record, 'signing_key');
+    if (signingKey.kind === 'rejected' || (seq.value === MAX_UINT32 && signingKey.value !== null)) {
+        return rejected('invalid_signing_key', MANIFEST_MESSAGE_TYPE);
+    }
+    const domain = optionalStringField(record, 'domain');
+    if (domain.kind === 'rejected') {
+        return rejected('invalid_domain', MANIFEST_MESSAGE_TYPE);
     }
 
     return {
@@ -166,13 +202,24 @@ function parseManifestMessage(record: Record<string, unknown>): ParseStreamMessa
         message: {
             type: 'manifest',
             raw: {
+                kind: 'fields',
                 masterKey,
                 seq: seq.value,
-                signingKey: toStringOrNull(record.signing_key),
-                domain: toStringOrNull(record.domain),
-                manifest: toStringOrNull(record.manifest),
+                signingKey: signingKey.value,
+                domain: domain.value,
+                manifest: null,
                 networkId: networkId.value,
             },
         },
     };
+}
+
+function optionalStringField(
+    record: Record<string, unknown>,
+    key: string,
+): { readonly kind: 'ok'; readonly value: string | null } | { readonly kind: 'rejected' } {
+    if (record[key] === undefined) {
+        return { kind: 'ok', value: null };
+    }
+    return typeof record[key] === 'string' ? { kind: 'ok', value: record[key] } : { kind: 'rejected' };
 }

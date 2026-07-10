@@ -370,6 +370,53 @@ describe('createGeoTask', () => {
         expect(calls.checked).toHaveLength(0);
     });
 
+    it('waits for every launched target when one branch throws unexpectedly', async () => {
+        const targets = [
+            { nodePublicKey: nodeKey(1), ip: '10.0.0.1' },
+            { nodePublicKey: nodeKey(2), ip: '10.0.0.2' },
+        ];
+        const { store } = makeStore({ targets });
+        let releaseSibling: () => void = () => undefined;
+        const siblingGate = new Promise<void>((resolve) => {
+            releaseSibling = resolve;
+        });
+        let siblingStarted: () => void = () => undefined;
+        const siblingStart = new Promise<void>((resolve) => {
+            siblingStarted = resolve;
+        });
+        const lookup: GeoLookup = {
+            async lookup(ip) {
+                if (ip === '10.0.0.1') {
+                    throw new Error('unexpected lookup failure');
+                }
+                siblingStarted();
+                await siblingGate;
+                return { kind: 'not-found' };
+            },
+        };
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, concurrency: 2 }));
+
+        let settled = false;
+        const run = Promise.resolve(task.run(ctx()))
+            .then(
+                () => undefined,
+                (error: unknown) => error,
+            )
+            .finally(() => {
+                settled = true;
+            });
+        await siblingStart;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(settled).toBe(false);
+
+        releaseSibling();
+        const error = await run;
+        expect(error).toBeInstanceOf(AggregateError);
+        expect((error as AggregateError).errors).toEqual([
+            expect.objectContaining({ message: 'unexpected lookup failure' }),
+        ]);
+    });
+
     it('bounds concurrency with the configured limit', async () => {
         const targets = [1, 2, 3, 4, 5, 6].map((n) => ({ nodePublicKey: nodeKey(n), ip: `10.0.0.${n}` }));
         const { store, calls } = makeStore({ targets });

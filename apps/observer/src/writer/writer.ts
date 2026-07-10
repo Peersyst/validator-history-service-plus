@@ -294,14 +294,17 @@ export class Writer implements Component, FactWriter {
     }
 
     // Fire once, at the exact flush that reaches the streak threshold, not on every failure after it, so a
-    // persistent outage escalates a single time until a success resets the streak. The diagnostic is
-    // enqueued as an ordinary sample-shaped collector_event so it drains through the normal flush path.
+    // persistent outage escalates a single time until a success resets the streak. While running, the diagnostic
+    // drains through the normal fact path. During shutdown, logging is sufficient because enqueue is closed and
+    // the already-accepted failed facts must be restored for the next drain attempt.
     private escalateStalledFlush(table: FactTable, streak: number): void {
         this.logger.error(
             { module: 'writer', data: { table, count: streak } },
             'writer flush stalled: consecutive failures reached escalation threshold',
         );
-        this.enqueue(makeWriterFlushStalledEvent({ observedAt: this.now(), table, consecutiveFailures: streak }));
+        if (this.state !== 'stopping' && this.state !== 'stopped') {
+            this.enqueue(makeWriterFlushStalledEvent({ observedAt: this.now(), table, consecutiveFailures: streak }));
+        }
     }
 
     // Drop oldest sample facts until back below the emergency memory limit. Changelog facts are never dropped, so a

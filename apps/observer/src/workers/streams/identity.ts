@@ -1,4 +1,4 @@
-import type { ManifestObservation, ValidatorMasterPublicKey, ValidatorSigningPublicKey } from '@vhs-plus/domain';
+import type { ValidatorMasterPublicKey, ValidatorSigningPublicKey, VerifiedManifestObservation } from '@vhs-plus/domain';
 
 /**
  * The streams worker's narrow view of the validator-identity subsystem: the seams the fact converter
@@ -24,5 +24,5 @@ export interface ManifestBackfill {
 
 export type ValidationManifestEvidence =
     | { readonly kind: 'none' }
-    | { readonly kind: 'verified'; readonly manifest: ManifestObservation }
+    | { readonly kind: 'verified'; readonly manifest: VerifiedManifestObservation }
     | { readonly kind: 'rejected'; readonly reason: string };

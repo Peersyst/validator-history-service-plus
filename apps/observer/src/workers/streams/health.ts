@@ -8,10 +8,13 @@ import type { FactWriter } from '../../writer/writer.ts';
  * subscribed sessions with durable DB session rows. The message dispatcher updates last-message
  * times. The DB is durable history, not the live heartbeat source.
  */
-export interface StreamHealth {
+export interface StreamHealthReader {
+    snapshot(args: { readonly observedAt: Date; readonly version: string }): ObserverStatusObservation;
+}
+
+export interface StreamHealth extends StreamHealthReader {
     markMessage(stream: StreamName, at: Date): void;
     setConnectedNodes(count: number): void;
-    snapshot(args: { readonly observedAt: Date; readonly version: string }): ObserverStatusObservation;
 }
 
 /** Build the health tracker. Stream timestamps stay null until the first message arrives. */
@@ -46,7 +49,7 @@ export function createStreamHealth(): StreamHealth {
  */
 export function createStreamHealthTask(deps: {
     readonly writer: FactWriter;
-    readonly health: StreamHealth;
+    readonly health: StreamHealthReader;
     readonly version: string;
     readonly intervalMs: number;
     readonly now?: () => Date;

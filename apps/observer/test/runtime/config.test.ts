@@ -1,5 +1,6 @@
 import { describe, it, expect } from '@jest/globals';
 import { MAX_FACT_ROWS_PER_INSERT } from '@vhs-plus/postgres';
+import { candidateStreamUrls } from '@vhs-plus/xrpl';
 import { loadConfig } from '../../src/runtime/config.ts';
 
 // CRAWL_SEEDS, MANIFEST_RPC_URLS, and LEDGER_BACKFILL_RPC_URLS are mandatory, so full configs supply all.
@@ -62,7 +63,7 @@ describe('config', () => {
         expect(config.unlRefreshIntervalMs).toBe(3600000);
         expect(config.unlFetchTimeoutMs).toBe(10000);
         expect(config.unlFetchConcurrency).toBe(4);
-        expect(config.manifestRpcUrls).toEqual(['https://rpc.example']);
+        expect(config.manifestRpcUrls).toEqual(['https://rpc.example/']);
         expect(config.manifestRpcMinIntervalMs).toBe(1000);
         expect(config.manifestRpcTimeoutMs).toBe(10000);
         expect(config.ledgerBackfillRpcUrls).toEqual(['https://archive-1.example/', 'https://archive-2.example/']);
@@ -147,6 +148,14 @@ describe('config', () => {
         ).toThrow(/POSTGRES_CONNECT_TIMEOUT_MS.*less than SHUTDOWN_GRACE_MS/);
     });
 
+    it('accepts only supported NODE_ENV values', () => {
+        expect(loadConfig({ ...baseEnv, NODE_ENV: 'development' }).nodeEnv).toBe('development');
+        expect(loadConfig({ ...baseEnv, NODE_ENV: 'test' }).nodeEnv).toBe('test');
+        expect(() => loadConfig({ ...baseEnv, NODE_ENV: '' })).toThrow(/Invalid NODE_ENV/);
+        expect(() => loadConfig({ ...baseEnv, NODE_ENV: ' production' })).toThrow(/Invalid NODE_ENV/);
+        expect(() => loadConfig({ ...baseEnv, NODE_ENV: 'prodution' })).toThrow(/Invalid NODE_ENV/);
+    });
+
     it('enforces explicit verify-full TLS with a CA in production', () => {
         expect(() => loadConfig({ ...baseEnv, NODE_ENV: 'production' })).toThrow(
             /POSTGRES_SSL_MODE.*production.*verify-full/,
@@ -181,6 +190,9 @@ describe('config', () => {
 
     it('allows require without certificate verification only outside production', () => {
         expect(loadConfig({ ...baseEnv, POSTGRES_SSL_MODE: 'require' }).postgresSsl).toEqual({ mode: 'require' });
+        expect(loadConfig({ ...baseEnv, NODE_ENV: 'test', POSTGRES_SSL_MODE: 'require' }).postgresSsl).toEqual({
+            mode: 'require',
+        });
         expect(() => loadConfig({ ...baseEnv, POSTGRES_SSL_MODE: 'prefer' })).toThrow(/Invalid POSTGRES_SSL_MODE/);
     });
 
@@ -238,10 +250,35 @@ describe('config', () => {
         expect(() => loadConfig({ ...baseEnv, GEO_CONCURRENCY: '1.5' })).toThrow(/Invalid GEO_CONCURRENCY/);
     });
 
-    it('parses comma-separated stream ports and protocols', () => {
-        const config = loadConfig({ ...baseEnv, STREAM_WS_PORTS: '443, 51233', STREAM_WS_PROTOCOLS: 'wss' });
+    it('uses stream endpoint defaults for absent or blank values', () => {
+        const config = loadConfig({ ...baseEnv, STREAM_WS_PORTS: '   ', STREAM_WS_PROTOCOLS: '   ' });
+        expect(config.streamWsPorts).toEqual([443, 80, 6005, 6006, 51233, 51234]);
+        expect(config.streamWsProtocols).toEqual(['wss', 'ws']);
+        const urls = candidateStreamUrls('1.1.1.1', {
+            ports: config.streamWsPorts,
+            protocols: config.streamWsProtocols,
+        });
+        expect(urls).toHaveLength(config.streamWsPorts.length * config.streamWsProtocols.length);
+        expect(urls[0]).toBe('wss://1.1.1.1:443');
+    });
+
+    it('parses singleton and comma-separated stream ports and protocols', () => {
+        const singleton = loadConfig({ ...baseEnv, STREAM_WS_PORTS: '443', STREAM_WS_PROTOCOLS: 'wss' });
+        expect(singleton.streamWsPorts).toEqual([443]);
+        expect(singleton.streamWsProtocols).toEqual(['wss']);
+
+        const config = loadConfig({ ...baseEnv, STREAM_WS_PORTS: '443, ,51233', STREAM_WS_PROTOCOLS: 'wss, ,ws' });
         expect(config.streamWsPorts).toEqual([443, 51233]);
-        expect(config.streamWsProtocols).toEqual(['wss']);
+        expect(config.streamWsProtocols).toEqual(['wss', 'ws']);
+    });
+
+    it('rejects stream endpoint lists that contain only empty entries', () => {
+        expect(() => loadConfig({ ...baseEnv, STREAM_WS_PORTS: ', ,' })).toThrow(
+            /Invalid STREAM_WS_PORTS.*at least one/,
+        );
+        expect(() => loadConfig({ ...baseEnv, STREAM_WS_PROTOCOLS: ', ,' })).toThrow(
+            /Invalid STREAM_WS_PROTOCOLS.*at least one/,
+        );
     });
 
     it('rejects an out-of-range or non-integer stream port', () => {
@@ -389,6 +426,52 @@ describe('config', () => {
         expect(() => loadConfig({ ...baseEnv, HEARTBEAT_INTERVAL_MS: '' })).toThrow(/Invalid HEARTBEAT_INTERVAL_MS/);
     });
 
+    it('bounds millisecond timers to Node schedulable delays', () => {
+        expect(loadConfig({ ...baseEnv, HEARTBEAT_INTERVAL_MS: '1' }).heartbeatIntervalMs).toBe(1);
+        expect(loadConfig({ ...baseEnv, HEARTBEAT_INTERVAL_MS: '2147483647' }).heartbeatIntervalMs).toBe(2147483647);
+        expect(() => loadConfig({ ...baseEnv, HEARTBEAT_INTERVAL_MS: '2147483648' })).toThrow(
+            /Invalid HEARTBEAT_INTERVAL_MS.*2147483647/,
+        );
+        expect(() => loadConfig({ ...baseEnv, HEARTBEAT_INTERVAL_MS: '9007199254740992' })).toThrow(
+            /Invalid HEARTBEAT_INTERVAL_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, HEARTBEAT_INTERVAL_MS: 'Infinity' })).toThrow(
+            /Invalid HEARTBEAT_INTERVAL_MS/,
+        );
+        expect(() => loadConfig({ ...baseEnv, HEARTBEAT_INTERVAL_MS: ' 1000 ' })).toThrow(
+            /Invalid HEARTBEAT_INTERVAL_MS/,
+        );
+    });
+
+    it('bounds PostgreSQL connection lifetime before conversion to milliseconds', () => {
+        expect(
+            loadConfig({ ...baseEnv, POSTGRES_MAX_LIFETIME_SECONDS: '2147483' }).postgresMaxLifetimeSeconds,
+        ).toBe(2147483);
+        expect(() => loadConfig({ ...baseEnv, POSTGRES_MAX_LIFETIME_SECONDS: '2147484' })).toThrow(
+            /Invalid POSTGRES_MAX_LIFETIME_SECONDS.*2147483/,
+        );
+    });
+
+    it('bounds the probe ping interval before applying positive jitter', () => {
+        expect(
+            loadConfig({ ...baseEnv, PROBE_PING_INTERVAL_MS: '1789569706', PROBE_PONG_TIMEOUT_MS: '1' })
+                .probePingIntervalMs,
+        ).toBe(1789569706);
+        expect(() =>
+            loadConfig({ ...baseEnv, PROBE_PING_INTERVAL_MS: '1789569707', PROBE_PONG_TIMEOUT_MS: '1' }),
+        ).toThrow(/Invalid PROBE_PING_INTERVAL_MS.*1789569706/);
+    });
+
+    it('keeps count settings separate from timer bounds', () => {
+        expect(loadConfig({ ...baseEnv, POSTGRES_POOL_MAX: '2147483648' }).postgresPoolMax).toBe(2147483648);
+    });
+
+    it('rejects derived timer defaults above the schedulable limit', () => {
+        expect(() => loadConfig({ ...baseEnv, CRAWL_INTERVAL_MS: '2147483647' })).toThrow(
+            /Invalid PROBE_TARGET_RECENCY_MS.*2147483647/,
+        );
+    });
+
     it('rejects integer knobs written in scientific or hex notation', () => {
         // Number coercion accepts '1e3' and '0x10'; the digit-only guard rejects them like ports do.
         expect(() => loadConfig({ ...baseEnv, ROLLUP_DAILY_RETENTION_DAYS: '0x10' })).toThrow(
@@ -528,6 +611,46 @@ describe('config', () => {
         ).toThrow('Invalid UNL_PUBLISHERS entry, uri must be a non-empty string');
     });
 
+    it('validates and canonicalizes configured public HTTP URLs', () => {
+        const config = loadConfig({
+            ...baseEnv,
+            MANIFEST_RPC_URLS: 'http://rpc.example, https://secure-rpc.example/path',
+            UNL_PUBLISHERS: JSON.stringify([
+                {
+                    name: 'Custom',
+                    uri: 'https://publisher.example',
+                    publisherPublicKey: 'ed' + '1'.repeat(64),
+                },
+            ]),
+        });
+
+        expect(config.manifestRpcUrls).toEqual(['http://rpc.example/', 'https://secure-rpc.example/path']);
+        expect(config.unlPublishers[0]?.uri).toBe('https://publisher.example/');
+    });
+
+    it('rejects malformed or unsupported public HTTP URLs', () => {
+        for (const url of ['not-a-url', 'file:///tmp/rpc', 'ftp://rpc.example', 'wss://rpc.example']) {
+            expect(() => loadConfig({ ...baseEnv, MANIFEST_RPC_URLS: url })).toThrow(
+                /Invalid MANIFEST_RPC_URLS.*HTTP or HTTPS URL/,
+            );
+            expect(() =>
+                loadConfig({
+                    ...baseEnv,
+                    UNL_PUBLISHERS: JSON.stringify([
+                        { name: 'Custom', uri: url, publisherPublicKey: 'ed' + '1'.repeat(64) },
+                    ]),
+                }),
+            ).toThrow(/Invalid UNL_PUBLISHERS entry, uri must be an HTTP or HTTPS URL/);
+        }
+    });
+
+    it('validates mainnet default publisher URLs through the startup URL parser', () => {
+        expect(loadConfig({ ...baseEnv }).unlPublishers.map((publisher) => publisher.uri)).toEqual([
+            'https://vl.ripple.com/',
+            'https://unl.xrplf.org/',
+        ]);
+    });
+
     it('parses UNL publishers, manifest RPC, and ledger state refresh config', () => {
         const config = loadConfig({
             ...baseEnv,
@@ -559,7 +682,7 @@ describe('config', () => {
         expect(config.unlRefreshIntervalMs).toBe(10);
         expect(config.unlFetchTimeoutMs).toBe(11);
         expect(config.unlFetchConcurrency).toBe(2);
-        expect(config.manifestRpcUrls).toEqual(['https://rpc1.example', 'https://rpc2.example']);
+        expect(config.manifestRpcUrls).toEqual(['https://rpc1.example/', 'https://rpc2.example/']);
         expect(config.manifestRpcMinIntervalMs).toBe(12);
         expect(config.manifestRpcTimeoutMs).toBe(13);
         expect(config.ledgerBackfillRpcUrls).toEqual(['https://archive-a.example/', 'https://archive-b.example/']);
@@ -692,13 +815,15 @@ describe('config', () => {
     it('defaults non-mainnet UNL publishers to empty while preserving explicit manifest RPC URLs', () => {
         const config = loadConfig({ ...baseEnv, NETWORK: 'testnet' });
         expect(config.unlPublishers).toEqual([]);
-        expect(config.manifestRpcUrls).toEqual(['https://rpc.example']);
+        expect(config.manifestRpcUrls).toEqual(['https://rpc.example/']);
     });
 
     it('rejects invalid UNL publisher JSON', () => {
         expect(() => loadConfig({ UNL_PUBLISHERS: 'not-json' })).toThrow(/Invalid UNL_PUBLISHERS/);
         expect(() =>
-            loadConfig({ UNL_PUBLISHERS: JSON.stringify([{ name: 'Bad', uri: 'u', publisherPublicKey: 'x' }]) }),
+            loadConfig({
+                UNL_PUBLISHERS: JSON.stringify([{ name: 'Bad', uri: 'https://u.example', publisherPublicKey: 'x' }]),
+            }),
         ).toThrow(/publisherPublicKey/);
     });
 
@@ -748,7 +873,7 @@ describe('config', () => {
         expect(config.network).toBe('mainnet');
         expect(config.expectedNetworkId).toBe(0);
         expect(config.unlPublishers.map((publisher) => publisher.name)).toEqual(['Ripple', 'XRPLF']);
-        expect(config.manifestRpcUrls).toEqual(['https://rpc.example']);
+        expect(config.manifestRpcUrls).toEqual(['https://rpc.example/']);
     });
 
     it('rejects a validation ledger lag wider than the hot window, accepting them equal', () => {

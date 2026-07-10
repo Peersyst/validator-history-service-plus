@@ -8,6 +8,7 @@ const manifestSeq = (n: number): ManifestSequence => n as ManifestSequence;
 describe('normalizeStreamManifest', () => {
     it('maps fields directly and keeps domain verification out of scope', () => {
         const result = normalizeStreamManifest({
+            kind: 'fields',
             masterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
             seq: manifestSeq(2),
             signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
@@ -31,6 +32,7 @@ describe('normalizeStreamManifest', () => {
 
     it('marks the max sequence as a revocation and stores no signing key', () => {
         const result = normalizeStreamManifest({
+            kind: 'fields',
             masterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
             seq: manifestSeq(4294967295),
             signingKey: null,
@@ -46,8 +48,23 @@ describe('normalizeStreamManifest', () => {
         expect(result.value.signingKey).toBeNull();
     });
 
-    it('fails a non-revocation manifest that carries no signing key', () => {
+    it('rejects a revocation claim that carries a signing key instead of silently removing it', () => {
         const result = normalizeStreamManifest({
+            kind: 'fields',
+            masterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
+            seq: manifestSeq(4294967295),
+            signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
+            domain: null,
+            manifest: null,
+            networkId: null,
+        });
+
+        expect(Result.isError(result)).toBe(true);
+    });
+
+    it('preserves a partial non-revocation claim without a signing key', () => {
+        const result = normalizeStreamManifest({
+            kind: 'fields',
             masterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
             seq: manifestSeq(3),
             signingKey: null,
@@ -56,6 +73,9 @@ describe('normalizeStreamManifest', () => {
             networkId: null,
         });
 
-        expect(Result.isError(result)).toBe(true);
+        expect(Result.isError(result)).toBe(false);
+        if (!Result.isError(result)) {
+            expect(result.value.signingKey).toBeNull();
+        }
     });
 });

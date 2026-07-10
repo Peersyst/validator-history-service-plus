@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import {
+    classifyManifestSequence,
     parseManifestSequence,
     parseValidatorMasterPublicKey,
     parseValidatorSigningPublicKey,
@@ -49,9 +50,14 @@ function decodedManifest(): DecodedManifestObservation {
     if (Result.isError(masterKey) || Result.isError(signing) || Result.isError(seq)) {
         throw new Error('invalid test keys');
     }
+    const classified = classifyManifestSequence(seq.value);
+    if (classified.revoked) {
+        throw new Error('active manifest test sequence was classified as revoked');
+    }
     return {
+        evidence: 'verified',
         masterKey: masterKey.value,
-        seq: seq.value,
+        seq: classified.seq,
         signingKey: signing.value,
         domain: 'example.com',
         revoked: false,
@@ -86,6 +92,12 @@ afterEach(() => {
 });
 
 describe('ManifestBackfillQueue', () => {
+    it('exposes a one-argument worker fetch seam', () => {
+        const argumentCount: 1 = 1 as Parameters<ManifestFetcher>['length'];
+
+        expect(argumentCount).toBe(1);
+    });
+
     it('accepts a key into a new attempt window, then rejects it while it is queued', async () => {
         jest.useFakeTimers();
         const calls: string[] = [];

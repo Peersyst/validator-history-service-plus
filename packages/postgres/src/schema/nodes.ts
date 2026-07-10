@@ -15,6 +15,8 @@ import {
 } from 'drizzle-orm/pg-core';
 import { isNull, sql } from 'drizzle-orm';
 
+const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
+
 export const node = pgTable('node', {
     publicKey: text('public_key').primaryKey(),
     firstSeen: timestamp('first_seen', { withTimezone: true }).notNull(),
@@ -110,6 +112,14 @@ export const nodeCoverage = pgTable(
         // deliberately left out: they are liveness carried straight from the observation with
         // independent nullability, so a node reporting one without the other is a legitimate shape.
         check('node_coverage_span_shape', sql`(${t.oldestLedger} is null) = (${t.ledgerRanges} is null)`),
+        check(
+            'node_coverage_oldest_ledger_safe_positive',
+            sql`${t.oldestLedger} is null or (${t.oldestLedger} > 0 and ${t.oldestLedger} <= ${maxSafeIntegerSql})`,
+        ),
+        check(
+            'node_coverage_newest_ledger_safe_positive',
+            sql`${t.newestLedger} is null or (${t.newestLedger} > 0 and ${t.newestLedger} <= ${maxSafeIntegerSql})`,
+        ),
     ],
 );
 
@@ -189,6 +199,10 @@ export const nodeConnectionSession = pgTable(
             'node_connection_session_close_lifecycle',
             sql`(${t.closedAt} is null and ${t.closeReason} is null and ${t.closeCode} is null) or (${t.closedAt} is not null and ${t.closeReason} is not null)`,
         ),
+        check(
+            'node_connection_session_close_reason_check',
+            sql`${t.closeReason} is null or ${t.closeReason} in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded')`,
+        ),
     ],
 );
 
@@ -205,10 +219,18 @@ export const nodeProbe = pgTable(
             .references(() => node.publicKey),
         observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
         rttMs: integer('rtt_ms'),
-        result: text('result').notNull(), // open set: 'success' | 'timeout' | ...
+        result: text('result').notNull(),
     },
     (t) => [
         primaryKey({ columns: [t.nodePublicKey, t.observedAt] }),
         index('node_probe_observed_brin').using('brin', t.observedAt),
+        check(
+            'node_probe_result_check',
+            sql`${t.result} in ('success', 'timeout', 'connect_failed', 'handshake_failed', 'identity_mismatch')`,
+        ),
+        check(
+            'node_probe_outcome_shape',
+            sql`(${t.result} = 'success' and ${t.rttMs} is not null and ${t.rttMs} >= 0) or (${t.result} <> 'success' and ${t.rttMs} is null)`,
+        ),
     ],
 );

@@ -1,4 +1,5 @@
 import {
+    classifyManifestSequence,
     flagLedgerIndexForValidation,
     isPreFlagLedgerValidation,
     parseAmendmentId,
@@ -278,7 +279,9 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     for (const rawAmendment of voteSet ?? []) {
         const amendmentId = parseAmendmentId(rawAmendment);
         if (Result.isError(amendmentId)) {
-            facts.push(flagSignalDiscarded(ctx, attribution.masterKey, IdentityIngestionEventReason.invalidAmendmentId));
+            facts.push(
+                flagSignalDiscarded(ctx, attribution.masterKey, IdentityIngestionEventReason.invalidAmendmentId),
+            );
             return facts;
         }
         amendmentIds.push(amendmentId.value);
@@ -328,8 +331,8 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
     }
 
     let manifestObservation: ManifestObservation;
-    if (raw.manifest !== null) {
-        const decoded = decodeValidatorManifest(raw.manifest, { verifySignatures: true });
+    if (raw.kind === 'blob') {
+        const decoded = decodeValidatorManifest(raw.manifest);
         if (Result.isError(decoded)) {
             return [reject(ctx, MANIFEST_RECEIVED_STREAM_TYPE, decoded.error.reason)];
         }
@@ -339,12 +342,16 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
         // rejected (handled above). A valid-but-divergent wire claim only feeds a low-severity mismatch
         // diagnostic; the manifest fact is still emitted under the verified key.
         // The converter never mutates signing-key attribution: the supervisor applies the manifest to the
-        // cache only after the writer accepts the fact, and only when a non-null manifestHex marks it as
-        // decoded from a signature-verified blob. Unverified relayed claims must not poison attribution.
+        // cache only after the writer accepts the fact, and only when the explicit evidence discriminator
+        // marks it as signature-verified. Unverified relayed claims must not poison attribution.
         manifestObservation = { ...decoded.value, observedAt: ctx.arrivalTime };
         const facts: Fact[] = [{ table: 'manifest', payload: manifestObservation }];
         const claimedMaster = raw.masterKey === null ? null : parseValidatorMasterPublicKey(raw.masterKey);
-        if (claimedMaster !== null && !Result.isError(claimedMaster) && claimedMaster.value !== decoded.value.masterKey) {
+        if (
+            claimedMaster !== null &&
+            !Result.isError(claimedMaster) &&
+            claimedMaster.value !== decoded.value.masterKey
+        ) {
             const reason = IdentityIngestionEventReason.manifestMasterMismatch;
             ctx.logger.warn(
                 { module: 'streams', data: { streamType: MANIFEST_RECEIVED_STREAM_TYPE, reason } },
@@ -354,6 +361,27 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
                 makeIdentityIngestionRejectedEvent({
                     observedAt: ctx.arrivalTime,
                     subject: validatorMasterPublicKeyToString(claimedMaster.value),
+                    reason,
+                }),
+            );
+        }
+        const claimedSigningKey = raw.signingKey === null ? null : parseValidatorSigningPublicKey(raw.signingKey);
+        const claimMismatch =
+            (raw.seq !== null && raw.seq !== decoded.value.seq) ||
+            (claimedSigningKey !== null &&
+                !Result.isError(claimedSigningKey) &&
+                claimedSigningKey.value !== decoded.value.signingKey) ||
+            (raw.domain !== null && raw.domain !== decoded.value.domain);
+        if (claimMismatch) {
+            const reason = IdentityIngestionEventReason.manifestClaimMismatch;
+            ctx.logger.warn(
+                { module: 'streams', data: { streamType: MANIFEST_RECEIVED_STREAM_TYPE, reason } },
+                'stream manifest outer claim mismatch',
+            );
+            facts.push(
+                makeIdentityIngestionRejectedEvent({
+                    observedAt: ctx.arrivalTime,
+                    subject: validatorMasterPublicKeyToString(decoded.value.masterKey),
                     reason,
                 }),
             );
@@ -379,15 +407,16 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
     }
     // seq arrives branded from the wire parser (the single owner of the UInt32 rule and the invalid_seq
     // rejection), so it is used directly with no converter-side re-parse.
-    manifestObservation = {
+    const sequence = classifyManifestSequence(normalized.value.sequence);
+    const claim = {
+        evidence: 'claim' as const,
         masterKey: masterKey.value,
-        seq: normalized.value.sequence,
         observedAt: ctx.arrivalTime,
-        signingKey,
         domain: normalized.value.domain,
-        revoked: normalized.value.revoked,
-        manifestHex: null,
     };
+    manifestObservation = sequence.revoked
+        ? { ...claim, seq: sequence.seq, signingKey: null, revoked: true }
+        : { ...claim, seq: sequence.seq, signingKey, revoked: false };
     return [{ table: 'manifest', payload: manifestObservation }];
 }
 
@@ -410,7 +439,7 @@ function decodeValidationManifest(
     if (cachedMasterKey !== null) {
         return { kind: 'none' };
     }
-    const decoded = decodeValidatorManifest(raw.manifest, { verifySignatures: true });
+    const decoded = decodeValidatorManifest(raw.manifest);
     if (Result.isError(decoded)) {
         return { kind: 'rejected', reason: decoded.error.reason };
     }

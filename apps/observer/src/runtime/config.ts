@@ -1,17 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { parsePublisherMasterPublicKey, Result } from '@vhs-plus/domain';
-import {
-    MAX_FACT_ROWS_PER_INSERT,
-    VALIDATION_PARTITION_LEDGERS,
-    type PostgresSslOptions,
-} from '@vhs-plus/postgres';
+import { MAX_FACT_ROWS_PER_INSERT, VALIDATION_PARTITION_LEDGERS, type PostgresSslOptions } from '@vhs-plus/postgres';
 import type { CrawlSeed, ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import type { LogLevel } from './logger.ts';
 
+export type NodeEnvironment = 'development' | 'test' | 'production';
+
 export interface Config {
     network: string; // NETWORK (default 'mainnet')
-    nodeEnv: string; // NODE_ENV (default 'development')
+    nodeEnv: NodeEnvironment; // NODE_ENV (default 'development')
     logLevel: LogLevel; // LOG_LEVEL (default 'info')
     healthPort: number; // HEALTH_PORT (default 8080)
     heartbeatIntervalMs: number; // HEARTBEAT_INTERVAL_MS (default 30000)
@@ -114,8 +112,20 @@ function parseDatabaseUrl(value: string | undefined): string {
     return value;
 }
 
+const NODE_ENVIRONMENTS: readonly NodeEnvironment[] = ['development', 'test', 'production'];
+
+function parseNodeEnvironment(value: string | undefined): NodeEnvironment {
+    if (value === undefined) {
+        return 'development';
+    }
+    if ((NODE_ENVIRONMENTS as readonly string[]).includes(value)) {
+        return value as NodeEnvironment;
+    }
+    throw new Error(`Invalid NODE_ENV '${value}', expected one of: ${NODE_ENVIRONMENTS.join(', ')}`);
+}
+
 function parsePostgresSsl(
-    nodeEnv: string,
+    nodeEnv: NodeEnvironment,
     modeValue: string | undefined,
     caValue: string | undefined,
 ): PostgresSslOptions {
@@ -162,7 +172,37 @@ function parsePositiveInt(name: string, value: string | undefined, fallback: num
     return parsed;
 }
 
-function parsePositiveIntWithAlias(
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const MAX_TIMER_DELAY_SECONDS = Math.floor(MAX_TIMER_DELAY_MS / 1000);
+// Probe ping scheduling adds up to 20% jitter before passing the delay to setTimeout.
+const MAX_JITTERED_PING_INTERVAL_MS = Math.floor((MAX_TIMER_DELAY_MS + 0.5) / 1.2);
+
+function parseMilliseconds(
+    name: string,
+    value: string | undefined,
+    fallback: number,
+    maximum = MAX_TIMER_DELAY_MS,
+): number {
+    const text = value ?? String(fallback);
+    const parsed = Number(text);
+    if (!/^\d+$/.test(text) || !Number.isSafeInteger(parsed) || parsed <= 0 || parsed > maximum) {
+        throw new Error(`Invalid ${name} '${text}', expected a positive safe integer no greater than ${maximum}`);
+    }
+    return parsed;
+}
+
+function parseTimerSeconds(name: string, value: string | undefined, fallback: number): number {
+    const text = value ?? String(fallback);
+    const parsed = Number(text);
+    if (!/^\d+$/.test(text) || !Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_TIMER_DELAY_SECONDS) {
+        throw new Error(
+            `Invalid ${name} '${text}', expected a positive safe integer no greater than ${MAX_TIMER_DELAY_SECONDS}`,
+        );
+    }
+    return parsed;
+}
+
+function parseMillisecondsWithAlias(
     name: string,
     value: string | undefined,
     aliasName: string,
@@ -170,9 +210,9 @@ function parsePositiveIntWithAlias(
     fallback: number,
 ): number {
     if (value !== undefined) {
-        return parsePositiveInt(name, value, fallback);
+        return parseMilliseconds(name, value, fallback);
     }
-    return parsePositiveInt(aliasName, aliasValue, fallback);
+    return parseMilliseconds(aliasName, aliasValue, fallback);
 }
 
 function parseNonNegativeIntWithAlias(
@@ -302,7 +342,7 @@ function parseStreamWsPorts(value: string | undefined): readonly number[] {
     if (value === undefined || value.trim() === '') {
         return DEFAULT_STREAM_WS_PORTS;
     }
-    return value
+    const ports = value
         .split(',')
         .map((entry) => entry.trim())
         .filter((entry) => entry !== '')
@@ -312,13 +352,17 @@ function parseStreamWsPorts(value: string | undefined): readonly number[] {
             }
             return Number(entry);
         });
+    if (ports.length === 0) {
+        throw new Error(`Invalid STREAM_WS_PORTS '${value}', expected at least one port`);
+    }
+    return ports;
 }
 
 function parseStreamWsProtocols(value: string | undefined): readonly ('wss' | 'ws')[] {
     if (value === undefined || value.trim() === '') {
         return DEFAULT_STREAM_WS_PROTOCOLS;
     }
-    return value
+    const protocols = value
         .split(',')
         .map((entry) => entry.trim())
         .filter((entry) => entry !== '')
@@ -328,6 +372,10 @@ function parseStreamWsProtocols(value: string | undefined): readonly ('wss' | 'w
             }
             return entry;
         });
+    if (protocols.length === 0) {
+        throw new Error(`Invalid STREAM_WS_PROTOCOLS '${value}', expected at least one protocol`);
+    }
+    return protocols;
 }
 
 const MAINNET_UNL_PUBLISHERS = [
@@ -359,6 +407,18 @@ function parseUnlPublishers(value: string | undefined, network: string): readonl
     return parsed.map(parseUnlPublisherConfig);
 }
 
+function parseHttpUrl(value: string, errorMessage: string): string {
+    try {
+        const parsed = new URL(value);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw new Error('unsupported protocol');
+        }
+        return parsed.toString();
+    } catch {
+        throw new Error(errorMessage);
+    }
+}
+
 function parseUnlPublisherConfig(value: unknown): ValidatorListPublisherConfig {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
         throw new Error('Invalid UNL_PUBLISHERS entry, expected an object');
@@ -370,11 +430,12 @@ function parseUnlPublisherConfig(value: unknown): ValidatorListPublisherConfig {
     if (typeof record.uri !== 'string' || record.uri.trim() === '') {
         throw new Error('Invalid UNL_PUBLISHERS entry, uri must be a non-empty string');
     }
+    const uri = parseHttpUrl(record.uri, 'Invalid UNL_PUBLISHERS entry, uri must be an HTTP or HTTPS URL');
     const publisherPublicKey = parsePublisherMasterPublicKey(record.publisherPublicKey);
     if (Result.isError(publisherPublicKey)) {
         throw new Error(`Invalid UNL_PUBLISHERS entry, publisherPublicKey ${publisherPublicKey.error.reason}`);
     }
-    return { name: record.name, uri: record.uri, publisherPublicKey: publisherPublicKey.value };
+    return { name: record.name, uri, publisherPublicKey: publisherPublicKey.value };
 }
 
 function parseManifestRpcUrls(value: string | undefined): readonly string[] {
@@ -388,7 +449,7 @@ function parseManifestRpcUrls(value: string | undefined): readonly string[] {
     if (urls.length === 0) {
         throw new Error(`Invalid MANIFEST_RPC_URLS '${value ?? ''}', expected at least one comma-separated URL`);
     }
-    return urls;
+    return urls.map((url) => parseHttpUrl(url, 'Invalid MANIFEST_RPC_URLS, every entry must be an HTTP or HTTPS URL'));
 }
 
 function parseLedgerBackfillRpcUrls(value: string | undefined): readonly string[] {
@@ -402,17 +463,9 @@ function parseLedgerBackfillRpcUrls(value: string | undefined): readonly string[
     if (urls.length < 2) {
         throw new Error('Invalid LEDGER_BACKFILL_RPC_URLS, expected at least two comma-separated URLs');
     }
-    const canonicalUrls = urls.map((url) => {
-        try {
-            const parsed = new URL(url);
-            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-                throw new Error('unsupported protocol');
-            }
-            return parsed.toString();
-        } catch {
-            throw new Error('Invalid LEDGER_BACKFILL_RPC_URLS, every entry must be an HTTP or HTTPS URL');
-        }
-    });
+    const canonicalUrls = urls.map((url) =>
+        parseHttpUrl(url, 'Invalid LEDGER_BACKFILL_RPC_URLS, every entry must be an HTTP or HTTPS URL'),
+    );
     if (new Set(canonicalUrls).size !== canonicalUrls.length) {
         throw new Error('Invalid LEDGER_BACKFILL_RPC_URLS, URLs must be distinct');
     }
@@ -430,7 +483,7 @@ function readVersion(): string {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     const network = parseNetwork(env.NETWORK);
-    const nodeEnv = env.NODE_ENV ?? 'development';
+    const nodeEnv = parseNodeEnvironment(env.NODE_ENV);
     const writerMaxBufferedFacts = parsePositiveInt('WRITER_MAX_BUFFERED_FACTS', env.WRITER_MAX_BUFFERED_FACTS, 100000);
     const writerBatchSize = parsePositiveInt('WRITER_BATCH_SIZE', env.WRITER_BATCH_SIZE, 1000);
     if (writerBatchSize > writerMaxBufferedFacts) {
@@ -447,12 +500,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             `Invalid WRITER_BATCH_SIZE '${writerBatchSize}', must not exceed '${MAX_FACT_ROWS_PER_INSERT}', the Postgres bind-parameter ceiling for the widest queued fact row`,
         );
     }
-    const streamAttemptBackoffBaseMs = parsePositiveInt(
+    const streamAttemptBackoffBaseMs = parseMilliseconds(
         'STREAM_ATTEMPT_BACKOFF_BASE_MS',
         env.STREAM_ATTEMPT_BACKOFF_BASE_MS,
         1000,
     );
-    const streamAttemptBackoffMaxMs = parsePositiveInt(
+    const streamAttemptBackoffMaxMs = parseMilliseconds(
         'STREAM_ATTEMPT_BACKOFF_MAX_MS',
         env.STREAM_ATTEMPT_BACKOFF_MAX_MS,
         1800000,
@@ -513,24 +566,29 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     }
     const unlPublishers = parseUnlPublishers(env.UNL_PUBLISHERS, network);
     // Hoisted because probe/geo target-recency and probe reconcile defaults derive from the crawl cadence.
-    const crawlIntervalMs = parsePositiveInt('CRAWL_INTERVAL_MS', env.CRAWL_INTERVAL_MS, 120000);
+    const crawlIntervalMs = parseMilliseconds('CRAWL_INTERVAL_MS', env.CRAWL_INTERVAL_MS, 120000);
     // Hoisted to cross-check: a pong must be able to time out before the node's next ping, so each ping
     // records its own outcome instead of leaving in-flight pings to pile up on one connection.
-    const probePingIntervalMs = parsePositiveInt('PROBE_PING_INTERVAL_MS', env.PROBE_PING_INTERVAL_MS, 15000);
-    const probePongTimeoutMs = parsePositiveInt('PROBE_PONG_TIMEOUT_MS', env.PROBE_PONG_TIMEOUT_MS, 10000);
+    const probePingIntervalMs = parseMilliseconds(
+        'PROBE_PING_INTERVAL_MS',
+        env.PROBE_PING_INTERVAL_MS,
+        15000,
+        MAX_JITTERED_PING_INTERVAL_MS,
+    );
+    const probePongTimeoutMs = parseMilliseconds('PROBE_PONG_TIMEOUT_MS', env.PROBE_PONG_TIMEOUT_MS, 10000);
     if (probePongTimeoutMs >= probePingIntervalMs) {
         throw new Error(
             `Invalid PROBE_PONG_TIMEOUT_MS '${probePongTimeoutMs}', must be less than PROBE_PING_INTERVAL_MS '${probePingIntervalMs}' so a pong times out before the next ping`,
         );
     }
-    const shutdownGraceMs = parsePositiveInt('SHUTDOWN_GRACE_MS', env.SHUTDOWN_GRACE_MS, 43_000);
-    const shutdownWatchdogMs = parsePositiveInt('SHUTDOWN_WATCHDOG_MS', env.SHUTDOWN_WATCHDOG_MS, 45_000);
+    const shutdownGraceMs = parseMilliseconds('SHUTDOWN_GRACE_MS', env.SHUTDOWN_GRACE_MS, 43_000);
+    const shutdownWatchdogMs = parseMilliseconds('SHUTDOWN_WATCHDOG_MS', env.SHUTDOWN_WATCHDOG_MS, 45_000);
     if (shutdownWatchdogMs <= shutdownGraceMs) {
         throw new Error(
             `Invalid SHUTDOWN_WATCHDOG_MS '${shutdownWatchdogMs}', must be greater than SHUTDOWN_GRACE_MS '${shutdownGraceMs}'`,
         );
     }
-    const postgresQueryTimeoutMs = parsePositiveInt(
+    const postgresQueryTimeoutMs = parseMilliseconds(
         'POSTGRES_QUERY_TIMEOUT_MS',
         env.POSTGRES_QUERY_TIMEOUT_MS,
         30_000,
@@ -540,7 +598,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             `Invalid POSTGRES_QUERY_TIMEOUT_MS '${postgresQueryTimeoutMs}', must be less than SHUTDOWN_GRACE_MS '${shutdownGraceMs}'`,
         );
     }
-    const postgresConnectTimeoutMs = parsePositiveInt(
+    const postgresConnectTimeoutMs = parseMilliseconds(
         'POSTGRES_CONNECT_TIMEOUT_MS',
         env.POSTGRES_CONNECT_TIMEOUT_MS,
         5_000,
@@ -556,22 +614,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         nodeEnv,
         logLevel: parseLogLevel(env.LOG_LEVEL),
         healthPort: parsePort('HEALTH_PORT', env.HEALTH_PORT, 8080),
-        heartbeatIntervalMs: parsePositiveInt('HEARTBEAT_INTERVAL_MS', env.HEARTBEAT_INTERVAL_MS, 30000),
+        heartbeatIntervalMs: parseMilliseconds('HEARTBEAT_INTERVAL_MS', env.HEARTBEAT_INTERVAL_MS, 30000),
         databaseUrl: parseDatabaseUrl(env.DATABASE_URL),
         postgresPoolMax: parsePositiveInt('POSTGRES_POOL_MAX', env.POSTGRES_POOL_MAX, 10),
-        postgresIdleTimeoutMs: parsePositiveInt(
-            'POSTGRES_IDLE_TIMEOUT_MS',
-            env.POSTGRES_IDLE_TIMEOUT_MS,
-            10_000,
-        ),
+        postgresIdleTimeoutMs: parseMilliseconds('POSTGRES_IDLE_TIMEOUT_MS', env.POSTGRES_IDLE_TIMEOUT_MS, 10_000),
         postgresConnectTimeoutMs,
         postgresQueryTimeoutMs,
-        postgresIdleInTransactionTimeoutMs: parsePositiveInt(
+        postgresIdleInTransactionTimeoutMs: parseMilliseconds(
             'POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS',
             env.POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS,
             30_000,
         ),
-        postgresMaxLifetimeSeconds: parsePositiveInt(
+        postgresMaxLifetimeSeconds: parseTimerSeconds(
             'POSTGRES_MAX_LIFETIME_SECONDS',
             env.POSTGRES_MAX_LIFETIME_SECONDS,
             300,
@@ -582,37 +636,33 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             env.READINESS_MIN_CONNECTED_NODES,
             2,
         ),
-        readinessStreamStaleMs: parsePositiveInt(
-            'READINESS_STREAM_STALE_MS',
-            env.READINESS_STREAM_STALE_MS,
-            120_000,
-        ),
+        readinessStreamStaleMs: parseMilliseconds('READINESS_STREAM_STALE_MS', env.READINESS_STREAM_STALE_MS, 120_000),
         writerMaxBufferedFacts,
         writerBatchSize,
-        writerFlushIntervalMs: parsePositiveInt('WRITER_FLUSH_INTERVAL_MS', env.WRITER_FLUSH_INTERVAL_MS, 1000),
+        writerFlushIntervalMs: parseMilliseconds('WRITER_FLUSH_INTERVAL_MS', env.WRITER_FLUSH_INTERVAL_MS, 1000),
         shutdownGraceMs,
         shutdownWatchdogMs,
         crawlSeeds: parseCrawlSeeds(env.CRAWL_SEEDS),
         crawlIntervalMs,
         crawlConcurrency: parsePositiveInt('CRAWL_CONCURRENCY', env.CRAWL_CONCURRENCY, 50),
         crawlLedgerRangeThreshold: parsePositiveInt('CRAWL_LEDGER_RANGE', env.CRAWL_LEDGER_RANGE, 100000),
-        crawlTimeoutMs: parsePositiveInt('CRAWL_TIMEOUT_MS', env.CRAWL_TIMEOUT_MS, 6000),
+        crawlTimeoutMs: parseMilliseconds('CRAWL_TIMEOUT_MS', env.CRAWL_TIMEOUT_MS, 6000),
         streamWsPorts: parseStreamWsPorts(env.STREAM_WS_PORTS),
         streamWsProtocols: parseStreamWsProtocols(env.STREAM_WS_PROTOCOLS),
-        streamConnectTimeoutMs: parsePositiveInt('STREAM_CONNECT_TIMEOUT_MS', env.STREAM_CONNECT_TIMEOUT_MS, 10000),
+        streamConnectTimeoutMs: parseMilliseconds('STREAM_CONNECT_TIMEOUT_MS', env.STREAM_CONNECT_TIMEOUT_MS, 10000),
         streamAttemptBackoffBaseMs,
         streamAttemptBackoffMaxMs,
-        streamReconcileIntervalMs: parsePositiveInt(
+        streamReconcileIntervalMs: parseMilliseconds(
             'STREAM_RECONCILE_INTERVAL_MS',
             env.STREAM_RECONCILE_INTERVAL_MS,
             60000,
         ),
         streamConnectConcurrency: parsePositiveInt('STREAM_CONNECT_CONCURRENCY', env.STREAM_CONNECT_CONCURRENCY, 25),
-        streamHealthIntervalMs: parsePositiveInt('STREAM_HEALTH_INTERVAL_MS', env.STREAM_HEALTH_INTERVAL_MS, 30000),
+        streamHealthIntervalMs: parseMilliseconds('STREAM_HEALTH_INTERVAL_MS', env.STREAM_HEALTH_INTERVAL_MS, 30000),
         expectedNetworkId: parseOptionalNonNegativeInt('NETWORK_ID', env.NETWORK_ID, defaultNetworkId(network)),
         streamValidationMaxLedgerLag,
         validationHotWindowLedgers,
-        compactionIntervalMs: parsePositiveInt('COMPACTION_INTERVAL_MS', env.COMPACTION_INTERVAL_MS, 300000),
+        compactionIntervalMs: parseMilliseconds('COMPACTION_INTERVAL_MS', env.COMPACTION_INTERVAL_MS, 300000),
         rollupHourlyRetentionDays,
         rollupDailyRetentionDays: parseNonNegativeInt(
             'ROLLUP_DAILY_RETENTION_DAYS',
@@ -636,74 +686,66 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             env.NODE_PEER_LISTING_RETENTION_DAYS,
             90,
         ),
-        retentionIntervalMs: parsePositiveInt('RETENTION_INTERVAL_MS', env.RETENTION_INTERVAL_MS, 86400000),
+        retentionIntervalMs: parseMilliseconds('RETENTION_INTERVAL_MS', env.RETENTION_INTERVAL_MS, 86400000),
         unlPublishers,
-        unlRefreshIntervalMs: parsePositiveInt('UNL_REFRESH_INTERVAL_MS', env.UNL_REFRESH_INTERVAL_MS, 3600000),
-        unlFetchTimeoutMs: parsePositiveInt('UNL_FETCH_TIMEOUT_MS', env.UNL_FETCH_TIMEOUT_MS, 10000),
+        unlRefreshIntervalMs: parseMilliseconds('UNL_REFRESH_INTERVAL_MS', env.UNL_REFRESH_INTERVAL_MS, 3600000),
+        unlFetchTimeoutMs: parseMilliseconds('UNL_FETCH_TIMEOUT_MS', env.UNL_FETCH_TIMEOUT_MS, 10000),
         unlFetchConcurrency: parsePositiveInt('UNL_FETCH_CONCURRENCY', env.UNL_FETCH_CONCURRENCY, 4),
         manifestRpcUrls: parseManifestRpcUrls(env.MANIFEST_RPC_URLS),
-        manifestRpcMinIntervalMs: parsePositiveInt(
+        manifestRpcMinIntervalMs: parseMilliseconds(
             'MANIFEST_RPC_MIN_INTERVAL_MS',
             env.MANIFEST_RPC_MIN_INTERVAL_MS,
             1000,
         ),
-        manifestRpcTimeoutMs: parsePositiveInt('MANIFEST_RPC_TIMEOUT_MS', env.MANIFEST_RPC_TIMEOUT_MS, 10000),
+        manifestRpcTimeoutMs: parseMilliseconds('MANIFEST_RPC_TIMEOUT_MS', env.MANIFEST_RPC_TIMEOUT_MS, 10000),
         ledgerBackfillRpcUrls: parseLedgerBackfillRpcUrls(env.LEDGER_BACKFILL_RPC_URLS),
-        ledgerBackfillTimeoutMs: parsePositiveInt(
-            'LEDGER_BACKFILL_TIMEOUT_MS',
-            env.LEDGER_BACKFILL_TIMEOUT_MS,
-            10000,
-        ),
-        ledgerBackfillConcurrency: parsePositiveInt(
-            'LEDGER_BACKFILL_CONCURRENCY',
-            env.LEDGER_BACKFILL_CONCURRENCY,
-            4,
-        ),
-        negativeUnlCheckIntervalMs: parsePositiveIntWithAlias(
+        ledgerBackfillTimeoutMs: parseMilliseconds('LEDGER_BACKFILL_TIMEOUT_MS', env.LEDGER_BACKFILL_TIMEOUT_MS, 10000),
+        ledgerBackfillConcurrency: parsePositiveInt('LEDGER_BACKFILL_CONCURRENCY', env.LEDGER_BACKFILL_CONCURRENCY, 4),
+        negativeUnlCheckIntervalMs: parseMillisecondsWithAlias(
             'NEGATIVE_UNL_CHECK_INTERVAL_MS',
             env.NEGATIVE_UNL_CHECK_INTERVAL_MS,
             'NEGATIVE_UNL_REFRESH_INTERVAL_MS',
             env.NEGATIVE_UNL_REFRESH_INTERVAL_MS,
             5000,
         ),
-        negativeUnlRefreshGraceMs: parsePositiveIntWithAlias(
+        negativeUnlRefreshGraceMs: parseMillisecondsWithAlias(
             'NEGATIVE_UNL_REFRESH_GRACE_MS',
             env.NEGATIVE_UNL_REFRESH_GRACE_MS,
             'NEGATIVE_UNL_GRACE_PERIOD_MS',
             env.NEGATIVE_UNL_GRACE_PERIOD_MS,
             30000,
         ),
-        amendmentRefreshIntervalMs: parsePositiveInt(
+        amendmentRefreshIntervalMs: parseMilliseconds(
             'AMENDMENT_REFRESH_INTERVAL_MS',
             env.AMENDMENT_REFRESH_INTERVAL_MS,
             3600000,
         ),
-        ledgerStateRpcTimeoutMs: parsePositiveInt(
+        ledgerStateRpcTimeoutMs: parseMilliseconds(
             'LEDGER_STATE_RPC_TIMEOUT_MS',
             env.LEDGER_STATE_RPC_TIMEOUT_MS,
             10000,
         ),
         probePingIntervalMs,
         probePongTimeoutMs,
-        probeConnectTimeoutMs: parsePositiveInt('PROBE_CONNECT_TIMEOUT_MS', env.PROBE_CONNECT_TIMEOUT_MS, 10000),
-        probeHandshakeTimeoutMs: parsePositiveInt('PROBE_HANDSHAKE_TIMEOUT_MS', env.PROBE_HANDSHAKE_TIMEOUT_MS, 10000),
+        probeConnectTimeoutMs: parseMilliseconds('PROBE_CONNECT_TIMEOUT_MS', env.PROBE_CONNECT_TIMEOUT_MS, 10000),
+        probeHandshakeTimeoutMs: parseMilliseconds('PROBE_HANDSHAKE_TIMEOUT_MS', env.PROBE_HANDSHAKE_TIMEOUT_MS, 10000),
         probeMaxConnections: parsePositiveInt('PROBE_MAX_CONNECTIONS', env.PROBE_MAX_CONNECTIONS, 150),
-        probeConnectCooldownMs: parsePositiveInt('PROBE_CONNECT_COOLDOWN_MS', env.PROBE_CONNECT_COOLDOWN_MS, 900000),
-        probeTargetRecencyMs: parsePositiveInt(
+        probeConnectCooldownMs: parseMilliseconds('PROBE_CONNECT_COOLDOWN_MS', env.PROBE_CONNECT_COOLDOWN_MS, 900000),
+        probeTargetRecencyMs: parseMilliseconds(
             'PROBE_TARGET_RECENCY_MS',
             env.PROBE_TARGET_RECENCY_MS,
             3 * crawlIntervalMs,
         ),
-        probeReconcileIntervalMs: parsePositiveInt(
+        probeReconcileIntervalMs: parseMilliseconds(
             'PROBE_RECONCILE_INTERVAL_MS',
             env.PROBE_RECONCILE_INTERVAL_MS,
             crawlIntervalMs,
         ),
-        probeHotWindowMs: parsePositiveInt('PROBE_HOT_WINDOW_MS', env.PROBE_HOT_WINDOW_MS, 3600000),
-        geoRefreshIntervalMs: parsePositiveInt('GEO_REFRESH_INTERVAL_MS', env.GEO_REFRESH_INTERVAL_MS, 3600000),
+        probeHotWindowMs: parseMilliseconds('PROBE_HOT_WINDOW_MS', env.PROBE_HOT_WINDOW_MS, 3600000),
+        geoRefreshIntervalMs: parseMilliseconds('GEO_REFRESH_INTERVAL_MS', env.GEO_REFRESH_INTERVAL_MS, 3600000),
         geoStalenessDays: parsePositiveInt('GEO_STALENESS_DAYS', env.GEO_STALENESS_DAYS, 6),
-        geoTargetRecencyMs: parsePositiveInt('GEO_TARGET_RECENCY_MS', env.GEO_TARGET_RECENCY_MS, 3 * crawlIntervalMs),
-        geoLookupTimeoutMs: parsePositiveInt('GEO_LOOKUP_TIMEOUT_MS', env.GEO_LOOKUP_TIMEOUT_MS, 10000),
+        geoTargetRecencyMs: parseMilliseconds('GEO_TARGET_RECENCY_MS', env.GEO_TARGET_RECENCY_MS, 3 * crawlIntervalMs),
+        geoLookupTimeoutMs: parseMilliseconds('GEO_LOOKUP_TIMEOUT_MS', env.GEO_LOOKUP_TIMEOUT_MS, 10000),
         geoConcurrency: parsePositiveInt('GEO_CONCURRENCY', env.GEO_CONCURRENCY, 4),
         version: readVersion(),
     };

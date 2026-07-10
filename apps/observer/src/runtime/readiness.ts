@@ -1,5 +1,5 @@
 import type { ObserverStatusObservation } from '@vhs-plus/domain';
-import type { StreamHealth } from '../workers/streams/health.ts';
+import type { StreamHealthReader } from '../workers/streams/health.ts';
 
 interface ReadinessCheck {
     readonly ready: boolean;
@@ -65,7 +65,7 @@ export function evaluateReadiness(args: EvaluateReadinessArgs): ReadinessInfo {
 /** Build a current readiness probe. Dependency exceptions become failed checks, never response details. */
 export function createReadinessProbe(deps: {
     readonly pingDatabase: () => Promise<void>;
-    readonly streamHealth: StreamHealth;
+    readonly streamHealth: StreamHealthReader;
     readonly minConnectedNodes: number;
     readonly streamStaleMs: number;
     readonly version: string;

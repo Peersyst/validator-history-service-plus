@@ -48,7 +48,7 @@ export function toManifestRow(o: ManifestObservation): ManifestInsert {
         signingKey: o.signingKey === null ? null : validatorSigningPublicKeyToString(o.signingKey),
         domain: o.domain,
         revoked: o.revoked,
-        manifestHex: o.manifestHex ?? null,
+        manifestHex: o.evidence === 'verified' ? o.manifestHex : null,
     };
 }
 
@@ -62,99 +62,86 @@ export function toManifestValidatorAnchors(ms: readonly ManifestObservation[]): 
 /**
  * Append manifest changelog rows. Conflicting evidence for a persisted `(master_key, seq)` must not
  * fail the batch: the writer retries a failed group forever, so one bad row would wedge manifest
- * persistence. In-batch duplicates are folded first (a multi-row `ON CONFLICT DO UPDATE` with
+ * persistence. In-batch candidates are folded first (a multi-row `ON CONFLICT DO UPDATE` with
  * duplicate arbiter keys is a PostgreSQL cardinality violation), then the replay predicate rides the
  * conflict branch itself so a concurrent writer cannot slip conflicting evidence past a pre-check.
- * Rows that hit conflict and fail the predicate are recorded as collector events, with one
- * exception: verified evidence (non-null manifest hex) supersedes a persisted blobless claim rather
- * than being rejected by it. That cross-batch supersede in turn records the displaced persisted
- * claim as a manifest_conflict event carrying the claim's own sighting, so a silently overwritten
- * changelog fact is as visible as the in-batch conflict in foldManifestRows. The claim is pre-read
- * before the upsert for observability only: the conflict-branch predicate stays the persistence gate
- * and writtenKeys confirms the row was actually taken, so a concurrent-writer race can at most miss an
- * event, never corrupt the row. The result splits original input rows by accepted or replayed evidence
- * versus conflicted evidence; the displaced persisted claim was never an input row, so it changes
- * neither side of that split.
+ * The persisted winner is loaded after the write and every original candidate is classified against
+ * it, making accepted and conflicted results independent of input order. Verified evidence (non-null
+ * manifest hex) can supersede a persisted blobless claim. That supersede records the displaced claim
+ * as a manifest_conflict event carrying the claim's own sighting. Per-key transaction locks serialize
+ * repository writers before the observability read, so a concurrently committed claim is included.
+ * The conflict-branch predicate remains the persistence gate, and writtenKeys confirms the row was
+ * actually taken. The displaced persisted claim was never an input row, so it changes neither side
+ * of the returned split.
  */
 export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<AppendManifestsResult> {
     if (rows.length === 0) return { accepted: [], conflicted: [] };
+    return db.transaction((tx) => applyManifests(tx, rows));
+}
+
+async function applyManifests(db: Db, rows: ManifestInsert[]): Promise<AppendManifestsResult> {
     const folded = foldManifestRows(rows);
-    const conflicts = [...folded.conflicts];
+    await lockManifestRows(db, folded);
     const writtenKeys = new Set<string>();
-    const persistedConflictKeys = new Set<string>();
     const supersededClaimEvents: CollectorEvent[] = [];
-    if (folded.rows.length > 0) {
-        // Snapshot the persisted blobless claims a verified supersede in this batch would silently
-        // overwrite, read before the upsert so the displaced claim's sighting can leave a conflict
-        // event behind. Observability only: the upsert's conflict-branch predicate is the persistence
-        // gate, so a stale snapshot from a concurrent-writer race can at most miss an event.
-        const verifiedRows = folded.rows.filter((row) => (row.manifestHex ?? null) !== null);
-        const supersedableClaims = await loadSupersedableManifestClaims(db, verifiedRows);
-        const written = await db
-            .insert(manifest)
-            .values(folded.rows)
-            .onConflictDoUpdate({
-                target: [manifest.masterKey, manifest.seq],
-                // Verified beats unverified: when the persisted row is a blobless relayed claim and
-                // the incoming row was decoded from a signature-verified blob, the incoming evidence
-                // is authoritative; otherwise only an exact replay may coalesce in the blob hex.
-                // observed_at needs a stricter supersede guard than its sibling fields. The sibling
-                // fields can key their supersede on nullity alone because a pure replay leaves their
-                // values identical either way, but observed_at genuinely differs: a supersede adopts
-                // the verified evidence's sighting (the displaced claim's timestamp leaves with the
-                // claim) only when the identity fields actually diverge, while a replay (matching
-                // fields, incoming blob just coalescing in) keeps the earliest sighting via least(...).
-                // That extra divergence check makes the final row order-independent across batches,
-                // matching the replay-vs-supersede split in foldManifestRows.
-                set: {
-                    signingKey: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.signing_key else ${manifest.signingKey} end`,
-                    domain: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.domain else ${manifest.domain} end`,
-                    revoked: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.revoked else ${manifest.revoked} end`,
-                    manifestHex: sql`coalesce(${manifest.manifestHex}, excluded.manifest_hex)`,
-                    observedAt: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null
-                        and (${manifest.signingKey} is distinct from excluded.signing_key
-                            or ${manifest.domain} is distinct from excluded.domain
-                            or ${manifest.revoked} <> excluded.revoked)
-                        then excluded.observed_at else least(${manifest.observedAt}, excluded.observed_at) end`,
-                },
-                setWhere: sql`(${manifest.signingKey} is not distinct from excluded.signing_key
-                    and ${manifest.domain} is not distinct from excluded.domain
-                    and ${manifest.revoked} = excluded.revoked
-                    and (${manifest.manifestHex} is null or excluded.manifest_hex is null or ${manifest.manifestHex} = excluded.manifest_hex))
-                    or (${manifest.manifestHex} is null and excluded.manifest_hex is not null)`,
-            })
-            .returning({ masterKey: manifest.masterKey, seq: manifest.seq });
-        for (const row of written) {
-            writtenKeys.add(manifestRowKey(row.masterKey, row.seq));
-        }
-        for (const row of folded.rows) {
-            const key = manifestRowKey(row.masterKey, row.seq);
-            if (writtenKeys.has(key)) {
-                continue;
-            }
-            persistedConflictKeys.add(key);
-            conflicts.push(row);
-        }
-        const verifiedByKey = new Map(verifiedRows.map((row) => [manifestRowKey(row.masterKey, row.seq), row]));
-        for (const claim of supersedableClaims) {
-            const key = manifestRowKey(claim.masterKey, claim.seq);
-            const verified = verifiedByKey.get(key);
-            // Record a displaced claim only when the upsert actually took the row (writtenKeys) and
-            // the incoming identity diverged from it. A matching-field replay just coalesced the blob in
-            // and left the claim's identity intact, so it is not a conflict and leaves no event.
-            if (verified === undefined || !writtenKeys.has(key)) continue;
-            if (!manifestClaimDiverges(claim, verified)) continue;
-            supersededClaimEvents.push(
-                identityIngestionRejection({
-                    observedAt: claim.observedAt,
-                    subject: `${claim.masterKey}#${claim.seq}`,
-                    reason: IdentityIngestionEventReason.manifestConflict,
-                }),
-            );
-        }
+
+    // Snapshot the persisted blobless claims a verified supersede in this batch would silently
+    // overwrite. This read is for observability only; the conflict branch remains the persistence gate.
+    const verifiedRows = folded.filter((row) => (row.manifestHex ?? null) !== null);
+    const supersedableClaims = await loadSupersedableManifestClaims(db, verifiedRows);
+    const written = await db
+        .insert(manifest)
+        .values(folded)
+        .onConflictDoUpdate({
+            target: [manifest.masterKey, manifest.seq],
+            // Verified beats unverified. Otherwise only replay-compatible evidence can update the row.
+            set: {
+                signingKey: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.signing_key else ${manifest.signingKey} end`,
+                domain: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.domain else ${manifest.domain} end`,
+                revoked: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null then excluded.revoked else ${manifest.revoked} end`,
+                manifestHex: sql`coalesce(${manifest.manifestHex}, excluded.manifest_hex)`,
+                observedAt: sql`case when ${manifest.manifestHex} is null and excluded.manifest_hex is not null
+                    and (${manifest.signingKey} is distinct from excluded.signing_key
+                        or ${manifest.domain} is distinct from excluded.domain
+                        or ${manifest.revoked} <> excluded.revoked)
+                    then excluded.observed_at else least(${manifest.observedAt}, excluded.observed_at) end`,
+            },
+            setWhere: sql`(${manifest.signingKey} is not distinct from excluded.signing_key
+                and ${manifest.domain} is not distinct from excluded.domain
+                and ${manifest.revoked} = excluded.revoked
+                and (${manifest.manifestHex} is null or excluded.manifest_hex is null or ${manifest.manifestHex} = excluded.manifest_hex))
+                or (${manifest.manifestHex} is null and excluded.manifest_hex is not null)`,
+        })
+        .returning({ masterKey: manifest.masterKey, seq: manifest.seq });
+    for (const row of written) {
+        writtenKeys.add(manifestRowKey(row.masterKey, row.seq));
     }
+
+    const persistedRows = await loadManifestRows(db, folded);
+    const persistedByKey = new Map(persistedRows.map((row) => [manifestRowKey(row.masterKey, row.seq), row]));
+    const accepted = rows.filter((row) => {
+        const persisted = persistedByKey.get(manifestRowKey(row.masterKey, row.seq));
+        return persisted !== undefined && manifestRowsReplay(persisted, row);
+    });
+    const acceptedRows = new Set(accepted);
+    const conflicted = rows.filter((row) => !acceptedRows.has(row));
+
+    const verifiedByKey = new Map(verifiedRows.map((row) => [manifestRowKey(row.masterKey, row.seq), row]));
+    for (const claim of supersedableClaims) {
+        const key = manifestRowKey(claim.masterKey, claim.seq);
+        const verified = verifiedByKey.get(key);
+        if (verified === undefined || !writtenKeys.has(key) || !manifestClaimDiverges(claim, verified)) continue;
+        supersededClaimEvents.push(
+            identityIngestionRejection({
+                observedAt: claim.observedAt,
+                subject: `${claim.masterKey}#${claim.seq}`,
+                reason: IdentityIngestionEventReason.manifestConflict,
+            }),
+        );
+    }
+
     await recordCollectorEvents(db, [
-        ...conflicts.map((row) =>
+        ...conflicted.map((row) =>
             identityIngestionRejection({
                 observedAt: row.observedAt,
                 subject: `${row.masterKey}#${row.seq}`,
@@ -163,15 +150,7 @@ export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<A
         ),
         ...supersededClaimEvents,
     ]);
-    const inBatchConflictRows = new Set(folded.conflicts);
-    return {
-        accepted: rows.filter(
-            (row) => !inBatchConflictRows.has(row) && writtenKeys.has(manifestRowKey(row.masterKey, row.seq)),
-        ),
-        conflicted: rows.filter(
-            (row) => inBatchConflictRows.has(row) || persistedConflictKeys.has(manifestRowKey(row.masterKey, row.seq)),
-        ),
-    };
+    return { accepted, conflicted };
 }
 
 /**
@@ -211,6 +190,15 @@ export async function loadSigningKeyResolverSnapshot(db: Db): Promise<SigningKey
 
 // Private DB helpers
 //
+async function lockManifestRows(db: Db, rows: readonly ManifestInsert[]): Promise<void> {
+    const ordered = [...rows].sort((left, right) =>
+        manifestRowKey(left.masterKey, left.seq).localeCompare(manifestRowKey(right.masterKey, right.seq)),
+    );
+    for (const row of ordered) {
+        await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${row.masterKey}, ${row.seq}))`);
+    }
+}
+
 /**
  * Pre-read the persisted blobless manifest claims (null hex) that verified evidence in this batch
  * could displace. The inArray bounds form a cartesian superset of the wanted (master_key, seq) pairs,
@@ -239,57 +227,78 @@ async function loadSupersedableManifestClaims(
     return rows.filter((row) => wantedKeys.has(manifestRowKey(row.masterKey, row.seq)));
 }
 
+async function loadManifestRows(db: Db, candidates: readonly ManifestInsert[]): Promise<ManifestInsert[]> {
+    const masterKeys = [...new Set(candidates.map((row) => row.masterKey))];
+    const seqs = [...new Set(candidates.map((row) => row.seq))];
+    const wantedKeys = new Set(candidates.map((row) => manifestRowKey(row.masterKey, row.seq)));
+    const rows = await db
+        .select()
+        .from(manifest)
+        .where(and(inArray(manifest.masterKey, masterKeys), inArray(manifest.seq, seqs)));
+    return rows.filter((row) => wantedKeys.has(manifestRowKey(row.masterKey, row.seq)));
+}
+
 // Private row builders and merge rules
 //
 /**
- * Fold one batch by `(masterKey, seq)`. Exact replays collapse to one row (a null and a non-null
- * `manifestHex` merge to the non-null one, keeping the earliest `observedAt`). Rows carrying
- * different evidence for the same key are conflicts: the first-observed row stays the insert
- * candidate and later conflicting rows are returned in `conflicts`, except that verified evidence
- * (non-null `manifestHex`, decoded from a signature-checked blob) supersedes a blobless relayed claim,
- * so an untrusted peer's claim can never block authentic evidence. The two-stage twin of this rule is the
- * `onConflictDoUpdate` in `appendManifests`; both must stay order-independent in the final row.
+ * Fold one candidate per `(masterKey, seq)` for the conflict-safe upsert. Replay-compatible rows merge,
+ * verified evidence outranks claims, and otherwise a canonical evidence ordering picks the candidate.
+ * Classification happens only after loading the persisted winner, so arrival order cannot decide it.
  */
-function foldManifestRows(rows: readonly ManifestInsert[]): { rows: ManifestInsert[]; conflicts: ManifestInsert[] } {
+function foldManifestRows(rows: readonly ManifestInsert[]): ManifestInsert[] {
     const folded = new Map<string, ManifestInsert>();
-    // The original input rows each folded candidate descends from (the first row plus its exact
-    // replays): a supersede must mark all of them as conflicts, and conflicts must carry input row
-    // references because the accepted/conflicted split in appendManifests compares by identity.
-    const representatives = new Map<string, ManifestInsert[]>();
-    const conflicts: ManifestInsert[] = [];
     for (const row of rows) {
         const key = manifestRowKey(row.masterKey, row.seq);
         const existing = folded.get(key);
         if (existing === undefined) {
             folded.set(key, { ...row });
-            representatives.set(key, [row]);
             continue;
         }
-        const existingHex = existing.manifestHex ?? null;
-        const rowHex = row.manifestHex ?? null;
-        const replay =
-            (existing.signingKey ?? null) === (row.signingKey ?? null) &&
-            (existing.domain ?? null) === (row.domain ?? null) &&
-            existing.revoked === row.revoked &&
-            (existingHex === null || rowHex === null || existingHex === rowHex);
-        if (!replay) {
-            if (existingHex === null && rowHex !== null) {
-                conflicts.push(...(representatives.get(key) ?? []));
-                folded.set(key, { ...row });
-                representatives.set(key, [row]);
-                continue;
-            }
-            conflicts.push(row);
+        if (manifestRowsReplay(existing, row)) {
+            folded.set(key, {
+                ...existing,
+                manifestHex: existing.manifestHex ?? row.manifestHex ?? null,
+                observedAt: row.observedAt < existing.observedAt ? row.observedAt : existing.observedAt,
+            });
             continue;
         }
-        representatives.get(key)?.push(row);
-        folded.set(key, {
-            ...existing,
-            manifestHex: existingHex ?? rowHex,
-            observedAt: row.observedAt < existing.observedAt ? row.observedAt : existing.observedAt,
-        });
+        if (compareManifestCandidates(row, existing) < 0) {
+            folded.set(key, { ...row });
+        }
     }
-    return { rows: Array.from(folded.values()), conflicts };
+    return Array.from(folded.values());
+}
+
+function manifestRowsReplay(left: ManifestInsert, right: ManifestInsert): boolean {
+    const leftHex = left.manifestHex ?? null;
+    const rightHex = right.manifestHex ?? null;
+    return (
+        (left.signingKey ?? null) === (right.signingKey ?? null) &&
+        (left.domain ?? null) === (right.domain ?? null) &&
+        (left.revoked ?? false) === (right.revoked ?? false) &&
+        (leftHex === null || rightHex === null || leftHex === rightHex)
+    );
+}
+
+function compareManifestCandidates(left: ManifestInsert, right: ManifestInsert): number {
+    const leftVerified = (left.manifestHex ?? null) !== null;
+    const rightVerified = (right.manifestHex ?? null) !== null;
+    if (leftVerified !== rightVerified) {
+        return leftVerified ? -1 : 1;
+    }
+    const leftEvidence = JSON.stringify([
+        left.signingKey ?? null,
+        left.domain ?? null,
+        left.revoked ?? false,
+        left.manifestHex ?? null,
+    ]);
+    const rightEvidence = JSON.stringify([
+        right.signingKey ?? null,
+        right.domain ?? null,
+        right.revoked ?? false,
+        right.manifestHex ?? null,
+    ]);
+    return leftEvidence < rightEvidence ? -1 : leftEvidence > rightEvidence ? 1 : 0;
 }
 
 function manifestRowKey(masterKey: string, seq: number): string {
@@ -306,6 +315,6 @@ function manifestClaimDiverges(claim: PersistedManifestClaim, verified: Manifest
     return (
         (claim.signingKey ?? null) !== (verified.signingKey ?? null) ||
         (claim.domain ?? null) !== (verified.domain ?? null) ||
-        claim.revoked !== verified.revoked
+        claim.revoked !== (verified.revoked ?? false)
     );
 }

@@ -41,7 +41,7 @@ export type FactTable = keyof FactPayloadByTable;
  * The one retention shape of each fact table. The table decides the shape, so facts do not carry a
  * shape field a caller could get wrong.
  */
-export const shapeByTable: Record<FactTable, FactShape> = {
+export const shapeByTable = {
     ledger: 'sample',
     validation: 'sample',
     manifest: 'changelog',
@@ -50,7 +50,7 @@ export const shapeByTable: Record<FactTable, FactShape> = {
     node_probe: 'sample',
     observer_status: 'sample',
     collector_event: 'sample',
-};
+} as const satisfies Readonly<Record<FactTable, FactShape>>;
 
 type FactEnvelope<Table extends FactTable, Payload> = {
     readonly table: Table;

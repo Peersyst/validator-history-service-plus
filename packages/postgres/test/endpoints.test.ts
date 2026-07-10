@@ -62,7 +62,9 @@ function geoObs(over: Partial<NodeGeoObservation> = {}): NodeGeoObservation {
     };
 }
 
-function probeObs(over: Partial<NodeProbeObservation> = {}): NodeProbeObservation {
+function probeObs(
+    over: Partial<Extract<NodeProbeObservation, { readonly result: 'success' }>> = {},
+): NodeProbeObservation {
     return {
         nodePublicKey: KEY_A,
         observedAt: new Date('2026-06-01T12:30:00.000Z'),
@@ -146,6 +148,25 @@ describeDb('node endpoints', () => {
             const row = firstRow(await h.db.select().from(nodeEndpoint));
             expect(row.ip).toBe('2.2.2.2');
             expect(row.lastGeoCheckAt).toBeNull();
+        });
+
+        it('accepts valid port boundaries and rejects ports outside the network range', async () => {
+            await seedNode(h.db, KEY_A, new Date('2026-06-01T00:00:00.000Z'));
+            await seedNode(h.db, KEY_B, new Date('2026-06-01T00:00:00.000Z'));
+            const lastSeen = new Date('2026-06-01T01:00:00.000Z');
+            await endpoints.upsertNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '1.1.1.1', port: 1, lastSeen },
+                { nodePublicKey: STR_B, ip: '2.2.2.2', port: 65_535, lastSeen },
+            ]);
+
+            for (const port of [0, -1, 65_536]) {
+                await expectRejectsWithCode(
+                    endpoints.upsertNodeEndpoints(h.db, [
+                        { nodePublicKey: STR_A, ip: '1.1.1.1', port, lastSeen },
+                    ]),
+                    '23514',
+                );
+            }
         });
 
         it('requires the node identity row first (FK)', async () => {
@@ -277,6 +298,82 @@ describeDb('node endpoints', () => {
                 [],
             );
             expect(await h.db.select().from(node)).toHaveLength(1);
+            expect(await h.db.select().from(nodeEndpoint)).toHaveLength(0);
+        });
+
+        it('rejects an endpoint without a matching observation', async () => {
+            await expect(
+                nodes.recordNodeObservations(
+                    h.db,
+                    [
+                        {
+                            publicKey: KEY_A,
+                            observedAt: new Date('2026-06-01T00:00:01.000Z'),
+                            direct: true,
+                            version: null,
+                            serverState: null,
+                            oldestLedger: null,
+                            newestLedger: null,
+                            ledgerRanges: null,
+                            ledgerCount: null,
+                        },
+                    ],
+                    [{ nodePublicKey: KEY_B, ip: '2.2.2.2', peerPort: 51235 }],
+                ),
+            ).rejects.toThrow(`direct endpoint ${STR_B} requires a matching node observation`);
+        });
+
+        it('rejects direct-endpoint-only input instead of silently ignoring it', async () => {
+            await expect(
+                nodes.recordNodeObservations(h.db, [], [{ nodePublicKey: KEY_A, ip: '1.1.1.1', peerPort: 2459 }]),
+            ).rejects.toThrow(`direct endpoint ${STR_A} requires a matching node observation`);
+        });
+
+        it('uses each matching observation timestamp for multiple endpoints', async () => {
+            const observedAtA = new Date('2026-06-01T00:00:01.000Z');
+            const observedAtB = new Date('2026-06-01T00:00:02.000Z');
+            await nodes.recordNodeObservations(
+                h.db,
+                [
+                    {
+                        publicKey: KEY_A,
+                        observedAt: observedAtA,
+                        direct: true,
+                        version: null,
+                        serverState: null,
+                        oldestLedger: null,
+                        newestLedger: null,
+                        ledgerRanges: null,
+                        ledgerCount: null,
+                    },
+                    {
+                        publicKey: KEY_B,
+                        observedAt: observedAtB,
+                        direct: true,
+                        version: null,
+                        serverState: null,
+                        oldestLedger: null,
+                        newestLedger: null,
+                        ledgerRanges: null,
+                        ledgerCount: null,
+                    },
+                ],
+                [
+                    { nodePublicKey: KEY_A, ip: '1.1.1.1', peerPort: 2459 },
+                    { nodePublicKey: KEY_B, ip: '2.2.2.2', peerPort: 51235 },
+                ],
+            );
+
+            const rows = await h.db.select().from(nodeEndpoint).orderBy(nodeEndpoint.nodePublicKey);
+            expect(rows).toEqual([
+                expect.objectContaining({ nodePublicKey: STR_A, lastSeen: observedAtA }),
+                expect.objectContaining({ nodePublicKey: STR_B, lastSeen: observedAtB }),
+            ]);
+        });
+
+        it('keeps fully empty input as a no-op', async () => {
+            await nodes.recordNodeObservations(h.db, [], [], []);
+            expect(await h.db.select().from(node)).toHaveLength(0);
             expect(await h.db.select().from(nodeEndpoint)).toHaveLength(0);
         });
     });

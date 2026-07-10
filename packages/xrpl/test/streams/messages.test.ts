@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 import { parseStreamMessage } from '../../src/streams/messages.ts';
+import { MAX_RIPPLE_TIME_SECONDS } from '../../src/time.ts';
 import {
     documentedShapeManifest,
     documentedShapeRevocationManifest,
@@ -43,6 +44,21 @@ describe('parseStreamMessage', () => {
         expect(result.message.raw.networkId).toBe(0);
     });
 
+    it.each([undefined, 'true', 1, null, [], {}])('rejects a validation with full=%p', (full) => {
+        const message: Record<string, unknown> = { ...fullValidation };
+        if (full === undefined) {
+            delete message.full;
+        } else {
+            message.full = full;
+        }
+
+        expect(parseStreamMessage(message)).toEqual({
+            kind: 'rejected',
+            reason: 'invalid_full',
+            streamType: 'validationReceived',
+        });
+    });
+
     it('parses a captured validation without master_key, leaving policy to the fact converter', () => {
         const result = parseStreamMessage(noMasterKeyValidation);
         if (result.kind !== 'message' || result.message.type !== 'validation') {
@@ -71,8 +87,21 @@ describe('parseStreamMessage', () => {
         expect(result).toEqual({ kind: 'rejected', reason: 'invalid_ledger_index', streamType: 'validationReceived' });
     });
 
-    it('rejects a fractional, negative, or unsafe-integer validation ledger_index', () => {
-        for (const bad of ['105308228.5', '-5', '9007199254740993']) {
+    it('accepts only canonical decimal UInt32 text for validation ledger_index', () => {
+        expect(parseStreamMessage({ ...fullValidation, ledger_index: '4294967295' }).kind).toBe('message');
+
+        for (const bad of [
+            '105308228.5',
+            '-5',
+            '4294967296',
+            '9007199254740993',
+            '0x646E044',
+            '1e8',
+            ' 105308228',
+            '105308228 ',
+            '',
+            105308228,
+        ]) {
             expect(parseStreamMessage({ ...fullValidation, ledger_index: bad })).toEqual({
                 kind: 'rejected',
                 reason: 'invalid_ledger_index',
@@ -81,14 +110,70 @@ describe('parseStreamMessage', () => {
         }
     });
 
-    it('rejects a fractional, negative, or unsafe-integer ledgerClosed ledger_index', () => {
-        for (const bad of [105308231.5, -5, Number.MAX_SAFE_INTEGER + 1]) {
+    it('accepts only UInt32 numbers for ledgerClosed ledger_index', () => {
+        expect(parseStreamMessage({ ...ledgerClosed, ledger_index: 0xffffffff }).kind).toBe('message');
+
+        for (const bad of [105308231.5, -5, 0x100000000, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, '105308231']) {
             expect(parseStreamMessage({ ...ledgerClosed, ledger_index: bad })).toEqual({
                 kind: 'rejected',
                 reason: 'invalid_ledger_index',
                 streamType: 'ledgerClosed',
             });
         }
+    });
+
+    it('lets a non-empty manifest blob provide fields omitted from the outer message', () => {
+        const result = parseStreamMessage({ type: 'manifestReceived', manifest: 'AA' });
+        if (result.kind !== 'message' || result.message.type !== 'manifest') {
+            throw new Error(`expected a manifest message, got ${result.kind}`);
+        }
+
+        expect(result.message.raw).toEqual({
+            kind: 'blob',
+            manifest: 'AA',
+            masterKey: null,
+            seq: null,
+            signingKey: null,
+            domain: null,
+            networkId: null,
+        });
+    });
+
+    it('does not let malformed optional outer claims suppress a manifest blob', () => {
+        const result = parseStreamMessage({
+            type: 'manifestReceived',
+            manifest: 'AA',
+            master_key: 7,
+            seq: 'not-a-sequence',
+            signing_key: {},
+            domain: [],
+        });
+
+        expect(result.kind).toBe('message');
+    });
+
+    it.each([
+        [{ manifest: null }, 'invalid_manifest'],
+        [{ signing_key: 7 }, 'invalid_signing_key'],
+        [{ signing_key: null }, 'invalid_signing_key'],
+        [{ domain: 7 }, 'invalid_domain'],
+        [{ domain: null }, 'invalid_domain'],
+    ])('rejects malformed present blobless manifest fields %p', (fields, reason) => {
+        expect(parseStreamMessage({ ...documentedShapeManifest, ...fields })).toEqual({
+            kind: 'rejected',
+            reason,
+            streamType: 'manifestReceived',
+        });
+    });
+
+    it('rejects a blobless revocation claim that carries a signing key', () => {
+        expect(
+            parseStreamMessage({ ...documentedShapeRevocationManifest, signing_key: documentedShapeManifest.signing_key }),
+        ).toEqual({
+            kind: 'rejected',
+            reason: 'invalid_signing_key',
+            streamType: 'manifestReceived',
+        });
     });
 
     it('rejects a fractional, negative, or unsafe-integer manifest seq', () => {
@@ -111,8 +196,10 @@ describe('parseStreamMessage', () => {
         }
     });
 
-    it('accepts and brands a manifest seq at the UInt32 maximum', () => {
-        const result = parseStreamMessage({ ...documentedShapeManifest, seq: 4294967295 });
+    it('accepts and brands a blobless revocation seq at the UInt32 maximum', () => {
+        const revocation: Record<string, unknown> = { ...documentedShapeManifest, seq: 4294967295 };
+        delete revocation.signing_key;
+        const result = parseStreamMessage(revocation);
         if (result.kind !== 'message' || result.message.type !== 'manifest') {
             throw new Error(`expected a manifest message, got ${result.kind}`);
         }
@@ -141,12 +228,51 @@ describe('parseStreamMessage', () => {
         });
     });
 
-    it('rejects a ledgerClosed whose ledger_time is not numeric with a stable reason', () => {
-        expect(parseStreamMessage({ ...ledgerClosed, ledger_time: 'soon' })).toEqual({
-            kind: 'rejected',
-            reason: 'invalid_ledger_time',
-            streamType: 'ledgerClosed',
-        });
+    it('accepts only UInt32 ledger times', () => {
+        expect(parseStreamMessage({ ...ledgerClosed, ledger_time: 0xffffffff }).kind).toBe('message');
+
+        for (const bad of [
+            '836253971',
+            836253971.5,
+            -1,
+            0x100000000,
+            Number.MAX_SAFE_INTEGER + 1,
+            MAX_RIPPLE_TIME_SECONDS + 1,
+            NaN,
+            Infinity,
+        ]) {
+            expect(parseStreamMessage({ ...ledgerClosed, ledger_time: bad })).toEqual({
+                kind: 'rejected',
+                reason: 'invalid_ledger_time',
+                streamType: 'ledgerClosed',
+            });
+        }
+    });
+
+    it('accepts only supported non-negative integer transaction counts', () => {
+        expect(parseStreamMessage({ ...ledgerClosed, txn_count: 0 }).kind).toBe('message');
+        expect(parseStreamMessage({ ...ledgerClosed, txn_count: 0xffffffff }).kind).toBe('message');
+
+        for (const bad of ['31', 31.5, -1, 0x100000000, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity]) {
+            expect(parseStreamMessage({ ...ledgerClosed, txn_count: bad })).toEqual({
+                kind: 'rejected',
+                reason: 'invalid_txn_count',
+                streamType: 'ledgerClosed',
+            });
+        }
+    });
+
+    it('accepts only UInt32 JSON numbers for network_id when present', () => {
+        expect(parseStreamMessage({ ...ledgerClosed, network_id: 0 }).kind).toBe('message');
+        expect(parseStreamMessage({ ...ledgerClosed, network_id: 4294967295 }).kind).toBe('message');
+
+        for (const bad of ['0', 1.5, -1, 4294967296, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, null]) {
+            expect(parseStreamMessage({ ...ledgerClosed, network_id: bad })).toEqual({
+                kind: 'rejected',
+                reason: 'invalid_network_id',
+                streamType: 'ledgerClosed',
+            });
+        }
     });
 
     it('parses a captured ledgerClosed message, where ledger_index is a number', () => {
@@ -170,6 +296,7 @@ describe('parseStreamMessage', () => {
             throw new Error(`expected a manifest message, got ${manifest.kind}`);
         }
         expect(manifest.message.raw).toEqual({
+            kind: 'fields',
             masterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
             seq: 2,
             signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',

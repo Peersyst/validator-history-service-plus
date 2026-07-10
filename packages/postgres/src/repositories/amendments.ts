@@ -11,9 +11,9 @@ import {
     type AmendmentVoteTransition,
 } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, identityIngestionRejection, type CollectorEvent } from '@vhs-plus/facts';
-import { and, desc, inArray, sql } from 'drizzle-orm';
+import { and, desc, getTableColumns, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { amendment, amendmentStatus, amendmentVote } from '../schema/index.ts';
+import { amendment, amendmentStatus, amendmentVote, collectorEvent } from '../schema/index.ts';
 import { partitionByPersistedConflict } from './conflict-partition.ts';
 import { recordCollectorEvents } from './ops.ts';
 import { insertValidatorIdentities, toValidatorAnchors } from './validators.ts';
@@ -24,12 +24,18 @@ export type AmendmentInsert = typeof amendment.$inferInsert;
 export type AmendmentStatusInsert = typeof amendmentStatus.$inferInsert;
 export type AmendmentVoteInsert = typeof amendmentVote.$inferInsert;
 
+const POSTGRES_PARAMETER_LIMIT = 65_535;
+const amendmentRowsPerInsert = rowsPerInsert(amendment);
+const amendmentVoteRowsPerInsert = rowsPerInsert(amendmentVote);
+const collectorEventRowsPerInsert = rowsPerInsert(collectorEvent);
+
 // Primitive writes
 //
 export async function insertAmendmentIds(db: Db, amendmentIds: string[]): Promise<void> {
     const rows = Array.from(new Set(amendmentIds)).map((amendmentId) => ({ amendmentId }));
-    if (rows.length === 0) return;
-    await db.insert(amendment).values(rows).onConflictDoNothing();
+    for (const chunk of chunks(rows, amendmentRowsPerInsert)) {
+        await db.insert(amendment).values(chunk).onConflictDoNothing();
+    }
 }
 
 export async function upsertAmendments(db: Db, rows: AmendmentInsert[]): Promise<void> {
@@ -94,17 +100,20 @@ export async function recordAmendmentVoteObservations(
         );
         const latest = await loadLatestAmendmentVotes(tx, observations);
         const decision = decideAmendmentVoteTransitions(observations, latest);
-        const checked = await rejectConflictingAmendmentVoteRows(tx, decision.transitions.map(toAmendmentVoteRow));
-        if (checked.rows.length > 0) {
-            // The precheck records observed contradictions as conflicts; this targetless backstop covers both the
-            // (validator_master_key, amendment_id, changed_at) primary key and the amendment_vote_one_per_flag
-            // unique index, so the insert itself can never throw on a conflict and wedge the writer's
-            // forever-retrying group. First observation wins, matching this table's first-evidence-wins semantics.
-            await tx.insert(amendmentVote).values(checked.rows).onConflictDoNothing();
+        const conflicts = [...decision.conflicts.map(amendmentVoteConflictEvent)];
+        for (const transitionChunk of chunks(decision.transitions.map(toAmendmentVoteRow), amendmentVoteRowsPerInsert)) {
+            const checked = await rejectConflictingAmendmentVoteRows(tx, transitionChunk);
+            if (checked.rows.length > 0) {
+                // The precheck records observed contradictions as conflicts; this targetless backstop covers both the
+                // (validator_master_key, amendment_id, changed_at) primary key and the amendment_vote_one_per_flag
+                // unique index, so the insert itself can never throw on a conflict and wedge the writer's
+                // forever-retrying group. First observation wins, matching this table's first-evidence-wins semantics.
+                await tx.insert(amendmentVote).values(checked.rows).onConflictDoNothing();
+            }
+            conflicts.push(...checked.conflicts);
         }
-        const conflicts = [...decision.conflicts.map(amendmentVoteConflictEvent), ...checked.conflicts];
-        if (conflicts.length > 0) {
-            await recordCollectorEvents(tx, conflicts);
+        for (const conflictChunk of chunks(conflicts, collectorEventRowsPerInsert)) {
+            await recordCollectorEvents(tx, conflictChunk);
         }
     });
 }
@@ -243,6 +252,16 @@ function amendmentVoteFlagKey(row: {
     readonly flagLedgerIndex: number;
 }): string {
     return `${row.validatorMasterKey}\0${row.amendmentId}\0${row.flagLedgerIndex}`;
+}
+
+function rowsPerInsert(table: Parameters<typeof getTableColumns>[0]): number {
+    return Math.floor(POSTGRES_PARAMETER_LIMIT / Object.keys(getTableColumns(table)).length);
+}
+
+function* chunks<T>(rows: readonly T[], size: number): Generator<T[]> {
+    for (let start = 0; start < rows.length; start += size) {
+        yield rows.slice(start, start + size);
+    }
 }
 
 function mergeAmendments(rows: AmendmentInsert[]): AmendmentInsert[] {

@@ -5,7 +5,7 @@ import {
     publisherSigningPublicKeyToString,
     unlListSequenceToNumber,
     validatorMasterPublicKeyToString,
-    type ManifestObservation,
+    type VerifiedManifestObservation,
     type NegativeUnlConflict,
     type NegativeUnlOpen,
     type NegativeUnlOpenInterval,
@@ -33,6 +33,7 @@ type UnlSnapshotEntry = UnlSnapshotObservation['entries'][number];
 
 interface EmbeddedValidatorManifestRow {
     readonly entry: UnlSnapshotEntry;
+    readonly manifest: VerifiedManifestObservation | null;
     readonly manifestRow: ManifestInsert | null;
 }
 
@@ -54,7 +55,8 @@ export async function upsertPublishers(db: Db, rows: PublisherInsert[]): Promise
 }
 
 export async function appendPublisherManifests(db: Db, rows: PublisherManifestInsert[]): Promise<void> {
-    if (rows.length === 0) return;
+    const folded = foldPublisherManifestRows(rows);
+    if (folded.length === 0) return;
     // Insert first, verify on conflict: a precheck SELECT before the insert is a race window in which
     // another writer of the same (publisher_id, seq) could slip in, letting a divergent manifest be
     // swallowed by onConflictDoNothing with no conflict signal. This mirrors the unl_list write in
@@ -62,11 +64,11 @@ export async function appendPublisherManifests(db: Db, rows: PublisherManifestIn
     // actually won, so identical-evidence replay stays idempotent while divergence raises the conflict.
     const inserted = await db
         .insert(publisherManifest)
-        .values(rows)
+        .values(folded)
         .onConflictDoNothing()
         .returning({ publisherId: publisherManifest.publisherId, seq: publisherManifest.seq });
     const insertedKeys = new Set(inserted.map((row) => publisherManifestKey(row.publisherId, row.seq)));
-    for (const row of rows) {
+    for (const row of folded) {
         if (!insertedKeys.has(publisherManifestKey(row.publisherId, row.seq))) {
             await assertPublisherManifestReplayOrNew(db, row);
         }
@@ -76,8 +78,11 @@ export async function appendPublisherManifests(db: Db, rows: PublisherManifestIn
 // Write workflows and state transitions
 //
 /** Record one verified publisher UNL snapshot in one transaction. */
-export async function recordPublisherUnlSnapshot(db: Db, snapshot: UnlSnapshotObservation): Promise<void> {
-    await db.transaction(async (tx) => {
+export async function recordPublisherUnlSnapshot(
+    db: Db,
+    snapshot: UnlSnapshotObservation,
+): Promise<readonly VerifiedManifestObservation[]> {
+    return db.transaction(async (tx) => {
         await upsertPublishers(tx, [toPublisherRow(snapshot)]);
         await appendPublisherManifests(tx, [toPublisherManifestRow(snapshot)]);
 
@@ -96,6 +101,9 @@ export async function recordPublisherUnlSnapshot(db: Db, snapshot: UnlSnapshotOb
             embeddedManifestRows.flatMap((entry) => (entry.manifestRow === null ? [] : [entry.manifestRow])),
         );
         const acceptedManifestRows = new Set(manifestResult.accepted);
+        const acceptedManifests = embeddedManifestRows.flatMap(({ manifest, manifestRow }) =>
+            manifest !== null && manifestRow !== null && acceptedManifestRows.has(manifestRow) ? [manifest] : [],
+        );
         // Insert first, verify on conflict: a precheck SELECT before the insert is a race window in
         // which another writer of the same (publisher_id, list_sequence) could slip in, letting this
         // snapshot's entries land under the other snapshot's list row.
@@ -109,19 +117,14 @@ export async function recordPublisherUnlSnapshot(db: Db, snapshot: UnlSnapshotOb
             await assertUnlListReplayOrNew(tx, listRow);
         }
         if (embeddedManifestRows.length > 0) {
-            await tx
-                .insert(unlListEntry)
-                .values(
-                    embeddedManifestRows.map(({ entry, manifestRow }) =>
-                        toUnlListEntryRow(
-                            snapshot,
-                            entry,
-                            manifestRow !== null && acceptedManifestRows.has(manifestRow),
-                        ),
-                    ),
-                )
-                .onConflictDoNothing();
+            const entryRows = mergeUnlListEntries(
+                embeddedManifestRows.map(({ entry, manifestRow }) =>
+                    toUnlListEntryRow(snapshot, entry, manifestRow !== null && acceptedManifestRows.has(manifestRow)),
+                ),
+            );
+            await tx.insert(unlListEntry).values(entryRows).onConflictDoNothing();
         }
+        return acceptedManifests;
     });
 }
 
@@ -209,7 +212,7 @@ async function assertPublisherManifestReplayOrNew(db: Db, row: PublisherManifest
     if (
         current.signingKey !== (row.signingKey ?? null) ||
         current.domain !== (row.domain ?? null) ||
-        current.revoked !== row.revoked ||
+        current.revoked !== (row.revoked ?? false) ||
         current.manifestHex !== row.manifestHex
     ) {
         throw new PublisherManifestConflictError({ publisherId: row.publisherId, seq: row.seq });
@@ -230,19 +233,28 @@ async function assertUnlListReplayOrNew(db: Db, row: UnlListInsert): Promise<voi
         .where(and(eq(unlList.publisherId, row.publisherId), eq(unlList.listSequence, row.listSequence)))
         .limit(1);
     const current = existing[0];
-    if (current === undefined) {
+    if (
+        current !== undefined &&
+        current.version === row.version &&
+        current.effectiveTime?.getTime() === row.effectiveTime?.getTime() &&
+        current.expirationTime.getTime() === row.expirationTime.getTime() &&
+        current.blobSha256 === row.blobSha256 &&
+        current.signature === row.signature &&
+        current.publisherManifestSeq === row.publisherManifestSeq
+    ) {
         return;
     }
-    if (
-        current.version !== row.version ||
-        current.effectiveTime?.getTime() !== row.effectiveTime?.getTime() ||
-        current.expirationTime.getTime() !== row.expirationTime.getTime() ||
-        current.blobSha256 !== row.blobSha256 ||
-        current.signature !== row.signature ||
-        current.publisherManifestSeq !== row.publisherManifestSeq
-    ) {
-        throw new UnlSequenceConflictError({ publisherId: row.publisherId, listSequence: row.listSequence });
+    if (current === undefined) {
+        const blobWinner = await db
+            .select({ listSequence: unlList.listSequence })
+            .from(unlList)
+            .where(and(eq(unlList.publisherId, row.publisherId), eq(unlList.blobSha256, row.blobSha256)))
+            .limit(1);
+        if (blobWinner[0] === undefined) {
+            throw new Error(`UNL list conflict winner disappeared for ${row.publisherId} sequence ${row.listSequence}`);
+        }
     }
+    throw new UnlSequenceConflictError({ publisherId: row.publisherId, listSequence: row.listSequence });
 }
 
 // Private row builders and merge rules
@@ -294,9 +306,7 @@ function toUnlListEntryRow(
         listSequence: unlListSequenceToNumber(snapshot.listSequence),
         validatorMasterKey: validatorMasterPublicKeyToString(entry.validatorMasterKey),
         validatorManifestSeq:
-            !keepValidatorManifestLink || entry.validatorManifestSeq === null
-                ? null
-                : manifestSequenceToNumber(entry.validatorManifestSeq),
+            !keepValidatorManifestLink || entry.manifest === null ? null : manifestSequenceToNumber(entry.manifest.seq),
     };
 }
 
@@ -318,29 +328,69 @@ function negativeUnlConflictEvent(conflict: NegativeUnlConflict, observedAt: Dat
 }
 
 function toEmbeddedValidatorManifestRows(snapshot: UnlSnapshotObservation): EmbeddedValidatorManifestRow[] {
-    return snapshot.entries.map((entry) => ({
-        entry,
-        manifestRow: entry.manifest === null ? null : toManifestRow(toManifestObservation(snapshot, entry.manifest)),
-    }));
+    return snapshot.entries.map((entry) => {
+        const manifest = entry.manifest === null ? null : toManifestObservation(snapshot, entry.manifest);
+        return {
+            entry,
+            manifest,
+            manifestRow: manifest === null ? null : toManifestRow(manifest),
+        };
+    });
 }
 
 function toManifestObservation(
     snapshot: UnlSnapshotObservation,
     manifest: NonNullable<UnlSnapshotObservation['entries'][number]['manifest']>,
-): ManifestObservation {
-    return {
-        masterKey: manifest.masterKey,
-        seq: manifest.seq,
-        observedAt: snapshot.acceptedAt,
-        signingKey: manifest.signingKey,
-        domain: manifest.domain,
-        revoked: manifest.revoked,
-        manifestHex: manifest.manifestHex,
-    };
+): VerifiedManifestObservation {
+    return { ...manifest, observedAt: snapshot.acceptedAt };
 }
 
 function publisherManifestKey(publisherId: string, seq: number): string {
     return `${publisherId} ${seq}`;
+}
+
+function foldPublisherManifestRows(rows: readonly PublisherManifestInsert[]): PublisherManifestInsert[] {
+    const folded = new Map<string, PublisherManifestInsert>();
+    for (const row of rows) {
+        const key = publisherManifestKey(row.publisherId, row.seq);
+        const existing = folded.get(key);
+        if (existing === undefined) {
+            folded.set(key, { ...row });
+            continue;
+        }
+        if (!publisherManifestEvidenceMatches(existing, row)) {
+            throw new PublisherManifestConflictError({ publisherId: row.publisherId, seq: row.seq });
+        }
+        if (row.observedAt < existing.observedAt) {
+            folded.set(key, { ...row });
+        }
+    }
+    return Array.from(folded.values());
+}
+
+function publisherManifestEvidenceMatches(left: PublisherManifestInsert, right: PublisherManifestInsert): boolean {
+    return (
+        (left.signingKey ?? null) === (right.signingKey ?? null) &&
+        (left.domain ?? null) === (right.domain ?? null) &&
+        (left.revoked ?? false) === (right.revoked ?? false) &&
+        left.manifestHex === right.manifestHex
+    );
+}
+
+function mergeUnlListEntries(rows: readonly UnlListEntryInsert[]): UnlListEntryInsert[] {
+    const merged = new Map<string, UnlListEntryInsert>();
+    for (const row of rows) {
+        const key = `${row.publisherId}\0${row.listSequence}\0${row.validatorMasterKey}`;
+        const existing = merged.get(key);
+        if (existing === undefined || existing.validatorManifestSeq === null) {
+            merged.set(key, { ...row });
+            continue;
+        }
+        if (row.validatorManifestSeq !== null && row.validatorManifestSeq !== existing.validatorManifestSeq) {
+            throw new Error(`Conflicting accepted manifest links for validator ${row.validatorMasterKey}`);
+        }
+    }
+    return Array.from(merged.values());
 }
 
 function mergePublishers(rows: PublisherInsert[]): PublisherInsert[] {

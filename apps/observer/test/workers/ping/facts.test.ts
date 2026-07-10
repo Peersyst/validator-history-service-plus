@@ -22,24 +22,33 @@ describe('buildProbeObservation', () => {
         expect(obs).toEqual({ nodePublicKey: nodeKey(1), observedAt, rttMs: 42, result: 'success' });
     });
 
-    it('throws for a success result with a null rttMs', () => {
-        expect(() => buildProbeObservation({ nodePublicKey: nodeKey(1), observedAt, rttMs: null, result: 'success' })).toThrow(
-            /rttMs/,
-        );
-    });
+    it.each([-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+        'rejects an invalid successful RTT of %s through the domain construction path',
+        (rttMs) => {
+            expect(() =>
+                buildProbeObservation({ nodePublicKey: nodeKey(1), observedAt, rttMs, result: 'success' }),
+            ).toThrow('probe success rttMs must be finite and nonnegative');
+        },
+    );
 
     it.each(['timeout', 'connect_failed', 'handshake_failed', 'identity_mismatch'] as const)(
-        'normalizes a stray non-null rttMs to null for the %s failure result',
+        'constructs the %s failure with a null RTT through the domain construction path',
         (result) => {
-            const obs = buildProbeObservation({ nodePublicKey: nodeKey(1), observedAt, rttMs: 99, result });
+            const obs = buildProbeObservation({ nodePublicKey: nodeKey(1), observedAt, result });
             expect(obs.rttMs).toBeNull();
             expect(obs.result).toBe(result);
         },
     );
 
-    it('keeps null rttMs for a failure result', () => {
-        const obs = buildProbeObservation({ nodePublicKey: nodeKey(1), observedAt, rttMs: null, result: 'timeout' });
-        expect(obs.rttMs).toBeNull();
+    it('rejects a failure carrying an RTT at runtime', () => {
+        expect(() =>
+            buildProbeObservation({
+                nodePublicKey: nodeKey(1),
+                observedAt,
+                result: 'timeout',
+                rttMs: 99,
+            } as never),
+        ).toThrow('probe failure must not carry rttMs');
     });
 });
 
@@ -47,7 +56,12 @@ describe('enqueueProbe', () => {
     it('enqueues a node_probe sample fact and does not await', () => {
         const facts: Fact[] = [];
         const writer: FactWriter = { enqueue: (fact) => facts.push(fact) };
-        const observation = buildProbeObservation({ nodePublicKey: nodeKey(2), observedAt, rttMs: 5, result: 'success' });
+        const observation = buildProbeObservation({
+            nodePublicKey: nodeKey(2),
+            observedAt,
+            rttMs: 5,
+            result: 'success',
+        });
 
         enqueueProbe(writer, observation);
         expect(facts).toEqual([{ table: 'node_probe', payload: observation }]);

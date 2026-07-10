@@ -46,60 +46,75 @@ async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void>
         return;
     }
     const fetchUnlSnapshots = opts.fetchUnlSnapshots ?? fetchAndParseValidatorList;
+    const failures: unknown[] = [];
     const workers = opts.publishers.map((publisher) => async () => {
-        if (ctx.signal.aborted) {
-            return;
-        }
-        const acceptedAt = opts.now();
-        const parsed = await fetchUnlSnapshots({
-            ...publisher,
-            timeoutMs: opts.timeoutMs,
-            acceptedAt,
-            signal: ctx.signal,
-        });
-        if (ctx.signal.aborted) {
-            return;
-        }
-        if (Result.isError(parsed)) {
-            opts.logger.warn(
-                {
-                    module: 'unl',
-                    err: parsed.error,
-                    data: { publisher: publisher.uri, reason: parsed.error.reason },
-                },
-                'unl fetch failed',
-            );
-            opts.writer.enqueue(
-                makeIdentityIngestionRejectedEvent({
-                    observedAt: acceptedAt,
-                    subject: publisher.uri,
-                    reason: parsed.error.reason,
-                }),
-            );
-            return;
-        }
-        for (const { snapshot, expired } of parsed.value) {
+        try {
             if (ctx.signal.aborted) {
                 return;
             }
-            if (expired) {
-                // An expired list is stale evidence, so it is a rejected fetch, not a flagged write: emit
-                // the rejection event and skip both the store write and cache warming for this blob. Other
-                // publishers, and fresh blobs in the same list, are unaffected.
-                const reason = IdentityIngestionEventReason.unlExpiredWhenFetched;
+            const acceptedAt = opts.now();
+            const parsed = await fetchUnlSnapshots({
+                ...publisher,
+                timeoutMs: opts.timeoutMs,
+                acceptedAt,
+                signal: ctx.signal,
+            });
+            if (ctx.signal.aborted) {
+                return;
+            }
+            if (Result.isError(parsed)) {
                 opts.logger.warn(
-                    { module: 'unl', data: { publisher: publisher.uri, reason } },
-                    'unl snapshot expired when fetched',
+                    {
+                        module: 'unl',
+                        err: parsed.error,
+                        data: { publisher: publisher.uri, reason: parsed.error.reason },
+                    },
+                    'unl fetch failed',
                 );
                 opts.writer.enqueue(
-                    makeIdentityIngestionRejectedEvent({ observedAt: acceptedAt, subject: publisher.uri, reason }),
+                    makeIdentityIngestionRejectedEvent({
+                        observedAt: acceptedAt,
+                        subject: publisher.uri,
+                        reason: parsed.error.reason,
+                    }),
                 );
-                continue;
+                return;
             }
-            await writeSnapshot(opts, snapshot, publisher.uri, acceptedAt, ctx.signal);
+            for (const { snapshot, expired } of parsed.value) {
+                if (ctx.signal.aborted) {
+                    return;
+                }
+                if (expired) {
+                    // An expired list is stale evidence, so it is a rejected fetch, not a flagged write: emit
+                    // the rejection event and skip both the store write and cache warming for this blob. Other
+                    // publishers, and fresh blobs in the same list, are unaffected.
+                    const reason = IdentityIngestionEventReason.unlExpiredWhenFetched;
+                    opts.logger.warn(
+                        { module: 'unl', data: { publisher: publisher.uri, reason } },
+                        'unl snapshot expired when fetched',
+                    );
+                    opts.writer.enqueue(
+                        makeIdentityIngestionRejectedEvent({ observedAt: acceptedAt, subject: publisher.uri, reason }),
+                    );
+                    continue;
+                }
+                await writeSnapshot(opts, snapshot, publisher.uri, acceptedAt, ctx.signal);
+            }
+        } catch (error) {
+            if (ctx.signal.aborted) {
+                return;
+            }
+            failures.push(error);
+            opts.logger.error(
+                { module: 'unl', err: error, data: { publisher: publisher.uri } },
+                'unl publisher processing failed unexpectedly',
+            );
         }
     });
     await runLimited(workers, opts.concurrency);
+    if (failures.length > 0) {
+        throw new AggregateError(failures, 'unl refresh branches failed');
+    }
 }
 
 async function writeSnapshot(
@@ -132,14 +147,11 @@ async function writeSnapshot(
         },
         'unl snapshot recorded',
     );
-    // Accept-then-warm, transactional flavor: the cache warms only after the snapshot write above
-    // returned ok, and the early return on error skips it. Same rule as enqueueFactThenWarmCache
-    // in workers/identity/accepted-manifest.ts, which owns it for the queued-fact paths.
-    for (const entry of snapshot.entries) {
-        if (entry.manifest === null) {
-            continue;
-        }
-        opts.signingKeys.applyManifest({ ...entry.manifest, observedAt: snapshot.acceptedAt });
+    // Accept-then-warm, transactional flavor: Postgres returns only embedded manifests it accepted
+    // or confirmed as exact replays. Rejected evidence can still leave membership persisted, but it
+    // never reaches identity attribution.
+    for (const manifest of written.value) {
+        opts.signingKeys.applyManifest(manifest);
     }
 }
 

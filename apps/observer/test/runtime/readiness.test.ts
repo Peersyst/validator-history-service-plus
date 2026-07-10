@@ -98,17 +98,23 @@ describe('readiness', () => {
         expect(pingDatabase).toHaveBeenCalledTimes(1);
     });
 
-    it('includes database ping latency when deciding stream freshness', async () => {
-        const health = createStreamHealth();
-        health.setConnectedNodes(2);
-        health.markMessage('ledger', now);
-        health.markMessage('validations', now);
+    it('includes database ping latency when deciding stream freshness through a snapshot-only reader', async () => {
         let clock = now;
+        const streamHealth = {
+            snapshot: ({ observedAt, version }: { readonly observedAt: Date; readonly version: string }) => ({
+                observedAt,
+                connectedNodes: 2,
+                ledgerStreamLastMsg: now,
+                validationsStreamLastMsg: now,
+                manifestsStreamLastMsg: null,
+                version,
+            }),
+        };
         const probe = createReadinessProbe({
             pingDatabase: async () => {
                 clock = new Date(now.getTime() + 120_001);
             },
-            streamHealth: health,
+            streamHealth,
             minConnectedNodes: 2,
             streamStaleMs: 120_000,
             version: '1.0.0',

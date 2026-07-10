@@ -1,5 +1,6 @@
 import { describe, it, expect, jest } from '@jest/globals';
 import {
+    classifyManifestSequence,
     parseLedgerHash,
     parseLedgerIndex,
     parseManifestSequence,
@@ -42,7 +43,11 @@ function manifestSeq(value: number) {
     if (Result.isError(result)) {
         throw result.error;
     }
-    return result.value;
+    const classified = classifyManifestSequence(result.value);
+    if (classified.revoked) {
+        throw new Error('writer manifest fact fixture must use an active sequence');
+    }
+    return classified.seq;
 }
 
 // Captured from the public validations stream of a real node.
@@ -156,13 +161,13 @@ const validationFact = (id: number): FactForTable<'validation'> => ({
 const manifestFact = (seq: number): FactForTable<'manifest'> => ({
     table: 'manifest',
     payload: {
+        evidence: 'claim',
         masterKey: validatorMasterKey,
         seq: manifestSeq(seq),
         observedAt,
         signingKey: null,
         domain: null,
         revoked: false,
-        manifestHex: null,
     },
 });
 
@@ -389,6 +394,65 @@ describe('writer', () => {
         expect(attempts).toBe(2);
     });
 
+    it('retries the original fact after stalled-flush escalation during shutdown', async () => {
+        let attempts = 0;
+        const calls: RecordedCall[] = [];
+        const writer = new Writer({
+            persistFactBatch: async (batch) => {
+                recordBatch(calls, batch);
+                attempts++;
+                if (attempts <= 5) {
+                    throw new Error('database unavailable');
+                }
+            },
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            drainRetryDelayMs: 1,
+            now: fixedClock(),
+        });
+        await writer.start();
+        writer.enqueue(ledgerFact(1));
+
+        await writer.stop();
+
+        expect(attempts).toBe(6);
+        expect(calls).toHaveLength(6);
+        expect(calls.every((call) => call.table === 'ledger' && call.facts.length === 1)).toBe(true);
+    });
+
+    it('reports the retained fact count when cancellation follows shutdown stall escalation', async () => {
+        const controller = new AbortController();
+        let attempts = 0;
+        const writer = new Writer({
+            persistFactBatch: async () => {
+                attempts++;
+                if (attempts === 5) {
+                    controller.abort(new Error('shutdown budget exhausted'));
+                }
+                throw new Error('database unavailable');
+            },
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            drainRetryDelayMs: 1,
+            now: fixedClock(),
+        });
+        await writer.start();
+        writer.enqueue(ledgerFact(1));
+
+        await expect(writer.stop({ signal: controller.signal })).rejects.toEqual(
+            expect.objectContaining({
+                _tag: 'WriterDrainFailed',
+                queuedFacts: 1,
+                attempts: 5,
+                lastErrorTag: 'Error',
+            }),
+        );
+    });
+
     it('rejects shutdown with the pending fact count when cancellation expires', async () => {
         const controller = new AbortController();
         let attempted = false;
@@ -587,6 +651,7 @@ describe('writer', () => {
                 .flatMap((c) => c.facts)
                 .filter((f) => f.payload.kind === 'writer_flush_stalled');
 
+        await writer.start();
         writer.enqueue(validationFact(1));
         // Five failing flushes reach the escalation threshold; a sixth delivers the queued diagnostic.
         for (let i = 0; i < 6; i++) {
@@ -607,6 +672,8 @@ describe('writer', () => {
         }
 
         expect(stalledEvents()).toHaveLength(2);
+        validationShouldFail = false;
+        await writer.stop();
     });
 
     it('reapplies sample capacity when a failed in-flight batch is requeued', async () => {

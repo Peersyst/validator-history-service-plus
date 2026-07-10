@@ -10,11 +10,7 @@ import { asRecord, toNonEmptyStringOrNull } from './value-parsers.ts';
 import { composeAbortSignal, defaultRequester, fetchBoundedBody, type HttpRequester } from './response-body.ts';
 import { rippleTimeToDate } from './time.ts';
 import { validatorMasterKeyFromHex, verifySafely } from './keys.ts';
-import {
-    decodeValidatorManifest,
-    decodeVerifiedPublisherManifest,
-    type ManifestDecodeReason,
-} from './manifest.ts';
+import { decodeValidatorManifest, decodeVerifiedPublisherManifest, type ManifestDecodeReason } from './manifest.ts';
 
 export type ValidatorListParseReason =
     | 'unl_fetch_failed'
@@ -272,10 +268,10 @@ function parseSignedBlob(opts: {
         // When present it must decode, verify its own signatures, and match the entry's master key.
         const manifest = toNonEmptyStringOrNull(record.manifest);
         if (manifest === null) {
-            entries.push({ validatorMasterKey: masterKey.value, validatorManifestSeq: null, manifest: null });
+            entries.push({ validatorMasterKey: masterKey.value, manifest: null });
             continue;
         }
-        const decodedManifest = decodeValidatorManifest(manifest, { verifySignatures: true });
+        const decodedManifest = decodeValidatorManifest(manifest);
         if (Result.isError(decodedManifest)) {
             return Result.err(new ValidatorListError(decodedManifest.error.reason, decodedManifest.error.message));
         }
@@ -286,7 +282,6 @@ function parseSignedBlob(opts: {
         }
         entries.push({
             validatorMasterKey: masterKey.value,
-            validatorManifestSeq: decodedManifest.value.seq,
             manifest: decodedManifest.value,
         });
     }

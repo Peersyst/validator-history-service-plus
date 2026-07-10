@@ -47,6 +47,20 @@ export function toStringArrayOrNull(value: unknown): readonly string[] | null {
     return strings.length === value.length ? strings : null;
 }
 
+/** Parse the canonical decimal-string wire shape used by validation ledger indexes. */
+export function toNonNegativeSafeIntegerDecimalOrNull(value: unknown): number | null {
+    if (typeof value !== 'string' || !/^(0|[1-9]\d*)$/.test(value)) {
+        return null;
+    }
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+/** Parse the JSON-number wire shape used by ledger stream integer fields. */
+export function toNonNegativeSafeIntegerNumberOrNull(value: unknown): number | null {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 export function toNumberOrNull(value: unknown): number | null {
     if (typeof value === 'number') {
         return Number.isFinite(value) ? value : null;

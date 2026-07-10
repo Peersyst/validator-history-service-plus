@@ -53,7 +53,7 @@ export async function fetchManifestRpc(
         return Result.err(new ManifestRpcError('manifest_rpc_not_found', 'manifest RPC returned no manifest'));
     }
 
-    const decoded = decodeValidatorManifest(manifest, { verifySignatures: true });
+    const decoded = decodeValidatorManifest(manifest);
     if (Result.isError(decoded)) {
         return Result.err(new ManifestRpcError(decoded.error.reason, decoded.error.message));
     }

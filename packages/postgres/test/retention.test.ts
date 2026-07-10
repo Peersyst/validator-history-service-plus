@@ -58,7 +58,8 @@ describeDb('time-based row retention', () => {
     });
 
     async function seedLedger(db: Db, ledgerIndex: number, closeTime: Date): Promise<void> {
-        await db.insert(ledger).values({ ledgerIndex, closeTime, ledgerHash: `H${ledgerIndex}`, txnCount: 0 });
+        const ledgerHash = ledgerIndex.toString(16).toUpperCase().padStart(64, '0');
+        await db.insert(ledger).values({ ledgerIndex, closeTime, ledgerHash, txnCount: 0 });
     }
 
     it('deletes rows older than the window, keeps recent rows, and keeps the daily rollup forever at 0', async () => {
@@ -125,7 +126,7 @@ describeDb('time-based row retention', () => {
         await db.insert(node).values({ publicKey: 'NODE_A', firstSeen: old }).onConflictDoNothing();
         // One session closed long past the window, and one still open, opened just as long ago.
         await db.insert(nodeConnectionSession).values([
-            { nodePublicKey: 'NODE_A', endpointUrl: 'wss://a', openedAt: old, closedAt: old, closeReason: 'done' },
+            { nodePublicKey: 'NODE_A', endpointUrl: 'wss://a', openedAt: old, closedAt: old, closeReason: 'close' },
             { nodePublicKey: 'NODE_A', endpointUrl: 'wss://a', openedAt: old },
         ]);
         // One crawl finished past the window, and one still running since long ago.

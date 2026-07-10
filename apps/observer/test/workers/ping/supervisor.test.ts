@@ -421,6 +421,30 @@ describe('ProbeSupervisor', () => {
         await supervisor.stop();
     });
 
+    it('keeps maximum positive ping jitter within the Node timer ceiling', async () => {
+        const store = makeStore();
+        store.setTargets([{ nodePublicKey: nodeKey(1), ip: '1.1.1.1', port: 51235 }]);
+        const probe = new FakeProbe();
+        const { client } = makeClient(async () => probe);
+        const supervisor = new ProbeSupervisor(
+            baseDeps({
+                store: store.store,
+                client,
+                random: () => 1 - Number.EPSILON,
+                pingIntervalMs: 1_789_569_706,
+                reconcileIntervalMs: 2_147_483_647,
+            }),
+        );
+
+        await supervisor.start();
+        await flush();
+        jest.advanceTimersByTime(2_147_483_646);
+        expect(probe.pings).toHaveLength(0);
+        jest.advanceTimersByTime(1);
+        expect(probe.pings).toEqual([0]);
+        await supervisor.stop();
+    });
+
     it('does not let a stale connecting attempt clobber a replaced entry', async () => {
         const store = makeStore();
         const key = nodeKey(1);

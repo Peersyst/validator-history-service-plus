@@ -137,7 +137,7 @@ describe('validator-list parsing', () => {
         expect(snapshots.value[0]?.snapshot.entries).toHaveLength(35);
         expect(snapshots.value[0]?.snapshot.entries[0]).toMatchObject({
             validatorMasterKey: 'nHBWa56Vr7csoFcCnEPzCCKVvnDQw3L28mATgHYQMGtbEfUjuYyB',
-            validatorManifestSeq: 1,
+            manifest: { seq: 1 },
         });
     });
 
@@ -215,7 +215,6 @@ describe('validator-list parsing', () => {
         expect(snapshots.value[0]?.snapshot.entries).toEqual([
             {
                 validatorMasterKey: encodeNodePublic(Buffer.from(validatorMaster.publicKey, 'hex')),
-                validatorManifestSeq: null,
                 manifest: null,
             },
         ]);

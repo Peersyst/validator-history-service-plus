@@ -7,6 +7,25 @@ export const MANIFEST_REVOCATION_SEQUENCE = 0xffffffff;
 /** Non-negative safe-integer manifest sequence. */
 export type ManifestSequence = Parsed<number, 'ManifestSequence'>;
 
+declare const manifestSequenceKind: unique symbol;
+
+/** A manifest sequence below the reserved revocation value. */
+export type ActiveManifestSequence = ManifestSequence & { readonly [manifestSequenceKind]: 'active' };
+
+/** The reserved UInt32 maximum sequence carried only by manifest revocations. */
+export type RevocationManifestSequence = ManifestSequence & { readonly [manifestSequenceKind]: 'revocation' };
+
+export type ClassifiedManifestSequence =
+    | { readonly revoked: false; readonly seq: ActiveManifestSequence }
+    | { readonly revoked: true; readonly seq: RevocationManifestSequence };
+
+/** Refine a parsed manifest sequence into its active or revocation evidence state. */
+export function classifyManifestSequence(sequence: ManifestSequence): ClassifiedManifestSequence {
+    return sequence === MANIFEST_REVOCATION_SEQUENCE
+        ? { revoked: true, seq: sequence as RevocationManifestSequence }
+        : { revoked: false, seq: sequence as ActiveManifestSequence };
+}
+
 /** Non-negative safe-integer validator-list sequence. */
 export type UnlListSequence = Parsed<number, 'UnlListSequence'>;
 

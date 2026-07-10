@@ -1,11 +1,33 @@
 import { describe, expect, it } from '@jest/globals';
-import { MockAgent } from 'undici';
+import { MockAgent, type Dispatcher } from 'undici';
 import { createCrawlFetcher, createCrawlFetcherHandle, type HttpGet } from '../../src/crawl/fetch-crawl.ts';
 
 const validBody = {
     server: { pubkey_node: 'nX', complete_ledgers: '1-2' },
     overlay: { active: [] },
 };
+
+function streamingDispatcher(args: { readonly chunks?: readonly Buffer[]; readonly error?: Error }): Dispatcher {
+    return {
+        dispatch(_options: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler) {
+            queueMicrotask(() => {
+                handler.onConnect?.(() => undefined);
+                handler.onHeaders?.(200, [], () => undefined, 'OK');
+                for (const chunk of args.chunks ?? []) {
+                    handler.onData?.(chunk);
+                }
+                if (args.error === undefined) {
+                    handler.onComplete?.([]);
+                } else {
+                    handler.onError?.(args.error);
+                }
+            });
+            return true;
+        },
+        close: async () => undefined,
+        destroy: async () => undefined,
+    } as unknown as Dispatcher;
+}
 
 describe('createCrawlFetcher', () => {
     it('uses the advertised port directly without guessing', async () => {
@@ -146,6 +168,19 @@ describe('createCrawlFetcherHandle default HTTP GET', () => {
         }
     });
 
+    it('fails the attempt when a bounded 2xx body is malformed JSON', async () => {
+        const mockAgent = new MockAgent();
+        mockAgent.disableNetConnect();
+        mockAgent.get('https://host:51235').intercept({ path: '/crawl', method: 'GET' }).reply(200, '{');
+        const handle = createCrawlFetcherHandle({ dispatcher: mockAgent });
+        try {
+            const res = await handle.fetchCrawl('host', 51235, new AbortController().signal);
+            expect(res).toEqual({ ok: false, reason: 'error' });
+        } finally {
+            await handle.close();
+        }
+    });
+
     it('fails the attempt when content-length exceeds the byte cap', async () => {
         const mockAgent = new MockAgent();
         mockAgent.disableNetConnect();
@@ -159,6 +194,34 @@ describe('createCrawlFetcherHandle default HTTP GET', () => {
         try {
             const res = await handle.fetchCrawl('host', 51235, new AbortController().signal);
             expect(res).toEqual({ ok: false, reason: 'error' });
+        } finally {
+            await handle.close();
+        }
+    });
+
+    it('fails the attempt when a chunked body exceeds the byte cap without content-length', async () => {
+        const handle = createCrawlFetcherHandle({
+            dispatcher: streamingDispatcher({ chunks: [Buffer.alloc(10 * 1024 * 1024 + 1)] }),
+        });
+        try {
+            await expect(handle.fetchCrawl('host', 51235, new AbortController().signal)).resolves.toEqual({
+                ok: false,
+                reason: 'error',
+            });
+        } finally {
+            await handle.close();
+        }
+    });
+
+    it('maps a response stream failure to a failed crawl attempt', async () => {
+        const handle = createCrawlFetcherHandle({
+            dispatcher: streamingDispatcher({ error: new Error('response stream failed') }),
+        });
+        try {
+            await expect(handle.fetchCrawl('host', 51235, new AbortController().signal)).resolves.toEqual({
+                ok: false,
+                reason: 'error',
+            });
         } finally {
             await handle.close();
         }

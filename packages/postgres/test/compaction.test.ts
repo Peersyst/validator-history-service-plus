@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, expect, it } from '@jest/globals';
 import { eq, sql } from 'drizzle-orm';
 import pg from 'pg';
@@ -36,8 +37,22 @@ async function seedValidator(db: Db, masterKey: string): Promise<void> {
         .onConflictDoNothing();
 }
 
+function canonicalLedgerHash(value: string): string {
+    if (/^[0-9A-F]{64}$/.test(value)) return value;
+    const ledgerLabel = /^h(\d+)$/i.exec(value);
+    if (ledgerLabel?.[1] !== undefined) {
+        return Number(ledgerLabel[1]).toString(16).toUpperCase().padStart(64, '0');
+    }
+    return createHash('sha256').update(value).digest('hex').toUpperCase();
+}
+
 async function seedLedger(db: Db, ledgerIndex: number, closeTime: string, ledgerHash: string): Promise<void> {
-    await db.insert(ledger).values({ ledgerIndex, closeTime: new Date(closeTime), ledgerHash, txnCount: 0 });
+    await db.insert(ledger).values({
+        ledgerIndex,
+        closeTime: new Date(closeTime),
+        ledgerHash: canonicalLedgerHash(ledgerHash),
+        txnCount: 0,
+    });
 }
 
 async function seedCanonicalLedgerRange(
@@ -48,7 +63,7 @@ async function seedCanonicalLedgerRange(
 ): Promise<void> {
     await db.execute(sql`
         insert into public.ledger (ledger_index, ledger_hash, close_time, txn_count)
-        select candidate, 'range-' || candidate::text, ${closeTime}, 0
+        select candidate, upper(lpad(to_hex(candidate), 64, '0')), ${closeTime}, 0
         from generate_series(${lowerLedgerIndex}::bigint, ${upperLedgerIndex - 1}::bigint) candidate
         on conflict (ledger_index) do nothing
     `);
@@ -92,14 +107,18 @@ async function seedValidation(
     await db.insert(validation).values({
         validatorMasterKey: args.masterKey,
         ledgerIndex: args.ledgerIndex,
-        ledgerHash: args.ledgerHash,
+        ledgerHash: canonicalLedgerHash(args.ledgerHash),
         status: args.status,
         arrivalTime: new Date(args.arrivalTime),
     });
 }
 
 function insertValidations(db: Db, rows: Parameters<typeof insertValidationRows>[1]): Promise<void> {
-    return insertValidationRows(db, rows, { observedAt: new Date('2026-03-02T00:00:00.000Z') });
+    return insertValidationRows(
+        db,
+        rows.map((row) => ({ ...row, ledgerHash: canonicalLedgerHash(row.ledgerHash) })),
+        { observedAt: new Date('2026-03-02T00:00:00.000Z') },
+    );
 }
 
 async function partitionNames(db: Db): Promise<string[]> {
@@ -164,11 +183,17 @@ async function fillCanonicalFixtureGapsAtExcludedFrontier(db: Db): Promise<void>
     `);
     const frontierRow = frontierResult.rows[0];
     if (typeof frontierRow !== 'object' || frontierRow === null || !('close_time' in frontierRow)) return;
-    if (!(frontierRow.close_time instanceof Date)) return;
+    const frontierCloseTime =
+        frontierRow.close_time instanceof Date
+            ? frontierRow.close_time
+            : typeof frontierRow.close_time === 'string'
+              ? new Date(frontierRow.close_time)
+              : null;
+    if (frontierCloseTime === null || !Number.isFinite(frontierCloseTime.getTime())) return;
 
     await db.execute(sql`
         insert into public.ledger (ledger_index, ledger_hash, close_time, txn_count)
-        select candidate, 'fixture-gap-' || candidate::text, ${frontierRow.close_time}, 0
+        select candidate, upper(lpad(to_hex(candidate), 64, '0')), ${frontierCloseTime}, 0
         from generate_series(${lowerRow.ledger_index}::bigint, ${activeStart - 1}::bigint) candidate
         on conflict (ledger_index) do nothing
     `);
@@ -393,7 +418,7 @@ describeDb('validation compaction', () => {
         await db
             .update(ledger)
             .set({
-                ledgerHash: 'h100',
+                ledgerHash: canonicalLedgerHash('h100'),
                 closeTime: new Date('2026-03-01T01:00:00.000Z'),
             })
             .where(eq(ledger.ledgerIndex, 100));
@@ -409,7 +434,7 @@ describeDb('validation compaction', () => {
             await tx.insert(validation).values({
                 validatorMasterKey: 'VAL_A',
                 ledgerIndex: 100,
-                ledgerHash: 'h100',
+                ledgerHash: canonicalLedgerHash('h100'),
                 status: 'full',
                 arrivalTime: new Date('2026-03-01T01:00:00.300Z'),
             });
@@ -798,7 +823,7 @@ describeDb('validation compaction', () => {
         });
         const closedLedgers = Array.from({ length: 24 }, (_, hour) => ({
             ledgerIndex: 100 + hour,
-            ledgerHash: `h${100 + hour}`,
+            ledgerHash: canonicalLedgerHash(`h${100 + hour}`),
             closeTime: new Date(dayStart.getTime() + hour * 3_600_000),
             txnCount: 0,
         }));
@@ -806,7 +831,7 @@ describeDb('validation compaction', () => {
             ...closedLedgers,
             {
                 ledgerIndex: 512,
-                ledgerHash: 'h512',
+                ledgerHash: canonicalLedgerHash('h512'),
                 closeTime: new Date('2026-03-02T00:00:00.000Z'),
                 txnCount: 0,
             },

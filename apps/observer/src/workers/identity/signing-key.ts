@@ -5,7 +5,7 @@ import {
     Result,
     validatorMasterPublicKeyToString,
     validatorSigningPublicKeyToString,
-    type ManifestObservation,
+    type VerifiedManifestObservation,
     type ValidatorMasterPublicKey,
     type ValidatorSigningPublicKey,
 } from '@vhs-plus/domain';
@@ -59,7 +59,7 @@ export class SigningKeyResolverCache {
         return discarded;
     }
 
-    applyManifest(manifest: ManifestObservation): void {
+    applyManifest(manifest: VerifiedManifestObservation): void {
         this.applyLatest(
             manifest.masterKey,
             manifest.revoked ? null : manifest.signingKey,

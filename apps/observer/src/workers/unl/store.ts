@@ -1,4 +1,4 @@
-import type { Result, UnlSnapshotObservation } from '@vhs-plus/domain';
+import type { Result, UnlSnapshotObservation, VerifiedManifestObservation } from '@vhs-plus/domain';
 import type { ObserverStoreError } from '@vhs-plus/postgres';
 
 /**
@@ -10,5 +10,7 @@ export type UnlStoreError = Error & { readonly _tag: ObserverStoreError['_tag'] 
 
 /** The store method the UNL worker uses: verified snapshots are transactional and not queued. */
 export interface UnlStore {
-    recordPublisherUnlSnapshot(snapshot: UnlSnapshotObservation): Promise<Result<void, UnlStoreError>>;
+    recordPublisherUnlSnapshot(
+        snapshot: UnlSnapshotObservation,
+    ): Promise<Result<readonly VerifiedManifestObservation[], UnlStoreError>>;
 }

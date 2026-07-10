@@ -114,6 +114,14 @@ export const nodeProbeRollupHourly = pgTable(
             'node_probe_rollup_hourly_counts_nonneg',
             sql`${t.rttLt10ms} >= 0 and ${t.rttLt25ms} >= 0 and ${t.rttLt50ms} >= 0 and ${t.rttLt100ms} >= 0 and ${t.rttLt250ms} >= 0 and ${t.rttLt500ms} >= 0 and ${t.rttLt1s} >= 0 and ${t.rttGte1s} >= 0 and ${t.sumRttMs} >= 0 and ${t.successCount} >= 0 and ${t.timeoutCount} >= 0 and ${t.connectFailedCount} >= 0 and ${t.handshakeFailedCount} >= 0 and ${t.identityMismatchCount} >= 0`,
         ),
+        check(
+            'node_probe_rollup_hourly_buckets_match_successes',
+            sql`${t.rttLt10ms} + ${t.rttLt25ms} + ${t.rttLt50ms} + ${t.rttLt100ms} + ${t.rttLt250ms} + ${t.rttLt500ms} + ${t.rttLt1s} + ${t.rttGte1s} = ${t.successCount}`,
+        ),
+        check(
+            'node_probe_rollup_hourly_zero_success_rtt_sum',
+            sql`${t.successCount} <> 0 or ${t.sumRttMs} = 0`,
+        ),
     ],
 );
 
@@ -147,6 +155,14 @@ export const nodeProbeRollupDaily = pgTable(
         check(
             'node_probe_rollup_daily_counts_nonneg',
             sql`${t.rttLt10ms} >= 0 and ${t.rttLt25ms} >= 0 and ${t.rttLt50ms} >= 0 and ${t.rttLt100ms} >= 0 and ${t.rttLt250ms} >= 0 and ${t.rttLt500ms} >= 0 and ${t.rttLt1s} >= 0 and ${t.rttGte1s} >= 0 and ${t.sumRttMs} >= 0 and ${t.successCount} >= 0 and ${t.timeoutCount} >= 0 and ${t.connectFailedCount} >= 0 and ${t.handshakeFailedCount} >= 0 and ${t.identityMismatchCount} >= 0`,
+        ),
+        check(
+            'node_probe_rollup_daily_buckets_match_successes',
+            sql`${t.rttLt10ms} + ${t.rttLt25ms} + ${t.rttLt50ms} + ${t.rttLt100ms} + ${t.rttLt250ms} + ${t.rttLt500ms} + ${t.rttLt1s} + ${t.rttGte1s} = ${t.successCount}`,
+        ),
+        check(
+            'node_probe_rollup_daily_zero_success_rtt_sum',
+            sql`${t.successCount} <> 0 or ${t.sumRttMs} = 0`,
         ),
     ],
 );

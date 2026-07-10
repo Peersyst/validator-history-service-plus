@@ -20,6 +20,7 @@ export interface CollectorEvent {
  */
 export const IdentityIngestionEventReason = {
     manifestMasterMismatch: 'manifest_master_mismatch',
+    manifestClaimMismatch: 'manifest_claim_mismatch',
     unlSequenceConflict: 'unl_sequence_conflict',
     negativeUnlConflict: 'negative_unl_conflict',
     unlExpiredWhenFetched: 'unl_expired_when_fetched',

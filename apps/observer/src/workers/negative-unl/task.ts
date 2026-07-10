@@ -6,14 +6,27 @@ import {
     type NegativeUnlSnapshotObservation,
 } from '@vhs-plus/domain';
 import { NegativeUnlReadRejectedReason, makeNegativeUnlReadRejectedEvent } from '@vhs-plus/facts';
-import { collectPublicRpcResponses, fetchNegativeUnlRpc } from '@vhs-plus/xrpl';
+import {
+    collectPublicRpcResponses,
+    fetchNegativeUnlRpc,
+    type NegativeUnlRpcError,
+    type NegativeUnlRpcSnapshot,
+} from '@vhs-plus/xrpl';
 import type { AgreedLedgerReader, AgreedLedgerSnapshot } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import type { NegativeUnlStore } from './store.ts';
 
-export type FetchNegativeUnl = typeof fetchNegativeUnlRpc;
+export interface FetchNegativeUnlArgs {
+    readonly url: string;
+    readonly timeoutMs: number;
+    readonly signal?: AbortSignal;
+}
+
+export type FetchNegativeUnl = (
+    args: FetchNegativeUnlArgs,
+) => Promise<Result<NegativeUnlRpcSnapshot, NegativeUnlRpcError>>;
 
 export interface NegativeUnlTaskDeps {
     readonly rpcUrls: readonly string[];

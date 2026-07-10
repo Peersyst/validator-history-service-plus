@@ -252,12 +252,19 @@ export class ProbeSupervisor implements Component {
             );
         } else if (error instanceof ProbeHandshakeError) {
             const result = error.reason === 'identity_mismatch' ? 'identity_mismatch' : 'handshake_failed';
-            enqueueProbe(this.deps.writer, buildProbeObservation({ nodePublicKey: entry.target.nodePublicKey, observedAt, rttMs: null, result }));
+            enqueueProbe(
+                this.deps.writer,
+                buildProbeObservation({ nodePublicKey: entry.target.nodePublicKey, observedAt, result }),
+            );
         } else {
             // ProbeConnectError (TCP/TLS/timeout/aborted) and any unexpected rejection: a connect failure.
             enqueueProbe(
                 this.deps.writer,
-                buildProbeObservation({ nodePublicKey: entry.target.nodePublicKey, observedAt, rttMs: null, result: 'connect_failed' }),
+                buildProbeObservation({
+                    nodePublicKey: entry.target.nodePublicKey,
+                    observedAt,
+                    result: 'connect_failed',
+                }),
             );
             if (!(error instanceof ProbeConnectError)) {
                 this.deps.logger.warn(
@@ -300,7 +307,12 @@ export class ProbeSupervisor implements Component {
         const rttMs = this.deps.now().getTime() - inflight.sendTimeMs;
         enqueueProbe(
             this.deps.writer,
-            buildProbeObservation({ nodePublicKey: entry.target.nodePublicKey, observedAt: this.deps.now(), rttMs, result: 'success' }),
+            buildProbeObservation({
+                nodePublicKey: entry.target.nodePublicKey,
+                observedAt: this.deps.now(),
+                rttMs,
+                result: 'success',
+            }),
         );
     }
 
@@ -312,7 +324,11 @@ export class ProbeSupervisor implements Component {
         // A timeout is a latency outcome, not a disconnect: enqueue the row and keep the connection open.
         enqueueProbe(
             this.deps.writer,
-            buildProbeObservation({ nodePublicKey: entry.target.nodePublicKey, observedAt: this.deps.now(), rttMs: null, result: 'timeout' }),
+            buildProbeObservation({
+                nodePublicKey: entry.target.nodePublicKey,
+                observedAt: this.deps.now(),
+                result: 'timeout',
+            }),
         );
     }
 

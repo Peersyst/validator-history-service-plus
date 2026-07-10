@@ -1,4 +1,5 @@
 import {
+    classifyManifestSequence,
     MANIFEST_REVOCATION_SEQUENCE,
     parseManifestSequence,
     parsePublisherSigningPublicKey,
@@ -49,23 +50,19 @@ interface DecodedManifestFields {
 }
 
 /**
- * Decode a serialized validator manifest into typed validator master and signing keys. Signature
- * verification is on by default: a decoded manifest is identity evidence, so skipping verification
- * must be an explicit caller decision, never a forgotten option.
+ * Decode and verify a serialized validator manifest into typed validator master and signing keys.
+ * A decoded manifest is identity evidence, so this API never returns unverified data.
  */
 export function decodeValidatorManifest(
     serializedManifest: string,
-    opts: { readonly verifySignatures?: boolean } = {},
 ): Result<DecodedManifestObservation, XrplManifestDecodeError> {
     const fields = decodeManifestFields(serializedManifest);
     if (Result.isError(fields)) {
         return Result.err(fields.error);
     }
-    if (opts.verifySignatures !== false) {
-        const verified = verifyDecodedManifestFields(fields.value);
-        if (Result.isError(verified)) {
-            return Result.err(verified.error);
-        }
+    const verified = verifyDecodedManifestFields(fields.value);
+    if (Result.isError(verified)) {
+        return Result.err(verified.error);
     }
 
     const master = validatorMasterKeyFromHex(fields.value.publicKeyHex);
@@ -81,14 +78,16 @@ export function decodeValidatorManifest(
         signingKey = signing.value;
     }
 
-    return Result.ok({
+    const sequence = classifyManifestSequence(fields.value.sequence);
+    const common = {
+        evidence: 'verified' as const,
         masterKey: master.value,
-        seq: fields.value.sequence,
-        signingKey,
         domain: fields.value.domain,
-        revoked: fields.value.revoked,
         manifestHex: fields.value.manifestHex,
-    });
+    };
+    return sequence.revoked
+        ? Result.ok({ ...common, seq: sequence.seq, signingKey: null, revoked: true })
+        : Result.ok({ ...common, seq: sequence.seq, signingKey: signingKey!, revoked: false });
 }
 
 /** Decode and cryptographically verify a publisher manifest against the configured publisher master key. */

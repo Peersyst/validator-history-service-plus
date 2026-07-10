@@ -62,20 +62,6 @@ describe('decideAmendmentStatusTransitions', () => {
         expect(d).toEqual([]);
     });
 
-    it('counts nullable latest enabled as different from booleans', () => {
-        const d = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA, { enabled: false }), feature(amendmentB, { enabled: true })]),
-            latest([
-                [amendmentA, { enabled: null }],
-                [amendmentB, { enabled: null }],
-            ]),
-        );
-        expect(d).toEqual([
-            { amendmentId: amendmentA, changedAt: observedAt, enabled: false },
-            { amendmentId: amendmentB, changedAt: observedAt, enabled: true },
-        ]);
-    });
-
     it('does not treat name difference alone as a status change', () => {
         const d = decideAmendmentStatusTransitions(
             snapshot([feature(amendmentA, { name: 'Known Name', enabled: true })]),

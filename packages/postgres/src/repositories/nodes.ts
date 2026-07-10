@@ -175,7 +175,8 @@ export async function recordNodeObservations(
     directEndpoints: readonly DirectCrawlEndpoint[] = [],
     peerListings: readonly NodePeerListingSnapshot[] = [],
 ): Promise<void> {
-    if (observations.length === 0 && peerListings.length === 0) return;
+    if (observations.length === 0 && directEndpoints.length === 0 && peerListings.length === 0) return;
+    const endpointRows = toNodeEndpointRows(observations, directEndpoints);
     await db.transaction(async (tx) => {
         await insertNodeIdentities(
             tx,
@@ -199,7 +200,7 @@ export async function recordNodeObservations(
         await applyNodePeerListingSnapshots(tx, peerListings);
         await applyNodeCoverage(tx, observations.map(toCoverageObservation));
         // Endpoints are anchored by the identity insert above, so they must be upserted after it.
-        await upsertNodeEndpoints(tx, toNodeEndpointRows(observations, directEndpoints));
+        await upsertNodeEndpoints(tx, endpointRows);
     });
 }
 
@@ -484,13 +485,13 @@ function toNodeEndpointRows(
 ): NodeEndpointInsert[] {
     if (directEndpoints.length === 0) return [];
     const observedAtByKey = new Map(observations.map((o) => [nodePublicKeyToString(o.publicKey), o.observedAt]));
-    const fallbackSeen = observations.reduce(
-        (latest, o) => (o.observedAt.getTime() > latest.getTime() ? o.observedAt : latest),
-        observations[0]!.observedAt,
-    );
     return directEndpoints.map((endpoint) => {
         const key = nodePublicKeyToString(endpoint.nodePublicKey);
-        return { nodePublicKey: key, ip: endpoint.ip, port: endpoint.peerPort, lastSeen: observedAtByKey.get(key) ?? fallbackSeen };
+        const observedAt = observedAtByKey.get(key);
+        if (observedAt === undefined) {
+            throw new Error(`direct endpoint ${key} requires a matching node observation`);
+        }
+        return { nodePublicKey: key, ip: endpoint.ip, port: endpoint.peerPort, lastSeen: observedAt };
     });
 }
 

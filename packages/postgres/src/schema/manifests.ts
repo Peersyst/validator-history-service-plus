@@ -22,6 +22,14 @@ export const manifest = pgTable(
         index('manifest_signing_key_idx')
             .on(t.signingKey)
             .where(sql`${t.signingKey} is not null`),
-        check('manifest_revoked_shape', sql`${t.revoked} = false or ${t.signingKey} is null`),
+        check(
+            'manifest_sequence_shape',
+            sql`(${t.seq} = 4294967295 and ${t.revoked} = true and ${t.signingKey} is null)
+                or (${t.seq} >= 0 and ${t.seq} < 4294967295 and ${t.revoked} = false)`,
+        ),
+        check(
+            'manifest_verified_shape',
+            sql`${t.manifestHex} is null or ${t.seq} = 4294967295 or ${t.signingKey} is not null`,
+        ),
     ],
 );

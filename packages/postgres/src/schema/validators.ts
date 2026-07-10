@@ -1,6 +1,8 @@
 import { sql } from 'drizzle-orm';
 import { pgTable, text, bigint, timestamp, primaryKey, index, check, uniqueIndex } from 'drizzle-orm/pg-core';
 
+const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
+
 // Thin identity anchor. first_seen is write-once. last_seen is derived from observations.
 export const validator = pgTable('validator', {
     masterKey: text('master_key').primaryKey(),
@@ -24,6 +26,11 @@ export const validation = pgTable(
     (t) => [
         primaryKey({ columns: [t.validatorMasterKey, t.ledgerIndex, t.ledgerHash] }),
         index('validation_ledger_brin').using('brin', t.ledgerIndex),
+        check(
+            'validation_ledger_index_safe_positive',
+            sql`${t.ledgerIndex} > 0 and ${t.ledgerIndex} <= ${maxSafeIntegerSql}`,
+        ),
+        check('validation_ledger_hash_upper_hex', sql`${t.ledgerHash} ~ '^[0-9A-F]{64}$'`),
         check('validation_status_check', sql`${t.status} in ('full', 'partial')`),
     ],
 );
@@ -42,5 +49,9 @@ export const validatorStatus = pgTable(
         primaryKey({ columns: [t.masterKey, t.changedAt] }),
         uniqueIndex('validator_status_one_per_flag').on(t.masterKey, t.flagLedgerIndex),
         index('validator_status_flag_idx').on(t.flagLedgerIndex),
+        check(
+            'validator_status_flag_ledger_index_safe_positive',
+            sql`${t.flagLedgerIndex} > 0 and ${t.flagLedgerIndex} <= ${maxSafeIntegerSql}`,
+        ),
     ],
 );

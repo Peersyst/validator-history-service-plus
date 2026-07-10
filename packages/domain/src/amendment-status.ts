@@ -14,9 +14,9 @@ export interface AmendmentFeatureSnapshotObservation {
     readonly amendments: readonly AmendmentFeatureObservation[];
 }
 
-/** Latest persisted amendment feature status, with nullable columns from storage. */
+/** Latest persisted amendment feature status. */
 export interface AmendmentStatusCurrent {
-    readonly enabled: boolean | null;
+    readonly enabled: boolean;
 }
 
 /** One changed-only amendment feature status transition to persist. */

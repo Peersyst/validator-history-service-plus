@@ -87,7 +87,7 @@ async function runGeoRefresh(deps: GeoTaskDeps, ctx: TaskContext): Promise<GeoRe
     }
 
     const semaphore = createSemaphore(deps.concurrency);
-    await Promise.all(
+    const results = await Promise.allSettled(
         loaded.value.map((target) =>
             semaphore.run(async () => {
                 // Abort is honored between targets: once the run is cancelled, queued targets skip their lookup.
@@ -98,6 +98,31 @@ async function runGeoRefresh(deps: GeoTaskDeps, ctx: TaskContext): Promise<GeoRe
             }),
         ),
     );
+    if (ctx.signal.aborted) {
+        return 'cancelled';
+    }
+    const failures: unknown[] = [];
+    for (const [index, result] of results.entries()) {
+        if (result.status === 'fulfilled') {
+            continue;
+        }
+        const target = loaded.value[index];
+        failures.push(result.reason);
+        deps.logger.error(
+            {
+                module: 'geo',
+                err: result.reason,
+                data: {
+                    nodePublicKey: target === undefined ? null : nodePublicKeyToString(target.nodePublicKey),
+                    ip: target?.ip ?? null,
+                },
+            },
+            'geo target processing failed unexpectedly',
+        );
+    }
+    if (failures.length > 0) {
+        throw new AggregateError(failures, 'geo refresh branches failed');
+    }
     return ctx.signal.aborted ? 'cancelled' : 'completed';
 }
 

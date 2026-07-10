@@ -1,12 +1,26 @@
-import { Result, type DecodedManifestObservation, type ValidatorSigningPublicKey } from '@vhs-plus/domain';
-import { fetchManifestRpc } from '@vhs-plus/xrpl';
+import {
+    Result,
+    type DecodedManifestObservation,
+    type ValidatorMasterPublicKey,
+    type ValidatorSigningPublicKey,
+} from '@vhs-plus/domain';
+import { fetchManifestRpc, type ManifestRpcError } from '@vhs-plus/xrpl';
 import type { Component, ShutdownContext } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import type { SigningKeyResolverCache } from './signing-key.ts';
 import { enqueueFactThenWarmCache } from './accepted-manifest.ts';
 
-export type ManifestFetcher = typeof fetchManifestRpc;
+export interface ManifestFetchArgs {
+    readonly url: string;
+    readonly publicKey: ValidatorMasterPublicKey | ValidatorSigningPublicKey;
+    readonly timeoutMs: number;
+    readonly signal: AbortSignal;
+}
+
+export type ManifestFetcher = (
+    args: ManifestFetchArgs,
+) => Promise<Result<DecodedManifestObservation, ManifestRpcError>>;
 
 export interface ManifestBackfillQueueOptions {
     readonly rpcUrls: readonly string[];
@@ -146,21 +160,24 @@ export class ManifestBackfillQueue implements Component {
         // completion. The zero-delay enqueue and start paths must not bypass the rate limit just because
         // the queue emptied between keys; the in-drain path already asks for minIntervalMs, and since the
         // spacing can never exceed it right after a fetch, the max leaves that path unchanged.
-        this.timer = setTimeout(() => {
-            this.timer = undefined;
-            const current = this.runOnce();
-            this.current = current;
-            // The timer owns this detached promise until stop awaits it. Attach a rejection observer now
-            // so a programmer defect cannot become an unhandled rejection before shutdown begins.
-            void current.catch((cause: unknown) => {
-                if (!this.fetchAbort.signal.aborted) {
-                    this.opts.logger.error(
-                        { module: 'manifest-backfill', data: { errorTag: safeErrorTag(cause) } },
-                        'manifest backfill run failed',
-                    );
-                }
-            });
-        }, Math.max(delayMs, this.spacingDelayMs()));
+        this.timer = setTimeout(
+            () => {
+                this.timer = undefined;
+                const current = this.runOnce();
+                this.current = current;
+                // The timer owns this detached promise until stop awaits it. Attach a rejection observer now
+                // so a programmer defect cannot become an unhandled rejection before shutdown begins.
+                void current.catch((cause: unknown) => {
+                    if (!this.fetchAbort.signal.aborted) {
+                        this.opts.logger.error(
+                            { module: 'manifest-backfill', data: { errorTag: safeErrorTag(cause) } },
+                            'manifest backfill run failed',
+                        );
+                    }
+                });
+            },
+            Math.max(delayMs, this.spacingDelayMs()),
+        );
     }
 
     // Remaining wait before another fetch is allowed to start, given when the last one finished. Zero
@@ -286,15 +303,7 @@ export class ManifestBackfillQueue implements Component {
             return;
         }
         const observedAt = this.opts.now();
-        const manifest = {
-            masterKey: decoded.masterKey,
-            seq: decoded.seq,
-            observedAt,
-            signingKey: decoded.signingKey,
-            domain: decoded.domain,
-            revoked: decoded.revoked,
-            manifestHex: decoded.manifestHex,
-        };
+        const manifest = { ...decoded, observedAt };
         try {
             // The shared accept-then-warm helper enqueues before the cache mutation: a
             // WriterQueueFullError skips applyManifest, so the cache never attributes validations to a

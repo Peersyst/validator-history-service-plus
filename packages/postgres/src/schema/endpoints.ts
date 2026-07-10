@@ -1,4 +1,5 @@
-import { pgTable, text, integer, timestamp } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+import { pgTable, text, integer, timestamp, check } from 'drizzle-orm/pg-core';
 import { node } from './nodes.ts';
 
 // One current endpoint row per node, existing ONLY for direct nodes (nodes the observer reached
@@ -8,12 +9,16 @@ import { node } from './nodes.ts';
 // other's columns: the crawl upsert sets ip/port/last_seen (and resets last_geo_check_at only on an IP
 // change), the geo worker stamps last_geo_check_at only. `port` is the peer port that answered /crawl
 // (2459 or 51235), never a stream WebSocket port. Current-only and never pruned.
-export const nodeEndpoint = pgTable('node_endpoint', {
-    nodePublicKey: text('node_public_key')
-        .primaryKey()
-        .references(() => node.publicKey),
-    ip: text('ip').notNull(),
-    port: integer('port').notNull(),
-    lastSeen: timestamp('last_seen', { withTimezone: true }).notNull(),
-    lastGeoCheckAt: timestamp('last_geo_check_at', { withTimezone: true }), // null = never geolocated
-});
+export const nodeEndpoint = pgTable(
+    'node_endpoint',
+    {
+        nodePublicKey: text('node_public_key')
+            .primaryKey()
+            .references(() => node.publicKey),
+        ip: text('ip').notNull(),
+        port: integer('port').notNull(),
+        lastSeen: timestamp('last_seen', { withTimezone: true }).notNull(),
+        lastGeoCheckAt: timestamp('last_geo_check_at', { withTimezone: true }), // null = never geolocated
+    },
+    (t) => [check('node_endpoint_port_range', sql`${t.port} between 1 and 65535`)],
+);

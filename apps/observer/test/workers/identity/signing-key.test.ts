@@ -1,10 +1,11 @@
 import { describe, expect, it } from '@jest/globals';
 import {
+    classifyManifestSequence,
     parseManifestSequence,
     parseValidatorMasterPublicKey,
     parseValidatorSigningPublicKey,
     Result,
-    type ManifestObservation,
+    type VerifiedManifestObservation,
     type ValidatorMasterPublicKey,
     type ValidatorSigningPublicKey,
 } from '@vhs-plus/domain';
@@ -35,20 +36,29 @@ function manifest(
     seqValue: number,
     nextSigningKey: ValidatorSigningPublicKey | null,
     owner = masterKey(),
-): ManifestObservation {
+): VerifiedManifestObservation {
     const seq = parseManifestSequence(seqValue);
     if (Result.isError(seq)) {
         throw seq.error;
     }
-    return {
+    const classified = classifyManifestSequence(seq.value);
+    const common = {
+        evidence: 'verified' as const,
         masterKey: owner,
-        seq: seq.value,
         observedAt: new Date('2026-07-02T00:00:00.000Z'),
-        signingKey: nextSigningKey,
         domain: null,
-        revoked: nextSigningKey === null,
-        manifestHex: null,
+        manifestHex: 'AA',
     };
+    if (nextSigningKey === null) {
+        if (!classified.revoked) {
+            throw new Error('revocation test manifest must use the revocation sequence');
+        }
+        return { ...common, seq: classified.seq, signingKey: null, revoked: true };
+    }
+    if (classified.revoked) {
+        throw new Error('active test manifest cannot use the revocation sequence');
+    }
+    return { ...common, seq: classified.seq, signingKey: nextSigningKey, revoked: false };
 }
 
 describe('SigningKeyResolverCache', () => {
@@ -138,7 +148,7 @@ describe('SigningKeyResolverCache', () => {
 
         cache.applyManifest(manifest(1, sharedSigningKey, foreignMaster));
         cache.applyManifest(manifest(2, sharedSigningKey, firstMaster));
-        cache.applyManifest(manifest(3, null, foreignMaster));
+        cache.applyManifest(manifest(0xffffffff, null, foreignMaster));
 
         expect(cache.resolve(sharedSigningKey)?.masterKey).toBe(masterKeyValue);
     });

@@ -61,8 +61,13 @@ describe('scheduler', () => {
 
     it('aborts in-flight tasks on stop without logging cancellation as a task failure', async () => {
         let errors = 0;
-        let cancellations = 0;
-        const logger = { ...silentLogger, error: () => void errors++, debug: () => void cancellations++ };
+        const cancellations: Array<{ readonly task: unknown; readonly errorTag: unknown; readonly message: string }> = [];
+        const logger = {
+            ...silentLogger,
+            error: () => void errors++,
+            debug: (fields: { readonly data?: Record<string, unknown> }, message: string) =>
+                cancellations.push({ task: fields.data?.task, errorTag: fields.data?.errorTag, message }),
+        };
         const scheduler = new Scheduler({ logger });
         let resolveAbort: () => void = () => undefined;
         const aborted = new Promise<void>((resolve) => {
@@ -85,7 +90,9 @@ describe('scheduler', () => {
         await scheduler.stop();
 
         expect(errors).toBe(0);
-        expect(cancellations).toBe(1);
+        expect(cancellations).toEqual([
+            { task: 'cancellable', errorTag: 'TaskCancelled', message: 'scheduled task cancelled' },
+        ]);
     });
 
     it('isolates and logs task errors without crashing', async () => {
@@ -104,6 +111,60 @@ describe('scheduler', () => {
         await flush();
         expect(errors).toBe(1);
         await scheduler.stop();
+    });
+
+    it('runs again after a synchronous task failure', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const scheduler = new Scheduler({ logger: silentLogger });
+            let attempts = 0;
+            scheduler.register({
+                name: 'sync-failure',
+                intervalMs: 100,
+                run: () => {
+                    attempts++;
+                    throw new Error('fail');
+                },
+            });
+            await scheduler.start();
+
+            jest.advanceTimersByTime(100);
+            await flush();
+            jest.advanceTimersByTime(100);
+            await flush();
+
+            expect(attempts).toBe(2);
+            await scheduler.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('runs again after an asynchronous task rejection', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const scheduler = new Scheduler({ logger: silentLogger });
+            let attempts = 0;
+            scheduler.register({
+                name: 'async-failure',
+                intervalMs: 100,
+                run: async () => {
+                    attempts++;
+                    throw new Error('fail');
+                },
+            });
+            await scheduler.start();
+
+            jest.advanceTimersByTime(100);
+            await flush();
+            jest.advanceTimersByTime(100);
+            await flush();
+
+            expect(attempts).toBe(2);
+            await scheduler.stop();
+        } finally {
+            jest.useRealTimers();
+        }
     });
 
     it('skips overlapping run while previous is in flight', async () => {

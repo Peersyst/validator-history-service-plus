@@ -1,7 +1,8 @@
 import { describe, expect, it } from '@jest/globals';
 import {
+    classifyManifestSequence,
     Result,
-    type ManifestObservation,
+    type VerifiedManifestObservation,
     type ManifestSequence,
     type PublisherMasterPublicKey,
     type PublisherSigningPublicKey,
@@ -30,7 +31,11 @@ const publisher: ValidatorListPublisherConfig = {
 const publisherSigningKey = 'publisher-signing-key' as PublisherSigningPublicKey;
 const masterKey = 'master-key' as ValidatorMasterPublicKey;
 const signingKey = 'signing-key' as ValidatorSigningPublicKey;
-const manifestSeq = 2 as ManifestSequence;
+const classifiedManifestSeq = classifyManifestSequence(2 as ManifestSequence);
+if (classifiedManifestSeq.revoked) {
+    throw new Error('active manifest test sequence was classified as revoked');
+}
+const manifestSeq = classifiedManifestSeq.seq;
 
 class FetchError extends Error {
     readonly reason: string;
@@ -88,13 +93,18 @@ function identityRejectionPayload(args: Parameters<typeof identityIngestionRejec
 function recorder() {
     const facts: Fact[] = [];
     const snapshots: UnlSnapshotObservation[] = [];
-    const manifests: ManifestObservation[] = [];
-    let result: Result<void, UnlStoreError> = Result.ok();
+    const manifests: VerifiedManifestObservation[] = [];
+    let storeError: UnlStoreError | null = null;
+    let acceptedOverride: readonly VerifiedManifestObservation[] | null = null;
 
     const store: UnlStore = {
         recordPublisherUnlSnapshot: async (snapshot) => {
             snapshots.push(snapshot);
-            return result;
+            if (storeError !== null) return Result.err(storeError);
+            const accepted = snapshot.entries.flatMap((entry) =>
+                entry.manifest === null ? [] : [{ ...entry.manifest, observedAt: snapshot.acceptedAt }],
+            );
+            return Result.ok(acceptedOverride ?? accepted);
         },
     };
     const signingKeys: ManifestCacheSink = {
@@ -111,7 +121,10 @@ function recorder() {
         signingKeys,
         writer: { enqueue: (fact: Fact) => facts.push(fact) },
         failStore: (error: UnlStoreError) => {
-            result = Result.err(error);
+            storeError = error;
+        },
+        acceptOnly: (manifests: readonly VerifiedManifestObservation[]) => {
+            acceptedOverride = manifests;
         },
     };
 }
@@ -169,8 +182,8 @@ function snapshotWithManifest(): UnlSnapshotObservation {
         entries: [
             {
                 validatorMasterKey: masterKey,
-                validatorManifestSeq: manifestSeq,
                 manifest: {
+                    evidence: 'verified',
                     masterKey,
                     seq: manifestSeq,
                     signingKey,
@@ -369,6 +382,7 @@ describe('createUnlTask', () => {
         expect(r.facts).toHaveLength(0);
         expect(r.manifests).toEqual([
             {
+                evidence: 'verified',
                 masterKey,
                 seq: manifestSeq,
                 signingKey,
@@ -378,6 +392,119 @@ describe('createUnlTask', () => {
                 manifestHex: 'validator-manifest',
             },
         ]);
+    });
+
+    it('does not warm an embedded manifest the store rejected', async () => {
+        const r = recorder();
+        const snapshot = snapshotWithManifest();
+        r.acceptOnly([]);
+        const task = createUnlTask(baseDeps(r, async () => Result.ok([parsed(snapshot)])));
+
+        await task.run(ctx);
+
+        expect(r.snapshots).toEqual([snapshot]);
+        expect(r.manifests).toEqual([]);
+    });
+
+    it('does not warm or diagnose when cancellation arrives as the completed store returns', async () => {
+        const controller = new AbortController();
+        const r = recorder();
+        const snapshot = snapshotWithManifest();
+        const accepted = { ...snapshot.entries[0]!.manifest!, observedAt: snapshot.acceptedAt };
+        const store: UnlStore = {
+            recordPublisherUnlSnapshot: async (stored) => {
+                r.snapshots.push(stored);
+                controller.abort();
+                return Result.ok([accepted]);
+            },
+        };
+        const task = createUnlTask({
+            ...baseDeps(r, async () => Result.ok([parsed(snapshot)])),
+            store,
+        });
+
+        await task.run({ ...ctx, signal: controller.signal });
+
+        expect(r.snapshots).toEqual([snapshot]);
+        expect(r.manifests).toEqual([]);
+        expect(r.facts).toEqual([]);
+    });
+
+    it('waits for every launched publisher when one branch throws unexpectedly', async () => {
+        const r = recorder();
+        const logs = recordingLogger();
+        const secondPublisher = { ...publisher, uri: 'https://vl-2.example/validator-list.json' };
+        let releaseSibling: () => void = () => undefined;
+        const siblingGate = new Promise<void>((resolve) => {
+            releaseSibling = resolve;
+        });
+        let siblingStarted: () => void = () => undefined;
+        const siblingStart = new Promise<void>((resolve) => {
+            siblingStarted = resolve;
+        });
+        const fetchUnlSnapshots: FetchUnlSnapshots = async ({ uri }) => {
+            if (uri === publisher.uri) {
+                throw new Error('unexpected publisher failure');
+            }
+            siblingStarted();
+            await siblingGate;
+            return Result.ok([]);
+        };
+        const task = createUnlTask({
+            ...baseDeps(r, fetchUnlSnapshots),
+            publishers: [publisher, secondPublisher],
+            concurrency: 2,
+            logger: logs.logger,
+        });
+
+        let settled = false;
+        const run = Promise.resolve(task.run(ctx))
+            .then(
+                () => undefined,
+                (error: unknown) => error,
+            )
+            .finally(() => {
+                settled = true;
+            });
+        await siblingStart;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(settled).toBe(false);
+
+        releaseSibling();
+        const error = await run;
+        expect(error).toBeInstanceOf(AggregateError);
+        expect((error as AggregateError).errors).toEqual([
+            expect.objectContaining({ message: 'unexpected publisher failure' }),
+        ]);
+        expect(logs.errors).toEqual([
+            expect.objectContaining({
+                data: { publisher: publisher.uri },
+                err: expect.objectContaining({ message: 'unexpected publisher failure' }),
+            }),
+        ]);
+    });
+
+    it('does not start queued publishers after cancellation', async () => {
+        const controller = new AbortController();
+        const r = recorder();
+        const secondPublisher = { ...publisher, uri: 'https://vl-2.example/validator-list.json' };
+        const fetched: string[] = [];
+        const fetchUnlSnapshots: FetchUnlSnapshots = async ({ uri }) => {
+            fetched.push(uri);
+            controller.abort();
+            return Result.ok([]);
+        };
+        const task = createUnlTask({
+            ...baseDeps(r, fetchUnlSnapshots),
+            publishers: [publisher, secondPublisher],
+            concurrency: 1,
+        });
+
+        await task.run({ ...ctx, signal: controller.signal });
+
+        expect(fetched).toEqual([publisher.uri]);
+        expect(r.snapshots).toEqual([]);
+        expect(r.facts).toEqual([]);
     });
 
     it('bounds publisher fetch concurrency', async () => {

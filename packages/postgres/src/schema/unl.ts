@@ -15,6 +15,8 @@ import { sql } from 'drizzle-orm';
 import { manifest } from './manifests.ts';
 import { validator } from './validators.ts';
 
+const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
+
 export const publisher = pgTable(
     'publisher',
     {
@@ -124,8 +126,20 @@ export const negativeUnl = pgTable(
             .where(sql`${t.disabledToIndex} is null`),
         // A close must not run backwards. A stale or duplicate close fails loudly here.
         check(
+            'negative_unl_disabled_from_index_safe_positive',
+            sql`${t.disabledFromIndex} > 0 and ${t.disabledFromIndex} <= ${maxSafeIntegerSql}`,
+        ),
+        check(
+            'negative_unl_disabled_to_index_safe_positive',
+            sql`${t.disabledToIndex} is null or (${t.disabledToIndex} > 0 and ${t.disabledToIndex} <= ${maxSafeIntegerSql})`,
+        ),
+        check(
             'negative_unl_interval_order',
             sql`${t.disabledToIndex} is null or ${t.disabledToIndex} >= ${t.disabledFromIndex}`,
+        ),
+        check(
+            'negative_unl_close_time_lifecycle',
+            sql`${t.disabledToIndex} is not null or ${t.disabledToTime} is null`,
         ),
     ],
 );

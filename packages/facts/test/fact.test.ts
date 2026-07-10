@@ -1,5 +1,6 @@
 import { describe, it, expect } from '@jest/globals';
 import {
+    classifyManifestSequence,
     isCrawlIncompleteResult,
     parseAmendmentId,
     parseLedgerHash,
@@ -88,7 +89,11 @@ function manifestSeq(value: number) {
     if (Result.isError(result)) {
         throw result.error;
     }
-    return result.value;
+    const classified = classifyManifestSequence(result.value);
+    if (classified.revoked) {
+        throw new Error('manifest fact fixture must use an active sequence');
+    }
+    return classified.seq;
 }
 
 function amendmentId(value: string) {
@@ -113,6 +118,16 @@ const capturedSigningKey = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc
 const capturedNodeKey = Buffer.from(new Uint8Array(33).fill(2)).toString('base64');
 
 describe('fact', () => {
+    it('exposes retention shapes as a readonly fact-table contract', () => {
+        const attemptMutation = () => {
+            // @ts-expect-error The closed retention contract must not be mutable by consumers.
+            shapeByTable.ledger = 'changelog';
+        };
+
+        expect(attemptMutation).toEqual(expect.any(Function));
+        expect(shapeByTable.ledger).toBe('sample');
+    });
+
     it('fact envelope is constructible and carries its fields', () => {
         const fact: FactForTable<'validation'> = {
             table: 'validation',
@@ -370,13 +385,13 @@ describe('fact', () => {
         const fact: FactForTable<'manifest'> = {
             table: 'manifest',
             payload: {
+                evidence: 'claim',
                 masterKey: validatorKey(capturedMasterKey),
                 seq: manifestSeq(4),
                 observedAt: new Date('2026-06-25T00:00:00.000Z'),
                 signingKey: signingKey(capturedSigningKey),
                 domain: 'example.com',
                 revoked: false,
-                manifestHex: null,
             },
         };
 

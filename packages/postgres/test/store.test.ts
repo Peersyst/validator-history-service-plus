@@ -1,6 +1,7 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq } from 'drizzle-orm';
 import {
+    classifyManifestSequence,
     parseAmendmentId,
     parseLedgerHash,
     parseLedgerIndex,
@@ -112,6 +113,22 @@ function manifestSeq(value: number) {
         throw result.error;
     }
     return result.value;
+}
+
+function activeManifestSeq(value: number) {
+    const classified = classifyManifestSequence(manifestSeq(value));
+    if (classified.revoked) {
+        throw new Error('active manifest fixture cannot use the revocation sequence');
+    }
+    return classified.seq;
+}
+
+function revocationManifestSeq() {
+    const classified = classifyManifestSequence(manifestSeq(0xffffffff));
+    if (!classified.revoked) {
+        throw new Error('revocation manifest fixture was classified as active');
+    }
+    return classified.seq;
 }
 
 const publisherIdValue = `ED${'1'.repeat(64)}`;
@@ -332,8 +349,9 @@ describeDb('observer store', () => {
             table: 'manifest',
             facts: [
                 manifestFact({
+                    evidence: 'verified',
                     masterKey: master,
-                    seq: manifestSeq(0xffffffff),
+                    seq: revocationManifestSeq(),
                     observedAt: new Date('2026-05-01T00:01:00.000Z'),
                     signingKey: null,
                     domain: null,
@@ -357,13 +375,13 @@ describeDb('observer store', () => {
             table: 'manifest',
             facts: [
                 manifestFact({
+                    evidence: 'claim',
                     masterKey: master,
-                    seq: manifestSeq(5),
+                    seq: activeManifestSeq(5),
                     observedAt: new Date('2026-05-01T00:02:00.000Z'),
                     signingKey: validatorSigningKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc'),
                     domain: null,
                     revoked: false,
-                    manifestHex: null,
                 }),
             ],
         });
@@ -383,8 +401,9 @@ describeDb('observer store', () => {
             table: 'manifest',
             facts: [
                 manifestFact({
+                    evidence: 'verified',
                     masterKey: master,
-                    seq: manifestSeq(4),
+                    seq: activeManifestSeq(4),
                     observedAt: new Date('2026-05-01T00:03:00.000Z'),
                     signingKey: signing,
                     domain: null,
@@ -392,13 +411,13 @@ describeDb('observer store', () => {
                     manifestHex: 'verified-manifest-hex',
                 }),
                 manifestFact({
+                    evidence: 'claim',
                     masterKey: master,
-                    seq: manifestSeq(5),
+                    seq: activeManifestSeq(5),
                     observedAt: new Date('2026-05-01T00:04:00.000Z'),
                     signingKey: signing,
                     domain: null,
                     revoked: false,
-                    manifestHex: null,
                 }),
             ],
         });
@@ -425,6 +444,31 @@ describeDb('observer store', () => {
         expect(await h.db.select().from(validator)).toHaveLength(0); // no entries, so no anchors
     });
 
+    it('unl store facade returns the verified embedded manifests accepted for cache warming', async () => {
+        const acceptedAt = new Date('2026-01-01T00:00:00.000Z');
+        const masterKey = validatorKey(capturedMasterKey);
+        const embeddedManifest = {
+            evidence: 'verified' as const,
+            masterKey,
+            seq: activeManifestSeq(2),
+            signingKey: validatorSigningKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc'),
+            domain: 'validator.example',
+            revoked: false as const,
+            manifestHex: 'VERIFIED-MANIFEST',
+        };
+        const recorded = await store.unl.recordPublisherUnlSnapshot(
+            unlSnapshot({
+                acceptedAt,
+                entries: [{ validatorMasterKey: masterKey, manifest: embeddedManifest }],
+            }),
+        );
+
+        if (Result.isError(recorded)) {
+            throw recorded.error;
+        }
+        expect(recorded.value).toEqual([{ ...embeddedManifest, observedAt: acceptedAt }]);
+    });
+
     it('unl store maps a divergent same-sequence snapshot to a tagged UnlSequenceConflict result', async () => {
         const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
         if (Result.isError(first)) {
@@ -446,6 +490,22 @@ describeDb('observer store', () => {
         const rows = await h.db.select().from(unlList);
         expect(rows).toHaveLength(1);
         expect(firstRow(rows).signature).toBe('ABCD');
+    });
+
+    it('unl store maps blob reuse under another sequence to a tagged UnlSequenceConflict result', async () => {
+        const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
+        if (Result.isError(first)) {
+            throw first.error;
+        }
+
+        const conflict = await store.unl.recordPublisherUnlSnapshot(unlSnapshot({ listSequence: unlListSeq(2) }));
+
+        expect(Result.isError(conflict)).toBe(true);
+        if (!Result.isError(conflict)) {
+            throw new Error('expected a UNL sequence conflict');
+        }
+        expect(conflict.error).toMatchObject({ _tag: 'UnlSequenceConflict', listSequence: 2 });
+        expect(await h.db.select().from(unlList)).toHaveLength(1);
     });
 
     it('unl store maps divergent same-sequence publisher manifest evidence to a tagged PublisherManifestConflict result', async () => {

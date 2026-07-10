@@ -657,7 +657,7 @@ describe('message dispatch', () => {
             (fact): fact is Extract<Fact, { readonly table: 'manifest' }> => fact.table === 'manifest',
         );
         expect(manifestFacts).toHaveLength(1);
-        expect(manifestFacts[0]?.payload.manifestHex).toBeNull();
+        expect(manifestFacts[0]?.payload.evidence).toBe('claim');
         expect(applied).toEqual([]);
     });
 });

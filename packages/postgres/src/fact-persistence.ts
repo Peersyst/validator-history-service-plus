@@ -1,5 +1,5 @@
-import type { PersistFactBatch } from '@vhs-plus/facts';
-import { getTableColumns } from 'drizzle-orm';
+import type { FactTable, PersistFactBatch } from '@vhs-plus/facts';
+import { getTableColumns, type Table } from 'drizzle-orm';
 import type { Db } from './db.ts';
 import { recordLedgerCloses } from './repositories/ledgers.ts';
 import { recordAmendmentVoteObservations } from './repositories/amendments.ts';
@@ -23,17 +23,20 @@ import {
 // fact table bounds what any insert projection can provide, so deriving the width from the schema keeps
 // this correct when a fact family gains a column. Counting defaulted columns a projection never sends
 // (collector_event.id) only makes the bound conservative.
-const queuedFactTables = [
+const schemaByFactTable = {
     ledger,
     validation,
-    collectorEvent,
     manifest,
-    validatorStatus,
-    amendmentVote,
-    nodeProbe,
-    observerStatus,
-];
-const widestFactRowColumns = Math.max(...queuedFactTables.map((table) => Object.keys(getTableColumns(table)).length));
+    validator_status: validatorStatus,
+    amendment_vote: amendmentVote,
+    node_probe: nodeProbe,
+    observer_status: observerStatus,
+    collector_event: collectorEvent,
+} as const satisfies Readonly<Record<FactTable, Table>>;
+
+const widestFactRowColumns = Math.max(
+    ...Object.values(schemaByFactTable).map((table) => Object.keys(getTableColumns(table)).length),
+);
 export const MAX_FACT_ROWS_PER_INSERT = Math.floor(65535 / widestFactRowColumns);
 
 /** Time and retention context used by sample admission paths, injected so they stay testable. */

@@ -1,12 +1,24 @@
-import { Result, type AmendmentFeatureSnapshotObservation } from '@vhs-plus/domain';
+import {
+    Result,
+    type AmendmentFeatureObservation,
+    type AmendmentFeatureSnapshotObservation,
+} from '@vhs-plus/domain';
 import { AmendmentRefreshRejectedReason, makeAmendmentRefreshRejectedEvent } from '@vhs-plus/facts';
-import { collectPublicRpcResponses, fetchFeatureRpc } from '@vhs-plus/xrpl';
+import { collectPublicRpcResponses, fetchFeatureRpc, type FeatureRpcError } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import type { AmendmentStore } from './store.ts';
 
-export type FetchFeatures = typeof fetchFeatureRpc;
+export interface FetchFeaturesArgs {
+    readonly url: string;
+    readonly timeoutMs: number;
+    readonly signal?: AbortSignal;
+}
+
+export type FetchFeatures = (
+    args: FetchFeaturesArgs,
+) => Promise<Result<readonly AmendmentFeatureObservation[], FeatureRpcError>>;
 
 export interface AmendmentRefreshTaskDeps {
     readonly rpcUrls: readonly string[];

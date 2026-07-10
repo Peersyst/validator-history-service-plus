@@ -152,6 +152,12 @@ function snapshot(amendments: readonly AmendmentFeatureObservation[]): Amendment
 }
 
 describe('createAmendmentRefreshTask', () => {
+    it('exposes a one-argument worker fetch seam', () => {
+        const argumentCount: 1 = 1 as Parameters<FetchFeatures>['length'];
+
+        expect(argumentCount).toBe(1);
+    });
+
     it('does not run on start or fetch when no rpc urls are configured', async () => {
         const r = recorder();
         const fetch = scriptedFetch([]);

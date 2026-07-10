@@ -73,6 +73,9 @@ const documentedShapeManifest = {
     domain: 'example.com',
 } as const;
 
+const signedManifestRevocation =
+    'JP////9xIe2UFwJFeuJpuQ8SEr+rEkx/UpV89oWt6bLoZK8ZeqVfjHASQNBZNE0pzvAmKVf6uvL1CdZCnYijpM+qJrXy5v/QXxS3RZqBe5VSYJ8j7VFaUWG24WIVmweXcyfCPelCspc4SAQ=';
+
 const signedManifestFixture = {
     masterKey: 'nHBWa56Vr7csoFcCnEPzCCKVvnDQw3L28mATgHYQMGtbEfUjuYyB',
     signingKey: 'n94a894ARPe5RdcaRgdMBB9gG9ukS5mqsd7q2oNmC1NKqtZqEJnb',
@@ -268,7 +271,7 @@ describe('streamMessageToFacts', () => {
 
     it('a junk far-future validation is pre-filtered before it can touch the deduper or verification', () => {
         const deduper = createValidationDeduper();
-        const junkLedgerIndex = 9105308231;
+        const junkLedgerIndex = 4_000_000_000;
         let verifies = 0;
         const countingVerifier: ValidationVerifier = (raw) => {
             verifies++;
@@ -524,11 +527,7 @@ describe('streamMessageToFacts', () => {
             },
         ]);
         const second = convert(withDerivedFacts, deduper, { signingKeys, manifestBackfill, verifyValidation });
-        expect(second.facts.map((fact) => fact.table)).toEqual([
-            'validation',
-            'validator_status',
-            'amendment_vote',
-        ]);
+        expect(second.facts.map((fact) => fact.table)).toEqual(['validation', 'validator_status', 'amendment_vote']);
     });
 
     it('uses a verified validation-carried manifest for attribution without backfill', () => {
@@ -915,6 +914,106 @@ describe('streamMessageToFacts', () => {
         expect(applied).toHaveLength(0);
     });
 
+    it('converts a verified signed manifest revocation blob from the stream', () => {
+        const { facts } = convert(
+            { type: 'manifestReceived', manifest: signedManifestRevocation },
+            createValidationDeduper(),
+        );
+
+        expect(facts).toEqual([
+            expect.objectContaining({
+                table: 'manifest',
+                payload: expect.objectContaining({
+                    evidence: 'verified',
+                    seq: 0xffffffff,
+                    signingKey: null,
+                    revoked: true,
+                    manifestHex: expect.any(String),
+                }),
+            }),
+        ]);
+    });
+
+    it('uses a verified blob when redundant outer manifest fields are omitted', () => {
+        const { facts } = convert(
+            { type: 'manifestReceived', manifest: signedManifestFixture.manifest },
+            createValidationDeduper(),
+        );
+
+        expect(facts).toEqual([
+            expect.objectContaining({
+                table: 'manifest',
+                payload: expect.objectContaining({
+                    evidence: 'verified',
+                    masterKey: signedManifestFixture.masterKey,
+                    seq: 1,
+                    signingKey: signedManifestFixture.signingKey,
+                }),
+            }),
+        ]);
+    });
+
+    it('uses verified blob fields when optional outer claims are malformed', () => {
+        const { facts } = convert(
+            {
+                type: 'manifestReceived',
+                manifest: signedManifestFixture.manifest,
+                master_key: { malformed: true },
+                seq: 'not-a-sequence',
+            },
+            createValidationDeduper(),
+        );
+
+        expect(facts).toEqual([
+            expect.objectContaining({
+                table: 'manifest',
+                payload: expect.objectContaining({
+                    evidence: 'verified',
+                    masterKey: signedManifestFixture.masterKey,
+                    seq: 1,
+                }),
+            }),
+        ]);
+    });
+
+    it('rejects a verified manifest from another configured network', () => {
+        const { facts } = convert(
+            { type: 'manifestReceived', manifest: signedManifestFixture.manifest, network_id: 1 },
+            createValidationDeduper(),
+            { expectedNetworkId: 0 },
+        );
+
+        expect(facts).toEqual([
+            expect.objectContaining({
+                table: 'collector_event',
+                payload: expect.objectContaining({
+                    kind: 'stream_message_rejected',
+                    subject: 'manifestReceived',
+                    reason: 'network_id_mismatch',
+                }),
+            }),
+        ]);
+    });
+
+    it('keeps verified manifest evidence and diagnoses a parseable divergent outer claim', () => {
+        const { facts } = convert(
+            {
+                type: 'manifestReceived',
+                manifest: signedManifestFixture.manifest,
+                seq: 2,
+            },
+            createValidationDeduper(),
+        );
+
+        expect(facts.map((fact) => fact.table)).toEqual(['manifest', 'collector_event']);
+        expect(facts[1]).toMatchObject({
+            payload: {
+                kind: 'identity_ingestion_rejected',
+                reason: IdentityIngestionEventReason.manifestClaimMismatch,
+            },
+        });
+    });
+
     it('rejects a tampered signed manifest blob without applying attribution', () => {
         const applied: unknown[] = [];
         const signingKeys: SigningKeyResolver & ManifestCacheSink = {
@@ -1029,16 +1128,16 @@ describe('streamMessageToFacts', () => {
         });
     });
 
-    it('rejects a malformed manifest as a log plus collector event with a stable reason', () => {
+    it('stores a partial blobless manifest as an unverified claim', () => {
         const missingSigningKey = { type: 'manifestReceived', master_key: documentedShapeManifest.master_key, seq: 3 };
 
         const { facts, warns } = convert(missingSigningKey);
 
         expect(facts[0]).toMatchObject({
-            table: 'collector_event',
-            payload: { kind: 'stream_message_rejected', subject: 'manifestReceived', reason: 'invalid_manifest' },
+            table: 'manifest',
+            payload: { evidence: 'claim', seq: 3, signingKey: null, revoked: false },
         });
-        expect(warns).toHaveLength(1);
+        expect(warns).toHaveLength(0);
     });
 
     it('emits validator status and amendment yes-vote facts from full pre-flag validations', () => {

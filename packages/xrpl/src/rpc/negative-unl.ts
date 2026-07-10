@@ -1,7 +1,13 @@
 import { Result, parseLedgerIndex, type LedgerIndex, type NegativeUnlEntryObservation } from '@vhs-plus/domain';
 import { validatorMasterKeyFromHex } from '../keys.ts';
 import { rippleTimeToDate } from '../time.ts';
-import { asRecord, toNonEmptyStringOrNull, toUintOrNull } from '../value-parsers.ts';
+import {
+    asRecord,
+    toNonEmptyStringOrNull,
+    toNonNegativeSafeIntegerDecimalOrNull,
+    toNonNegativeSafeIntegerNumberOrNull,
+    toUintOrNull,
+} from '../value-parsers.ts';
 import {
     classifyJsonRpcRootError,
     postJsonRpcRoot,
@@ -112,8 +118,12 @@ function parseValidatedLedger(
         );
     }
 
-    if (result.validated === false) {
-        return invalid('ledger RPC answered with unvalidated data for the validated ledger request');
+    const validated = validateOptionalValidated(
+        result,
+        'ledger RPC answered with unvalidated data for the validated ledger request',
+    );
+    if (Result.isError(validated)) {
+        return Result.err(validated.error);
     }
 
     const ledgerIndexNumber = toUintOrNull(result.ledger_index);
@@ -132,7 +142,7 @@ function parseValidatedLedger(
     }
 
     if (ledger.ledger_index !== undefined) {
-        const nestedLedgerIndex = toUintOrNull(ledger.ledger_index);
+        const nestedLedgerIndex = parseLedgerIndexEcho(ledger.ledger_index);
         if (nestedLedgerIndex === null) {
             return invalid('ledger RPC ledger object must include a valid ledger_index when present');
         }
@@ -223,14 +233,33 @@ function validatePinnedLedgerEntryMetadata(
     result: Record<string, unknown>,
     pinnedLedgerIndex: number,
 ): Result<void, NegativeUnlRpcError> {
-    const echoedLedgerIndex = toUintOrNull(result.ledger_index);
-    if (echoedLedgerIndex !== null && echoedLedgerIndex !== pinnedLedgerIndex) {
-        return invalid('ledger_entry RPC answered for a different ledger than the pinned index');
+    if (result.ledger_index !== undefined) {
+        const echoedLedgerIndex = parseLedgerIndexEcho(result.ledger_index);
+        if (echoedLedgerIndex === null) {
+            return invalid('ledger_entry RPC ledger_index must be a valid integer when present');
+        }
+        if (echoedLedgerIndex !== pinnedLedgerIndex) {
+            return invalid('ledger_entry RPC answered for a different ledger than the pinned index');
+        }
     }
-    if (result.validated === false) {
-        return invalid('ledger_entry RPC answered with unvalidated data for a pinned validated index');
+    return validateOptionalValidated(
+        result,
+        'ledger_entry RPC answered with unvalidated data for a pinned validated index',
+    );
+}
+
+function parseLedgerIndexEcho(value: unknown): number | null {
+    return toNonNegativeSafeIntegerNumberOrNull(value) ?? toNonNegativeSafeIntegerDecimalOrNull(value);
+}
+
+function validateOptionalValidated(
+    result: Record<string, unknown>,
+    message: string,
+): Result<void, NegativeUnlRpcError> {
+    if (result.validated === undefined) {
+        return Result.ok(undefined);
     }
-    return Result.ok(undefined);
+    return result.validated === true ? Result.ok(undefined) : invalid(message);
 }
 
 function parseDisabledValidator(

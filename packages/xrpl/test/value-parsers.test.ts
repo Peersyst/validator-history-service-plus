@@ -3,6 +3,8 @@ import {
     asRecord,
     readHexField,
     toNonEmptyStringOrNull,
+    toNonNegativeSafeIntegerDecimalOrNull,
+    toNonNegativeSafeIntegerNumberOrNull,
     toNumberOrNull,
     toStringArrayOrNull,
 } from '../src/value-parsers.ts';
@@ -84,6 +86,28 @@ describe('toStringArrayOrNull', () => {
     it('rejects the whole array when any entry is a non-string, never filtering silently', () => {
         expect(toStringArrayOrNull(['a', 1])).toBeNull();
         expect(toStringArrayOrNull(['a', null])).toBeNull();
+    });
+});
+
+describe('strict non-negative safe-integer parsers', () => {
+    it('accepts only canonical decimal integer text on decimal-string fields', () => {
+        expect(toNonNegativeSafeIntegerDecimalOrNull('0')).toBe(0);
+        expect(toNonNegativeSafeIntegerDecimalOrNull('105308228')).toBe(105308228);
+        expect(toNonNegativeSafeIntegerDecimalOrNull(String(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
+
+        for (const value of ['0x10', '1e3', ' 1', '1 ', '', '1.5', '-1', '9007199254740992', 1]) {
+            expect(toNonNegativeSafeIntegerDecimalOrNull(value)).toBeNull();
+        }
+    });
+
+    it('accepts only non-negative safe integer numbers on numeric fields', () => {
+        expect(toNonNegativeSafeIntegerNumberOrNull(0)).toBe(0);
+        expect(toNonNegativeSafeIntegerNumberOrNull(105308231)).toBe(105308231);
+        expect(toNonNegativeSafeIntegerNumberOrNull(Number.MAX_SAFE_INTEGER)).toBe(Number.MAX_SAFE_INTEGER);
+
+        for (const value of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, -Infinity, '1']) {
+            expect(toNonNegativeSafeIntegerNumberOrNull(value)).toBeNull();
+        }
     });
 });
 
