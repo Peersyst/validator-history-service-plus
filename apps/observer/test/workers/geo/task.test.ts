@@ -120,6 +120,44 @@ describe('createGeoTask', () => {
         });
     });
 
+    it('retries an empty startup after ten minutes, then gates successful refreshes to the configured interval', async () => {
+        const key = nodeKey(9);
+        const clock = { ms: Date.parse('2026-07-09T12:00:00.000Z') };
+        const targets: { nodePublicKey: NodePublicKey; ip: string }[] = [];
+        const { store, calls } = makeStore({ targets });
+        const { lookup, ips } = scriptedLookup(() => ({ kind: 'not-found' }));
+        const task = createGeoTask(
+            baseDeps({
+                intervalMs: 3_600_000,
+                now: () => new Date(clock.ms),
+                store,
+                geoLookup: lookup,
+            }),
+        );
+
+        expect(task.intervalMs).toBe(600_000);
+        await task.run(ctx());
+        expect(calls.loadArgs).toHaveLength(1);
+
+        targets.push({ nodePublicKey: key, ip: '9.9.9.9' });
+        clock.ms += 9 * 60_000;
+        await task.run(ctx());
+        expect(calls.loadArgs).toHaveLength(1);
+
+        clock.ms += 60_000;
+        await task.run(ctx());
+        expect(calls.loadArgs).toHaveLength(2);
+        expect(ips).toEqual(['9.9.9.9']);
+
+        clock.ms += 59 * 60_000;
+        await task.run(ctx());
+        expect(calls.loadArgs).toHaveLength(2);
+
+        clock.ms += 60_000;
+        await task.run(ctx());
+        expect(calls.loadArgs).toHaveLength(3);
+    });
+
     it('emits load_failed and starts no lookups when target load fails', async () => {
         const { store } = makeStore({ loadFails: true });
         const { lookup, ips } = scriptedLookup(() => ({ kind: 'not-found' }));

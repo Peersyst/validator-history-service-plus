@@ -266,6 +266,7 @@ function makeFakeStore() {
 function harness(
     options: {
         readonly ports?: readonly number[];
+        readonly protocols?: readonly ('wss' | 'ws')[];
         readonly backoffBaseMs?: number;
         readonly reconcileIntervalMs?: number;
         readonly connectConcurrency?: number;
@@ -352,7 +353,7 @@ function harness(
         agreedLedger,
         logger,
         now: () => new Date(clock.ms),
-        endpointDefaults: { protocols: ['wss'], ports: options.ports ?? [443] },
+        endpointDefaults: { protocols: options.protocols ?? ['wss'], ports: options.ports ?? [443] },
         attemptBackoffBaseMs: options.backoffBaseMs ?? 1000,
         attemptBackoffMaxMs: 4000,
         reconcileIntervalMs,
@@ -981,6 +982,55 @@ describe('stream supervisor', () => {
         }
     });
 
+    it('races two prioritized endpoints, cancels the loser, and opens only one session per node', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ protocols: ['wss', 'ws'], ports: [443, 6006, 51233] });
+            h.client.script('ws://45.55.10.9:51233', 'ok');
+            h.client.script('ws://45.55.10.9:6006', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('NRACE', '45.55.10.9')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.client.connectCalls).toEqual(['ws://45.55.10.9:51233', 'ws://45.55.10.9:6006']);
+            expect(h.store.opens).toHaveLength(1);
+            expect(h.store.opens[0]).toEqual({ endpointUrl: 'ws://45.55.10.9:51233' });
+            expect(h.client.connections).toHaveLength(2);
+            expect(h.client.connections.find((connection) => connection.url.endsWith(':6006'))?.closeCount).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
+            expect(h.eventsOf('stream_subscribed')).toHaveLength(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('surveys proven ws endpoints first and retains wss fallback on retry', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ protocols: ['wss', 'ws'], ports: [443, 6005, 6006, 51233] });
+            h.client.script('wss://45.55.10.9:51233', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('NFALLBACK', '45.55.10.9')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.client.connectCalls).toHaveLength(3);
+            expect(h.client.connectCalls.every((url) => url.startsWith('ws://'))).toBe(true);
+            expect(connectedNodesOf(h.health)).toBe(0);
+
+            await h.tick(1100);
+            expect(h.client.connectCalls).toContain('wss://45.55.10.9:51233');
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
     it('caps concurrent connect attempts at connectConcurrency and defers the rest while they hang', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
@@ -1011,11 +1061,9 @@ describe('stream supervisor', () => {
         }
     });
 
-    it('picks up the deferred candidates in later reconcile rounds, attempting each exactly once', async () => {
+    it('immediately refills freed connect slots and attempts each deferred candidate exactly once', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
-            // Five candidates, a cap of two, and every dial subscribes: each subscribed attempt leaves the
-            // connecting state and frees its slot, so the deferred candidates are admitted a cap at a time.
             const h = harness({ connectConcurrency: 2 });
             const candidates = fleetCandidates(5);
             for (const c of candidates) {
@@ -1025,26 +1073,16 @@ describe('stream supervisor', () => {
 
             await h.supervisor.start();
             await h.settle();
-            // First round: only the cap connects, the other three are deferred behind it.
-            expect(h.client.connectCalls).toHaveLength(2);
-            expect(connectedNodesOf(h.health)).toBe(2);
 
-            // Each later round admits up to the cap more of the deferred candidates: connect calls grow
-            // round by round until every candidate has been attempted.
-            await h.tick(100);
-            expect(h.client.connectCalls).toHaveLength(4);
-            expect(connectedNodesOf(h.health)).toBe(4);
-
-            await h.tick(100);
+            // Successful attempts free their two bounded slots and immediately admit the deferred fleet,
+            // without waiting for the next periodic reconcile tick.
             expect(h.client.connectCalls).toHaveLength(5);
             expect(connectedNodesOf(h.health)).toBe(5);
-
-            // Every due candidate was attempted exactly once: no starvation, no double-connect, even after
-            // further idle rounds.
-            await h.tick(300);
-            expect(h.client.connectCalls).toHaveLength(5);
             expect(new Set(h.client.connectCalls).size).toBe(5);
             expect([...h.client.connectCalls].sort()).toEqual(candidates.map((c) => `wss://${c.ip}:443`).sort());
+
+            await h.tick(300);
+            expect(h.client.connectCalls).toHaveLength(5);
 
             await h.supervisor.stop();
         } finally {
@@ -1449,6 +1487,7 @@ describe('stream supervisor', () => {
             expect(h.client.connections[0]?.closeCount).toBe(1);
             expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: null }]);
             expect(connectedNodesOf(h.health)).toBe(0);
+            expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
 
             await h.supervisor.stop();
         } finally {

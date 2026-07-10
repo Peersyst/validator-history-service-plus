@@ -72,6 +72,25 @@ interface CandidateEntry {
     lastGoodUrl: string | null;
 }
 
+type EndpointFailure = 'connect-failed' | 'subscribe-failed';
+
+interface SubscribedEndpoint {
+    readonly url: string;
+    readonly stream: ConnectedXrplStream;
+    activate(session: ActiveSession): void;
+    readonly pendingDisconnect: { reason: NodeConnectionCloseReason; closeCode: number | null } | null;
+}
+
+interface EndpointAttemptResult {
+    readonly endpoint: SubscribedEndpoint | null;
+    readonly failure: EndpointFailure | null;
+}
+
+// A pair avoids serial timeout multiplication without the legacy collector's unbounded socket storm.
+// The node-level concurrency limit still bounds aggregate fanout, and the loser is cancelled as soon
+// as one endpoint subscribes.
+const ENDPOINT_RACE_WIDTH = 2;
+
 // A lost close write is later self-healed when the next successful open closes the stale row.
 const SESSION_CLOSE_ATTEMPTS = 3;
 const SESSION_CLOSE_RETRY_DELAY_MS = 1_000;
@@ -201,17 +220,37 @@ export class StreamSupervisor implements Component {
 
         const nowMs = this.deps.now().getTime();
         let connecting = this.countByStateKind('connecting');
-        for (const entry of this.entries.values()) {
-            if (connecting >= this.deps.connectConcurrency) {
-                break;
+        let started = 0;
+        // Survey every never-attempted candidate before retries. A single insertion-ordered scan lets
+        // early cooldown entries repeatedly reclaim slots and starve later nodes in a large fleet.
+        for (const stateKind of ['idle', 'cooldown'] as const) {
+            for (const entry of this.entries.values()) {
+                if (connecting >= this.deps.connectConcurrency) break;
+                if (stateKind === 'idle') {
+                    if (entry.state.kind !== 'idle') continue;
+                } else if (entry.state.kind !== 'cooldown' || entry.state.nextAttemptAt > nowMs) {
+                    continue;
+                }
+                this.startAttempt(entry);
+                connecting++;
+                started++;
             }
-            const due =
-                entry.state.kind === 'idle' || (entry.state.kind === 'cooldown' && entry.state.nextAttemptAt <= nowMs);
-            if (!due) {
-                continue;
-            }
-            this.startAttempt(entry);
-            connecting++;
+            if (connecting >= this.deps.connectConcurrency) break;
+        }
+        if (started > 0) {
+            this.deps.logger.debug(
+                {
+                    module: 'streams',
+                    data: {
+                        candidates: this.entries.size,
+                        active: this.countByStateKind('active'),
+                        connecting,
+                        cooldown: this.countByStateKind('cooldown'),
+                        started,
+                    },
+                },
+                'stream reconcile admitted candidates',
+            );
         }
     }
 
@@ -237,49 +276,49 @@ export class StreamSupervisor implements Component {
             );
         });
         this.attempts.add(attempt);
-        void attempt.finally(() => this.attempts.delete(attempt));
+        void attempt.finally(() => {
+            this.attempts.delete(attempt);
+            // Refill the freed node slot immediately. Waiting for the periodic reconcile tick turns
+            // a large candidate fleet into slow fixed-size waves even when failures settle quickly.
+            this.reconcile();
+        });
     }
 
-    /** Try the last good endpoint first, then the configured fanout, serially, until one subscribes. */
+    /** Try the last good endpoint first, then race the configured fanout in bounded pairs. */
     private async runAttempt(entry: CandidateEntry, abort: AbortController, previousFailures: number): Promise<void> {
         const candidate = entry.candidate;
-        const fanout = candidateStreamUrls(candidate.ip, this.deps.endpointDefaults);
-        const urls =
-            entry.lastGoodUrl === null
-                ? fanout
-                : [entry.lastGoodUrl, ...fanout.filter((url) => url !== entry.lastGoodUrl)];
+        const prioritized = prioritizeStreamUrls(
+            candidateStreamUrls(candidate.ip, this.deps.endpointDefaults),
+            entry.lastGoodUrl,
+        );
+        // Survey the proven public WS endpoints across the whole fleet before spending timeout budgets
+        // on a complete per-node fanout. A failed node keeps the full ws/wss fallback on its retry.
+        const urls = previousFailures === 0 && entry.lastGoodUrl === null ? initialSurveyUrls(prioritized) : prioritized;
 
         let attemptedUrls = 0;
         let sawSubscribeStage = false;
-        for (const url of urls) {
-            if (abort.signal.aborted) {
-                return; // stop or candidate drop already cleaned up: schedule nothing further
-            }
-            attemptedUrls++;
-            const connected = await this.connectOne(entry, url, abort, previousFailures);
-            if (connected === 'subscribed') {
-                return;
-            }
-            if (connected === 'session-open-failed') {
-                // The socket was fine and the DB was not: dialing more URLs would not help.
-                this.enqueueDiagnostic(
-                    makeStreamConnectFailedEvent({
-                        observedAt: this.deps.now(),
-                        nodePublicKey: candidate.nodePublicKey,
-                        reason: 'session_open_failed',
-                        attemptedUrls,
-                    }),
-                );
-                this.enterCooldown(entry, abort, previousFailures + 1);
-                return;
-            }
-            if (connected === 'subscribe-failed') {
-                sawSubscribeStage = true;
-            }
-        }
-        if (abort.signal.aborted) {
+        for (let offset = 0; offset < urls.length; offset += ENDPOINT_RACE_WIDTH) {
+            if (abort.signal.aborted) return;
+            const batch = urls.slice(offset, offset + ENDPOINT_RACE_WIDTH);
+            attemptedUrls += batch.length;
+            const raced = await this.raceEndpointBatch(entry, batch, abort);
+            sawSubscribeStage ||= raced.sawSubscribeStage;
+            if (raced.endpoint === null) continue;
+
+            const activation = await this.activateEndpoint(entry, raced.endpoint, abort, previousFailures);
+            if (activation === 'active' || activation === 'cancelled') return;
+            this.enqueueDiagnostic(
+                makeStreamConnectFailedEvent({
+                    observedAt: this.deps.now(),
+                    nodePublicKey: candidate.nodePublicKey,
+                    reason: 'session_open_failed',
+                    attemptedUrls,
+                }),
+            );
+            this.enterCooldown(entry, abort, previousFailures + 1);
             return;
         }
+        if (abort.signal.aborted) return;
 
         this.enqueueDiagnostic(
             sawSubscribeStage
@@ -299,32 +338,65 @@ export class StreamSupervisor implements Component {
         this.enterCooldown(entry, abort, previousFailures + 1);
     }
 
-    private async connectOne(
+    private async raceEndpointBatch(
+        entry: CandidateEntry,
+        urls: readonly string[],
+        parentAbort: AbortController,
+    ): Promise<{ readonly endpoint: SubscribedEndpoint | null; readonly sawSubscribeStage: boolean }> {
+        const controllers = urls.map(() => new AbortController());
+        const abortChildren = () => controllers.forEach((controller) => controller.abort());
+        parentAbort.signal.addEventListener('abort', abortChildren, { once: true });
+        const pending = new Map(
+            urls.map((url, index) => [
+                index,
+                this.connectEndpoint(entry, url, controllers[index]!.signal).then((result) => ({ index, result })),
+            ]),
+        );
+        let winner: SubscribedEndpoint | null = null;
+        let sawSubscribeStage = false;
+        try {
+            while (pending.size > 0) {
+                const settled = await Promise.race(pending.values());
+                pending.delete(settled.index);
+                if (settled.result.endpoint !== null) {
+                    winner = settled.result.endpoint;
+                    controllers.forEach((controller, index) => {
+                        if (index !== settled.index) controller.abort();
+                    });
+                    break;
+                }
+                sawSubscribeStage ||= settled.result.failure === 'subscribe-failed';
+            }
+            const losers = await Promise.all(pending.values());
+            for (const loser of losers) {
+                if (loser.result.endpoint !== null) loser.result.endpoint.stream.close();
+                sawSubscribeStage ||= loser.result.failure === 'subscribe-failed';
+            }
+            return { endpoint: winner, sawSubscribeStage };
+        } finally {
+            parentAbort.signal.removeEventListener('abort', abortChildren);
+        }
+    }
+
+    private async connectEndpoint(
         entry: CandidateEntry,
         url: string,
-        abort: AbortController,
-        previousFailures: number,
-    ): Promise<'subscribed' | 'connect-failed' | 'subscribe-failed' | 'session-open-failed'> {
+        signal: AbortSignal,
+    ): Promise<EndpointAttemptResult> {
         const node = entry.candidate.nodePublicKey;
-        // Message dispatch is gated on the DB session insert: frames between subscribe success and
-        // insert success are ignored with a debug log only. A close or error landing in that same
-        // window is remembered and replayed after activation, so a socket that dies while the open
-        // is in flight cannot become a zombie active entry.
-        let activated = false;
         let session: ActiveSession | undefined;
         const pending: { disconnect: { reason: NodeConnectionCloseReason; closeCode: number | null } | null } = {
             disconnect: null,
         };
-
         try {
             const stream = await this.deps.client.connect({
                 url,
-                signal: abort.signal,
+                signal,
                 onSubscribed: () => {
                     this.deps.logger.debug({ module: 'streams', data: { node, url } }, 'stream subscribed');
                 },
                 onMessage: (json) => {
-                    if (!activated || session === undefined) {
+                    if (session === undefined) {
                         this.deps.logger.debug(
                             { module: 'streams', data: { node, url } },
                             'dropping stream message before session activation',
@@ -352,63 +424,86 @@ export class StreamSupervisor implements Component {
                     pending.disconnect ??= { reason: 'error', closeCode: null };
                 },
             });
-
-            if (abort.signal.aborted || this.entries.get(node) !== entry) {
-                // Stopped or dropped from the registry while subscribing: no session for this socket.
+            if (signal.aborted || this.entries.get(node) !== entry) {
                 stream.close();
-                return 'connect-failed';
+                return { endpoint: null, failure: 'connect-failed' };
             }
-
-            // DB session insert happens before the socket joins the active map, so a later
-            // disconnect always has a persisted session to close.
-            const opened = await this.deps.store.openConnectionSession({
-                nodePublicKey: node,
-                endpointUrl: url,
-                openedAt: this.deps.now(),
-            });
-            if (Result.isError(opened)) {
-                this.deps.logger.error(
-                    { module: 'streams', err: opened.error, data: { node, url } },
-                    'failed to open connection session, closing socket',
-                );
-                stream.close();
-                return 'session-open-failed';
-            }
-            if (abort.signal.aborted) {
-                // Stop or a registry drop raced the open: close the socket and the row it just
-                // inserted, because only stop() runs the bulk shutdown write.
-                stream.close();
-                void this.closeSessionWithRetries(node, opened.value.sessionId, 'close', null);
-                return 'connect-failed';
-            }
-            if (opened.value.supersededSessionId !== null) {
-                // A stale open row can only be a lost close write. Superseding it keeps reconnection alive.
-                this.deps.logger.warn(
-                    { module: 'streams', data: { node, supersededSessionId: opened.value.supersededSessionId } },
-                    'closed a stale open connection session as superseded',
-                );
-                this.enqueueDiagnostic(
-                    makeStreamSessionSupersededEvent({ observedAt: this.deps.now(), nodePublicKey: node }),
-                );
-            }
-
-            session = { sessionId: opened.value.sessionId, stream, endpointUrl: url };
-            entry.state = { kind: 'active', session, connectedAtMs: this.deps.now().getTime(), previousFailures };
-            entry.lastGoodUrl = url;
-            activated = true;
-            this.deps.health.setConnectedNodes(this.countByStateKind('active'));
-            this.enqueueDiagnostic(makeStreamSubscribedEvent({ observedAt: this.deps.now(), nodePublicKey: node }));
-            if (pending.disconnect !== null) {
-                // The socket died while the open was in flight: run the normal disconnect path now
-                // so the interval closes and the candidate cools down instead of going dark.
-                this.handleDisconnect(node, session, pending.disconnect.reason, pending.disconnect.closeCode);
-            }
-            return 'subscribed';
+            return {
+                endpoint: {
+                    url,
+                    stream,
+                    activate(activeSession) {
+                        session = activeSession;
+                    },
+                    get pendingDisconnect() {
+                        return pending.disconnect;
+                    },
+                },
+                failure: null,
+            };
         } catch (error: unknown) {
             const message = error instanceof Error ? error.message : String(error);
             this.deps.logger.debug({ module: 'streams', data: { node, url, error: message } }, 'endpoint failed');
-            return error instanceof StreamSubscribeError ? 'subscribe-failed' : 'connect-failed';
+            return {
+                endpoint: null,
+                failure: error instanceof StreamSubscribeError ? 'subscribe-failed' : 'connect-failed',
+            };
         }
+    }
+
+    private async activateEndpoint(
+        entry: CandidateEntry,
+        endpoint: SubscribedEndpoint,
+        abort: AbortController,
+        previousFailures: number,
+    ): Promise<'active' | 'cancelled' | 'session-open-failed'> {
+        const node = entry.candidate.nodePublicKey;
+        const { stream, url } = endpoint;
+        if (abort.signal.aborted || this.entries.get(node) !== entry) {
+            stream.close();
+            return 'cancelled';
+        }
+        const opened = await this.deps.store.openConnectionSession({
+            nodePublicKey: node,
+            endpointUrl: url,
+            openedAt: this.deps.now(),
+        });
+        if (Result.isError(opened)) {
+            this.deps.logger.error(
+                { module: 'streams', err: opened.error, data: { node, url } },
+                'failed to open connection session, closing socket',
+            );
+            stream.close();
+            return 'session-open-failed';
+        }
+        if (abort.signal.aborted || this.entries.get(node) !== entry) {
+            stream.close();
+            void this.closeSessionWithRetries(node, opened.value.sessionId, 'close', null);
+            return 'cancelled';
+        }
+        if (opened.value.supersededSessionId !== null) {
+            this.deps.logger.warn(
+                { module: 'streams', data: { node, supersededSessionId: opened.value.supersededSessionId } },
+                'closed a stale open connection session as superseded',
+            );
+            this.enqueueDiagnostic(makeStreamSessionSupersededEvent({ observedAt: this.deps.now(), nodePublicKey: node }));
+        }
+
+        const session = { sessionId: opened.value.sessionId, stream, endpointUrl: url };
+        endpoint.activate(session);
+        entry.state = { kind: 'active', session, connectedAtMs: this.deps.now().getTime(), previousFailures };
+        entry.lastGoodUrl = url;
+        this.deps.health.setConnectedNodes(this.countByStateKind('active'));
+        this.enqueueDiagnostic(makeStreamSubscribedEvent({ observedAt: this.deps.now(), nodePublicKey: node }));
+        if (endpoint.pendingDisconnect !== null) {
+            this.handleDisconnect(
+                node,
+                session,
+                endpoint.pendingDisconnect.reason,
+                endpoint.pendingDisconnect.closeCode,
+            );
+        }
+        return 'active';
     }
 
     /**
@@ -522,6 +617,38 @@ export class StreamSupervisor implements Component {
     private enqueueDiagnostic(fact: FactForTable<'collector_event'>): void {
         this.deps.writer.enqueue(fact);
     }
+}
+
+function initialSurveyUrls(urls: readonly string[]): readonly string[] {
+    const fastPorts = new Set([51233, 6006, 6005]);
+    const fast = urls.filter((url) => {
+        const parsed = new URL(url);
+        return parsed.protocol === 'ws:' && fastPorts.has(Number(parsed.port));
+    });
+    return fast.length > 0 ? fast : urls;
+}
+
+function prioritizeStreamUrls(urls: readonly string[], lastGoodUrl: string | null): readonly string[] {
+    const priorityByPort = new Map([
+        [51233, 0],
+        [6006, 1],
+        [6005, 2],
+    ]);
+    return urls
+        .map((url, index) => ({ url, index }))
+        .sort((a, b) => {
+            if (a.url === lastGoodUrl) return -1;
+            if (b.url === lastGoodUrl) return 1;
+            const aUrl = new URL(a.url);
+            const bUrl = new URL(b.url);
+            const aProtocol = aUrl.protocol === 'ws:' ? 0 : 1;
+            const bProtocol = bUrl.protocol === 'ws:' ? 0 : 1;
+            if (aProtocol !== bProtocol) return aProtocol - bProtocol;
+            const aPort = priorityByPort.get(Number(aUrl.port)) ?? 3;
+            const bPort = priorityByPort.get(Number(bUrl.port)) ?? 3;
+            return aPort - bPort || a.index - b.index;
+        })
+        .map(({ url }) => url);
 }
 
 // Unref'd so a detached close retry never holds the process open past shutdown.

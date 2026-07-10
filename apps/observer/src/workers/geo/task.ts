@@ -27,16 +27,38 @@ interface GeoTarget {
     readonly ip: string;
 }
 
+type GeoRefreshOutcome = 'completed' | 'empty' | 'failed' | 'cancelled';
+
+const STARTUP_RETRY_MS = 10 * 60_000;
+
 export function createGeoTask(deps: GeoTaskDeps): ScheduledTask {
+    let completedTargetRun = false;
+    let nextDueAtMs = 0;
     return {
         name: 'geo-refresh',
-        intervalMs: deps.intervalMs,
+        // Tick at the startup retry cadence until a post-crawl target set exists. After that, the
+        // closure gates work to the configured refresh interval while the cheap scheduler tick skips.
+        intervalMs: Math.min(deps.intervalMs, STARTUP_RETRY_MS),
         runOnStart: true,
-        run: (ctx) => runGeoRefresh(deps, ctx),
+        run: async (ctx) => {
+            const startedAtMs = deps.now().getTime();
+            if (startedAtMs < nextDueAtMs) return;
+            const outcome = await runGeoRefresh(deps, ctx);
+            if (outcome === 'cancelled') return;
+            if (outcome === 'completed') completedTargetRun = true;
+            const delayMs = completedTargetRun ? deps.intervalMs : STARTUP_RETRY_MS;
+            nextDueAtMs = startedAtMs + delayMs;
+            if (outcome === 'empty' && !completedTargetRun) {
+                deps.logger.debug(
+                    { module: 'geo', data: { retryInMs: delayMs } },
+                    'geo refresh found no startup targets, retry scheduled',
+                );
+            }
+        },
     };
 }
 
-async function runGeoRefresh(deps: GeoTaskDeps, ctx: TaskContext): Promise<void> {
+async function runGeoRefresh(deps: GeoTaskDeps, ctx: TaskContext): Promise<GeoRefreshOutcome> {
     const geoLookup = createRunCachedGeoLookup(deps.geoLookup);
     const now = deps.now();
     const stalenessCutoff = new Date(now.getTime() - deps.stalenessDays * MILLIS_PER_DAY);
@@ -44,7 +66,7 @@ async function runGeoRefresh(deps: GeoTaskDeps, ctx: TaskContext): Promise<void>
 
     const loaded = await deps.store.loadGeoTargets({ stalenessCutoff, recencyCutoff });
     if (ctx.signal.aborted) {
-        return;
+        return 'cancelled';
     }
     if (Result.isError(loaded)) {
         deps.logger.error(
@@ -58,7 +80,10 @@ async function runGeoRefresh(deps: GeoTaskDeps, ctx: TaskContext): Promise<void>
                 reason: GeoRefreshRejectedReason.loadFailed,
             }),
         );
-        return;
+        return 'failed';
+    }
+    if (loaded.value.length === 0) {
+        return 'empty';
     }
 
     const semaphore = createSemaphore(deps.concurrency);
@@ -73,6 +98,7 @@ async function runGeoRefresh(deps: GeoTaskDeps, ctx: TaskContext): Promise<void>
             }),
         ),
     );
+    return ctx.signal.aborted ? 'cancelled' : 'completed';
 }
 
 async function processGeoTarget(
