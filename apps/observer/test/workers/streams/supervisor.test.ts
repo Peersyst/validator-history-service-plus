@@ -1055,8 +1055,10 @@ describe('stream supervisor', () => {
             await h2.tick(200);
             expect(h2.client.connectCalls).toHaveLength(4);
 
-            // One aggregate failure event per completed attempt, decaying with the backoff.
-            expect(h2.eventsOf('stream_connect_failed')).toHaveLength(4);
+            // Failure events record only the backoff ramp (failures 1 and 2 here). Attempts 3 and 4
+            // run at the 4000ms cap: they still dial (connectCalls reached 4) but write no event,
+            // so a candidate with no public WebSocket cannot restate the same failure forever.
+            expect(h2.eventsOf('stream_connect_failed')).toHaveLength(2);
             expect(h2.eventsOf('stream_connect_failed')[0]).toMatchObject({
                 payload: { subject: 'NDOWN', reason: 'all_endpoints_failed', count: 1 },
             });
@@ -1562,6 +1564,51 @@ describe('stream supervisor', () => {
             await h.tick(1100);
             expect(h.client.connectCalls).toHaveLength(4);
             expect(h.eventsOf('stream_reconnect_scheduled')[2]).toMatchObject({ payload: { count: 1 } });
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('silences repeat failure events at the backoff cap and re-arms them after a stable session', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            // Four dial failures walk the backoff to its 4000ms cap, then the fifth attempt connects.
+            h.client.script(
+                'wss://45.55.10.1:443',
+                'connect-failed',
+                'connect-failed',
+                'connect-failed',
+                'connect-failed',
+                'ok',
+                'connect-failed',
+            );
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.client.connectCalls).toHaveLength(1); // failure 1: cooldown 1000ms, recorded
+            await h.tick(1100);
+            expect(h.client.connectCalls).toHaveLength(2); // failure 2: cooldown 2000ms, recorded
+            await h.tick(2100);
+            expect(h.client.connectCalls).toHaveLength(3); // failure 3: at the cap, silent
+            await h.tick(4100);
+            expect(h.client.connectCalls).toHaveLength(4); // failure 4: still dialing, still silent
+            await h.tick(4100);
+            expect(h.client.connectCalls).toHaveLength(5); // attempt 5 connects
+
+            // The retries at the cap kept dialing but only the ramp was recorded.
+            expect(h.eventsOf('stream_connect_failed')).toHaveLength(2);
+            expect(h.eventsOf('stream_subscribed')).toHaveLength(1);
+
+            // A stable session resets the failure streak, so the next failure starts a fresh ramp.
+            await h.tick(61000);
+            h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.tick(1100);
+            expect(h.client.connectCalls).toHaveLength(6);
+            expect(h.eventsOf('stream_connect_failed')).toHaveLength(3);
 
             await h.supervisor.stop();
         } finally {

@@ -2,6 +2,7 @@ import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq } from 'drizzle-orm';
 import {
     classifyManifestSequence,
+    nodePublicKeyToString,
     parseAmendmentId,
     parseLedgerHash,
     parseLedgerIndex,
@@ -681,6 +682,47 @@ describeDb('observer store', () => {
         expect(await h.db.select().from(node)).toHaveLength(1);
         expect(await h.db.select().from(nodeVersion)).toHaveLength(1);
         expect(await h.db.select().from(nodeState)).toHaveLength(1);
+    });
+
+    it('crawl store loads every anchored node public key', async () => {
+        const key = nodeKeyBytes(4);
+        await store.crawl.recordNodeObservations(
+            [
+                {
+                    publicKey: key,
+                    observedAt: new Date('2026-03-01T00:00:01.000Z'),
+                    direct: true,
+                    version: '2.0.0',
+                    serverState: 'full',
+                    oldestLedger: 100,
+                    newestLedger: 200,
+                    ledgerRanges: 1,
+                    ledgerCount: 101,
+                },
+            ],
+            [],
+        );
+
+        const loaded = await store.crawl.loadNodePublicKeys();
+
+        expect(Result.isOk(loaded)).toBe(true);
+        if (Result.isError(loaded)) {
+            throw new Error('expected node key load to succeed');
+        }
+        expect(loaded.value).toContain(nodePublicKeyToString(key));
+    });
+
+    it('crawl store wraps unexpected node-key load failures in a tagged error', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const loaded = await broken.crawl.loadNodePublicKeys();
+
+        expect(Result.isError(loaded)).toBe(true);
+        if (!Result.isError(loaded)) {
+            throw new Error('expected node key load to fail');
+        }
+        expect(loaded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'loadNodePublicKeys' });
     });
 
     it('crawl store wraps unexpected node-observation failures in a tagged error', async () => {

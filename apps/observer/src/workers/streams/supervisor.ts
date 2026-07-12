@@ -373,43 +373,58 @@ export class StreamSupervisor implements Component {
 
                 const activation = await this.activateEndpoint(entry, raced.endpoint, abort, previousFailures);
                 if (activation === 'active' || activation === 'cancelled') return;
-                this.enqueueDiagnostic(
-                    makeStreamConnectFailedEvent({
-                        observedAt: this.deps.now(),
-                        nodePublicKey: candidate.nodePublicKey,
-                        reason: 'session_open_failed',
-                        attemptedUrls,
-                    }),
-                );
+                if (this.shouldRecordAttemptFailure(previousFailures + 1)) {
+                    this.enqueueDiagnostic(
+                        makeStreamConnectFailedEvent({
+                            observedAt: this.deps.now(),
+                            nodePublicKey: candidate.nodePublicKey,
+                            reason: 'session_open_failed',
+                            attemptedUrls,
+                        }),
+                    );
+                }
                 this.enterCooldown(entry, abort, previousFailures + 1);
                 return;
             }
         }
         if (abort.signal.aborted) return;
 
-        this.enqueueDiagnostic(
-            lastIdentityReason !== null
-                ? makeStreamConnectFailedEvent({
-                      observedAt: this.deps.now(),
-                      nodePublicKey: candidate.nodePublicKey,
-                      reason: lastIdentityReason,
-                      attemptedUrls,
-                  })
-                : sawSubscribeStage
-                  ? makeStreamSubscribeFailedEvent({
-                        observedAt: this.deps.now(),
-                        nodePublicKey: candidate.nodePublicKey,
-                        reason: 'all_endpoints_failed',
-                        attemptedUrls,
-                    })
-                  : makeStreamConnectFailedEvent({
-                        observedAt: this.deps.now(),
-                        nodePublicKey: candidate.nodePublicKey,
-                        reason: 'all_endpoints_failed',
-                        attemptedUrls,
-                    }),
-        );
+        if (this.shouldRecordAttemptFailure(previousFailures + 1)) {
+            this.enqueueDiagnostic(
+                lastIdentityReason !== null
+                    ? makeStreamConnectFailedEvent({
+                          observedAt: this.deps.now(),
+                          nodePublicKey: candidate.nodePublicKey,
+                          reason: lastIdentityReason,
+                          attemptedUrls,
+                      })
+                    : sawSubscribeStage
+                      ? makeStreamSubscribeFailedEvent({
+                            observedAt: this.deps.now(),
+                            nodePublicKey: candidate.nodePublicKey,
+                            reason: 'all_endpoints_failed',
+                            attemptedUrls,
+                        })
+                      : makeStreamConnectFailedEvent({
+                            observedAt: this.deps.now(),
+                            nodePublicKey: candidate.nodePublicKey,
+                            reason: 'all_endpoints_failed',
+                            attemptedUrls,
+                        }),
+            );
+        }
         this.enterCooldown(entry, abort, previousFailures + 1);
+    }
+
+    /**
+     * Record attempt failures only while the cooldown is still ramping toward its cap. Most crawl
+     * candidates expose no public WebSocket endpoint, so a candidate parked at the capped cooldown
+     * fails identically forever; the ramp already recorded the transition into that state, and each
+     * further row would restate it. A success resets the streak, so any later regression starts a
+     * fresh ramp and is recorded again. Retries themselves continue at the cap regardless.
+     */
+    private shouldRecordAttemptFailure(consecutiveFailures: number): boolean {
+        return this.cooldownDelayMs(consecutiveFailures) < this.deps.attemptBackoffMaxMs;
     }
 
     private async raceEndpointBatch(

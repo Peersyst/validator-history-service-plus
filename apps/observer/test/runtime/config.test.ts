@@ -56,7 +56,7 @@ describe('config', () => {
         expect(config.rollupHourlyRetentionDays).toBe(7);
         expect(config.rollupDailyRetentionDays).toBe(0);
         expect(config.retentionDays).toBe(90);
-        expect(config.nodePeerListingRetentionDays).toBe(90);
+        expect(config.nodePeerListingRetentionDays).toBe(30);
         expect(config.retentionIntervalMs).toBe(86400000);
         expect(config.unlPublishers.map((publisher) => publisher.name)).toEqual(['Ripple', 'XRPLF']);
         expect(config.unlRefreshIntervalMs).toBe(3600000);

@@ -8,6 +8,7 @@ import {
 } from '@vhs-plus/xrpl';
 import { createAmendmentRefreshTask } from './workers/amendments/task.ts';
 import { createCrawlTask } from './workers/crawl/task.ts';
+import { createListedKeyGate } from './workers/crawl/listed-key-gate.ts';
 import { createIpwhoisGeoLookup } from './geo/geo-lookup.ts';
 import { createGeoTask } from './workers/geo/task.ts';
 import { ProbeSupervisor } from './workers/ping/supervisor.ts';
@@ -204,10 +205,27 @@ async function main(): Promise<void> {
         },
     });
 
+    // Listed-only keys must recur before they anchor: hubs list one-shot ephemeral identities from
+    // transient P2P tools, and the observer's own probe key is listed back by every probed node.
+    // The staging TTL spans several crawl cycles so a real node's second sighting always lands.
+    const listedKeyGate = createListedKeyGate({
+        loadKnownNodeKeys: async () => {
+            const known = await store.crawl.loadNodePublicKeys();
+            if (Result.isError(known)) {
+                throw known.error;
+            }
+            return known.value;
+        },
+        ownNodeKeys: [probeKeypair.nodePublicKeyBase58],
+        now,
+        stagingTtlMs: config.crawlIntervalMs * 5,
+    });
+
     scheduler.register(
         createCrawlTask({
             writer,
             store: store.crawl,
+            gate: listedKeyGate,
             fetchCrawl: crawlFetcher.fetchCrawl,
             seeds: config.crawlSeeds,
             intervalMs: config.crawlIntervalMs,

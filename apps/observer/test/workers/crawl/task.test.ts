@@ -10,6 +10,7 @@ import {
 import type { Fact } from '@vhs-plus/facts';
 import type { CrawlFetcher, DirectEndpoint, RawCrawl, StreamEndpointCandidate } from '@vhs-plus/xrpl';
 import { createCrawlTask } from '../../../src/workers/crawl/task.ts';
+import { createListedKeyGate, type ListedKeyGate } from '../../../src/workers/crawl/listed-key-gate.ts';
 import type { CrawlStore } from '../../../src/workers/crawl/store.ts';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
 import { silentLogger } from '../../support/logger.ts';
@@ -85,9 +86,15 @@ function recorder() {
     };
 }
 
+// Most tests exercise the crawl flow itself, so they bypass admission with a pass-through gate.
+const passThroughGate: ListedKeyGate = {
+    filterCrawlData: async (data) => ({ data, deferredKeys: 0, droppedOwnKeys: 0 }),
+};
+
 const baseDeps = (r: ReturnType<typeof recorder>, fetchCrawl: CrawlFetcher) => ({
     writer: r.writer,
     store: r.store,
+    gate: passThroughGate,
     fetchCrawl,
     normalizeKey: (raw: string) => raw as NodePublicKey,
     seeds: [{ host: 'seed', port: 51235 }],
@@ -377,6 +384,86 @@ describe('createCrawlTask', () => {
         );
 
         expect(r.calls).toEqual(['start', 'end:interrupted']);
+    });
+
+    it('withholds a first-sighting listed key from persistence and stream candidates, then admits it next crawl', async () => {
+        const r = recorder();
+        const snapshots: Array<readonly StreamEndpointCandidate[]> = [];
+        const withPeerGraph: CrawlFetcher = async (host) => {
+            const graph: Record<string, RawCrawl> = {
+                seed: {
+                    thisNode: server('S'),
+                    peers: [
+                        {
+                            publicKey: 'P',
+                            ip: '45.55.10.7',
+                            port: null,
+                            completeLedgers: '100-200',
+                            version: '2.0.0',
+                        },
+                    ],
+                },
+            };
+            const node = graph[host];
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
+        };
+        const task = createCrawlTask({
+            ...baseDeps(r, withPeerGraph),
+            gate: createListedKeyGate({
+                loadKnownNodeKeys: async () => [],
+                ownNodeKeys: [],
+                now,
+                stagingTtlMs: 600_000,
+            }),
+            onSuccessfulCrawl: (data) => {
+                snapshots.push([...data.streamCandidates]);
+            },
+        });
+
+        await task.run(ctx);
+        await task.run(ctx);
+
+        // First crawl: P is a lone first sighting, so neither persistence nor the registry sees it.
+        expect(r.peerListings[0]).toEqual([{ sourceNodePublicKey: 'S', listedNodePublicKeys: [], observedAt: now() }]);
+        expect(r.observations[0]).toMatchObject([{ publicKey: 'S', direct: true }]);
+        expect(snapshots[0]).toEqual([]);
+        // Second crawl: the recurring sighting admits P everywhere.
+        expect(r.peerListings[1]).toEqual([
+            { sourceNodePublicKey: 'S', listedNodePublicKeys: ['P'], observedAt: now() },
+        ]);
+        expect(snapshots[1]).toEqual([{ nodePublicKey: 'P', ip: '45.55.10.7', source: 'listed' }]);
+    });
+
+    it('never persists the observer\'s own probe key from a peer listing', async () => {
+        const r = recorder();
+        const withOwnKeyGraph: CrawlFetcher = async (host) => {
+            const graph: Record<string, RawCrawl> = {
+                seed: {
+                    thisNode: server('S'),
+                    peers: [
+                        { publicKey: 'OWN', ip: null, port: null, completeLedgers: null, version: null },
+                    ],
+                },
+            };
+            const node = graph[host];
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
+        };
+        const task = createCrawlTask({
+            ...baseDeps(r, withOwnKeyGraph),
+            gate: createListedKeyGate({
+                loadKnownNodeKeys: async () => [],
+                ownNodeKeys: ['OWN'],
+                now,
+                stagingTtlMs: 600_000,
+            }),
+        });
+
+        await task.run(ctx);
+        await task.run(ctx);
+
+        for (const listings of r.peerListings) {
+            expect(listings).toEqual([{ sourceNodePublicKey: 'S', listedNodePublicKeys: [], observedAt: now() }]);
+        }
     });
 
     it('throws a tagged store error when the crawl run cannot be closed', async () => {

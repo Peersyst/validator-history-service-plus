@@ -9,7 +9,10 @@ import type { Db } from '../db.ts';
 import { PostgresOperationFailedError, type ObserverStoreError } from '../errors.ts';
 import { finishCrawlRun, startCrawlRun } from '../repositories/crawl.ts';
 import { NodeEndpointChangeConflictError, type DirectCrawlEndpoint } from '../repositories/endpoints.ts';
-import { recordNodeObservations as recordNodeObservationRows } from '../repositories/nodes.ts';
+import {
+    loadNodePublicKeysSnapshot,
+    recordNodeObservations as recordNodeObservationRows,
+} from '../repositories/nodes.ts';
 import { runOp } from './op.ts';
 
 /** The crawl-facing Postgres write surface. */
@@ -28,6 +31,8 @@ export interface PostgresCrawlStore {
         directEndpoints: readonly DirectCrawlEndpoint[],
         peerListings?: readonly NodePeerListingSnapshot[],
     ): Promise<Result<void, ObserverStoreError | NodeEndpointChangeConflictError>>;
+    /** Boot-time seed for the listed-key admission gate: every anchored node public key. */
+    loadNodePublicKeys(): Promise<Result<readonly string[], ObserverStoreError>>;
 }
 
 /** Build the concrete Postgres adapter for the crawl worker seam. */
@@ -62,6 +67,10 @@ export function createPostgresCrawlStore(db: Db): PostgresCrawlStore {
                 }
                 return Result.err(new PostgresOperationFailedError({ operation: 'recordNodeObservations', cause }));
             }
+        },
+
+        loadNodePublicKeys() {
+            return runOp('loadNodePublicKeys', () => loadNodePublicKeysSnapshot(db));
         },
     };
 }

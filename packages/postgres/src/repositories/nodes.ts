@@ -310,6 +310,17 @@ export async function openNodeConnectionSession(
     });
 }
 
+// Public reads
+//
+/**
+ * Every anchored node public key. Seeds the crawl worker's listed-key admission gate at boot so a
+ * restart never re-defers keys that already have identity rows (and possibly open listing intervals).
+ */
+export async function loadNodePublicKeysSnapshot(db: Db): Promise<string[]> {
+    const rows = await db.select({ publicKey: node.publicKey }).from(node);
+    return rows.map((row) => row.publicKey);
+}
+
 // Private DB helpers
 //
 /** The latest persisted version per node carries its provenance so a listing cannot downgrade it. */

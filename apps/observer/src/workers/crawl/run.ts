@@ -10,6 +10,7 @@ import { crawl, type CrawlData, type CrawlFetcher, type CrawlSeed, type Normaliz
 import type { Logger } from '../../runtime/logger.ts';
 import type { TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
+import type { ListedKeyGate } from './listed-key-gate.ts';
 import type { CrawlStore } from './store.ts';
 
 export type SuccessfulCrawlHandler = (data: CrawlData) => void | Promise<void>;
@@ -18,6 +19,7 @@ export type SuccessfulCrawlHandler = (data: CrawlData) => void | Promise<void>;
 export interface RunCrawlDeps {
     readonly writer: FactWriter;
     readonly store: CrawlStore;
+    readonly gate: ListedKeyGate;
     readonly fetchCrawl: CrawlFetcher;
     readonly seeds: readonly CrawlSeed[];
     readonly concurrency: number;
@@ -90,7 +92,7 @@ export async function runCrawl(deps: RunCrawlDeps, ctx: TaskContext): Promise<vo
 
 async function runCrawlWork(deps: RunCrawlDeps, ctx: TaskContext, crawlId: CrawlRunId): Promise<CrawlData> {
     try {
-        const data = await crawl(deps.seeds, {
+        const walked = await crawl(deps.seeds, {
             fetchCrawl: deps.fetchCrawl,
             normalizeKey: deps.normalizeKey,
             now: deps.now,
@@ -99,6 +101,16 @@ async function runCrawlWork(deps: RunCrawlDeps, ctx: TaskContext, crawlId: Crawl
             ledgerRangeThreshold: deps.ledgerRangeThreshold,
             expectedNetworkId: deps.expectedNetworkId,
         });
+
+        // Admission-filter listed-only keys before anything downstream (persistence and the
+        // stream-candidate snapshot) can anchor a one-shot identity or the observer's own probe key.
+        const { data, deferredKeys, droppedOwnKeys } = await deps.gate.filterCrawlData(walked);
+        if (deferredKeys > 0 || droppedOwnKeys > 0) {
+            deps.logger.debug(
+                { module: 'crawler', data: { crawlId, deferredKeys, droppedOwnKeys } },
+                'deferred unconfirmed listed keys',
+            );
+        }
 
         const recorded = await deps.store.recordNodeObservations(
             data.observations,
