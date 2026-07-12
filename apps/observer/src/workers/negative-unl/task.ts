@@ -5,7 +5,11 @@ import {
     type LedgerIndex,
     type NegativeUnlSnapshotObservation,
 } from '@vhs-plus/domain';
-import { NegativeUnlReadRejectedReason, makeNegativeUnlReadRejectedEvent } from '@vhs-plus/facts';
+import {
+    NegativeUnlReadRejectedReason,
+    makeNegativeUnlReadRejectedEvent,
+    makeNegativeUnlRefreshSucceededEvent,
+} from '@vhs-plus/facts';
 import {
     collectPublicRpcResponses,
     fetchNegativeUnlRpc,
@@ -152,10 +156,17 @@ async function runNegativeUnlRefresh(
 
     const selected = chooseHighestLedgerCandidate(candidates);
     if (selected !== null) {
-        await recordSnapshot(deps, state, target, selected.url, {
-            ...selected.snapshot,
-            observedAt: deps.now(),
-        });
+        await recordSnapshot(
+            deps,
+            state,
+            target,
+            selected.url,
+            {
+                ...selected.snapshot,
+                observedAt: deps.now(),
+            },
+            ctx.signal,
+        );
         return;
     }
 
@@ -278,10 +289,17 @@ async function recordSnapshot(
     target: NegativeUnlRefreshTarget,
     url: string,
     snapshot: NegativeUnlSnapshotObservation,
+    signal: AbortSignal,
 ): Promise<void> {
     const ledgerIndex = ledgerIndexToNumber(snapshot.ledgerIndex);
 
+    if (signal.aborted) {
+        return;
+    }
     const written = await deps.store.recordNegativeUnlSnapshot(snapshot);
+    if (signal.aborted) {
+        return;
+    }
     if (Result.isError(written)) {
         deps.logger.error(
             {
@@ -306,6 +324,14 @@ async function recordSnapshot(
     deps.logger.info(
         { module: 'negative-unl', data: { ledgerIndex, entryCount: snapshot.entries.length } },
         'negative unl snapshot recorded',
+    );
+    deps.writer.enqueue(
+        makeNegativeUnlRefreshSucceededEvent({
+            observedAt: snapshot.observedAt,
+            subject: url,
+            ledgerIndex: snapshot.ledgerIndex,
+            count: snapshot.entries.length,
+        }),
     );
 }
 

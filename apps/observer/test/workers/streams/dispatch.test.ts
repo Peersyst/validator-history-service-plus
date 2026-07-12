@@ -99,6 +99,15 @@ function manifestQueueFullError(): WriterQueueFullError {
     return new WriterQueueFullError({ table: 'manifest', shape: 'changelog', queuedFacts: 1, maxBufferedFacts: 1 });
 }
 
+function ledgerBranchQueueFullError(): WriterQueueFullError {
+    return new WriterQueueFullError({
+        table: 'ledger_branch',
+        shape: 'changelog',
+        queuedFacts: 1,
+        maxBufferedFacts: 1,
+    });
+}
+
 function capturedSigningKeys(): SigningKeyResolverCache {
     const cache = new SigningKeyResolverCache();
     cache.seed([
@@ -211,12 +220,17 @@ describe('message dispatch', () => {
 
         // One ledger source advances index progress but cannot confirm or persist its hash.
         h.send('N1', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
         expect(health().ledgerStreamLastMsg).toBeNull();
 
         // The second independent source confirms the same branch and marks only the ledger stream fresh.
+        h.clock.ms += 1_000;
         h.send('N2', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+        const [ledgerBranch] = h.facts.filter((f) => f.table === 'ledger_branch');
+        // The live corroborated branch is enqueued immediately with a null parent; enrichment fills it later.
+        expect(ledgerBranch).toMatchObject({
+            payload: { firstCorroboratedAt: new Date(h.clock.ms), parentHash: null },
+        });
         expect(health().ledgerStreamLastMsg).not.toBeNull();
         expect(health().validationsStreamLastMsg).toBeNull();
         expect(health().manifestsStreamLastMsg).toBeNull();
@@ -231,6 +245,18 @@ describe('message dispatch', () => {
         h.send('N1', signedManifest);
         expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
         expect(health().manifestsStreamLastMsg).not.toBeNull();
+    });
+
+    it('keeps cross-node validation dispatch semantics when relays repeat one signing key', () => {
+        const h = dispatchHarness();
+        h.send('N1', capturedLedgerClosed);
+        h.send('N2', capturedLedgerClosed);
+
+        h.send('N1', capturedValidation);
+        h.send('N2', capturedValidation);
+
+        expect(h.facts.filter((fact) => fact.table === 'validation')).toHaveLength(1);
+        expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
     });
 
     it('ignores a non-fact stream message without producing facts or diagnostics', () => {
@@ -262,7 +288,7 @@ describe('message dispatch', () => {
         h.send('N1', { ...capturedValidation, ledger_index: '105307000' });
         h.send('N1', capturedValidation);
 
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
         expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
         expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
     });
@@ -295,7 +321,7 @@ describe('message dispatch', () => {
         // One connection advances index progress without confirming the ledger hash.
         const agreedIndex = capturedLedgerClosed.ledger_index;
         h.send('N1', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
 
         const validationAt = (index: number) => ({ ...capturedValidation, ledger_index: String(index) });
 
@@ -330,14 +356,36 @@ describe('message dispatch', () => {
     it('a single reporter initializes index progress without persisting an unconfirmed hash', () => {
         const h = dispatchHarness({ validationMaxLedgerLag: 256 });
 
-        // One source is sufficient for the validation window, but never for canonical hash persistence.
+        // One source is sufficient for the validation window, but never for branch corroboration.
         h.send('N1', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
         expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).toBeNull();
 
         // A validation at that agreed index clears the stale cutoff keyed on the initialized watermark.
         h.send('N1', capturedValidation);
         expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+    });
+
+    it('retries a corroborated branch after the writer initially rejects queue acceptance', () => {
+        const h = dispatchHarness();
+        h.send('N1', capturedLedgerClosed);
+        h.throwOnTableEnqueue('ledger_branch', ledgerBranchQueueFullError());
+
+        h.clock.ms += 1_000;
+        const firstCorroboratedAt = new Date(h.clock.ms);
+        h.send('N2', capturedLedgerClosed);
+        expect(h.facts.filter((fact) => fact.table === 'ledger_branch')).toHaveLength(0);
+        expect(h.errors).toHaveLength(1);
+        expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).toBeNull();
+
+        h.clock.ms += 1_000;
+        h.send('N3', capturedLedgerClosed);
+        expect(h.facts.filter((fact) => fact.table === 'ledger_branch')).toEqual([
+            expect.objectContaining({
+                payload: expect.objectContaining({ firstCorroboratedAt }),
+            }),
+        ]);
+        expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).not.toBeNull();
     });
 
     it('feeds accepted clock-safe ledger quorum updates to the agreed ledger state', () => {
@@ -400,18 +448,18 @@ describe('message dispatch', () => {
         // Both nodes report the index: with two reporters k = 2 and the watermark settles at the agreed index.
         h.send('N1', capturedLedgerClosed);
         h.send('N2', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(1);
 
         // A real stall then jump. The first far-future report is uncorroborated: no ledger fact, and the
         // watermark stays at the agreed index because the far value is only the single highest.
         const gap = capturedLedgerClosed.ledger_index + 5_000;
         h.send('N1', { ...capturedLedgerClosed, ledger_index: gap });
-        expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === gap)).toHaveLength(0);
+        expect(h.facts.filter((f) => f.table === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(0);
 
         // The second node corroborates the same far index: k = 2 is met, the far index becomes the second
         // highest, so the watermark advances and the ledger fact is written.
         h.send('N2', { ...capturedLedgerClosed, ledger_index: gap });
-        expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === gap)).toHaveLength(1);
+        expect(h.facts.filter((f) => f.table === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(1);
 
         // The watermark advanced past the old index, so a validation back at the old index is now stale.
         h.send('N1', capturedValidation);
@@ -444,7 +492,7 @@ describe('message dispatch', () => {
 
         // Initialize at the real index so a later bad index cannot be confused with first-message init.
         h.send('N1', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
 
         h.send('N1', { ...capturedLedgerClosed, ledger_index: capturedLedgerClosed.ledger_index + 0.5 });
         h.send('N1', { ...capturedLedgerClosed, ledger_index: -5 });
@@ -452,7 +500,7 @@ describe('message dispatch', () => {
         // A fractional or negative ledger_index is rejected at the parser boundary before the watermark
         // guard sees it, so neither produced a ledger fact and neither advanced the watermark. The reject
         // carries the parser reason keyed on the stream type.
-        expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
         const rejected = h.eventsOf('stream_message_rejected');
         expect(rejected).toHaveLength(2);
         expect(rejected[0]).toMatchObject({ payload: { subject: 'ledgerClosed', reason: 'invalid_ledger_index' } });

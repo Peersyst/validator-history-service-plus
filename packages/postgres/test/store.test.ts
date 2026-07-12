@@ -27,6 +27,8 @@ import {
     ledgerBranch,
     node,
     nodeConnectionSession,
+    nodeEndpoint,
+    nodeEndpointChange,
     nodeState,
     nodeVersion,
     amendment,
@@ -95,8 +97,8 @@ function validatorSigningKey(value: string) {
     return result.value;
 }
 
-function ledgerFact(payload: FactForTable<'ledger'>['payload']): FactForTable<'ledger'> {
-    return { table: 'ledger', payload };
+function ledgerFact(payload: FactForTable<'ledger_branch'>['payload']): FactForTable<'ledger_branch'> {
+    return { table: 'ledger_branch', payload };
 }
 
 function validationFact(payload: FactForTable<'validation'>['payload']): FactForTable<'validation'> {
@@ -228,16 +230,18 @@ describeDb('observer store', () => {
         }
     });
 
-    it('exposes a queued fact persistence seam for ledger closes', async () => {
+    it('exposes a queued fact persistence seam for corroborated ledger branches', async () => {
         const payload = {
             ledgerIndex: ledgerIndex(10),
             ledgerHash: ledgerHash('A'.repeat(64)),
             closeTime: new Date('2026-01-01T00:00:01.000Z'),
             txnCount: 3,
+            firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+            parentHash: null,
         };
 
-        await store.persistFactBatch({ table: 'ledger', facts: [ledgerFact(payload)] });
-        await store.persistFactBatch({ table: 'ledger', facts: [ledgerFact(payload)] });
+        await store.persistFactBatch({ table: 'ledger_branch', facts: [ledgerFact(payload)] });
+        await store.persistFactBatch({ table: 'ledger_branch', facts: [ledgerFact(payload)] });
 
         expect(await h.db.select().from(ledger)).toHaveLength(1);
         expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
@@ -245,18 +249,50 @@ describeDb('observer store', () => {
     });
 
     it('exposes a direct Result-safe ledger-backfill persistence seam', async () => {
-        const close = {
+        const branch = {
             ledgerIndex: ledgerIndex(10),
             ledgerHash: ledgerHash('A'.repeat(64)),
             closeTime: new Date('2026-01-01T00:00:01.000Z'),
             txnCount: 3,
+            firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+            parentHash: null,
         };
 
-        const result = await store.ledgerBackfill.recordLedgerCloses([close]);
+        const result = await store.ledgerBackfill.recordCorroboratedLedgerBranches([branch]);
 
         expect(Result.isOk(result)).toBe(true);
         expect(await h.db.select().from(ledger)).toHaveLength(1);
         expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
+    });
+
+    it('exposes Result-safe parent-enrichment read and fill seams', async () => {
+        const key = { ledgerIndex: ledgerIndex(10), ledgerHash: ledgerHash('A'.repeat(64)) };
+        await store.ledgerBackfill.recordCorroboratedLedgerBranches([
+            {
+                ...key,
+                closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                txnCount: 3,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+                parentHash: null,
+            },
+        ]);
+
+        const page = await store.ledgerBackfill.loadBranchesMissingParentHash({ after: null, through: null, limit: 100 });
+        expect(Result.isOk(page)).toBe(true);
+        if (Result.isOk(page)) {
+            expect(page.value.keys).toEqual([key]);
+        }
+
+        const fill = await store.ledgerBackfill.fillLedgerBranchParentHash({
+            key,
+            parentHash: ledgerHash('C'.repeat(64)),
+            observedAt: new Date('2026-01-01T01:00:00.000Z'),
+        });
+        expect(Result.isOk(fill)).toBe(true);
+        if (Result.isOk(fill)) {
+            expect(fill.value).toBe('filled');
+        }
+        expect(firstRow(await h.db.select().from(ledgerBranch)).parentHash).toBe('C'.repeat(64));
     });
 
     it('persists validation facts and creates validator anchors', async () => {
@@ -541,7 +577,6 @@ describeDb('observer store', () => {
         const row = firstRow(await h.db.select().from(negativeUnl));
         expect(row.validatorMasterKey).toBe(capturedMasterKey);
         expect(row.disabledFromIndex).toBe(100);
-        expect(row.disabledFromTime).toBeNull();
     });
 
     it('unl store wraps unexpected NegativeUNL snapshot failures in a tagged error', async () => {
@@ -674,6 +709,53 @@ describeDb('observer store', () => {
             throw new Error('expected record to fail');
         }
         expect(recorded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'recordNodeObservations' });
+    });
+
+    it('crawl store preserves a divergent endpoint-change key as a tagged conflict and rolls back', async () => {
+        const key = nodeKeyBytes(30);
+        const obs = (over: { observedAt: Date }) => ({
+            publicKey: key,
+            direct: true as const,
+            version: '2.0.0',
+            serverState: 'full',
+            oldestLedger: 100,
+            newestLedger: 200,
+            ledgerRanges: 1,
+            ledgerCount: 101,
+            ...over,
+        });
+        const t1 = new Date('2026-03-01T00:00:01.000Z');
+        const t2 = new Date('2026-03-01T00:00:02.000Z');
+
+        const first = await store.crawl.recordNodeObservations(
+            [obs({ observedAt: t1 })],
+            [{ nodePublicKey: key, ip: '1.1.1.1', peerPort: 2459 }],
+        );
+        if (Result.isError(first)) throw first.error;
+        // A real move to 2.2.2.2 appends the (node, t2) change row and updates the current endpoint.
+        const moved = await store.crawl.recordNodeObservations(
+            [obs({ observedAt: t2 })],
+            [{ nodePublicKey: key, ip: '2.2.2.2', peerPort: 2459 }],
+        );
+        if (Result.isError(moved)) throw moved.error;
+
+        // A different move (now to 3.3.3.3) at the SAME changed_at t2 is a genuine conflict, not a replay.
+        const conflict = await store.crawl.recordNodeObservations(
+            [obs({ observedAt: t2 })],
+            [{ nodePublicKey: key, ip: '3.3.3.3', peerPort: 2459 }],
+        );
+        expect(Result.isError(conflict)).toBe(true);
+        if (!Result.isError(conflict)) {
+            throw new Error('expected a node endpoint change conflict');
+        }
+        expect(conflict.error).toMatchObject({ _tag: 'NodeEndpointChangeConflict' });
+
+        // The conflicting write rolled back: current endpoint stays 2.2.2.2 and only the one change row exists.
+        const endpointRow = firstRow(await h.db.select().from(nodeEndpoint));
+        expect(endpointRow.ip).toBe('2.2.2.2');
+        const changeRows = await h.db.select().from(nodeEndpointChange);
+        expect(changeRows).toHaveLength(1);
+        expect(firstRow(changeRows)).toMatchObject({ previousIp: '1.1.1.1', newIp: '2.2.2.2' });
     });
 
     it('geo store wraps unexpected recordNodeGeo failures in a tagged error', async () => {
@@ -877,7 +959,10 @@ describeDb('observer store', () => {
         const broken = createPostgresStore(h.connectionString);
         await broken.close();
 
-        const result = await broken.compaction.runValidationCompaction({ hotWindowLedgers: 512 });
+        const result = await broken.compaction.runValidationCompaction({
+            hotWindowLedgers: 512,
+            configuredPublisherMasterKeys: [publisherKey(publisherIdValue)],
+        });
 
         expect(Result.isError(result)).toBe(true);
         if (!Result.isError(result)) {
@@ -892,7 +977,6 @@ describeDb('observer store', () => {
     it('retention store wraps a successful prune pass in a Result.ok of per-table outcomes', async () => {
         const result = await store.retention.pruneExpired({
             retention: 90,
-            nodeCoverage: 90,
             nodePeerListing: 90,
             hourly: 90,
             daily: 90,
@@ -903,10 +987,12 @@ describeDb('observer store', () => {
             throw result.error;
         }
         // Nothing to prune on the freshly truncated store, so every table reports zero deletions, and the
-        // registry covers the operational tables that previously grew unbounded.
+        // registry covers the operational tables that previously grew unbounded. node_coverage is current
+        // state (not history) and no longer in the retention registry.
         expect(result.value.every((outcome) => outcome.deleted === 0)).toBe(true);
         expect(result.value.map((outcome) => outcome.label)).toEqual(
-            expect.arrayContaining(['ledger', 'crawl_run', 'node_connection_session', 'node_coverage']),
+            expect.arrayContaining(['ledger_branch', 'crawl_run', 'node_connection_session']),
         );
+        expect(result.value.map((outcome) => outcome.label)).not.toContain('node_coverage');
     });
 });

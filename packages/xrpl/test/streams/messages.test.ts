@@ -1,5 +1,11 @@
 import { describe, expect, it } from '@jest/globals';
-import { parseStreamMessage } from '../../src/streams/messages.ts';
+import { parseValidatorSigningPublicKey } from '@vhs-plus/domain';
+import { encodeNodePublic } from 'ripple-address-codec';
+import {
+    createStreamMessageParser,
+    createStreamMessageParserWithSigningKeyParser,
+    parseStreamMessage,
+} from '../../src/streams/messages.ts';
 import { MAX_RIPPLE_TIME_SECONDS } from '../../src/time.ts';
 import {
     documentedShapeManifest,
@@ -11,7 +17,127 @@ import {
     subscribeSuccessResponse,
 } from './fixtures.ts';
 
+function createRecordingStreamMessageParser() {
+    const signingKeyParseCounts = new Map<string, number>();
+    const parse = createStreamMessageParserWithSigningKeyParser((input) => {
+        if (typeof input === 'string') {
+            signingKeyParseCounts.set(input, (signingKeyParseCounts.get(input) ?? 0) + 1);
+        }
+        return parseValidatorSigningPublicKey(input);
+    });
+
+    return {
+        parse,
+        parseCountFor: (signingKey: string): number => signingKeyParseCounts.get(signingKey) ?? 0,
+    };
+}
+
+function generateSigningKeys(count: number): readonly string[] {
+    return Array.from({ length: count }, (_, index) => {
+        const bytes = Buffer.alloc(33);
+        bytes[0] = 0x02;
+        bytes.writeUInt32BE(index, 29);
+        return encodeNodePublic(bytes);
+    });
+}
+
 describe('parseStreamMessage', () => {
+    it('preserves stateless parser results for captured and rejected stream messages', () => {
+        const parseWithCache = createStreamMessageParser();
+        const messages: readonly unknown[] = [
+            fullValidation,
+            partialValidation,
+            noMasterKeyValidation,
+            ledgerClosed,
+            documentedShapeManifest,
+            subscribeSuccessResponse,
+            { ...fullValidation, validation_public_key: 'not-a-validator-key' },
+            { ...fullValidation, ledger_index: 'not-a-number' },
+            'not-json-object',
+        ];
+
+        for (const message of messages) {
+            expect(parseWithCache(message)).toEqual(parseStreamMessage(message));
+        }
+    });
+
+    it('parses each message independently when a canonical signing key is repeated', () => {
+        const { parse, parseCountFor } = createRecordingStreamMessageParser();
+
+        expect(parse(fullValidation)).toEqual(parseStreamMessage(fullValidation));
+        expect(
+            parse({
+                ...fullValidation,
+                ledger_hash: partialValidation.ledger_hash,
+                ledger_index: partialValidation.ledger_index,
+                full: false,
+            }),
+        ).toEqual(
+            parseStreamMessage({
+                ...fullValidation,
+                ledger_hash: partialValidation.ledger_hash,
+                ledger_index: partialValidation.ledger_index,
+                full: false,
+            }),
+        );
+        expect(parseCountFor(fullValidation.validation_public_key)).toBe(1);
+    });
+
+    it('keeps repeated invalid signing-key rejections stable', () => {
+        const { parse, parseCountFor } = createRecordingStreamMessageParser();
+        const invalidValidation = { ...fullValidation, validation_public_key: 'not-a-validator-key' };
+        const rejection = {
+            kind: 'rejected',
+            reason: 'invalid_validation_public_key',
+            streamType: 'validationReceived',
+        } as const;
+
+        expect(parse(invalidValidation)).toEqual(rejection);
+        expect(parse(invalidValidation)).toEqual(rejection);
+        expect(parseCountFor(invalidValidation.validation_public_key)).toBe(2);
+    });
+
+    it('remains correct after more distinct signing keys than the bounded cache can retain', () => {
+        const { parse, parseCountFor } = createRecordingStreamMessageParser();
+        const signingKeys = generateSigningKeys(1025);
+
+        for (const validationPublicKey of signingKeys) {
+            const result = parse({ ...fullValidation, validation_public_key: validationPublicKey });
+            expect(result.kind).toBe('message');
+        }
+
+        const firstSigningKey = signingKeys[0];
+        if (firstSigningKey === undefined) {
+            throw new Error('expected generated signing keys');
+        }
+        const firstAgain = { ...fullValidation, validation_public_key: firstSigningKey };
+        expect(parseCountFor(firstSigningKey)).toBe(1);
+        expect(parse(firstAgain)).toEqual(parseStreamMessage(firstAgain));
+        expect(parseCountFor(firstSigningKey)).toBe(2);
+    });
+
+    it('retains a recently hit signing key when LRU insertion evicts an older key', () => {
+        const { parse, parseCountFor } = createRecordingStreamMessageParser();
+        const signingKeys = generateSigningKeys(1025);
+        const recentlyHitKey = signingKeys[0];
+        const oldestKey = signingKeys[1];
+        const newKey = signingKeys[1024];
+        if (recentlyHitKey === undefined || oldestKey === undefined || newKey === undefined) {
+            throw new Error('expected generated signing keys');
+        }
+
+        for (const validationPublicKey of signingKeys.slice(0, 1024)) {
+            parse({ ...fullValidation, validation_public_key: validationPublicKey });
+        }
+        parse({ ...fullValidation, validation_public_key: recentlyHitKey });
+        parse({ ...fullValidation, validation_public_key: newKey });
+        parse({ ...fullValidation, validation_public_key: recentlyHitKey });
+        parse({ ...fullValidation, validation_public_key: oldestKey });
+
+        expect(parseCountFor(recentlyHitKey)).toBe(1);
+        expect(parseCountFor(oldestKey)).toBe(2);
+    });
+
     it('parses a captured full validation, coercing the decimal-string ledger_index', () => {
         const result = parseStreamMessage(fullValidation);
         if (result.kind !== 'message' || result.message.type !== 'validation') {
@@ -168,7 +294,10 @@ describe('parseStreamMessage', () => {
 
     it('rejects a blobless revocation claim that carries a signing key', () => {
         expect(
-            parseStreamMessage({ ...documentedShapeRevocationManifest, signing_key: documentedShapeManifest.signing_key }),
+            parseStreamMessage({
+                ...documentedShapeRevocationManifest,
+                signing_key: documentedShapeManifest.signing_key,
+            }),
         ).toEqual({
             kind: 'rejected',
             reason: 'invalid_signing_key',

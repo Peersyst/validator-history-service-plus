@@ -6,7 +6,8 @@ import { node } from './nodes.ts';
 // The single sanctioned derived-data exception. Raw validations are dropped by partition retention,
 // so the per-validator opportunity classification survives as decomposable counts. Missed and
 // agreement remain derived: missed = opportunity_count - signed_in_window, agreement is their ratio.
-// Arrival buckets classify the first canonical full validation for each validator/ledger opportunity.
+// Arrival buckets classify the lowest branch-relative latency among full validations matching any
+// corroborated branch for each validator/ledger candidate.
 export const validationRollupHourly = pgTable(
     'validation_rollup_hourly',
     {
@@ -16,11 +17,12 @@ export const validationRollupHourly = pgTable(
         hourStart: timestamp('hour_start', { withTimezone: true }).notNull(),
         opportunityCount: integer('opportunity_count').notNull(),
         signedInWindow: integer('signed_in_window').notNull(),
+        fullInWindowObserved: integer('full_in_window_observed').notNull(),
         lateFullOnly: integer('late_full_only').notNull(),
         partialOnly: integer('partial_only').notNull(),
-        canonicalFullObserved: integer('canonical_full_observed').notNull(),
-        canonicalPartialOnlyObserved: integer('canonical_partial_only_observed').notNull(),
-        divergent: integer('divergent').notNull(),
+        confirmedFullObserved: integer('confirmed_full_observed').notNull(),
+        unconfirmedFullObserved: integer('unconfirmed_full_observed').notNull(),
+        validationObserved: integer('validation_observed').notNull(),
         arrLt500ms: integer('arr_lt_500ms').notNull(),
         arrLt1s: integer('arr_lt_1s').notNull(),
         arrLt2s: integer('arr_lt_2s').notNull(),
@@ -34,11 +36,11 @@ export const validationRollupHourly = pgTable(
         index('validation_rollup_hourly_hour_brin').using('brin', t.hourStart),
         check(
             'validation_rollup_hourly_counts_nonneg',
-            sql`${t.opportunityCount} >= 0 and ${t.signedInWindow} >= 0 and ${t.lateFullOnly} >= 0 and ${t.partialOnly} >= 0 and ${t.canonicalFullObserved} >= 0 and ${t.canonicalPartialOnlyObserved} >= 0 and ${t.divergent} >= 0 and ${t.arrLt500ms} >= 0 and ${t.arrLt1s} >= 0 and ${t.arrLt2s} >= 0 and ${t.arrLt4s} >= 0 and ${t.arrLt8s} >= 0 and ${t.arrLt30s} >= 0 and ${t.arrGte30s} >= 0`,
+            sql`${t.opportunityCount} >= 0 and ${t.signedInWindow} >= 0 and ${t.fullInWindowObserved} >= 0 and ${t.lateFullOnly} >= 0 and ${t.partialOnly} >= 0 and ${t.confirmedFullObserved} >= 0 and ${t.unconfirmedFullObserved} >= 0 and ${t.validationObserved} >= 0 and ${t.arrLt500ms} >= 0 and ${t.arrLt1s} >= 0 and ${t.arrLt2s} >= 0 and ${t.arrLt4s} >= 0 and ${t.arrLt8s} >= 0 and ${t.arrLt30s} >= 0 and ${t.arrGte30s} >= 0`,
         ),
         check(
             'validation_rollup_hourly_classification_consistent',
-            sql`${t.canonicalFullObserved} = ${t.signedInWindow} + ${t.lateFullOnly} and ${t.canonicalFullObserved} + ${t.partialOnly} <= ${t.opportunityCount} and ${t.canonicalFullObserved} + ${t.canonicalPartialOnlyObserved} <= ${t.opportunityCount} and ${t.divergent} <= ${t.opportunityCount} and ${t.arrLt500ms} + ${t.arrLt1s} + ${t.arrLt2s} + ${t.arrLt4s} + ${t.arrLt8s} + ${t.arrLt30s} + ${t.arrGte30s} = ${t.canonicalFullObserved}`,
+            sql`${t.signedInWindow} <= ${t.opportunityCount} and ${t.signedInWindow} <= ${t.fullInWindowObserved} and ${t.confirmedFullObserved} = ${t.fullInWindowObserved} + ${t.lateFullOnly} and ${t.confirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved} and ${t.unconfirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved} and ${t.validationObserved} <= ${t.confirmedFullObserved} + ${t.unconfirmedFullObserved} + ${t.partialOnly} and ${t.arrLt500ms} + ${t.arrLt1s} + ${t.arrLt2s} + ${t.arrLt4s} + ${t.arrLt8s} + ${t.arrLt30s} + ${t.arrGte30s} = ${t.confirmedFullObserved}`,
         ),
     ],
 );
@@ -54,11 +56,12 @@ export const validationRollupDaily = pgTable(
         dayStart: timestamp('day_start', { withTimezone: true }).notNull(),
         opportunityCount: integer('opportunity_count').notNull(),
         signedInWindow: integer('signed_in_window').notNull(),
+        fullInWindowObserved: integer('full_in_window_observed').notNull(),
         lateFullOnly: integer('late_full_only').notNull(),
         partialOnly: integer('partial_only').notNull(),
-        canonicalFullObserved: integer('canonical_full_observed').notNull(),
-        canonicalPartialOnlyObserved: integer('canonical_partial_only_observed').notNull(),
-        divergent: integer('divergent').notNull(),
+        confirmedFullObserved: integer('confirmed_full_observed').notNull(),
+        unconfirmedFullObserved: integer('unconfirmed_full_observed').notNull(),
+        validationObserved: integer('validation_observed').notNull(),
         arrLt500ms: integer('arr_lt_500ms').notNull(),
         arrLt1s: integer('arr_lt_1s').notNull(),
         arrLt2s: integer('arr_lt_2s').notNull(),
@@ -72,11 +75,11 @@ export const validationRollupDaily = pgTable(
         index('validation_rollup_daily_day_brin').using('brin', t.dayStart),
         check(
             'validation_rollup_daily_counts_nonneg',
-            sql`${t.opportunityCount} >= 0 and ${t.signedInWindow} >= 0 and ${t.lateFullOnly} >= 0 and ${t.partialOnly} >= 0 and ${t.canonicalFullObserved} >= 0 and ${t.canonicalPartialOnlyObserved} >= 0 and ${t.divergent} >= 0 and ${t.arrLt500ms} >= 0 and ${t.arrLt1s} >= 0 and ${t.arrLt2s} >= 0 and ${t.arrLt4s} >= 0 and ${t.arrLt8s} >= 0 and ${t.arrLt30s} >= 0 and ${t.arrGte30s} >= 0`,
+            sql`${t.opportunityCount} >= 0 and ${t.signedInWindow} >= 0 and ${t.fullInWindowObserved} >= 0 and ${t.lateFullOnly} >= 0 and ${t.partialOnly} >= 0 and ${t.confirmedFullObserved} >= 0 and ${t.unconfirmedFullObserved} >= 0 and ${t.validationObserved} >= 0 and ${t.arrLt500ms} >= 0 and ${t.arrLt1s} >= 0 and ${t.arrLt2s} >= 0 and ${t.arrLt4s} >= 0 and ${t.arrLt8s} >= 0 and ${t.arrLt30s} >= 0 and ${t.arrGte30s} >= 0`,
         ),
         check(
             'validation_rollup_daily_classification_consistent',
-            sql`${t.canonicalFullObserved} = ${t.signedInWindow} + ${t.lateFullOnly} and ${t.canonicalFullObserved} + ${t.partialOnly} <= ${t.opportunityCount} and ${t.canonicalFullObserved} + ${t.canonicalPartialOnlyObserved} <= ${t.opportunityCount} and ${t.divergent} <= ${t.opportunityCount} and ${t.arrLt500ms} + ${t.arrLt1s} + ${t.arrLt2s} + ${t.arrLt4s} + ${t.arrLt8s} + ${t.arrLt30s} + ${t.arrGte30s} = ${t.canonicalFullObserved}`,
+            sql`${t.signedInWindow} <= ${t.opportunityCount} and ${t.signedInWindow} <= ${t.fullInWindowObserved} and ${t.confirmedFullObserved} = ${t.fullInWindowObserved} + ${t.lateFullOnly} and ${t.confirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved} and ${t.unconfirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved} and ${t.validationObserved} <= ${t.confirmedFullObserved} + ${t.unconfirmedFullObserved} + ${t.partialOnly} and ${t.arrLt500ms} + ${t.arrLt1s} + ${t.arrLt2s} + ${t.arrLt4s} + ${t.arrLt8s} + ${t.arrLt30s} + ${t.arrGte30s} = ${t.confirmedFullObserved}`,
         ),
     ],
 );
@@ -118,10 +121,7 @@ export const nodeProbeRollupHourly = pgTable(
             'node_probe_rollup_hourly_buckets_match_successes',
             sql`${t.rttLt10ms} + ${t.rttLt25ms} + ${t.rttLt50ms} + ${t.rttLt100ms} + ${t.rttLt250ms} + ${t.rttLt500ms} + ${t.rttLt1s} + ${t.rttGte1s} = ${t.successCount}`,
         ),
-        check(
-            'node_probe_rollup_hourly_zero_success_rtt_sum',
-            sql`${t.successCount} <> 0 or ${t.sumRttMs} = 0`,
-        ),
+        check('node_probe_rollup_hourly_zero_success_rtt_sum', sql`${t.successCount} <> 0 or ${t.sumRttMs} = 0`),
     ],
 );
 
@@ -160,9 +160,6 @@ export const nodeProbeRollupDaily = pgTable(
             'node_probe_rollup_daily_buckets_match_successes',
             sql`${t.rttLt10ms} + ${t.rttLt25ms} + ${t.rttLt50ms} + ${t.rttLt100ms} + ${t.rttLt250ms} + ${t.rttLt500ms} + ${t.rttLt1s} + ${t.rttGte1s} = ${t.successCount}`,
         ),
-        check(
-            'node_probe_rollup_daily_zero_success_rtt_sum',
-            sql`${t.successCount} <> 0 or ${t.sumRttMs} = 0`,
-        ),
+        check('node_probe_rollup_daily_zero_success_rtt_sum', sql`${t.successCount} <> 0 or ${t.sumRttMs} = 0`),
     ],
 );

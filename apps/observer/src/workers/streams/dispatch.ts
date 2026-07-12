@@ -5,11 +5,11 @@ import {
     makeStreamValidationRejectedEvent,
     type FactForTable,
 } from '@vhs-plus/facts';
-import { parseStreamMessage, type StreamName, type XrplStreamMessage } from '@vhs-plus/xrpl';
+import { createStreamMessageParser, type StreamName, type XrplStreamMessage } from '@vhs-plus/xrpl';
 import type { AgreedLedgerReporter } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/writer.ts';
-import { streamMessageToFacts, type ValidationVerifier } from './facts.ts';
+import { streamLedgerMessageToClose, streamMessageToFacts, type ValidationVerifier } from './facts.ts';
 import type { ManifestBackfill, SigningKeyResolver } from './identity.ts';
 import type { StreamHealth } from './health.ts';
 import type { ValidationDeduper } from './deduper.ts';
@@ -45,9 +45,11 @@ export interface MessageDispatch {
  * teardown stay in the supervisor; this module never touches sockets, sessions, or the entries map.
  */
 export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatch {
-    // Build the fact list from one stream message. The ledger branch never reads verifyValidation
-    // (only the validation branch does), so sharing the full arg set changes no behavior.
-    function toFacts(message: XrplStreamMessage, arrivalTime: Date) {
+    const parseStreamMessage = createStreamMessageParser();
+
+    // Build the fact list from validation or manifest messages. Ledger closes stay normalized XRPL data
+    // until dispatch observes their branch cross the independent-source threshold.
+    function toFacts(message: Exclude<XrplStreamMessage, { readonly type: 'ledger' }>, arrivalTime: Date) {
         return streamMessageToFacts({
             message,
             arrivalTime,
@@ -150,62 +152,68 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
         }
         const ledgerIndex: number = parsed.value;
 
-        const facts = toFacts(message, arrivalTime);
+        const conversion = streamLedgerMessageToClose({
+            message,
+            arrivalTime,
+            expectedNetworkId: deps.expectedNetworkId,
+            logger: deps.logger,
+        });
+        if (conversion.kind === 'rejected') {
+            enqueueDiagnostic(conversion.fact);
+            return;
+        }
 
-        const ledgerFact = facts.find(
-            (fact): fact is FactForTable<'ledger'> => fact.table === 'ledger',
-        );
-        let branchConfirmed = false;
-
-        // A ledger fact means the message passed network-id and hash validation. Only then does this
-        // node's report count toward index progress and hash quorum. The far-future
+        // A normalized ledger close passed network-id and hash validation. Only then does this node's
+        // report count toward index progress and hash quorum. The far-future
         // signal is checked before the report overwrites the node's prior entry; the agreed index read
         // here is still the pre-report value the warn line quotes. A network-id or hash rejection produces
-        // only a diagnostic, which still flows unconditionally below.
-        if (ledgerFact !== undefined) {
-            if (deps.ledgerQuorum.shouldWarnFarFuture(node, ledgerIndex)) {
-                deps.logger.warn(
-                    {
-                        module: 'streams',
-                        data: {
-                            node,
-                            index: ledgerIndex,
-                            agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
-                        },
+        // only a diagnostic and returned above.
+        if (deps.ledgerQuorum.shouldWarnFarFuture(node, ledgerIndex)) {
+            deps.logger.warn(
+                {
+                    module: 'streams',
+                    data: {
+                        node,
+                        index: ledgerIndex,
+                        agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
                     },
-                    'stream ledger far past agreed ledger index from a single node',
-                );
-            }
-            branchConfirmed = deps.ledgerQuorum.report(node, {
-                ledgerIndex: ledgerFact.payload.ledgerIndex,
-                ledgerHash: ledgerFact.payload.ledgerHash,
+                },
+                'stream ledger far past agreed ledger index from a single node',
+            );
+        }
+        const ledgerReport = {
+            ledgerIndex: conversion.close.ledgerIndex,
+            ledgerHash: conversion.close.ledgerHash,
+            observedAt: arrivalTime,
+        };
+        const branchCorroborated = deps.ledgerQuorum.report(node, ledgerReport);
+        const clockSafeAgreedLedgerIndex = deps.ledgerQuorum.clockSafeAgreedLedgerIndex();
+        if (clockSafeAgreedLedgerIndex !== null) {
+            deps.agreedLedger.reportAgreedLedger({
+                ledgerIndex: clockSafeAgreedLedgerIndex,
+                observedAt: arrivalTime,
             });
-            const clockSafeAgreedLedgerIndex = deps.ledgerQuorum.clockSafeAgreedLedgerIndex();
-            if (clockSafeAgreedLedgerIndex !== null) {
-                deps.agreedLedger.reportAgreedLedger({
-                    ledgerIndex: clockSafeAgreedLedgerIndex,
-                    observedAt: arrivalTime,
-                });
-            }
         }
 
-        // Every non-ledger fact (rejection diagnostics) is enqueued unconditionally. The ledger fact is
-        // persisted only on the first transition where this exact index/hash branch reaches quorum.
-        // Freshness marks the ledger stream only when a confirmed branch was actually enqueued.
-        let ledgerFactEnqueued = false;
-        for (const fact of facts) {
-            if (fact.table === 'ledger') {
-                if (branchConfirmed) {
-                    deps.writer.enqueue(fact);
-                    ledgerFactEnqueued = true;
-                }
-                continue;
-            }
-            deps.writer.enqueue(fact);
+        if (!branchCorroborated) return;
+
+        // Promotion happens only on the threshold transition, so the observer timestamp cannot be
+        // confused with an uncorroborated source report's arrival time.
+        try {
+            deps.writer.enqueue({
+                table: 'ledger_branch',
+                payload: {
+                    ...conversion.close,
+                    firstCorroboratedAt: deps.ledgerQuorum.firstCorroboratedAt(ledgerReport),
+                },
+            });
+        } catch (error: unknown) {
+            // Quorum crossed, but the must-not-drop fact never entered the queue. Re-arm only this
+            // branch's transition so another source report can retry after backpressure clears.
+            deps.ledgerQuorum.retryCorroboration(ledgerReport);
+            throw error;
         }
-        if (ledgerFactEnqueued) {
-            deps.health.markMessage(streamNameOf(message.type), arrivalTime);
-        }
+        deps.health.markMessage(streamNameOf(message.type), arrivalTime);
     }
 
     function rejectInvalidLedgerIndex(node: NodePublicKey, rawLedgerIndex: number, arrivalTime: Date): void {

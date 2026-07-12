@@ -30,6 +30,9 @@ interface GeoTarget {
 type GeoRefreshOutcome = 'completed' | 'empty' | 'failed' | 'cancelled';
 
 const STARTUP_RETRY_MS = 10 * 60_000;
+// Scheduler timers establish their phase synchronously, while runOnStart begins in a following microtask.
+// Admit the nominal tick despite that small phase offset without materially shortening either retry cadence.
+const SCHEDULER_PHASE_TOLERANCE_MS = 1_000;
 
 export function createGeoTask(deps: GeoTaskDeps): ScheduledTask {
     let completedTargetRun = false;
@@ -42,7 +45,7 @@ export function createGeoTask(deps: GeoTaskDeps): ScheduledTask {
         runOnStart: true,
         run: async (ctx) => {
             const startedAtMs = deps.now().getTime();
-            if (startedAtMs < nextDueAtMs) return;
+            if (startedAtMs < nextDueAtMs - SCHEDULER_PHASE_TOLERANCE_MS) return;
             const outcome = await runGeoRefresh(deps, ctx);
             if (outcome === 'cancelled') return;
             if (outcome === 'completed') completedTargetRun = true;

@@ -8,7 +8,7 @@ import {
 import type { Db } from '../db.ts';
 import { PostgresOperationFailedError, type ObserverStoreError } from '../errors.ts';
 import { finishCrawlRun, startCrawlRun } from '../repositories/crawl.ts';
-import type { DirectCrawlEndpoint } from '../repositories/endpoints.ts';
+import { NodeEndpointChangeConflictError, type DirectCrawlEndpoint } from '../repositories/endpoints.ts';
 import { recordNodeObservations as recordNodeObservationRows } from '../repositories/nodes.ts';
 import { runOp } from './op.ts';
 
@@ -21,11 +21,13 @@ export interface PostgresCrawlStore {
         readonly nodesDiscovered: number;
         readonly result: CrawlRunResult;
     }): Promise<Result<void, ObserverStoreError>>;
+    // A divergent endpoint-change at an existing (node, changed_at) key surfaces as the tagged
+    // NodeEndpointChangeConflict (not a generic PostgresOperationFailed) so the caller can recognize it.
     recordNodeObservations(
         observations: readonly NodeObservation[],
         directEndpoints: readonly DirectCrawlEndpoint[],
         peerListings?: readonly NodePeerListingSnapshot[],
-    ): Promise<Result<void, ObserverStoreError>>;
+    ): Promise<Result<void, ObserverStoreError | NodeEndpointChangeConflictError>>;
 }
 
 /** Build the concrete Postgres adapter for the crawl worker seam. */
@@ -46,12 +48,20 @@ export function createPostgresCrawlStore(db: Db): PostgresCrawlStore {
             }
         },
 
-        // One crawl's node observations: compare version/state with latest persisted values, apply
-        // coverage against its current epoch, and upsert direct endpoints in the same transaction.
-        recordNodeObservations(observations, directEndpoints, peerListings = []) {
-            return runOp('recordNodeObservations', () =>
-                recordNodeObservationRows(db, observations, directEndpoints, peerListings),
-            );
+        // One crawl's node observations: compare version/state with latest persisted values, update the
+        // current coverage row (with prune history), and apply direct endpoints (with change history) in
+        // the same transaction. A divergent endpoint-change key rolls back with its tagged conflict
+        // preserved; every other failure is wrapped as PostgresOperationFailed like the shared runOp.
+        async recordNodeObservations(observations, directEndpoints, peerListings = []) {
+            try {
+                await recordNodeObservationRows(db, observations, directEndpoints, peerListings);
+                return Result.ok(undefined);
+            } catch (cause: unknown) {
+                if (cause instanceof NodeEndpointChangeConflictError) {
+                    return Result.err(cause);
+                }
+                return Result.err(new PostgresOperationFailedError({ operation: 'recordNodeObservations', cause }));
+            }
         },
     };
 }

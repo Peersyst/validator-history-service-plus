@@ -30,6 +30,7 @@ export const VALIDATION_AHEAD_SLACK_LEDGERS = 16;
 export interface LedgerReport {
     readonly ledgerIndex: LedgerIndex;
     readonly ledgerHash: LedgerHash;
+    readonly observedAt: Date;
 }
 
 /**
@@ -41,10 +42,18 @@ export interface LedgerReport {
  */
 export interface LedgerQuorum {
     /**
-     * Record one node vote for an index/hash pair and recompute index progress. Returns true exactly once
-     * when this branch first reaches the current hash threshold and may be persisted.
+     * Record one node vote for an index/hash pair and recompute index progress. Returns true when this
+     * branch reaches the hash threshold and its fact should be offered to the writer, including a retry
+     * after explicit queue rejection.
      */
     report(node: NodePublicKey, report: LedgerReport): boolean;
+    /** Read the retained first threshold-crossing time after `report` returns true. */
+    firstCorroboratedAt(report: LedgerReport): Date;
+    /**
+     * Re-arm the one-time transition after the corroborated branch fact was rejected before queue
+     * acceptance. Source votes stay intact, so a later report can retry the fact without rebuilding quorum.
+     */
+    retryCorroboration(report: LedgerReport): void;
     /** Drop a torn-down connection's report so a stale far-future value cannot keep corroborating. */
     evict(node: NodePublicKey): void;
     /** Full reset for stop(). */
@@ -90,7 +99,8 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
         number,
         {
             readonly byNode: Map<NodePublicKey, string>;
-            readonly confirmedHashes: Set<string>;
+            readonly emittedHashes: Set<string>;
+            readonly firstCorroboratedAtByHash: Map<string, Date>;
         }
     >();
     let agreedLedgerIndex: number | null = null;
@@ -154,7 +164,7 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
             }
             let votes = hashVotesByLedgerIndex.get(ledgerIndex);
             if (votes === undefined) {
-                votes = { byNode: new Map(), confirmedHashes: new Set() };
+                votes = { byNode: new Map(), emittedHashes: new Set(), firstCorroboratedAtByHash: new Map() };
                 hashVotesByLedgerIndex.set(ledgerIndex, votes);
             }
             // A first far-ahead report is kept only as that node's latest report, not in the bounded
@@ -166,7 +176,7 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
                 }
             }
             votes.byNode.set(node, ledgerHash);
-            if (votes.confirmedHashes.has(ledgerHash)) {
+            if (votes.emittedHashes.has(ledgerHash)) {
                 return false;
             }
             let matchingVotes = 0;
@@ -178,14 +188,35 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
             if (matchingVotes < hashThreshold()) {
                 return false;
             }
-            votes.confirmedHashes.add(ledgerHash);
+            if (!votes.firstCorroboratedAtByHash.has(ledgerHash)) {
+                votes.firstCorroboratedAtByHash.set(ledgerHash, new Date(report.observedAt.getTime()));
+            }
+            votes.emittedHashes.add(ledgerHash);
             return true;
+        },
+        firstCorroboratedAt(report) {
+            const ledgerIndex = ledgerIndexToNumber(report.ledgerIndex);
+            const ledgerHash = ledgerHashToString(report.ledgerHash);
+            const observedAt = hashVotesByLedgerIndex.get(ledgerIndex)?.firstCorroboratedAtByHash.get(ledgerHash);
+            if (observedAt === undefined) {
+                throw new Error('ledger branch has no corroboration timestamp');
+            }
+            return new Date(observedAt.getTime());
+        },
+        retryCorroboration(report) {
+            const ledgerIndex = ledgerIndexToNumber(report.ledgerIndex);
+            const ledgerHash = ledgerHashToString(report.ledgerHash);
+            hashVotesByLedgerIndex.get(ledgerIndex)?.emittedHashes.delete(ledgerHash);
         },
         evict(node) {
             latestReportsByNode.delete(node);
             for (const [ledgerIndex, votes] of hashVotesByLedgerIndex) {
                 votes.byNode.delete(node);
-                if (votes.byNode.size === 0 && votes.confirmedHashes.size === 0) {
+                if (
+                    votes.byNode.size === 0 &&
+                    votes.emittedHashes.size === 0 &&
+                    votes.firstCorroboratedAtByHash.size === 0
+                ) {
                     hashVotesByLedgerIndex.delete(ledgerIndex);
                 }
             }

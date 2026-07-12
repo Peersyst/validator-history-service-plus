@@ -1,36 +1,61 @@
 import { afterAll, afterEach, beforeAll, expect, it } from '@jest/globals';
+import { sql } from 'drizzle-orm';
+import pg from 'pg';
 import { pruneExpired, retentionPolicies } from '../src/repositories/retention.ts';
 import type { Db } from '../src/db.ts';
 import {
     collectorEvent,
     crawlRun,
     ledger,
+    ledgerBranch,
     node,
     nodeConnectionSession,
-    nodeCoverage,
     nodePeerListing,
     nodeState,
     observerStatus,
     validationRollupDaily,
     validationRollupHourly,
+    validationRetentionState,
     validator,
 } from '../src/schema/index.ts';
 import { describeDb, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
 
 const DAY = 86_400_000;
 
-// The 14 non-negative validation-rollup counts are all irrelevant to retention, which keys only on the
+async function waitForLedgerRetentionLockWaiter(db: Db): Promise<void> {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+        const result = await db.execute(sql`
+            select exists (
+                select 1
+                from pg_locks waiting
+                join pg_class relation on relation.oid = waiting.relation
+                join pg_namespace namespace on namespace.oid = relation.relnamespace
+                where waiting.granted = false
+                    and waiting.mode = 'ShareRowExclusiveLock'
+                    and namespace.nspname = 'public'
+                    and relation.relname = 'ledger_branch'
+            ) as waiting
+        `);
+        const row = result.rows[0];
+        if (typeof row === 'object' && row !== null && 'waiting' in row && row.waiting === true) return;
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error('ledger retention did not wait for the in-flight branch insert');
+}
+
+// The 15 non-negative validation-rollup counts are all irrelevant to retention, which keys only on the
 // time bucket, so zero them and vary only the bucket column.
 function validationRollupRow(masterKey: string, time: Date, grain: 'hour' | 'day') {
     const base = {
         validatorMasterKey: masterKey,
         opportunityCount: 0,
         signedInWindow: 0,
+        fullInWindowObserved: 0,
         lateFullOnly: 0,
         partialOnly: 0,
-        canonicalFullObserved: 0,
-        canonicalPartialOnlyObserved: 0,
-        divergent: 0,
+        confirmedFullObserved: 0,
+        unconfirmedFullObserved: 0,
+        validationObserved: 0,
         arrLt500ms: 0,
         arrLt1s: 0,
         arrLt2s: 0,
@@ -57,9 +82,20 @@ describeDb('time-based row retention', () => {
         await h.stop();
     });
 
-    async function seedLedger(db: Db, ledgerIndex: number, closeTime: Date): Promise<void> {
-        const ledgerHash = ledgerIndex.toString(16).toUpperCase().padStart(64, '0');
-        await db.insert(ledger).values({ ledgerIndex, closeTime, ledgerHash, txnCount: 0 });
+    async function seedLedgerBranch(
+        db: Db,
+        ledgerIndex: number,
+        closeTime: Date,
+        hashDiscriminator: number = ledgerIndex,
+    ): Promise<void> {
+        const ledgerHash = hashDiscriminator.toString(16).toUpperCase().padStart(64, '0');
+        await db
+            .insert(ledgerBranch)
+            .values({ ledgerIndex, closeTime, ledgerHash, txnCount: 0, firstCorroboratedAt: closeTime });
+    }
+
+    async function seedRawFloor(db: Db, rawFloorLedgerIndex: number): Promise<void> {
+        await db.insert(validationRetentionState).values({ rawFloorLedgerIndex });
     }
 
     it('deletes rows older than the window, keeps recent rows, and keeps the daily rollup forever at 0', async () => {
@@ -69,8 +105,9 @@ describeDb('time-based row retention', () => {
 
         await db.insert(validator).values({ masterKey: 'VAL_A', firstSeen: old }).onConflictDoNothing();
         await db.insert(node).values({ publicKey: 'NODE_A', firstSeen: old }).onConflictDoNothing();
-        await seedLedger(db, 1, old);
-        await seedLedger(db, 2, recent);
+        await seedLedgerBranch(db, 1, old);
+        await seedLedgerBranch(db, 2, recent);
+        await seedRawFloor(db, 2);
         await db.insert(collectorEvent).values([
             { observedAt: old, kind: 'test' },
             { observedAt: recent, kind: 'test' },
@@ -96,10 +133,10 @@ describeDb('time-based row retention', () => {
 
         const outcomes = await pruneExpired(
             db,
-            retentionPolicies({ retention: 90, nodeCoverage: 90, nodePeerListing: 90, hourly: 90, daily: 0 }),
+            retentionPolicies({ retention: 90, nodePeerListing: 90, hourly: 90, daily: 0 }),
         );
         const deleted = Object.fromEntries(outcomes.map((o) => [o.label, o.deleted]));
-        expect(deleted.ledger).toBe(1);
+        expect(deleted.ledger_branch).toBe(1);
         expect(deleted.collector_event).toBe(1);
         expect(deleted.observer_status).toBe(1);
         expect(deleted.node_state).toBe(1);
@@ -134,7 +171,7 @@ describeDb('time-based row retention', () => {
 
         const outcomes = await pruneExpired(
             db,
-            retentionPolicies({ retention: 90, nodeCoverage: 90, nodePeerListing: 90, hourly: 90, daily: 0 }),
+            retentionPolicies({ retention: 90, nodePeerListing: 90, hourly: 90, daily: 0 }),
         );
         const deleted = Object.fromEntries(outcomes.map((o) => [o.label, o.deleted]));
         expect(deleted.node_connection_session).toBe(1);
@@ -146,67 +183,6 @@ describeDb('time-based row retention', () => {
         const runs = await db.select().from(crawlRun);
         expect(runs).toHaveLength(1);
         expect(firstRow(runs).finishedAt).toBeNull();
-    });
-
-    it('deletes only node coverage epochs superseded before their retention cutoff', async () => {
-        const db = h.db;
-        const epochStart = new Date(Date.now() - 200 * DAY);
-        const old = new Date(Date.now() - 100 * DAY);
-        const recent = new Date(Date.now() - 1 * DAY);
-
-        await db.insert(node).values([
-            { publicKey: 'NODE_CLOSED_OLD', firstSeen: epochStart },
-            { publicKey: 'NODE_CLOSED_OLD_2', firstSeen: epochStart },
-            { publicKey: 'NODE_CLOSED_RECENT', firstSeen: epochStart },
-            { publicKey: 'NODE_OPEN', firstSeen: epochStart },
-        ]);
-        await db.insert(nodeCoverage).values([
-            {
-                nodePublicKey: 'NODE_CLOSED_OLD',
-                epochStart,
-                lastSeenAt: old,
-                supersededAt: old,
-            },
-            {
-                nodePublicKey: 'NODE_CLOSED_OLD_2',
-                epochStart,
-                lastSeenAt: old,
-                supersededAt: old,
-            },
-            {
-                nodePublicKey: 'NODE_CLOSED_RECENT',
-                epochStart,
-                lastSeenAt: recent,
-                supersededAt: recent,
-            },
-            {
-                nodePublicKey: 'NODE_OPEN',
-                epochStart,
-                lastSeenAt: recent,
-            },
-        ]);
-
-        const nodeCoverageOnly = retentionPolicies({
-            retention: 0,
-            hourly: 90,
-            daily: 0,
-            nodeCoverage: 90,
-            nodePeerListing: 90,
-        }).filter((policy) => policy.label === 'node_coverage');
-        const outcomes = await pruneExpired(db, nodeCoverageOnly, 1);
-        const repeatedOutcomes = await pruneExpired(db, nodeCoverageOnly, 1);
-
-        expect(outcomes).toEqual([{ label: 'node_coverage', deleted: 2, keptForever: false }]);
-        expect(repeatedOutcomes).toEqual([{ label: 'node_coverage', deleted: 0, keptForever: false }]);
-        expect(
-            (await db.select().from(nodeCoverage).orderBy(nodeCoverage.nodePublicKey)).map((row) => ({
-                nodePublicKey: row.nodePublicKey,
-                supersededAt: row.supersededAt,
-            })),
-        ).toEqual([
-            { nodePublicKey: 'NODE_CLOSED_RECENT', supersededAt: recent },
-            { nodePublicKey: 'NODE_OPEN', supersededAt: null },
-        ]);
     });
 
     it('prunes only closed peer-listing intervals and honors its independent keep-forever window', async () => {
@@ -245,7 +221,6 @@ describeDb('time-based row retention', () => {
 
         const topologyOnly = retentionPolicies({
             retention: 0,
-            nodeCoverage: 0,
             nodePeerListing: 90,
             hourly: 0,
             daily: 0,
@@ -268,7 +243,6 @@ describeDb('time-based row retention', () => {
 
         const keepForever = retentionPolicies({
             retention: 0,
-            nodeCoverage: 0,
             nodePeerListing: 0,
             hourly: 0,
             daily: 0,
@@ -283,33 +257,105 @@ describeDb('time-based row retention', () => {
 
     it('keeps a table forever when its window is 0', async () => {
         const db = h.db;
-        await seedLedger(db, 1, new Date(Date.now() - 100 * DAY));
+        await seedLedgerBranch(db, 1, new Date(Date.now() - 100 * DAY));
 
         const outcomes = await pruneExpired(
             db,
-            retentionPolicies({ retention: 0, nodeCoverage: 90, nodePeerListing: 90, hourly: 90, daily: 0 }),
+            retentionPolicies({ retention: 0, nodePeerListing: 90, hourly: 90, daily: 0 }),
         );
-        expect(outcomes.find((o) => o.label === 'ledger')).toEqual({ label: 'ledger', deleted: 0, keptForever: true });
+        expect(outcomes.find((o) => o.label === 'ledger_branch')).toEqual({
+            label: 'ledger_branch',
+            deleted: 0,
+            keptForever: true,
+        });
         expect(await db.select().from(ledger)).toHaveLength(1);
+    });
+
+    it('deletes only old singleton branches below the raw floor and preserves fork evidence', async () => {
+        const db = h.db;
+        const old = new Date(Date.now() - 100 * DAY);
+        await seedLedgerBranch(db, 10, old, 10);
+        await seedLedgerBranch(db, 11, old, 11);
+        await seedLedgerBranch(db, 11, old, 111);
+        await seedLedgerBranch(db, 12, old, 12);
+        await seedRawFloor(db, 12);
+
+        const ledgerOnly = retentionPolicies({
+            retention: 90,
+                       nodePeerListing: 90,
+            hourly: 90,
+            daily: 0,
+        }).filter((policy) => policy.label === 'ledger_branch');
+        expect(await pruneExpired(db, ledgerOnly)).toEqual([
+            { label: 'ledger_branch', deleted: 1, keptForever: false },
+        ]);
+
+        expect(
+            (await db.select().from(ledgerBranch).orderBy(ledgerBranch.ledgerIndex, ledgerBranch.ledgerHash)).map(
+                ({ ledgerIndex, ledgerHash }) => ({ ledgerIndex, ledgerHash }),
+            ),
+        ).toEqual([
+            { ledgerIndex: 11, ledgerHash: 'B'.padStart(64, '0') },
+            { ledgerIndex: 11, ledgerHash: '6F'.padStart(64, '0') },
+            { ledgerIndex: 12, ledgerHash: 'C'.padStart(64, '0') },
+        ]);
+    });
+
+    it('waits for an in-flight second branch before deciding singleton retention', async () => {
+        const db = h.db;
+        const old = new Date(Date.now() - 100 * DAY);
+        await seedLedgerBranch(db, 20, old, 20);
+        await seedRawFloor(db, 21);
+        const ledgerOnly = retentionPolicies({
+            retention: 90,
+                       nodePeerListing: 90,
+            hourly: 90,
+            daily: 0,
+        }).filter((policy) => policy.label === 'ledger_branch');
+
+        const blocker = new pg.Pool({ connectionString: h.connectionString });
+        const client = await blocker.connect();
+        let committed = false;
+        try {
+            await client.query('begin');
+            await client.query(
+                `insert into public.ledger_branch
+                    (ledger_index, ledger_hash, close_time, txn_count, first_corroborated_at)
+                 values ($1, $2, $3, $4, $5)`,
+                [20, 'C8'.padStart(64, '0'), old, 0, old],
+            );
+
+            const pruning = pruneExpired(db, ledgerOnly);
+            await waitForLedgerRetentionLockWaiter(db);
+            await client.query('commit');
+            committed = true;
+
+            await expect(pruning).resolves.toEqual([{ label: 'ledger_branch', deleted: 0, keptForever: false }]);
+            expect(await db.select().from(ledgerBranch)).toHaveLength(2);
+        } finally {
+            if (!committed) await client.query('rollback');
+            client.release();
+            await blocker.end();
+        }
     });
 
     it('drains a table larger than the delete batch size', async () => {
         const db = h.db;
         const old = new Date(Date.now() - 100 * DAY);
         for (let i = 1; i <= 5; i += 1) {
-            await seedLedger(db, i, old);
+            await seedLedgerBranch(db, i, old);
         }
+        await seedRawFloor(db, 6);
         const ledgerOnly = retentionPolicies({
             retention: 90,
-            nodeCoverage: 90,
-            nodePeerListing: 90,
+                       nodePeerListing: 90,
             hourly: 90,
             daily: 0,
-        }).filter((p) => p.label === 'ledger');
+        }).filter((p) => p.label === 'ledger_branch');
 
         // Batch size 2 over 5 eligible rows exercises the multi-batch loop (2, 2, 1) until the table drains.
         const [outcome] = await pruneExpired(db, ledgerOnly, 2);
         expect(outcome?.deleted).toBe(5);
-        expect(await db.select().from(ledger)).toHaveLength(0);
+        expect(await db.select().from(ledgerBranch)).toHaveLength(0);
     });
 });

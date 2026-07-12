@@ -6,6 +6,7 @@ import {
     toNonNegativeSafeIntegerDecimalOrNull,
     toNonNegativeSafeIntegerNumberOrNull,
     toNumberOrNull,
+    toPortOrNull,
     toStringArrayOrNull,
 } from '../src/value-parsers.ts';
 
@@ -141,5 +142,42 @@ describe('toNumberOrNull', () => {
         expect(toNumberOrNull(undefined)).toBeNull();
         expect(toNumberOrNull({})).toBeNull();
         expect(toNumberOrNull(['1'])).toBeNull();
+    });
+});
+
+describe('toPortOrNull', () => {
+    it('accepts integer numbers and decimal digit strings in the TCP port range', () => {
+        for (const value of [1, 80, 65535, '1', '80', '65535', '00080']) {
+            expect(toPortOrNull(value)).toBe(Number(value));
+        }
+    });
+
+    it('rejects malformed strings and values outside the TCP port range', () => {
+        for (const value of [
+            '',
+            ' ',
+            ' 80',
+            '80 ',
+            '+80',
+            '-80',
+            '80.5',
+            '8e1',
+            '0x50',
+            '80x',
+            '0',
+            '65536',
+            '9007199254740992',
+            0,
+            -1,
+            80.5,
+            65536,
+            Number.MAX_SAFE_INTEGER + 1,
+            Number.NaN,
+            Number.POSITIVE_INFINITY,
+            null,
+            undefined,
+        ]) {
+            expect(toPortOrNull(value)).toBeNull();
+        }
     });
 });

@@ -173,10 +173,11 @@ export async function recordValidatorStatusObservations(
         const decision = decideValidatorStatusTransitions(observations, latest);
         const checked = await rejectConflictingValidatorStatusRows(tx, decision.transitions.map(toValidatorStatusRow));
         if (checked.rows.length > 0) {
-            // The precheck records observed contradictions as conflicts; this targetless backstop covers both the
-            // (master_key, changed_at) primary key and the validator_status_one_per_flag unique index, so the
-            // insert itself can never throw on a conflict and wedge the writer's forever-retrying group.
-            // First observation wins on any conflict, matching this table's first-evidence-wins semantics.
+            // The precheck records observed contradictions as conflicts; this targetless backstop covers the
+            // (master_key, flag_ledger_index) primary key, so the insert itself can never throw on a conflict
+            // and wedge the writer's forever-retrying group. First observation wins on any conflict, matching
+            // this table's first-evidence-wins semantics. The flag ledger is the row identity now, so two
+            // different flag ledgers that share one changed_at both persist.
             await tx.insert(validatorStatus).values(checked.rows).onConflictDoNothing();
         }
         const conflicts = [

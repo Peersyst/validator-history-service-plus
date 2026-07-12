@@ -4,9 +4,8 @@ import type { Db } from '../db.ts';
 import {
     collectorEvent,
     crawlRun,
-    ledger,
+    ledgerBranch,
     nodeConnectionSession,
-    nodeCoverage,
     nodePeerListing,
     nodeProbeRollupDaily,
     nodeProbeRollupHourly,
@@ -15,6 +14,7 @@ import {
     validationRollupDaily,
     validationRollupHourly,
 } from '../schema/index.ts';
+import { loadValidationRawFloor } from './validation-retention.ts';
 
 // Time-based row retention. One declarative list of tables, one bounded delete pass. This is the only
 // place that trims rows by age; whole-partition eviction for the raw sample tables (validation,
@@ -22,8 +22,9 @@ import {
 
 // Row and operation types
 //
-/** One time-based rule: delete rows of `table` whose `column` is older than `retentionDays`. */
-export interface RetentionPolicy {
+/** One ordinary time-based rule: delete rows of `table` whose `column` is older than `retentionDays`. */
+export interface TableRetentionPolicy {
+    readonly kind: 'table';
     /** Table name, used verbatim as the outcome/log key so adding a table needs no logging change. */
     readonly label: string;
     readonly table: PgTable;
@@ -37,6 +38,16 @@ export interface RetentionPolicy {
     readonly retentionDays: number;
 }
 
+/** Branch-aware ledger retention, which preserves every index with independently corroborated conflicts. */
+export interface LedgerBranchRetentionPolicy {
+    readonly kind: 'ledger_branch';
+    readonly label: 'ledger_branch';
+    readonly retentionDays: number;
+}
+
+/** One retention rule owned by this repository. */
+export type RetentionPolicy = TableRetentionPolicy | LedgerBranchRetentionPolicy;
+
 /** Per-table result of one prune pass, shaped for a single structured log line. */
 export interface RetentionOutcome {
     readonly label: string;
@@ -46,21 +57,20 @@ export interface RetentionOutcome {
 
 /**
  * The retention windows in days. `retention` is the single flat window (RETENTION_DAYS) shared by the ops
- * and unbounded operational tables. Node coverage epochs and rollups keep independent windows so tuning
+ * and unbounded operational tables. Peer-listing intervals and rollups keep independent windows so tuning
  * operational history cannot silently change their product history.
  */
 export interface RetentionDays {
     readonly retention: number;
-    readonly nodeCoverage: number;
     readonly nodePeerListing: number;
     readonly hourly: number;
     readonly daily: number;
 }
 
 /**
- * Bound each DELETE so the first sweep on a table that grew unbounded before retention shipped (ledger,
- * node_connection_session may hold months of rows) takes a short lock and a bounded WAL burst instead of
- * one large transaction. A table with fewer eligible rows than this drains in a single batch.
+ * Bound each DELETE so the first sweep on a table that grew unbounded before retention shipped
+ * (ledger_branch and node_connection_session may hold months of rows) takes a short lock and a bounded
+ * WAL burst instead of one large transaction. A table with fewer eligible rows drains in one batch.
  */
 const DELETE_BATCH = 10_000;
 
@@ -75,23 +85,32 @@ export function retentionPolicies(days: RetentionDays): readonly RetentionPolicy
     return [
         // Operational logs: high write rate, and no value once past the window. RETENTION_DAYS (90d default).
         {
+            kind: 'table',
             label: 'collector_event',
             table: collectorEvent,
             column: collectorEvent.observedAt,
             retentionDays: days.retention,
         },
         {
+            kind: 'table',
             label: 'observer_status',
             table: observerStatus,
             column: observerStatus.observedAt,
             retentionDays: days.retention,
         },
-        { label: 'ledger', table: ledger, column: ledger.closeTime, retentionDays: days.retention },
+        { kind: 'ledger_branch', label: 'ledger_branch', retentionDays: days.retention },
         // crawl_run.finished_at and node_connection_session.closed_at are NULL while the row is open, and a
         // NULL never satisfies `< cutoff`, so the running crawl and every live session are retained with no
         // extra guard; only closed rows past the window are eligible.
-        { label: 'crawl_run', table: crawlRun, column: crawlRun.finishedAt, retentionDays: days.retention },
         {
+            kind: 'table',
+            label: 'crawl_run',
+            table: crawlRun,
+            column: crawlRun.finishedAt,
+            retentionDays: days.retention,
+        },
+        {
+            kind: 'table',
             label: 'node_connection_session',
             table: nodeConnectionSession,
             column: nodeConnectionSession.closedAt,
@@ -101,16 +120,18 @@ export function retentionPolicies(days: RetentionDays): readonly RetentionPolicy
         // network can push it past 100k rows/month while old per-crawl state has no long-term value. The
         // other changelogs (validator_status, amendment_vote, node_version, node_geo, ...) grow slowly on
         // real changes and stay meaningful, so they are deliberately kept forever and are absent from this list.
-        { label: 'node_state', table: nodeState, column: nodeState.changedAt, retentionDays: days.retention },
-        // superseded_at is NULL for the current epoch, so even a very old current row is never eligible.
         {
-            label: 'node_coverage',
-            table: nodeCoverage,
-            column: nodeCoverage.supersededAt,
-            retentionDays: days.nodeCoverage,
+            kind: 'table',
+            label: 'node_state',
+            table: nodeState,
+            column: nodeState.changedAt,
+            retentionDays: days.retention,
         },
+        // node_coverage is current-only state (one row per node) and node_prune_event / node_endpoint_change
+        // are rare forever histories, so none of them enter this list; only closed peer-listing intervals do.
         // Open topology intervals have no superseded_at and therefore remain current regardless of age.
         {
+            kind: 'table',
             label: 'node_peer_listing',
             table: nodePeerListing,
             column: nodePeerListing.supersededAt,
@@ -120,24 +141,28 @@ export function retentionPolicies(days: RetentionDays): readonly RetentionPolicy
         // rows/month total (bounded by validator and node count), so days.daily of 0 keeps it forever for a
         // trivial cost; raise ROLLUP_DAILY_RETENTION_DAYS, or edit these two lines, to put a cap on it.
         {
+            kind: 'table',
             label: 'validation_rollup_hourly',
             table: validationRollupHourly,
             column: validationRollupHourly.hourStart,
             retentionDays: days.hourly,
         },
         {
+            kind: 'table',
             label: 'node_probe_rollup_hourly',
             table: nodeProbeRollupHourly,
             column: nodeProbeRollupHourly.hourStart,
             retentionDays: days.hourly,
         },
         {
+            kind: 'table',
             label: 'validation_rollup_daily',
             table: validationRollupDaily,
             column: validationRollupDaily.dayStart,
             retentionDays: days.daily,
         },
         {
+            kind: 'table',
             label: 'node_probe_rollup_daily',
             table: nodeProbeRollupDaily,
             column: nodeProbeRollupDaily.dayStart,
@@ -165,7 +190,10 @@ export async function pruneExpired(
         }
         outcomes.push({
             label: policy.label,
-            deleted: await deleteInBatches(db, policy, batchSize),
+            deleted:
+                policy.kind === 'ledger_branch'
+                    ? await deleteOrdinaryLedgerBranchesInBatches(db, policy.retentionDays, batchSize)
+                    : await deleteInBatches(db, policy, batchSize),
             keptForever: false,
         });
     }
@@ -179,7 +207,7 @@ export async function pruneExpired(
  * ctid subquery is the standard way to cap a Postgres DELETE, which has no LIMIT of its own; the cutoff
  * is re-evaluated per statement against now(), so a long first sweep stays correct as the clock advances.
  */
-async function deleteInBatches(db: Db, policy: RetentionPolicy, batchSize: number): Promise<number> {
+async function deleteInBatches(db: Db, policy: TableRetentionPolicy, batchSize: number): Promise<number> {
     const eligible = lt(policy.column, retentionCutoff(policy.retentionDays));
     let total = 0;
     for (;;) {
@@ -189,6 +217,51 @@ async function deleteInBatches(db: Db, policy: RetentionPolicy, batchSize: numbe
         const deleted = res.rowCount ?? 0;
         total += deleted;
         if (deleted < batchSize) return total;
+    }
+}
+
+/**
+ * Delete aged singleton ledger indexes only after raw validation retention has moved beyond them. Each
+ * bounded batch locks the physical branch table in SHARE ROW EXCLUSIVE mode, which waits for prior branch
+ * inserts, blocks new ones until the singleton count and DELETE commit, and serializes retention writers.
+ * A second branch that started first is therefore visible before an ordinary singleton can be pruned.
+ */
+async function deleteOrdinaryLedgerBranchesInBatches(
+    db: Db,
+    retentionDays: number,
+    batchSize: number,
+): Promise<number> {
+    let total = 0;
+    for (;;) {
+        const deleted = await db.transaction(async (tx) => {
+            await tx.execute(sql`lock table ${ledgerBranch} in share row exclusive mode`);
+            const rawFloorLedgerIndex = await loadValidationRawFloor(tx);
+            if (rawFloorLedgerIndex === 0) {
+                return 0;
+            }
+            const result = await tx.execute(sql`
+                delete from ${ledgerBranch} target
+                where target.ctid in (
+                    select branch.ctid
+                    from ${ledgerBranch} branch
+                    where branch.close_time < ${retentionCutoff(retentionDays)}
+                        and branch.ledger_index < ${rawFloorLedgerIndex}
+                        and not exists (
+                            select 1
+                            from ${ledgerBranch} conflict
+                            where conflict.ledger_index = branch.ledger_index
+                                and conflict.ledger_hash <> branch.ledger_hash
+                        )
+                    order by branch.ledger_index
+                    limit ${batchSize}
+                )
+            `);
+            return result.rowCount ?? 0;
+        });
+        total += deleted;
+        if (deleted < batchSize) {
+            return total;
+        }
     }
 }
 

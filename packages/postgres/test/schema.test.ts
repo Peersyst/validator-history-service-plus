@@ -13,6 +13,7 @@ import {
     validator,
     validatorStatus,
     validation,
+    validationRollupDaily,
     validationRollupHourly,
     negativeUnl,
     crawlRun,
@@ -22,11 +23,16 @@ import {
     unlList,
     amendment,
     amendmentVote,
+    amendmentVoteEntry,
     node,
     nodeCoverage,
+    nodeEndpointChange,
+    nodePruneEvent,
     nodeProbe,
     ledger,
     ledgerBranch,
+    ledgerFork,
+    ledgerForkValidation,
     collectorEvent,
     nodeConnectionSession,
     nodeProbeRollupHourly,
@@ -105,6 +111,13 @@ describeDb('schema constraints', () => {
         const result = await h.db.execute(sql`
             select
                 to_regclass('public.ledger_branch') is not null as ledger_branch,
+                to_regclass('public.ledger_fork_validation') is not null as ledger_fork_validation,
+                exists (
+                    select 1 from pg_views where schemaname = 'public' and viewname = 'ledger'
+                ) as ledger_view,
+                exists (
+                    select 1 from pg_views where schemaname = 'public' and viewname = 'ledger_fork'
+                ) as ledger_fork_view,
                 to_regclass('public.node_peer_listing') is not null as node_peer_listing,
                 to_regclass('public.node_peer_listing_current') is not null as node_peer_listing_current,
                 to_regclass('public.validation_retention_state') is not null as validation_retention_state,
@@ -121,6 +134,9 @@ describeDb('schema constraints', () => {
         expect(result.rows).toEqual([
             {
                 ledger_branch: true,
+                ledger_fork_validation: true,
+                ledger_view: true,
+                ledger_fork_view: true,
                 node_peer_listing: true,
                 node_peer_listing_current: true,
                 validation_retention_state: true,
@@ -133,42 +149,139 @@ describeDb('schema constraints', () => {
         ]);
     });
 
-    it('enforces canonical ledger values at their valid boundaries', async () => {
+    it('enforces corroborated ledger branch values at their valid boundaries', async () => {
         const closeTime = new Date('2026-04-01T00:00:00.000Z');
+        const firstCorroboratedAt = new Date('2026-04-01T00:00:02.000Z');
         const canonicalHash = 'A'.repeat(64);
-        await h.db.insert(ledger).values([
-            { ledgerIndex: 1, closeTime, ledgerHash: canonicalHash, txnCount: 0 },
-            { ledgerIndex: Number.MAX_SAFE_INTEGER, closeTime, ledgerHash: canonicalHash, txnCount: 1 },
+        await h.db.insert(ledgerBranch).values([
+            { ledgerIndex: 1, closeTime, ledgerHash: canonicalHash, txnCount: 0, firstCorroboratedAt },
+            {
+                ledgerIndex: Number.MAX_SAFE_INTEGER,
+                closeTime,
+                ledgerHash: canonicalHash,
+                txnCount: 1,
+                firstCorroboratedAt,
+            },
         ]);
-        await h.db.insert(ledgerBranch).values({
-            ledgerIndex: 1,
-            closeTime,
-            ledgerHash: 'B'.repeat(64),
-            txnCount: 0,
-        });
 
         for (const ledgerIndex of [0, -1, Number.MAX_SAFE_INTEGER + 1]) {
             await expectRejectsWithCode(
-                h.db.insert(ledger).values({ ledgerIndex, closeTime, ledgerHash: canonicalHash, txnCount: 0 }),
+                h.db
+                    .insert(ledgerBranch)
+                    .values({ ledgerIndex, closeTime, ledgerHash: canonicalHash, txnCount: 0, firstCorroboratedAt }),
                 '23514',
             );
         }
         for (const ledgerHash of ['a'.repeat(64), 'A'.repeat(63), `${'A'.repeat(63)}G`]) {
             await expectRejectsWithCode(
-                h.db.insert(ledger).values({ ledgerIndex: 2, closeTime, ledgerHash, txnCount: 0 }),
+                h.db
+                    .insert(ledgerBranch)
+                    .values({ ledgerIndex: 2, closeTime, ledgerHash, txnCount: 0, firstCorroboratedAt }),
                 '23514',
             );
         }
         await expectRejectsWithCode(
-            h.db.insert(ledger).values({ ledgerIndex: 2, closeTime, ledgerHash: canonicalHash, txnCount: -1 }),
+            h.db.insert(ledgerBranch).values({
+                ledgerIndex: 2,
+                closeTime,
+                ledgerHash: canonicalHash,
+                txnCount: -1,
+                firstCorroboratedAt,
+            }),
+            '23514',
+        );
+    });
+
+    it('derives singleton and conflicting ledger views from physical branches', async () => {
+        const firstCorroboratedAt = new Date('2026-04-01T00:00:02.000Z');
+        await h.db.insert(ledgerBranch).values([
+            {
+                ledgerIndex: 1,
+                closeTime: new Date('2026-04-01T00:00:00.000Z'),
+                ledgerHash: 'A'.repeat(64),
+                txnCount: 1,
+                firstCorroboratedAt,
+            },
+            {
+                ledgerIndex: 2,
+                closeTime: new Date('2026-04-01T00:00:04.000Z'),
+                ledgerHash: 'B'.repeat(64),
+                txnCount: 2,
+                firstCorroboratedAt,
+            },
+            {
+                ledgerIndex: 2,
+                closeTime: new Date('2026-04-01T00:00:05.000Z'),
+                ledgerHash: 'C'.repeat(64),
+                txnCount: 3,
+                firstCorroboratedAt: new Date('2026-04-01T00:00:06.000Z'),
+            },
+        ]);
+
+        expect(await h.db.select().from(ledger).orderBy(ledger.ledgerIndex)).toEqual([
+            {
+                ledgerIndex: 1,
+                closeTime: new Date('2026-04-01T00:00:00.000Z'),
+                ledgerHash: 'A'.repeat(64),
+                txnCount: 1,
+                firstCorroboratedAt,
+                branchCount: 1,
+                forkDetected: false,
+            },
+            {
+                ledgerIndex: 2,
+                closeTime: null,
+                ledgerHash: null,
+                txnCount: null,
+                firstCorroboratedAt: null,
+                branchCount: 2,
+                forkDetected: true,
+            },
+        ]);
+        expect(
+            (await h.db.select().from(ledgerFork).orderBy(ledgerFork.ledgerHash)).map((row) => ({
+                ledgerIndex: row.ledgerIndex,
+                ledgerHash: row.ledgerHash,
+                branchCount: row.branchCount,
+            })),
+        ).toEqual([
+            { ledgerIndex: 2, ledgerHash: 'B'.repeat(64), branchCount: 2 },
+            { ledgerIndex: 2, ledgerHash: 'C'.repeat(64), branchCount: 2 },
+        ]);
+    });
+
+    it('enforces raw-validation constraints on sparse fork evidence', async () => {
+        const observedAt = new Date('2026-04-01T00:00:00.000Z');
+        const masterKey = 'FORK_VALIDATION_MASTER';
+        await h.db.insert(validator).values({ masterKey, firstSeen: observedAt });
+        await h.db.insert(ledgerForkValidation).values({
+            validatorMasterKey: masterKey,
+            ledgerIndex: 1,
+            ledgerHash: 'A'.repeat(64),
+            status: 'full',
+            signingTime: null,
+            arrivalTime: observedAt,
+        });
+
+        await expectRejectsWithCode(
+            h.db.insert(ledgerForkValidation).values({
+                validatorMasterKey: masterKey,
+                ledgerIndex: 0,
+                ledgerHash: 'A'.repeat(64),
+                status: 'full',
+                signingTime: null,
+                arrivalTime: observedAt,
+            }),
             '23514',
         );
         await expectRejectsWithCode(
-            h.db.insert(ledgerBranch).values({
-                ledgerIndex: 1,
-                closeTime,
+            h.db.insert(ledgerForkValidation).values({
+                validatorMasterKey: masterKey,
+                ledgerIndex: 2,
                 ledgerHash: 'invalid',
-                txnCount: 0,
+                status: 'full',
+                signingTime: null,
+                arrivalTime: observedAt,
             }),
             '23514',
         );
@@ -221,9 +334,7 @@ describeDb('schema constraints', () => {
         await expectRejectsWithCode(
             h.db.insert(amendmentVote).values({
                 validatorMasterKey: 'LEDGER_PRIMITIVE_VALIDATOR',
-                amendmentId,
                 changedAt: observedAt,
-                vote: true,
                 flagLedgerIndex: Number.MAX_SAFE_INTEGER + 1,
             }),
             '23514',
@@ -310,7 +421,7 @@ describeDb('schema constraints', () => {
     it('rejects a validation_rollup_hourly row with a negative count (validation_rollup_hourly_counts_nonneg)', async () => {
         // Rollup rows carry a FK to validator(master_key), so the anchor must exist for the row to
         // reach the CHECK rather than fail on the FK. Rollup tables are not partitioned, so no
-        // partition setup is needed. Every count is notNull, so all 14 are supplied and only one is
+        // partition setup is needed. Every count is notNull, so all 15 are supplied and only one is
         // driven negative to trip the backstop.
         await h.db.insert(validator).values({ masterKey: 'V9', firstSeen: new Date() }).onConflictDoNothing();
         await expectRejectsWithCode(
@@ -319,11 +430,12 @@ describeDb('schema constraints', () => {
                 hourStart: new Date('2026-04-01T00:00:00.000Z'),
                 opportunityCount: -1,
                 signedInWindow: 0,
+                fullInWindowObserved: 0,
                 lateFullOnly: 0,
                 partialOnly: 0,
-                canonicalFullObserved: 0,
-                canonicalPartialOnlyObserved: 0,
-                divergent: 0,
+                confirmedFullObserved: 0,
+                unconfirmedFullObserved: 0,
+                validationObserved: 0,
                 arrLt500ms: 0,
                 arrLt1s: 0,
                 arrLt2s: 0,
@@ -334,6 +446,100 @@ describeDb('schema constraints', () => {
             }),
             '23514', // check_violation (validation_rollup_hourly_counts_nonneg)
         );
+    });
+
+    it('accepts zero-opportunity observations and rejects inconsistent hourly and daily classifications', async () => {
+        await h.db.insert(validator).values({ masterKey: 'V10', firstSeen: new Date() }).onConflictDoNothing();
+        const hourlyBase: typeof validationRollupHourly.$inferInsert = {
+            validatorMasterKey: 'V10',
+            hourStart: new Date('2026-04-01T00:00:00.000Z'),
+            opportunityCount: 1,
+            signedInWindow: 0,
+            fullInWindowObserved: 0,
+            lateFullOnly: 0,
+            partialOnly: 0,
+            confirmedFullObserved: 0,
+            unconfirmedFullObserved: 0,
+            validationObserved: 0,
+            arrLt500ms: 0,
+            arrLt1s: 0,
+            arrLt2s: 0,
+            arrLt4s: 0,
+            arrLt8s: 0,
+            arrLt30s: 0,
+            arrGte30s: 0,
+        };
+        const dailyBase: typeof validationRollupDaily.$inferInsert = {
+            validatorMasterKey: hourlyBase.validatorMasterKey,
+            dayStart: new Date('2026-04-01T00:00:00.000Z'),
+            opportunityCount: hourlyBase.opportunityCount,
+            signedInWindow: hourlyBase.signedInWindow,
+            fullInWindowObserved: hourlyBase.fullInWindowObserved,
+            lateFullOnly: hourlyBase.lateFullOnly,
+            partialOnly: hourlyBase.partialOnly,
+            confirmedFullObserved: hourlyBase.confirmedFullObserved,
+            unconfirmedFullObserved: hourlyBase.unconfirmedFullObserved,
+            validationObserved: hourlyBase.validationObserved,
+            arrLt500ms: hourlyBase.arrLt500ms,
+            arrLt1s: hourlyBase.arrLt1s,
+            arrLt2s: hourlyBase.arrLt2s,
+            arrLt4s: hourlyBase.arrLt4s,
+            arrLt8s: hourlyBase.arrLt8s,
+            arrLt30s: hourlyBase.arrLt30s,
+            arrGte30s: hourlyBase.arrGte30s,
+        };
+
+        for (const impossible of [
+            { partialOnly: 1, validationObserved: 0 },
+            { validationObserved: 1 },
+            { partialOnly: 1, unconfirmedFullObserved: 1, validationObserved: 1 },
+            {
+                opportunityCount: 0,
+                signedInWindow: 1,
+                fullInWindowObserved: 1,
+                confirmedFullObserved: 1,
+                validationObserved: 1,
+                arrLt500ms: 1,
+            },
+            { signedInWindow: 1 },
+            { confirmedFullObserved: 1, validationObserved: 1, arrLt500ms: 1 },
+            { fullInWindowObserved: 1, confirmedFullObserved: 1, validationObserved: 1 },
+        ]) {
+            await expectRejectsWithCode(
+                h.db.insert(validationRollupHourly).values({ ...hourlyBase, ...impossible }),
+                '23514',
+            );
+            await expectRejectsWithCode(
+                h.db.insert(validationRollupDaily).values({ ...dailyBase, ...impossible }),
+                '23514',
+            );
+        }
+
+        const observedWithoutOpportunity = {
+            opportunityCount: 0,
+            signedInWindow: 0,
+            fullInWindowObserved: 1,
+            lateFullOnly: 0,
+            partialOnly: 0,
+            confirmedFullObserved: 1,
+            unconfirmedFullObserved: 0,
+            validationObserved: 1,
+            arrLt500ms: 1,
+            arrLt1s: 0,
+            arrLt2s: 0,
+            arrLt4s: 0,
+            arrLt8s: 0,
+            arrLt30s: 0,
+            arrGte30s: 0,
+        };
+        await h.db.insert(validationRollupHourly).values({
+            ...hourlyBase,
+            ...observedWithoutOpportunity,
+        });
+        await h.db.insert(validationRollupDaily).values({
+            ...dailyBase,
+            ...observedWithoutOpportunity,
+        });
     });
 
     it('rejects crawl_run results outside the known set', async () => {
@@ -366,12 +572,14 @@ describeDb('schema constraints', () => {
     it('allows unknown and nonnegative crawl discovery counts but rejects negative counts', async () => {
         const startedAt = new Date('2026-04-01T00:00:00.000Z');
         const finishedAt = new Date('2026-04-01T00:01:00.000Z');
-        await h.db.insert(crawlRun).values([
-            { startedAt, finishedAt, result: 'interrupted', nodesDiscovered: null },
-            { startedAt, finishedAt, result: 'success', nodesDiscovered: 0 },
-            { startedAt, finishedAt, result: 'success', nodesDiscovered: 42 },
-            { startedAt },
-        ]);
+        await h.db
+            .insert(crawlRun)
+            .values([
+                { startedAt, finishedAt, result: 'interrupted', nodesDiscovered: null },
+                { startedAt, finishedAt, result: 'success', nodesDiscovered: 0 },
+                { startedAt, finishedAt, result: 'success', nodesDiscovered: 42 },
+                { startedAt },
+            ]);
 
         await expectRejectsWithCode(
             h.db.insert(crawlRun).values({
@@ -396,9 +604,9 @@ describeDb('schema constraints', () => {
         const openedAt = new Date('2026-04-01T00:00:00.000Z');
         const closedAt = new Date('2026-04-01T00:01:00.000Z');
         const closeReasons = ['close', 'error', 'observer_shutdown', 'observer_restart', 'superseded'] as const;
-        await h.db.insert(node).values(
-            closeReasons.map((reason) => ({ publicKey: `CONNECTION_${reason}`, firstSeen: openedAt })),
-        );
+        await h.db
+            .insert(node)
+            .values(closeReasons.map((reason) => ({ publicKey: `CONNECTION_${reason}`, firstSeen: openedAt })));
         await h.db.insert(nodeConnectionSession).values(
             closeReasons.map((reason) => ({
                 nodePublicKey: `CONNECTION_${reason}`,
@@ -452,7 +660,7 @@ describeDb('schema constraints', () => {
                 version: '2.1.0',
                 flagLedgerIndex: 100,
             }),
-            '23505', // unique_violation (validator_status_one_per_flag)
+            '23505', // unique_violation (validator_status primary key on master_key, flag_ledger_index)
         );
     });
 
@@ -468,26 +676,42 @@ describeDb('schema constraints', () => {
         );
     });
 
-    it('rejects a second amendment_vote for the same (validator_master_key, amendment_id, flag_ledger_index)', async () => {
-        const amendmentId = 'A'.repeat(64);
+    it('rejects a second amendment_vote header for the same (validator_master_key, flag_ledger_index)', async () => {
         await h.db.insert(validator).values({ masterKey: 'V8', firstSeen: new Date() }).onConflictDoNothing();
-        await h.db.insert(amendment).values({ amendmentId }).onConflictDoNothing();
         await h.db.insert(amendmentVote).values({
             validatorMasterKey: 'V8',
-            amendmentId,
-            changedAt: new Date('2026-04-01T00:00:00.000Z'),
-            vote: true,
             flagLedgerIndex: 100,
+            changedAt: new Date('2026-04-01T00:00:00.000Z'),
         });
         await expectRejectsWithCode(
             h.db.insert(amendmentVote).values({
                 validatorMasterKey: 'V8',
-                amendmentId,
-                changedAt: new Date('2026-04-01T00:01:00.000Z'),
-                vote: false,
                 flagLedgerIndex: 100,
+                changedAt: new Date('2026-04-01T00:01:00.000Z'),
             }),
-            '23505', // unique_violation (amendment_vote_one_per_flag)
+            '23505', // unique_violation (amendment_vote primary key on validator_master_key, flag_ledger_index)
+        );
+    });
+
+    it('ties an amendment_vote_entry to its header and rejects a duplicate yes vote', async () => {
+        const amendmentId = 'A'.repeat(64);
+        await h.db.insert(validator).values({ masterKey: 'V8B', firstSeen: new Date() }).onConflictDoNothing();
+        await h.db.insert(amendment).values({ amendmentId }).onConflictDoNothing();
+        // An entry with no parent ballot header violates the composite foreign key.
+        await expectRejectsWithCode(
+            h.db.insert(amendmentVoteEntry).values({ validatorMasterKey: 'V8B', flagLedgerIndex: 100, amendmentId }),
+            '23503', // foreign_key_violation (no parent amendment_vote header)
+        );
+        await h.db.insert(amendmentVote).values({
+            validatorMasterKey: 'V8B',
+            flagLedgerIndex: 100,
+            changedAt: new Date('2026-04-01T00:00:00.000Z'),
+        });
+        await h.db.insert(amendmentVoteEntry).values({ validatorMasterKey: 'V8B', flagLedgerIndex: 100, amendmentId });
+        // Presence is a yes; a second identical yes conflicts on the entry primary key.
+        await expectRejectsWithCode(
+            h.db.insert(amendmentVoteEntry).values({ validatorMasterKey: 'V8B', flagLedgerIndex: 100, amendmentId }),
+            '23505', // unique_violation (amendment_vote_entry primary key)
         );
     });
 
@@ -504,7 +728,6 @@ describeDb('schema constraints', () => {
             {
                 validatorMasterKey: 'NEGATIVE_UNL_CLOSED',
                 disabledFromIndex: 100,
-                disabledFromTime: disabledAt,
                 disabledToIndex: 200,
                 disabledToTime: new Date('2026-04-01T00:01:00.000Z'),
             },
@@ -740,65 +963,34 @@ describeDb('schema constraints', () => {
         await h.db.delete(validationRetentionState);
 
         for (const rawFloorLedgerIndex of [-1, Number.MAX_SAFE_INTEGER + 1]) {
-            await expectRejectsWithCode(
-                h.db.insert(validationRetentionState).values({ rawFloorLedgerIndex }),
-                '23514',
-            );
+            await expectRejectsWithCode(h.db.insert(validationRetentionState).values({ rawFloorLedgerIndex }), '23514');
         }
     });
 
-    it('rejects a node_coverage row superseded before its epoch start (node_coverage_superseded_order)', async () => {
-        await h.db.insert(node).values({ publicKey: 'N1', firstSeen: new Date() }).onConflictDoNothing();
-        await expectRejectsWithCode(
-            h.db.insert(nodeCoverage).values({
-                nodePublicKey: 'N1',
-                epochStart: new Date('2026-04-01T00:10:00.000Z'),
-                lastSeenAt: new Date('2026-04-01T00:10:00.000Z'),
-                supersededAt: new Date('2026-04-01T00:00:00.000Z'),
-            }),
-            '23514', // check_violation (node_coverage_superseded_order)
-        );
-    });
-
-    it('rejects a node_coverage row with oldest_ledger set but ledger_ranges null (node_coverage_span_shape)', async () => {
-        await h.db.insert(node).values({ publicKey: 'N2', firstSeen: new Date() }).onConflictDoNothing();
-        await expectRejectsWithCode(
-            h.db.insert(nodeCoverage).values({
-                nodePublicKey: 'N2',
-                epochStart: new Date('2026-04-01T00:00:00.000Z'),
-                oldestLedger: 100,
-                ledgerRanges: null,
-                lastSeenAt: new Date('2026-04-01T00:00:00.000Z'),
-            }),
-            '23514', // check_violation (node_coverage_span_shape)
-        );
-    });
-
-    it('accepts a node_coverage row with a full span and a later supersede', async () => {
+    it('accepts one full current coverage row per node and rejects a second row for the same key', async () => {
         await h.db.insert(node).values({ publicKey: 'N3', firstSeen: new Date() }).onConflictDoNothing();
         await h.db.insert(nodeCoverage).values({
             nodePublicKey: 'N3',
-            epochStart: new Date('2026-04-01T00:00:00.000Z'),
             oldestLedger: 100,
             ledgerRanges: 3,
             newestLedger: 500,
             ledgerCount: 400,
-            lastSeenAt: new Date('2026-04-01T00:05:00.000Z'),
-            supersededAt: new Date('2026-04-01T00:10:00.000Z'),
+            lastObservedAt: new Date('2026-04-01T00:05:00.000Z'),
         });
         const rows = await h.db.select().from(nodeCoverage).where(eq(nodeCoverage.nodePublicKey, 'N3'));
         expect(rows).toHaveLength(1);
-    });
-
-    it('accepts a node_coverage row with a fully-null span (unknown coverage)', async () => {
-        await h.db.insert(node).values({ publicKey: 'N4', firstSeen: new Date() }).onConflictDoNothing();
-        await h.db.insert(nodeCoverage).values({
-            nodePublicKey: 'N4',
-            epochStart: new Date('2026-04-01T00:00:00.000Z'),
-            lastSeenAt: new Date('2026-04-01T00:00:00.000Z'),
-        });
-        const rows = await h.db.select().from(nodeCoverage).where(eq(nodeCoverage.nodePublicKey, 'N4'));
-        expect(rows).toHaveLength(1);
+        // One current row per node: node_public_key is the whole primary key, so a second insert conflicts.
+        await expectRejectsWithCode(
+            h.db.insert(nodeCoverage).values({
+                nodePublicKey: 'N3',
+                oldestLedger: 200,
+                ledgerRanges: 1,
+                newestLedger: 600,
+                ledgerCount: 401,
+                lastObservedAt: new Date('2026-04-01T00:06:00.000Z'),
+            }),
+            '23505', // unique_violation (node_coverage primary key)
+        );
     });
 
     it('constrains node coverage ledger indexes to positive safe integers', async () => {
@@ -811,11 +1003,11 @@ describeDb('schema constraints', () => {
         ]);
         await h.db.insert(nodeCoverage).values({
             nodePublicKey: 'COVERAGE_VALID',
-            epochStart: observedAt,
             oldestLedger: 1,
             ledgerRanges: 1,
             newestLedger: Number.MAX_SAFE_INTEGER,
-            lastSeenAt: observedAt,
+            ledgerCount: 1,
+            lastObservedAt: observedAt,
         });
 
         for (const [suffix, column, value] of [
@@ -829,11 +1021,126 @@ describeDb('schema constraints', () => {
             await expectRejectsWithCode(
                 h.db.insert(nodeCoverage).values({
                     nodePublicKey: `COVERAGE_${suffix}`,
-                    epochStart: observedAt,
-                    oldestLedger: column === 'oldestLedger' ? value : null,
-                    ledgerRanges: column === 'oldestLedger' ? 1 : null,
-                    newestLedger: column === 'newestLedger' ? value : null,
-                    lastSeenAt: observedAt,
+                    oldestLedger: column === 'oldestLedger' ? value : 1,
+                    ledgerRanges: 1,
+                    newestLedger: column === 'newestLedger' ? value : 100,
+                    ledgerCount: 1,
+                    lastObservedAt: observedAt,
+                }),
+                '23514',
+            );
+        }
+    });
+
+    it('enforces node_prune_event as a strict decrease with non-negative safe counts and a positive oldest', async () => {
+        const observedAt = new Date('2026-04-01T00:00:00.000Z');
+        const later = new Date('2026-04-01T00:01:00.000Z');
+        await h.db.insert(node).values({ publicKey: 'PRUNE_NODE', firstSeen: observedAt }).onConflictDoNothing();
+        await h.db.insert(nodePruneEvent).values({
+            nodePublicKey: 'PRUNE_NODE',
+            observedAt,
+            previousLedgerCount: 100,
+            newLedgerCount: 80,
+            oldestLedger: 120,
+        });
+        // One event per (node, observed_at): a second at the same instant conflicts on the primary key.
+        await expectRejectsWithCode(
+            h.db.insert(nodePruneEvent).values({
+                nodePublicKey: 'PRUNE_NODE',
+                observedAt,
+                previousLedgerCount: 80,
+                newLedgerCount: 70,
+                oldestLedger: 130,
+            }),
+            '23505',
+        );
+        // new_ledger_count >= previous_ledger_count is not a prune (node_prune_event_count_decrease).
+        await expectRejectsWithCode(
+            h.db.insert(nodePruneEvent).values({
+                nodePublicKey: 'PRUNE_NODE',
+                observedAt: later,
+                previousLedgerCount: 80,
+                newLedgerCount: 80,
+                oldestLedger: 120,
+            }),
+            '23514',
+        );
+        // A negative count is rejected (node_prune_event_counts_safe_nonneg).
+        await expectRejectsWithCode(
+            h.db.insert(nodePruneEvent).values({
+                nodePublicKey: 'PRUNE_NODE',
+                observedAt: later,
+                previousLedgerCount: 100,
+                newLedgerCount: -1,
+                oldestLedger: 120,
+            }),
+            '23514',
+        );
+        // A non-positive oldest ledger is rejected (node_prune_event_oldest_ledger_safe_positive).
+        await expectRejectsWithCode(
+            h.db.insert(nodePruneEvent).values({
+                nodePublicKey: 'PRUNE_NODE',
+                observedAt: later,
+                previousLedgerCount: 100,
+                newLedgerCount: 80,
+                oldestLedger: 0,
+            }),
+            '23514',
+        );
+    });
+
+    it('enforces node_endpoint_change port ranges, a real move, and one row per (node, changed_at)', async () => {
+        const changedAt = new Date('2026-04-01T00:00:00.000Z');
+        const later = new Date('2026-04-01T00:01:00.000Z');
+        await h.db
+            .insert(node)
+            .values({ publicKey: 'ENDPOINT_CHANGE_NODE', firstSeen: changedAt })
+            .onConflictDoNothing();
+        await h.db.insert(nodeEndpointChange).values({
+            nodePublicKey: 'ENDPOINT_CHANGE_NODE',
+            changedAt,
+            previousIp: '1.1.1.1',
+            previousPeerPort: 2459,
+            newIp: '2.2.2.2',
+            newPeerPort: 2459,
+        });
+        // One row per (node, changed_at): a second at the same instant conflicts on the primary key.
+        await expectRejectsWithCode(
+            h.db.insert(nodeEndpointChange).values({
+                nodePublicKey: 'ENDPOINT_CHANGE_NODE',
+                changedAt,
+                previousIp: '2.2.2.2',
+                previousPeerPort: 2459,
+                newIp: '3.3.3.3',
+                newPeerPort: 2459,
+            }),
+            '23505',
+        );
+        // A no-op (previous equals new) is rejected (node_endpoint_change_actual_change).
+        await expectRejectsWithCode(
+            h.db.insert(nodeEndpointChange).values({
+                nodePublicKey: 'ENDPOINT_CHANGE_NODE',
+                changedAt: later,
+                previousIp: '2.2.2.2',
+                previousPeerPort: 2459,
+                newIp: '2.2.2.2',
+                newPeerPort: 2459,
+            }),
+            '23514',
+        );
+        // Peer ports outside the network range are rejected on either side of the move.
+        for (const [previousPeerPort, newPeerPort] of [
+            [0, 2459],
+            [2459, 65_536],
+        ] as const) {
+            await expectRejectsWithCode(
+                h.db.insert(nodeEndpointChange).values({
+                    nodePublicKey: 'ENDPOINT_CHANGE_NODE',
+                    changedAt: later,
+                    previousIp: '2.2.2.2',
+                    previousPeerPort,
+                    newIp: '3.3.3.3',
+                    newPeerPort,
                 }),
                 '23514',
             );

@@ -17,6 +17,7 @@ import type {
     CrawlServer,
     DirectEndpoint,
     RawCrawl,
+    StreamEndpointAdvertisement,
     StreamEndpointCandidate,
 } from './types.ts';
 
@@ -45,7 +46,12 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
     // Keep one preferred public IP per node key: a direct crawl IP wins over a listed IP, and the
     // latest sighting wins within the same source strength. Configured seed hosts never become
     // candidates by themselves. Only crawl-discovered public IPs do.
-    const recordCandidate = (key: NodePublicKey, ip: string, source: StreamEndpointCandidate['source']): void => {
+    const recordCandidate = (
+        key: NodePublicKey,
+        ip: string,
+        source: StreamEndpointCandidate['source'],
+        advertisedEndpoints: readonly StreamEndpointAdvertisement[] = [],
+    ): void => {
         const existing = streamCandidates.get(key);
         if (
             existing !== undefined &&
@@ -53,7 +59,12 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
         ) {
             return;
         }
-        streamCandidates.set(key, { nodePublicKey: key, ip, source });
+        streamCandidates.set(
+            key,
+            source === 'direct' && advertisedEndpoints.length > 0
+                ? { nodePublicKey: key, ip, source, advertisedEndpoints }
+                : { nodePublicKey: key, ip, source },
+        );
     };
 
     // Record a direct endpoint for a first-hand-reached node at a public IP. A direct fetch is
@@ -138,6 +149,15 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
             failedFetches++;
             return res.reason;
         }
+        // Reject the whole response before its direct facts or peer list can enter discovery.
+        if (
+            deps.expectedNetworkId !== null &&
+            res.node.thisNode.networkId !== null &&
+            deps.expectedNetworkId !== res.node.thisNode.networkId
+        ) {
+            failedFetches++;
+            return 'error';
+        }
         const at = deps.now();
         const selfKey = deps.normalizeKey(res.node.thisNode.publicKey);
         if (selfKey === null) {
@@ -166,7 +186,7 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
         if (origin === 'peer') {
             // Peer-origin hosts came through reachableEndpoint, so they are public IPs discovered
             // by this crawl. Seed hosts are configuration, not discovery, and are never candidates.
-            recordCandidate(selfKey, host, 'direct');
+            recordCandidate(selfKey, host, 'direct', res.node.thisNode.advertisedEndpoints);
         }
         // A first-hand-reached node at a public IP is directly probeable. Peer-origin hosts are always
         // public IPs (reachableEndpoint gated them). A seed-origin host is recorded only when the seed

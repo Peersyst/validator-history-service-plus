@@ -14,6 +14,7 @@ import type { CrawlStore } from './store.ts';
 
 export type SuccessfulCrawlHandler = (data: CrawlData) => void | Promise<void>;
 
+/** Dependencies for one crawl execution. Composition supplies the configured expected network ID; null disables the chain comparison. */
 export interface RunCrawlDeps {
     readonly writer: FactWriter;
     readonly store: CrawlStore;
@@ -21,6 +22,7 @@ export interface RunCrawlDeps {
     readonly seeds: readonly CrawlSeed[];
     readonly concurrency: number;
     readonly ledgerRangeThreshold: number;
+    readonly expectedNetworkId: number | null;
     readonly logger: Logger;
     readonly normalizeKey: NormalizeKey;
     readonly now: () => Date;
@@ -95,6 +97,7 @@ async function runCrawlWork(deps: RunCrawlDeps, ctx: TaskContext, crawlId: Crawl
             signal: ctx.signal,
             concurrency: deps.concurrency,
             ledgerRangeThreshold: deps.ledgerRangeThreshold,
+            expectedNetworkId: deps.expectedNetworkId,
         });
 
         const recorded = await deps.store.recordNodeObservations(

@@ -314,8 +314,6 @@ function toNegativeUnlOpenRow(open: NegativeUnlOpen): NegativeUnlInsert {
     return {
         validatorMasterKey: open.validatorMasterKey,
         disabledFromIndex: open.disabledFromIndex,
-        // The observer never witnesses the entry moment; FirstLedgerSequence is chain-exact.
-        disabledFromTime: null,
     };
 }
 

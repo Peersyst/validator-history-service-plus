@@ -15,13 +15,14 @@ import {
     type AmendmentFeatureObservation,
     type AmendmentFeatureSnapshotObservation,
     type CrawlRunId,
+    type LedgerHash,
     type LedgerIndex,
     type NegativeUnlSnapshotObservation,
     type PublisherMasterPublicKey,
     type UnlSnapshotObservation,
     type ValidatorMasterPublicKey,
 } from '@vhs-plus/domain';
-import { eq, isNull, sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import {
     startTestDb,
     describeDb,
@@ -49,15 +50,18 @@ import {
     publisher,
     ledger,
     ledgerBranch,
+    ledgerFork,
     validation,
     validatorStatus,
     amendmentVote,
+    amendmentVoteEntry,
     manifest,
     nodeGeo,
     node,
     nodeVersion,
     nodeState,
     nodeCoverage,
+    nodePruneEvent,
     nodeProbe,
     nodeConnectionSession,
     unlList,
@@ -156,6 +160,17 @@ function ledgerHash(value: string) {
         throw result.error;
     }
     return result.value;
+}
+
+function missingParentBranch(index: number, hash: string) {
+    return {
+        ledgerIndex: ledgerIndex(index),
+        ledgerHash: ledgerHash(hash),
+        closeTime: new Date('2026-01-01T00:00:01.000Z'),
+        txnCount: 1,
+        firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+        parentHash: null as LedgerHash | null,
+    };
 }
 
 function serverVersion(value: string) {
@@ -580,129 +595,468 @@ describeDb('repositories', () => {
             expect(rows[1]?.signingTime?.toISOString()).toBe('2026-01-01T00:00:02.000Z');
         });
 
-        it('recordLedgerCloses is idempotent for an exact branch replay', async () => {
-            const close = {
+        it('recordCorroboratedLedgerBranches keeps metadata immutable and merges the earliest corroboration', async () => {
+            const branch = {
                 ledgerIndex: ledgerIndex(5),
                 closeTime: new Date('2026-01-01T00:00:01.000Z'),
                 ledgerHash: ledgerHash('A'.repeat(64)),
                 txnCount: 3,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
+                parentHash: null,
             };
-            await ledgers.recordLedgerCloses(h.db, [close]);
-            await ledgers.recordLedgerCloses(h.db, [{ ...close, txnCount: 99 }]);
-            const rows = await h.db.select().from(ledger);
-            expect(rows).toHaveLength(1);
-            expect(firstRow(rows).txnCount).toBe(3); // first write wins
-            expect(firstRow(rows).forkDetected).toBe(false);
-            const branches = await h.db.select().from(ledgerBranch);
-            expect(branches).toHaveLength(1);
-            expect(firstRow(branches).txnCount).toBe(3);
-        });
-
-        it('preserves the first confirmed branch as canonical and retains a later fork', async () => {
-            await ledgers.recordLedgerCloses(h.db, [
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [branch]);
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [
                 {
-                    ledgerIndex: ledgerIndex(5),
-                    closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                    ledgerHash: ledgerHash('A'.repeat(64)),
+                    ...branch,
+                    txnCount: 99,
+                    firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z'),
+                },
+            ]);
+
+            const persisted = firstRow(await h.db.select().from(ledgerBranch));
+            expect(persisted.txnCount).toBe(3);
+            expect(persisted.parentHash).toBeNull();
+            expect(persisted.firstCorroboratedAt.toISOString()).toBe('2026-01-01T00:00:02.000Z');
+            expect(await h.db.select().from(ledger)).toEqual([
+                expect.objectContaining({
+                    ledgerIndex: 5,
+                    ledgerHash: 'A'.repeat(64),
                     txnCount: 3,
-                },
+                    branchCount: 1,
+                    forkDetected: false,
+                }),
             ]);
-            await ledgers.recordLedgerCloses(h.db, [
-                {
-                    ledgerIndex: ledgerIndex(5),
-                    closeTime: new Date('2026-01-01T00:00:02.000Z'),
-                    ledgerHash: ledgerHash('B'.repeat(64)),
-                    txnCount: 4,
-                },
-            ]);
-            const row = firstRow(await h.db.select().from(ledger));
-            expect(row.ledgerHash).toBe('A'.repeat(64));
-            expect(row.txnCount).toBe(3);
-            expect(row.forkDetected).toBe(true);
-            expect(await h.db.select().from(ledgerBranch)).toHaveLength(2);
+            expect(await h.db.select().from(ledgerFork)).toHaveLength(0);
         });
 
-        it('preserves input order when two confirmed branches share one writer batch', async () => {
-            await ledgers.recordLedgerCloses(h.db, [
-                {
-                    ledgerIndex: ledgerIndex(5),
-                    closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                    ledgerHash: ledgerHash('A'.repeat(64)),
-                    txnCount: 3,
-                },
-                {
-                    ledgerIndex: ledgerIndex(5),
-                    closeTime: new Date('2026-01-01T00:00:02.000Z'),
-                    ledgerHash: ledgerHash('B'.repeat(64)),
-                    txnCount: 4,
-                },
-            ]);
-            const row = firstRow(await h.db.select().from(ledger));
-            expect(row.ledgerHash).toBe('A'.repeat(64));
-            expect(row.forkDetected).toBe(true);
-            expect(await h.db.select().from(ledgerBranch)).toHaveLength(2);
-        });
-
-        it('serializes concurrent first branches while retaining both', async () => {
-            const closeA = {
+        it('deduplicates one branch in-batch while retaining its earliest corroboration', async () => {
+            const branch = {
                 ledgerIndex: ledgerIndex(5),
                 closeTime: new Date('2026-01-01T00:00:01.000Z'),
                 ledgerHash: ledgerHash('A'.repeat(64)),
                 txnCount: 3,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
+                parentHash: null,
             };
-            const closeB = {
+
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [
+                branch,
+                {
+                    ...branch,
+                    txnCount: 99,
+                    firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z'),
+                },
+            ]);
+
+            expect(await h.db.select().from(ledgerBranch)).toEqual([
+                expect.objectContaining({
+                    txnCount: 3,
+                    firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z'),
+                }),
+            ]);
+        });
+
+        it('derives the same unresolved fork summary in both branch input orders', async () => {
+            for (const [numericIndex, reverse] of [
+                [5, false],
+                [6, true],
+            ] as const) {
+                const branches = [
+                    {
+                        ledgerIndex: ledgerIndex(numericIndex),
+                        closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                        ledgerHash: ledgerHash('A'.repeat(64)),
+                        txnCount: 3,
+                        firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+                        parentHash: null,
+                    },
+                    {
+                        ledgerIndex: ledgerIndex(numericIndex),
+                        closeTime: new Date('2026-01-01T00:00:02.000Z'),
+                        ledgerHash: ledgerHash('B'.repeat(64)),
+                        txnCount: 4,
+                        firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
+                        parentHash: null,
+                    },
+                ];
+                await ledgers.recordCorroboratedLedgerBranches(h.db, reverse ? branches.reverse() : branches);
+            }
+
+            const summaries = await h.db.select().from(ledger).orderBy(ledger.ledgerIndex);
+            expect(summaries).toEqual([
+                {
+                    ledgerIndex: 5,
+                    closeTime: null,
+                    ledgerHash: null,
+                    txnCount: null,
+                    firstCorroboratedAt: null,
+                    branchCount: 2,
+                    forkDetected: true,
+                },
+                {
+                    ledgerIndex: 6,
+                    closeTime: null,
+                    ledgerHash: null,
+                    txnCount: null,
+                    firstCorroboratedAt: null,
+                    branchCount: 2,
+                    forkDetected: true,
+                },
+            ]);
+            expect(
+                (await h.db.select().from(ledgerFork).orderBy(ledgerFork.ledgerIndex, ledgerFork.ledgerHash)).map(
+                    (row) => [row.ledgerIndex, row.ledgerHash, row.branchCount],
+                ),
+            ).toEqual([
+                [5, 'A'.repeat(64), 2],
+                [5, 'B'.repeat(64), 2],
+                [6, 'A'.repeat(64), 2],
+                [6, 'B'.repeat(64), 2],
+            ]);
+        });
+
+        it('retains concurrent branches without selecting a winner', async () => {
+            const branchA = {
+                ledgerIndex: ledgerIndex(5),
+                closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                ledgerHash: ledgerHash('A'.repeat(64)),
+                txnCount: 3,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+                parentHash: null,
+            };
+            const branchB = {
                 ledgerIndex: ledgerIndex(5),
                 closeTime: new Date('2026-01-01T00:00:02.000Z'),
                 ledgerHash: ledgerHash('B'.repeat(64)),
                 txnCount: 4,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
+                parentHash: null,
             };
 
-            await Promise.all([ledgers.recordLedgerCloses(h.db, [closeA]), ledgers.recordLedgerCloses(h.db, [closeB])]);
+            await Promise.all([
+                ledgers.recordCorroboratedLedgerBranches(h.db, [branchA]),
+                ledgers.recordCorroboratedLedgerBranches(h.db, [branchB]),
+            ]);
 
-            const canonical = firstRow(await h.db.select().from(ledger));
-            expect([closeA.ledgerHash, closeB.ledgerHash]).toContain(canonical.ledgerHash);
-            expect(canonical.forkDetected).toBe(true);
             expect(await h.db.select().from(ledgerBranch)).toHaveLength(2);
+            expect(await h.db.select().from(ledger)).toEqual([
+                expect.objectContaining({
+                    ledgerIndex: 5,
+                    ledgerHash: null,
+                    branchCount: 2,
+                    forkDetected: true,
+                }),
+            ]);
         });
 
-        it('rolls back the canonical candidate when a branch insert fails', async () => {
+        it('converges concurrent exact replays to the earliest corroboration', async () => {
+            const branch = {
+                ledgerIndex: ledgerIndex(5),
+                closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                ledgerHash: ledgerHash('A'.repeat(64)),
+                txnCount: 3,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
+                parentHash: null,
+            };
+
+            await Promise.all([
+                ledgers.recordCorroboratedLedgerBranches(h.db, [branch]),
+                ledgers.recordCorroboratedLedgerBranches(h.db, [
+                    { ...branch, firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z') },
+                ]),
+            ]);
+
+            expect(await h.db.select().from(ledgerBranch)).toEqual([
+                expect.objectContaining({ firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z') }),
+            ]);
+        });
+
+        it('rolls back every branch when one row in the insert is invalid', async () => {
             const valid = {
                 ledgerIndex: ledgerIndex(5),
                 closeTime: new Date('2026-01-01T00:00:01.000Z'),
                 ledgerHash: ledgerHash('A'.repeat(64)),
                 txnCount: 3,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+                parentHash: null,
             };
             const invalid = {
                 ledgerIndex: ledgerIndex(5),
                 closeTime: new Date('2026-01-01T00:00:02.000Z'),
                 ledgerHash: ledgerHash('B'.repeat(64)),
                 txnCount: -1,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
+                parentHash: null,
             };
 
-            await expectRejectsWithCode(ledgers.recordLedgerCloses(h.db, [valid, invalid]), '23514');
+            await expectRejectsWithCode(ledgers.recordCorroboratedLedgerBranches(h.db, [valid, invalid]), '23514');
 
+            expect(await h.db.select().from(ledgerBranch)).toHaveLength(0);
             expect(await h.db.select().from(ledger)).toHaveLength(0);
+        });
+
+        it('rejects a non-null parent hash that is not canonical uppercase 64-hex', async () => {
+            await expectRejectsWithCode(
+                ledgers.recordCorroboratedLedgerBranches(h.db, [
+                    {
+                        ledgerIndex: ledgerIndex(5),
+                        closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                        ledgerHash: ledgerHash('A'.repeat(64)),
+                        txnCount: 3,
+                        firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+                        parentHash: 'not-a-canonical-hash' as unknown as LedgerHash,
+                    },
+                ]),
+                '23514',
+            );
             expect(await h.db.select().from(ledgerBranch)).toHaveLength(0);
         });
 
-        it('cascades canonical ledger deletion to its retained branches', async () => {
-            await ledgers.recordLedgerCloses(h.db, [
+        it('inserts a backfilled branch with its parsed parent immediately', async () => {
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [
                 {
-                    ledgerIndex: ledgerIndex(5),
+                    ledgerIndex: ledgerIndex(7),
                     closeTime: new Date('2026-01-01T00:00:01.000Z'),
                     ledgerHash: ledgerHash('A'.repeat(64)),
                     txnCount: 3,
+                    firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+                    parentHash: ledgerHash('C'.repeat(64)),
                 },
             ]);
 
-            await h.db.delete(ledger);
+            expect(firstRow(await h.db.select().from(ledgerBranch)).parentHash).toBe('C'.repeat(64));
+        });
 
-            expect(await h.db.select().from(ledgerBranch)).toHaveLength(0);
+        it('records a conflicting historical parent while preserving first branch evidence', async () => {
+            const branch = {
+                ledgerIndex: ledgerIndex(7),
+                closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                ledgerHash: ledgerHash('A'.repeat(64)),
+                txnCount: 3,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
+                parentHash: ledgerHash('C'.repeat(64)),
+            };
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [branch]);
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [
+                { ...branch, firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z') },
+            ]);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [
+                {
+                    ...branch,
+                    closeTime: new Date('2026-01-01T00:00:09.000Z'),
+                    txnCount: 99,
+                    firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z'),
+                    parentHash: ledgerHash('D'.repeat(64)),
+                },
+            ]);
+
+            expect(firstRow(await h.db.select().from(ledgerBranch))).toMatchObject({
+                closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                txnCount: 3,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z'),
+                parentHash: 'C'.repeat(64),
+            });
+            expect(await h.db.select().from(collectorEvent)).toEqual([
+                expect.objectContaining({
+                    kind: 'ledger_parent_conflict',
+                    subject: `7#${'A'.repeat(64)}`,
+                    ledgerIndex: 7,
+                    reason: 'different_parent_hash',
+                }),
+            ]);
+        });
+
+        it('deduplicates exact in-batch parent replay without recording a conflict', async () => {
+            const branch = {
+                ledgerIndex: ledgerIndex(7),
+                closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                ledgerHash: ledgerHash('A'.repeat(64)),
+                txnCount: 3,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
+                parentHash: ledgerHash('C'.repeat(64)),
+            };
+
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [
+                branch,
+                { ...branch, firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z') },
+            ]);
+
+            expect(firstRow(await h.db.select().from(ledgerBranch))).toMatchObject({
+                firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+                parentHash: 'C'.repeat(64),
+            });
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('records one in-batch conflict and deterministically preserves the first parent', async () => {
+            const branch = {
+                ledgerIndex: ledgerIndex(7),
+                closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                ledgerHash: ledgerHash('A'.repeat(64)),
+                txnCount: 3,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
+                parentHash: ledgerHash('C'.repeat(64)),
+            };
+
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [
+                branch,
+                {
+                    ...branch,
+                    closeTime: new Date('2026-01-01T00:00:09.000Z'),
+                    txnCount: 99,
+                    firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z'),
+                    parentHash: ledgerHash('D'.repeat(64)),
+                },
+            ]);
+
+            expect(firstRow(await h.db.select().from(ledgerBranch))).toMatchObject({
+                closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                txnCount: 3,
+                firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z'),
+                parentHash: 'C'.repeat(64),
+            });
+            expect(await h.db.select().from(collectorEvent)).toEqual([
+                expect.objectContaining({
+                    kind: 'ledger_parent_conflict',
+                    subject: `7#${'A'.repeat(64)}`,
+                    ledgerIndex: 7,
+                    reason: 'different_parent_hash',
+                }),
+            ]);
+        });
+
+        it('fillLedgerBranchParentHash fills a null once, replays idempotently, and never rewrites close data', async () => {
+            const key = { ledgerIndex: ledgerIndex(10), ledgerHash: ledgerHash('A'.repeat(64)) };
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [
+                {
+                    ...key,
+                    closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                    txnCount: 3,
+                    firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+                    parentHash: null,
+                },
+            ]);
+            const parent = ledgerHash('C'.repeat(64));
+            const observedAt = new Date('2026-01-01T01:00:00.000Z');
+
+            expect(await ledgers.fillLedgerBranchParentHash(h.db, { key, parentHash: parent, observedAt })).toBe(
+                'filled',
+            );
+            expect(await ledgers.fillLedgerBranchParentHash(h.db, { key, parentHash: parent, observedAt })).toBe(
+                'unchanged',
+            );
+
+            const row = firstRow(await h.db.select().from(ledgerBranch));
+            expect(row.parentHash).toBe('C'.repeat(64));
+            expect(row.closeTime.toISOString()).toBe('2026-01-01T00:00:01.000Z');
+            expect(row.txnCount).toBe(3);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('fillLedgerBranchParentHash preserves first evidence and records one conflict on a different parent', async () => {
+            const key = { ledgerIndex: ledgerIndex(10), ledgerHash: ledgerHash('A'.repeat(64)) };
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [
+                {
+                    ...key,
+                    closeTime: new Date('2026-01-01T00:00:01.000Z'),
+                    txnCount: 3,
+                    firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+                    parentHash: null,
+                },
+            ]);
+            const first = ledgerHash('C'.repeat(64));
+            const second = ledgerHash('D'.repeat(64));
+            const observedAt = new Date('2026-01-01T01:00:00.000Z');
+
+            await ledgers.fillLedgerBranchParentHash(h.db, { key, parentHash: first, observedAt });
+            expect(await ledgers.fillLedgerBranchParentHash(h.db, { key, parentHash: second, observedAt })).toBe(
+                'conflict',
+            );
+
+            expect(firstRow(await h.db.select().from(ledgerBranch)).parentHash).toBe('C'.repeat(64));
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events)).toMatchObject({
+                kind: 'ledger_parent_conflict',
+                subject: `10#${'A'.repeat(64)}`,
+                ledgerIndex: 10,
+                reason: 'different_parent_hash',
+            });
+        });
+
+        it('fillLedgerBranchParentHash treats a since-removed row as an absent no-op', async () => {
+            const outcome = await ledgers.fillLedgerBranchParentHash(h.db, {
+                key: { ledgerIndex: ledgerIndex(999), ledgerHash: ledgerHash('A'.repeat(64)) },
+                parentHash: ledgerHash('C'.repeat(64)),
+                observedAt: new Date('2026-01-01T01:00:00.000Z'),
+            });
+            expect(outcome).toBe('absent');
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('loadBranchesMissingParentHash excludes filled rows, sorts by (index, hash), and bounds the page', async () => {
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [
+                missingParentBranch(11, 'B'.repeat(64)),
+                missingParentBranch(11, 'A'.repeat(64)),
+                missingParentBranch(10, 'F'.repeat(64)),
+                { ...missingParentBranch(12, 'A'.repeat(64)), parentHash: ledgerHash('C'.repeat(64)) },
+            ]);
+
+            const page = await ledgers.loadBranchesMissingParentHash(h.db, { after: null, through: null, limit: 2 });
+
+            expect(page.keys.map((key) => [key.ledgerIndex, key.ledgerHash] as const)).toEqual([
+                [10, 'F'.repeat(64)],
+                [11, 'A'.repeat(64)],
+            ]);
+            expect(page.moreInCycle).toBe(true);
+            expect(page.highWater).toEqual({ ledgerIndex: 11, ledgerHash: 'B'.repeat(64) });
+        });
+
+        it('loadBranchesMissingParentHash resolves forks by the full key and holds the cycle high-water fixed', async () => {
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [
+                missingParentBranch(11, 'A'.repeat(64)),
+                missingParentBranch(11, 'B'.repeat(64)),
+            ]);
+
+            const first = await ledgers.loadBranchesMissingParentHash(h.db, { after: null, through: null, limit: 1 });
+            expect(first.keys).toEqual([{ ledgerIndex: 11, ledgerHash: 'A'.repeat(64) }]);
+            expect(first.moreInCycle).toBe(true);
+
+            // A cursor between two hashes at the same index returns the later hash: forks page by full key.
+            const second = await ledgers.loadBranchesMissingParentHash(h.db, {
+                after: first.keys[0] ?? null,
+                through: first.highWater,
+                limit: 1,
+            });
+            expect(second.keys).toEqual([{ ledgerIndex: 11, ledgerHash: 'B'.repeat(64) }]);
+            expect(second.moreInCycle).toBe(false);
+
+            // A branch inserted above the fixed high-water waits for the next cycle.
+            await ledgers.recordCorroboratedLedgerBranches(h.db, [missingParentBranch(12, 'A'.repeat(64))]);
+            const stillInCycle = await ledgers.loadBranchesMissingParentHash(h.db, {
+                after: second.keys[0] ?? null,
+                through: second.highWater,
+                limit: 5,
+            });
+            expect(stillInCycle.keys).toEqual([]);
+
+            const nextCycle = await ledgers.loadBranchesMissingParentHash(h.db, {
+                after: null,
+                through: null,
+                limit: 5,
+            });
+            expect(nextCycle.keys).toEqual([
+                { ledgerIndex: 11, ledgerHash: 'A'.repeat(64) },
+                { ledgerIndex: 11, ledgerHash: 'B'.repeat(64) },
+                { ledgerIndex: 12, ledgerHash: 'A'.repeat(64) },
+            ]);
         });
     });
 
     describe('domain changelog appenders', () => {
-        it('recordAmendmentVoteObservations chunks expanded amendment identities and votes and replays idempotently', async () => {
+        it('recordAmendmentVoteObservations chunks a large ballot into entry inserts and replays idempotently', async () => {
             const amendmentIds = Array.from({ length: 65_536 }, (_, index) => amendmentId(amendmentHex(index + 1)));
             const set = {
                 validatorMasterKey: validatorKey(validatorIdA),
@@ -715,13 +1069,17 @@ describeDb('repositories', () => {
             await amendments.recordAmendmentVoteObservations(h.db, [set]);
 
             const amendmentCount = await h.db.execute(sql`select count(*)::int as count from amendment`);
-            const voteCount = await h.db.execute(sql`select count(*)::int as count from amendment_vote`);
+            const headerCount = await h.db.execute(sql`select count(*)::int as count from amendment_vote`);
+            const entryCount = await h.db.execute(sql`select count(*)::int as count from amendment_vote_entry`);
+            // One complete ballot header, one interned amendment and one yes entry per id, unchanged on
+            // replay: the 65,536 entries exceed the bind-parameter cap and must land across chunks.
             expect(amendmentCount.rows).toEqual([{ count: 65_536 }]);
-            expect(voteCount.rows).toEqual([{ count: 65_536 }]);
+            expect(headerCount.rows).toEqual([{ count: 1 }]);
+            expect(entryCount.rows).toEqual([{ count: 65_536 }]);
             expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
         }, 120_000);
 
-        it('recordAmendmentVoteObservations rolls back earlier amendment chunks when a later chunk fails', async () => {
+        it('recordAmendmentVoteObservations rolls back the header and its entries when a later chunk fails', async () => {
             const validIds = Array.from({ length: 65_535 }, (_, index) => amendmentId(amendmentHex(index + 1)));
             const invalidId = 'z'.repeat(64) as unknown as ReturnType<typeof amendmentId>;
 
@@ -740,9 +1098,10 @@ describeDb('repositories', () => {
             expect(await h.db.select().from(validator)).toHaveLength(0);
             expect(await h.db.select().from(amendment)).toHaveLength(0);
             expect(await h.db.select().from(amendmentVote)).toHaveLength(0);
+            expect(await h.db.select().from(amendmentVoteEntry)).toHaveLength(0);
         }, 120_000);
 
-        it('recordAmendmentVoteObservations preserves same-flag conflict events across insert chunks', async () => {
+        it('recordAmendmentVoteObservations records one ballot conflict for a later contradictory set', async () => {
             const amendmentIds = Array.from({ length: 11_000 }, (_, index) => amendmentId(amendmentHex(index + 1)));
             const validatorMasterKey = validatorKey(validatorIdA);
             const flagLedgerIndex = ledgerIndex(256);
@@ -764,14 +1123,18 @@ describeDb('repositories', () => {
                 },
             ]);
 
-            const voteCount = await h.db.execute(sql`select count(*)::int as count from amendment_vote`);
+            const headerCount = await h.db.execute(sql`select count(*)::int as count from amendment_vote`);
+            const entryCount = await h.db.execute(sql`select count(*)::int as count from amendment_vote_entry`);
             const conflictCount = await h.db.execute(sql`
                     select count(*)::int as count
                     from collector_event
                     where reason = 'amendment_vote_conflict'
                 `);
-            expect(voteCount.rows).toEqual([{ count: 11_000 }]);
-            expect(conflictCount.rows).toEqual([{ count: 11_000 }]);
+            // The contradictory empty set at the same flag is one ballot-level conflict, not one per
+            // amendment. First evidence wins, so the original 11,000 yes entries stay.
+            expect(headerCount.rows).toEqual([{ count: 1 }]);
+            expect(entryCount.rows).toEqual([{ count: 11_000 }]);
+            expect(conflictCount.rows).toEqual([{ count: 1 }]);
         }, 120_000);
 
         it('recordAmendmentVoteObservations is idempotent on exact set replay', async () => {
@@ -783,17 +1146,16 @@ describeDb('repositories', () => {
             };
             await amendments.recordAmendmentVoteObservations(h.db, [set]);
             await amendments.recordAmendmentVoteObservations(h.db, [set]);
-            const rows = await h.db.select().from(amendmentVote);
-            expect(rows).toHaveLength(1);
+            expect(await h.db.select().from(amendmentVote)).toHaveLength(1);
+            expect(await h.db.select().from(amendmentVoteEntry)).toHaveLength(1);
             expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
         });
 
-        it('recordAmendmentVoteObservations is conflict-safe for same changedAt on different flag ledgers', async () => {
+        it('recordAmendmentVoteObservations keeps both ballots when one changedAt spans two flag ledgers', async () => {
             const key = validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
             const changedAt = new Date('2026-01-01T00:00:00.000Z');
-            // A yes at flag 256 then an observed-no at flag 512 both carry the same changedAt, so their
-            // vote rows collide on the (validator_master_key, amendment_id, changed_at) primary key while
-            // keying distinct flag ledgers. The insert must land one row instead of throwing.
+            // A yes ballot at flag 256 then an empty ballot at flag 512 both carry the same changedAt.
+            // The flag ledger is the header identity now, so both headers survive instead of colliding.
             await amendments.recordAmendmentVoteObservations(h.db, [
                 {
                     validatorMasterKey: key,
@@ -808,9 +1170,10 @@ describeDb('repositories', () => {
                     amendmentIds: [],
                 },
             ]);
-            const rows = await h.db.select().from(amendmentVote);
-            expect(rows).toHaveLength(1);
-            expect(firstRow(rows).vote).toBe(true);
+            const headers = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
+            expect(headers.map((r) => r.flagLedgerIndex)).toEqual([256, 512]);
+            const entries = await h.db.select().from(amendmentVoteEntry);
+            expect(entries.map((r) => [r.flagLedgerIndex, r.amendmentId])).toEqual([[256, amendmentIdA]]);
             expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
         });
 
@@ -834,9 +1197,10 @@ describeDb('repositories', () => {
             expect(await h.db.select().from(validator)).toHaveLength(0);
             expect(await h.db.select().from(amendment)).toHaveLength(0);
             expect(await h.db.select().from(amendmentVote)).toHaveLength(0);
+            expect(await h.db.select().from(amendmentVoteEntry)).toHaveLength(0);
         });
 
-        it('recordAmendmentVoteObservations records a same-flag conflict, first evidence wins', async () => {
+        it('recordAmendmentVoteObservations records a same-flag ballot conflict, first evidence wins', async () => {
             await amendments.recordAmendmentVoteObservations(h.db, [
                 {
                     validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
@@ -854,15 +1218,17 @@ describeDb('repositories', () => {
                     amendmentIds: [],
                 },
             ]);
-            const rows = await h.db.select().from(amendmentVote);
-            expect(rows).toHaveLength(1);
-            expect(firstRow(rows).vote).toBe(true);
+            // First evidence wins: the original yes ballot stays and the contradictory empty set is only
+            // a conflict event, never a rewrite of the header or its entry.
+            expect(await h.db.select().from(amendmentVote)).toHaveLength(1);
+            const entries = await h.db.select().from(amendmentVoteEntry);
+            expect(entries.map((r) => r.amendmentId)).toEqual([amendmentIdA]);
             const events = await h.db.select().from(collectorEvent);
             expect(events).toHaveLength(1);
             expect(firstRow(events).reason).toBe('amendment_vote_conflict');
         });
 
-        it('recordAmendmentVoteObservations records an in-batch same-flag conflict', async () => {
+        it('recordAmendmentVoteObservations records an in-batch same-flag ballot conflict', async () => {
             await amendments.recordAmendmentVoteObservations(h.db, [
                 {
                     validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
@@ -877,15 +1243,15 @@ describeDb('repositories', () => {
                     amendmentIds: [],
                 },
             ]);
-            const rows = await h.db.select().from(amendmentVote);
-            expect(rows).toHaveLength(1);
-            expect(firstRow(rows).vote).toBe(true);
+            expect(await h.db.select().from(amendmentVote)).toHaveLength(1);
+            const entries = await h.db.select().from(amendmentVoteEntry);
+            expect(entries.map((r) => r.amendmentId)).toEqual([amendmentIdA]);
             const events = await h.db.select().from(collectorEvent);
             expect(events).toHaveLength(1);
             expect(firstRow(events).reason).toBe('amendment_vote_conflict');
         });
 
-        it('recordAmendmentVoteObservations records yes, observed no, yes as three transition rows', async () => {
+        it('recordAmendmentVoteObservations records yes, observed no, yes as three complete ballots', async () => {
             const base = {
                 validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
                 amendmentIds: [amendmentId(amendmentIdA)],
@@ -900,17 +1266,22 @@ describeDb('repositories', () => {
                 },
                 { ...base, flagLedgerIndex: ledgerIndex(768), changedAt: new Date('2026-01-03T00:00:00.000Z') },
             ]);
-            const rows = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
-            expect(rows.map((r) => r.vote)).toEqual([true, false, true]);
-            expect(rows.map((r) => r.flagLedgerIndex)).toEqual([256, 512, 768]);
+            // Three headers: the middle empty ballot is a durable header with zero entries; yes entries
+            // exist only at flags 256 and 768.
+            const headers = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
+            expect(headers.map((r) => r.flagLedgerIndex)).toEqual([256, 512, 768]);
+            const entries = await h.db.select().from(amendmentVoteEntry).orderBy(amendmentVoteEntry.flagLedgerIndex);
+            expect(entries.map((r) => [r.flagLedgerIndex, r.amendmentId])).toEqual([
+                [256, amendmentIdA],
+                [768, amendmentIdA],
+            ]);
         });
 
-        it('recordAmendmentVoteObservations flips a persisted yes to no from a later empty set', async () => {
+        it('recordAmendmentVoteObservations persists a later empty header when a validator stops voting', async () => {
             const key = validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
-            // The prior yes lands in its own batch, so the no transition must be derived from the
-            // persisted latest vote, not in-batch memory. This is the "validator stopped voting" path:
-            // rippled omits Amendments, the converter emits an empty set, and the deriver records
-            // yes -> no from the absence.
+            // The prior yes lands in its own batch, so the empty ballot must be derived from the
+            // persisted latest ballot, not in-batch memory. This is the "validator stopped voting" path:
+            // rippled omits Amendments, the converter emits an empty set, and a new empty header lands.
             await amendments.recordAmendmentVoteObservations(h.db, [
                 {
                     validatorMasterKey: key,
@@ -927,12 +1298,14 @@ describeDb('repositories', () => {
                     amendmentIds: [],
                 },
             ]);
-            const rows = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
-            expect(rows.map((r) => r.vote)).toEqual([true, false]);
-            expect(rows.map((r) => r.flagLedgerIndex)).toEqual([256, 512]);
+            const headers = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
+            expect(headers.map((r) => r.flagLedgerIndex)).toEqual([256, 512]);
+            const entries = await h.db.select().from(amendmentVoteEntry);
+            // The later empty ballot has zero entries; the earlier yes entry is untouched.
+            expect(entries.map((r) => [r.flagLedgerIndex, r.amendmentId])).toEqual([[256, amendmentIdA]]);
         });
 
-        it('recordAmendmentVoteObservations suppresses unchanged yes votes across flag ledgers', async () => {
+        it('recordAmendmentVoteObservations suppresses an unchanged ballot across flag ledgers', async () => {
             const base = {
                 validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
                 amendmentIds: [amendmentId(amendmentIdA)],
@@ -943,9 +1316,10 @@ describeDb('repositories', () => {
             await amendments.recordAmendmentVoteObservations(h.db, [
                 { ...base, flagLedgerIndex: ledgerIndex(512), changedAt: new Date('2026-01-02T00:00:00.000Z') },
             ]);
-            const rows = await h.db.select().from(amendmentVote);
-            expect(rows).toHaveLength(1);
-            expect(firstRow(rows).flagLedgerIndex).toBe(256);
+            const headers = await h.db.select().from(amendmentVote);
+            expect(headers).toHaveLength(1);
+            expect(firstRow(headers).flagLedgerIndex).toBe(256);
+            expect(await h.db.select().from(amendmentVoteEntry)).toHaveLength(1);
         });
 
         it('recordAmendmentVoteObservations ignores stale sets behind the latest evidence', async () => {
@@ -964,9 +1338,11 @@ describeDb('repositories', () => {
                     amendmentIds: [],
                 },
             ]);
-            const rows = await h.db.select().from(amendmentVote);
-            expect(rows).toHaveLength(1);
-            expect(firstRow(rows).vote).toBe(true);
+            const headers = await h.db.select().from(amendmentVote);
+            expect(headers).toHaveLength(1);
+            expect(firstRow(headers).flagLedgerIndex).toBe(512);
+            const entries = await h.db.select().from(amendmentVoteEntry);
+            expect(entries.map((r) => [r.flagLedgerIndex, r.amendmentId])).toEqual([[512, amendmentIdA]]);
         });
 
         it('appendAmendmentStatus records enabled as changelog rows', async () => {
@@ -1664,8 +2040,13 @@ describeDb('repositories', () => {
             };
         }
 
+        // One current coverage row per node, so the whole table is the current state.
         async function currentCoverage() {
-            return h.db.select().from(nodeCoverage).where(isNull(nodeCoverage.supersededAt));
+            return h.db.select().from(nodeCoverage);
+        }
+
+        async function pruneEvents() {
+            return h.db.select().from(nodePruneEvent).orderBy(nodePruneEvent.observedAt);
         }
 
         it('appendNodeVersions stores one row per change and is idempotent per changed_at', async () => {
@@ -1792,64 +2173,114 @@ describeDb('repositories', () => {
             ).toEqual(['full']);
         });
 
-        it('recordNodeObservations inserts the first epoch and creates the node anchor', async () => {
+        it('recordNodeObservations inserts the first current coverage row and creates the node anchor', async () => {
             await nodes.recordNodeObservations(h.db, [obs()]);
             expect(await h.db.select().from(node)).toHaveLength(1);
             const rows = await currentCoverage();
             expect(rows).toHaveLength(1);
-            expect(firstRow(rows)).toMatchObject({ oldestLedger: 100, newestLedger: 200, ledgerRanges: 1 });
+            expect(firstRow(rows)).toMatchObject({ oldestLedger: 100, newestLedger: 200, ledgerRanges: 1, ledgerCount: 101 });
+            expect(await pruneEvents()).toHaveLength(0);
         });
 
-        it('recordNodeObservations updates the current row in place on a no-prune crawl (no new row)', async () => {
+        it('recordNodeObservations updates the single current row in place across direct crawls', async () => {
             await nodes.recordNodeObservations(h.db, [obs()]);
             await nodes.recordNodeObservations(h.db, [
                 obs({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 }),
             ]);
-            const all = await h.db.select().from(nodeCoverage);
-            expect(all).toHaveLength(1); // updated in place, not appended
+            const all = await currentCoverage();
+            expect(all).toHaveLength(1); // one current row per node, updated in place
             expect(firstRow(all)).toMatchObject({ newestLedger: 240, ledgerCount: 141, oldestLedger: 100 });
-            expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
+            expect(firstRow(all).lastObservedAt.toISOString()).toBe(t('02').toISOString());
+            expect(await pruneEvents()).toHaveLength(0);
         });
 
-        it('recordNodeObservations supersedes and opens a new epoch on a prune', async () => {
-            await nodes.recordNodeObservations(h.db, [obs()]);
+        it('recordNodeObservations appends one prune event with exact previous and new counts on a decrease', async () => {
+            await nodes.recordNodeObservations(h.db, [obs({ ledgerCount: 100 })]);
             await nodes.recordNodeObservations(h.db, [
-                obs({ observedAt: t('02'), oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
+                obs({ observedAt: t('02'), oldestLedger: 121, newestLedger: 240, ledgerCount: 80 }),
             ]);
-            const all = await h.db.select().from(nodeCoverage).orderBy(nodeCoverage.epochStart);
-            expect(all).toHaveLength(2);
-            expect(all[0]?.supersededAt?.toISOString()).toBe(t('02').toISOString());
-            expect(all[1]?.supersededAt).toBeNull();
-            expect(all[1]?.oldestLedger).toBe(150);
+            const all = await currentCoverage();
+            expect(all).toHaveLength(1); // still one current row, updated in place
+            expect(firstRow(all)).toMatchObject({ oldestLedger: 121, newestLedger: 240, ledgerCount: 80 });
+
+            const events = await pruneEvents();
+            expect(events).toHaveLength(1);
+            expect(firstRow(events)).toMatchObject({
+                nodePublicKey: 'N1',
+                previousLedgerCount: 100,
+                newLedgerCount: 80,
+                oldestLedger: 121,
+            });
+            expect(firstRow(events).observedAt.toISOString()).toBe(t('02').toISOString());
+        });
+
+        it('recordNodeObservations replays a prune idempotently on (node, observed_at)', async () => {
+            await nodes.recordNodeObservations(h.db, [obs({ ledgerCount: 100 })]);
+            const decrease = obs({ observedAt: t('02'), oldestLedger: 121, newestLedger: 240, ledgerCount: 80 });
+            await nodes.recordNodeObservations(h.db, [decrease]);
+            // Replaying the same crawl must not append a second prune event or a second current row.
+            await nodes.recordNodeObservations(h.db, [decrease]);
+            expect(await currentCoverage()).toHaveLength(1);
+            expect(await pruneEvents()).toHaveLength(1);
+        });
+
+        it('recordNodeObservations records exactly the two decreases in a 100 -> 80 -> 90 -> 70 batch', async () => {
+            await nodes.recordNodeObservations(h.db, [obs({ ledgerCount: 100 })]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({ observedAt: t('02'), oldestLedger: 121, ledgerCount: 80 }),
+                obs({ observedAt: t('03'), oldestLedger: 111, ledgerCount: 90 }),
+                obs({ observedAt: t('04'), oldestLedger: 131, ledgerCount: 70 }),
+            ]);
             const current = await currentCoverage();
-            expect(current).toHaveLength(1); // one open row enforced by the partial unique index
-        });
-
-        it('recordNodeObservations fills a second-hand-established span on the first direct reading (no false prune)', async () => {
-            // First sighting is second-hand: the span is recorded as unknown (null), only liveness.
-            await nodes.recordNodeObservations(h.db, [obs({ direct: false, oldestLedger: 1000, ledgerRanges: 1 })]);
-            const seeded = firstRow(await currentCoverage());
-            expect(seeded.oldestLedger).toBeNull();
-            expect(seeded.newestLedger).toBe(200);
-            // First direct reading fills the real span in place, not as a new prune epoch.
-            await nodes.recordNodeObservations(h.db, [
-                obs({ observedAt: t('02'), oldestLedger: 32570, newestLedger: 240, ledgerCount: 141 }),
+            expect(current).toHaveLength(1);
+            expect(firstRow(current).ledgerCount).toBe(70); // final state
+            // Only the two decreases against the immediately preceding current value are prune events:
+            // 100 -> 80 and 90 -> 70. The 80 -> 90 increase is not.
+            const events = await pruneEvents();
+            expect(events.map((e) => ({ previous: e.previousLedgerCount, next: e.newLedgerCount }))).toEqual([
+                { previous: 100, next: 80 },
+                { previous: 90, next: 70 },
             ]);
-            const all = await h.db.select().from(nodeCoverage);
-            expect(all).toHaveLength(1); // filled in place, no epoch boundary
-            expect(firstRow(all)).toMatchObject({ oldestLedger: 32570, ledgerRanges: 1, newestLedger: 240 });
         });
 
-        it('recordNodeObservations does not open a false prune epoch from a second-hand listing', async () => {
+        it('recordNodeObservations leaves current coverage untouched for a second-hand observation', async () => {
             await nodes.recordNodeObservations(h.db, [obs()]);
             await nodes.recordNodeObservations(h.db, [
                 obs({ observedAt: t('02'), direct: false, oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
             ]);
-            const all = await h.db.select().from(nodeCoverage);
-            expect(all).toHaveLength(1); // no new epoch
-            // oldest_ledger untouched by the listing, newest still refreshed for liveness.
-            expect(firstRow(all)).toMatchObject({ oldestLedger: 100, newestLedger: 240 });
-            expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
+            const all = await currentCoverage();
+            expect(all).toHaveLength(1);
+            // The whole row (including last_observed_at) is untouched: a listing never updates coverage.
+            expect(firstRow(all)).toMatchObject({ oldestLedger: 100, newestLedger: 200, ledgerCount: 101 });
+            expect(firstRow(all).lastObservedAt.toISOString()).toBe(t('01').toISOString());
+            expect(await pruneEvents()).toHaveLength(0);
+        });
+
+        it('recordNodeObservations does not create a coverage row from a second-hand-only sighting', async () => {
+            await nodes.recordNodeObservations(h.db, [obs({ direct: false, serverState: null })]);
+            expect(await currentCoverage()).toHaveLength(0);
+            // A later direct reading with parsed coverage creates the first current row.
+            await nodes.recordNodeObservations(h.db, [obs({ observedAt: t('02'), oldestLedger: 150 })]);
+            const all = await currentCoverage();
+            expect(all).toHaveLength(1);
+            expect(firstRow(all)).toMatchObject({ oldestLedger: 150, newestLedger: 200, ledgerCount: 101 });
+            expect(await pruneEvents()).toHaveLength(0);
+        });
+
+        it('recordNodeObservations leaves current coverage untouched for a direct reading without parsed coverage', async () => {
+            await nodes.recordNodeObservations(h.db, [obs()]);
+            await nodes.recordNodeObservations(h.db, [
+                obs({
+                    observedAt: t('02'),
+                    oldestLedger: null,
+                    newestLedger: null,
+                    ledgerRanges: null,
+                    ledgerCount: null,
+                }),
+            ]);
+            const all = await currentCoverage();
+            expect(all).toHaveLength(1);
+            expect(firstRow(all).lastObservedAt.toISOString()).toBe(t('01').toISOString());
         });
 
         it('recordNodeObservations folds duplicate in-place updates for one node in one batch', async () => {
@@ -1858,36 +2289,21 @@ describeDb('repositories', () => {
                 obs({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 }),
                 obs({ observedAt: t('03'), newestLedger: 260, ledgerCount: 161 }),
             ]);
-            const all = await h.db.select().from(nodeCoverage);
-            expect(all).toHaveLength(1); // both folded into the same open row
+            const all = await currentCoverage();
+            expect(all).toHaveLength(1); // both folded into the same current row
             expect(firstRow(all)).toMatchObject({ oldestLedger: 100, newestLedger: 260, ledgerCount: 161 });
-            expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('03').toISOString());
+            expect(firstRow(all).lastObservedAt.toISOString()).toBe(t('03').toISOString());
         });
 
-        it('recordNodeObservations folds duplicate first sightings of a brand-new node into one epoch', async () => {
+        it('recordNodeObservations folds duplicate first sightings of a brand-new node into one current row', async () => {
             await nodes.recordNodeObservations(h.db, [
                 obs(),
                 obs({ observedAt: t('02'), newestLedger: 240, ledgerCount: 141 }),
             ]);
-            const all = await h.db.select().from(nodeCoverage);
-            expect(all).toHaveLength(1); // the second sighting updates the epoch opened by the first
+            const all = await currentCoverage();
+            expect(all).toHaveLength(1); // the second sighting updates the row created by the first
             expect(firstRow(all)).toMatchObject({ oldestLedger: 100, newestLedger: 240, ledgerCount: 141 });
-            expect(firstRow(all).epochStart.toISOString()).toBe(t('01').toISOString());
-            expect(firstRow(all).lastSeenAt.toISOString()).toBe(t('02').toISOString());
-        });
-
-        it('recordNodeObservations keeps one open row when one batch prunes the same node twice', async () => {
-            await nodes.recordNodeObservations(h.db, [obs()]);
-            await nodes.recordNodeObservations(h.db, [
-                obs({ observedAt: t('02'), oldestLedger: 150, newestLedger: 240, ledgerCount: 91 }),
-                obs({ observedAt: t('03'), oldestLedger: 180, newestLedger: 260, ledgerCount: 81 }),
-            ]);
-            const all = await h.db.select().from(nodeCoverage).orderBy(nodeCoverage.epochStart);
-            expect(all).toHaveLength(3);
-            expect(all[0]?.supersededAt?.toISOString()).toBe(t('02').toISOString());
-            expect(all[1]?.supersededAt?.toISOString()).toBe(t('03').toISOString());
-            expect(all[2]?.supersededAt).toBeNull();
-            expect(all[2]?.oldestLedger).toBe(180);
+            expect(firstRow(all).lastObservedAt.toISOString()).toBe(t('02').toISOString());
         });
 
         it('insertNodeProbe stores one row per probe', async () => {
@@ -2462,7 +2878,7 @@ describeDb('repositories', () => {
             const rows = await h.db.select().from(negativeUnl).orderBy(negativeUnl.disabledFromIndex);
             expect(rows).toHaveLength(2);
             expect(rows.map((row) => row.disabledFromIndex)).toEqual([100, 120]);
-            expect(rows.every((row) => row.disabledFromTime === null && row.disabledToIndex === null)).toBe(true);
+            expect(rows.every((row) => row.disabledToIndex === null)).toBe(true);
         });
 
         it('recordNegativeUnlSnapshot is idempotent on same-snapshot replay', async () => {
@@ -2592,7 +3008,7 @@ describeDb('repositories', () => {
             const rows = await h.db.select().from(negativeUnl).orderBy(negativeUnl.disabledFromIndex);
             expect(rows).toHaveLength(2);
             expect(rows[0]).toMatchObject({ disabledFromIndex: 100, disabledToIndex: 200, disabledToTime: null });
-            expect(rows[1]).toMatchObject({ disabledFromIndex: 200, disabledFromTime: null, disabledToIndex: null });
+            expect(rows[1]).toMatchObject({ disabledFromIndex: 200, disabledToIndex: null });
             expect(rows.filter((row) => row.disabledToIndex === null)).toHaveLength(1);
             expect(
                 rows.every((row) => row.disabledToIndex === null || row.disabledToIndex >= row.disabledFromIndex),
@@ -2648,7 +3064,7 @@ describeDb('repositories', () => {
         it('closeNegativeUnl closes the validator open interval', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await unl.openNegativeUnl(h.db, [
-                { validatorMasterKey: 'V1', disabledFromIndex: 100, disabledFromTime: new Date() },
+                { validatorMasterKey: 'V1', disabledFromIndex: 100 },
             ]);
             await unl.closeNegativeUnl(h.db, {
                 validatorMasterKey: 'V1',
@@ -2677,7 +3093,7 @@ describeDb('repositories', () => {
 
         it('openNegativeUnl is idempotent on exact replay but rejects a second open interval', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            const open = { validatorMasterKey: 'V1', disabledFromIndex: 100, disabledFromTime: new Date() };
+            const open = { validatorMasterKey: 'V1', disabledFromIndex: 100 };
             await unl.openNegativeUnl(h.db, [open]);
             await unl.openNegativeUnl(h.db, [open]); // exact replay -> no-op
             expect(await h.db.select().from(negativeUnl)).toHaveLength(1);
@@ -2900,11 +3316,10 @@ describeDb('repositories', () => {
             expect(firstRow(events).reason).toBe('validator_status_conflict');
         });
 
-        it('recordValidatorStatusObservations is conflict-safe for same changedAt on different flag ledgers', async () => {
+        it('recordValidatorStatusObservations keeps both rows when one changedAt spans two flag ledgers', async () => {
             const changedAt = new Date('2026-05-01T00:00:03.000Z');
-            // A changed version at flag 256 then flag 512 both carry the same changedAt, so their rows
-            // collide on the (master_key, changed_at) primary key while keying distinct flag ledgers. The
-            // insert must land one row instead of throwing and wedging the writer's retry loop.
+            // A changed version at flag 256 then flag 512 both carry the same changedAt. The flag ledger
+            // is the row identity now, so both rows survive instead of colliding on a shared changed_at.
             await validators.recordValidatorStatusObservations(h.db, [
                 {
                     validatorMasterKey: masterKey,
@@ -2919,7 +3334,11 @@ describeDb('repositories', () => {
                     flagLedgerIndex: ledgerIndex(512),
                 },
             ]);
-            expect(await h.db.select().from(validatorStatus)).toHaveLength(1);
+            const rows = await h.db.select().from(validatorStatus).orderBy(validatorStatus.flagLedgerIndex);
+            expect(rows.map((r) => [r.flagLedgerIndex, r.version])).toEqual([
+                [256, '1'],
+                [512, '2'],
+            ]);
             expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
         });
 
@@ -2959,10 +3378,12 @@ describeDb('repositories', () => {
 
             expect(await h.db.select().from(amendment)).toHaveLength(1);
             expect(await h.db.select().from(validator)).toHaveLength(1);
-            const rows = await h.db.select().from(amendmentVote);
-            expect(rows).toHaveLength(1);
-            expect(firstRow(rows).vote).toBe(true);
-            expect(firstRow(rows).flagLedgerIndex).toBe(256);
+            const headers = await h.db.select().from(amendmentVote);
+            expect(headers).toHaveLength(1);
+            expect(firstRow(headers).flagLedgerIndex).toBe(256);
+            const entries = await h.db.select().from(amendmentVoteEntry);
+            expect(entries).toHaveLength(1);
+            expect(firstRow(entries).amendmentId).toBe(amendmentIdA);
         });
 
         it('recordObserverStatusObservations appends heartbeat samples first-write-wins', async () => {

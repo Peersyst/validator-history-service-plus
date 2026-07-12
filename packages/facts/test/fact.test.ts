@@ -16,18 +16,22 @@ import {
     AmendmentRefreshRejectedReason,
     GeoRefreshRejectedReason,
     IdentityIngestionEventReason,
+    LedgerParentConflictReason,
     NegativeUnlReadRejectedReason,
     ProbeRejectedReason,
     ValidationRejectedReason,
     identityIngestionRejection,
+    ledgerParentConflict,
     validationRetentionRejection,
     makeBackpressureEvent,
+    makeAmendmentRefreshSucceededEvent,
     makeAmendmentRefreshRejectedEvent,
     makeCrawlIncompleteEvent,
     makeGeoRefreshRejectedEvent,
     makeProbeRejectedEvent,
     makeIdentityIngestionRejectedEvent,
     makeNegativeUnlReadRejectedEvent,
+    makeNegativeUnlRefreshSucceededEvent,
     makeStreamConnectFailedEvent,
     makeStreamDisconnectedEvent,
     makeStreamLedgerRejectedEvent,
@@ -37,6 +41,7 @@ import {
     makeStreamSubscribeFailedEvent,
     makeStreamSubscribedEvent,
     makeStreamValidationRejectedEvent,
+    makeUnlRefreshSucceededEvent,
     makeWriterFlushStalledEvent,
     shapeByTable,
     type FactForTable,
@@ -121,11 +126,11 @@ describe('fact', () => {
     it('exposes retention shapes as a readonly fact-table contract', () => {
         const attemptMutation = () => {
             // @ts-expect-error The closed retention contract must not be mutable by consumers.
-            shapeByTable.ledger = 'changelog';
+            shapeByTable.ledger_branch = 'sample';
         };
 
         expect(attemptMutation).toEqual(expect.any(Function));
-        expect(shapeByTable.ledger).toBe('sample');
+        expect(shapeByTable.ledger_branch).toBe('changelog');
     });
 
     it('fact envelope is constructible and carries its fields', () => {
@@ -148,7 +153,7 @@ describe('fact', () => {
 
     it('derives the one retention shape of every table from shapeByTable', () => {
         expect(shapeByTable).toEqual({
-            ledger: 'sample',
+            ledger_branch: 'changelog',
             validation: 'sample',
             manifest: 'changelog',
             validator_status: 'changelog',
@@ -157,6 +162,25 @@ describe('fact', () => {
             observer_status: 'sample',
             collector_event: 'sample',
         });
+    });
+
+    it('narrows ledger_branch facts to corroborated branch observations', () => {
+        const firstCorroboratedAt = new Date('2026-06-25T00:00:02.000Z');
+        const fact: FactForTable<'ledger_branch'> = {
+            table: 'ledger_branch',
+            payload: {
+                ledgerIndex: ledgerIndex(42),
+                ledgerHash: ledgerHash(canonicalLedgerHash),
+                closeTime: new Date('2026-06-25T00:00:00.000Z'),
+                txnCount: 3,
+                firstCorroboratedAt,
+                parentHash: null,
+            },
+        };
+
+        expect(shapeByTable[fact.table]).toBe('changelog');
+        expect(fact.payload.firstCorroboratedAt).toBe(firstCorroboratedAt);
+        expect(fact.payload.parentHash).toBeNull();
     });
 
     it('node_probe facts are sample-shaped envelopes narrowed to NodeProbeObservation by their table', () => {
@@ -289,6 +313,95 @@ describe('fact', () => {
 
         expect(fact.table).toBe('collector_event');
         expect(fact.payload).toEqual(payload);
+    });
+
+    it('builds a fixed ledger parent-conflict event keyed by index#hash with a stable reason', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const event = ledgerParentConflict({
+            observedAt,
+            ledgerIndex: ledgerIndex(105433827),
+            ledgerHash: ledgerHash(canonicalLedgerHash),
+        });
+
+        expect(event).toEqual({
+            observedAt,
+            kind: 'ledger_parent_conflict',
+            subject: `105433827#${canonicalLedgerHash}`,
+            ledgerIndex: ledgerIndex(105433827),
+            reason: LedgerParentConflictReason.differentParentHash,
+        });
+        expect(LedgerParentConflictReason.differentParentHash).toBe('different_parent_hash');
+    });
+
+    it('builds UNL refresh success events as sample facts with the accepted entry count', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+
+        const fact = makeUnlRefreshSucceededEvent({
+            observedAt,
+            subject: 'https://vl.example/validator-list.json',
+            count: 7,
+        });
+
+        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact).toEqual({
+            table: 'collector_event',
+            payload: {
+                observedAt,
+                kind: 'unl_refresh_succeeded',
+                subject: 'https://vl.example/validator-list.json',
+                ledgerIndex: null,
+                reason: null,
+                count: 7,
+            },
+        });
+    });
+
+    it('builds NegativeUNL refresh success events as sample facts with ledger context', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const index = ledgerIndex(9001);
+
+        const fact = makeNegativeUnlRefreshSucceededEvent({
+            observedAt,
+            subject: 'https://rpc.example',
+            ledgerIndex: index,
+            count: 3,
+        });
+
+        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact).toEqual({
+            table: 'collector_event',
+            payload: {
+                observedAt,
+                kind: 'negative_unl_refresh_succeeded',
+                subject: 'https://rpc.example',
+                ledgerIndex: index,
+                reason: null,
+                count: 3,
+            },
+        });
+    });
+
+    it('builds amendment refresh success events as sample facts with the response count', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+
+        const fact = makeAmendmentRefreshSucceededEvent({
+            observedAt,
+            subject: 'https://features.example',
+            count: 5,
+        });
+
+        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact).toEqual({
+            table: 'collector_event',
+            payload: {
+                observedAt,
+                kind: 'amendment_refresh_succeeded',
+                subject: 'https://features.example',
+                ledgerIndex: null,
+                reason: null,
+                count: 5,
+            },
+        });
     });
 
     it('builds NegativeUNL read rejected events with nullable subjects, ledger indexes, and counts', () => {

@@ -60,7 +60,7 @@ const acceptingBackfill: ManifestBackfill = { enqueue: () => true };
 // index is pre-filtered to no facts.
 function converterAdmits(ledgerIndex: number, agreedLedgerIndex: number, validationMaxLedgerLag: number): boolean {
     const result = parseStreamMessage({ ...capturedValidation, ledger_index: String(ledgerIndex) });
-    if (result.kind !== 'message') {
+    if (result.kind !== 'message' || result.message.type === 'ledger') {
         throw new Error(`expected a stream message, got ${result.kind}`);
     }
     const facts = streamMessageToFacts({
@@ -89,7 +89,11 @@ function gateAdmits(ledgerIndex: number, agreedLedgerIndex: number, hotWindowLed
     if (Result.isError(parsedHash)) {
         throw parsedHash.error;
     }
-    quorum.report('N1' as NodePublicKey, { ledgerIndex: parsedIndex.value, ledgerHash: parsedHash.value });
+    quorum.report('N1' as NodePublicKey, {
+        ledgerIndex: parsedIndex.value,
+        ledgerHash: parsedHash.value,
+        observedAt: new Date('2026-07-01T00:00:00.000Z'),
+    });
     return quorum.admitValidation(ledgerIndex) === 'admitted';
 }
 

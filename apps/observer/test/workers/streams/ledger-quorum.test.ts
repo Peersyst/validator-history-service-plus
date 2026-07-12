@@ -6,7 +6,7 @@ function node(value: string): NodePublicKey {
     return value as NodePublicKey;
 }
 
-function report(ledgerIndex: number, ledgerHash = 'A'.repeat(64)) {
+function report(ledgerIndex: number, ledgerHash = 'A'.repeat(64), observedAt = new Date('2026-07-01T00:00:00.000Z')) {
     const parsedIndex = parseLedgerIndex(ledgerIndex);
     const parsedHash = parseLedgerHash(ledgerHash);
     if (Result.isError(parsedIndex)) {
@@ -15,7 +15,7 @@ function report(ledgerIndex: number, ledgerHash = 'A'.repeat(64)) {
     if (Result.isError(parsedHash)) {
         throw parsedHash.error;
     }
-    return { ledgerIndex: parsedIndex.value, ledgerHash: parsedHash.value };
+    return { ledgerIndex: parsedIndex.value, ledgerHash: parsedHash.value, observedAt };
 }
 
 describe('ledger quorum', () => {
@@ -62,6 +62,25 @@ describe('ledger quorum', () => {
             expect(quorum.report(node('N3'), report(100, hashB))).toBe(false);
             expect(quorum.report(node('N4'), report(100, hashB))).toBe(true);
             expect(quorum.report(node('N4'), report(100, hashB))).toBe(false);
+        });
+
+        it('re-arms only the rejected branch transition while retaining its source votes', () => {
+            const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
+            const branchA = report(100, 'A'.repeat(64));
+            const branchB = report(100, 'B'.repeat(64));
+
+            expect(quorum.report(node('N1'), branchA)).toBe(false);
+            expect(quorum.report(node('N2'), branchA)).toBe(true);
+            expect(quorum.report(node('N3'), branchB)).toBe(false);
+            expect(quorum.report(node('N4'), branchB)).toBe(true);
+
+            quorum.retryCorroboration(branchA);
+            const laterBranchA = report(100, 'A'.repeat(64), new Date('2026-07-01T00:00:05.000Z'));
+
+            expect(quorum.report(node('N2'), laterBranchA)).toBe(true);
+            expect(quorum.firstCorroboratedAt(laterBranchA)).toEqual(branchA.observedAt);
+            expect(quorum.report(node('N4'), branchB)).toBe(false);
+            expect(quorum.report(node('N2'), laterBranchA)).toBe(false);
         });
 
         it('scales hash confirmation to ten percent of active reporters', () => {

@@ -1,6 +1,6 @@
 import type {
     AmendmentVoteSetObservation,
-    LedgerClose,
+    CorroboratedLedgerBranch,
     ManifestObservation,
     NodeProbeObservation,
     ObserverStatusObservation,
@@ -11,9 +11,9 @@ import type { CollectorEvent } from './collector-events.ts';
 
 /**
  * A fact is one irreducible observation the observer sends to persistence, such as one observed
- * validation or one ledger close. The shape describes retention and backpressure behavior: `sample`
- * facts are repeated observations that may be dropped, while `changelog` facts record value changes
- * and must not be dropped.
+ * validation or one corroborated ledger branch. The shape describes retention and backpressure behavior:
+ * `sample` facts are repeated observations that may be dropped, while `changelog` facts record value
+ * changes and must not be dropped.
  */
 export type FactShape = 'sample' | 'changelog';
 
@@ -24,7 +24,7 @@ export type FactShape = 'sample' | 'changelog';
  * transitions, or must-not-drop behavior that the queued writer does not model.
  */
 type FactPayloadByTable = {
-    readonly ledger: LedgerClose;
+    readonly ledger_branch: CorroboratedLedgerBranch;
     readonly validation: ValidationObservation;
     readonly manifest: ManifestObservation;
     readonly validator_status: ValidatorStatusObservation;
@@ -42,7 +42,7 @@ export type FactTable = keyof FactPayloadByTable;
  * shape field a caller could get wrong.
  */
 export const shapeByTable = {
-    ledger: 'sample',
+    ledger_branch: 'changelog',
     validation: 'sample',
     manifest: 'changelog',
     validator_status: 'changelog',

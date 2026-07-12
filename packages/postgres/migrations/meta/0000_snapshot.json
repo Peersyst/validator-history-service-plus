@@ -1,5 +1,5 @@
 {
-  "id": "ee6ea27c-4e5b-45ac-aa53-b320b22f82fc",
+  "id": "60630464-d6ee-4745-99e4-c905c24b7423",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -160,27 +160,6 @@
         }
       },
       "indexes": {
-        "validator_status_one_per_flag": {
-          "name": "validator_status_one_per_flag",
-          "columns": [
-            {
-              "expression": "master_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "flag_ledger_index",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "validator_status_flag_idx": {
           "name": "validator_status_flag_idx",
           "columns": [
@@ -213,11 +192,11 @@
         }
       },
       "compositePrimaryKeys": {
-        "validator_status_master_key_changed_at_pk": {
-          "name": "validator_status_master_key_changed_at_pk",
+        "validator_status_master_key_flag_ledger_index_pk": {
+          "name": "validator_status_master_key_flag_ledger_index_pk",
           "columns": [
             "master_key",
-            "changed_at"
+            "flag_ledger_index"
           ]
         }
       },
@@ -579,6 +558,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "full_in_window_observed": {
+          "name": "full_in_window_observed",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
         "late_full_only": {
           "name": "late_full_only",
           "type": "integer",
@@ -591,20 +576,20 @@
           "primaryKey": false,
           "notNull": true
         },
-        "canonical_full_observed": {
-          "name": "canonical_full_observed",
+        "confirmed_full_observed": {
+          "name": "confirmed_full_observed",
           "type": "integer",
           "primaryKey": false,
           "notNull": true
         },
-        "canonical_partial_only_observed": {
-          "name": "canonical_partial_only_observed",
+        "unconfirmed_full_observed": {
+          "name": "unconfirmed_full_observed",
           "type": "integer",
           "primaryKey": false,
           "notNull": true
         },
-        "divergent": {
-          "name": "divergent",
+        "validation_observed": {
+          "name": "validation_observed",
           "type": "integer",
           "primaryKey": false,
           "notNull": true
@@ -698,11 +683,11 @@
       "checkConstraints": {
         "validation_rollup_daily_counts_nonneg": {
           "name": "validation_rollup_daily_counts_nonneg",
-          "value": "\"validation_rollup_daily\".\"opportunity_count\" >= 0 and \"validation_rollup_daily\".\"signed_in_window\" >= 0 and \"validation_rollup_daily\".\"late_full_only\" >= 0 and \"validation_rollup_daily\".\"partial_only\" >= 0 and \"validation_rollup_daily\".\"canonical_full_observed\" >= 0 and \"validation_rollup_daily\".\"canonical_partial_only_observed\" >= 0 and \"validation_rollup_daily\".\"divergent\" >= 0 and \"validation_rollup_daily\".\"arr_lt_500ms\" >= 0 and \"validation_rollup_daily\".\"arr_lt_1s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_2s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_4s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_8s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_30s\" >= 0 and \"validation_rollup_daily\".\"arr_gte_30s\" >= 0"
+          "value": "\"validation_rollup_daily\".\"opportunity_count\" >= 0 and \"validation_rollup_daily\".\"signed_in_window\" >= 0 and \"validation_rollup_daily\".\"full_in_window_observed\" >= 0 and \"validation_rollup_daily\".\"late_full_only\" >= 0 and \"validation_rollup_daily\".\"partial_only\" >= 0 and \"validation_rollup_daily\".\"confirmed_full_observed\" >= 0 and \"validation_rollup_daily\".\"unconfirmed_full_observed\" >= 0 and \"validation_rollup_daily\".\"validation_observed\" >= 0 and \"validation_rollup_daily\".\"arr_lt_500ms\" >= 0 and \"validation_rollup_daily\".\"arr_lt_1s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_2s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_4s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_8s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_30s\" >= 0 and \"validation_rollup_daily\".\"arr_gte_30s\" >= 0"
         },
         "validation_rollup_daily_classification_consistent": {
           "name": "validation_rollup_daily_classification_consistent",
-          "value": "\"validation_rollup_daily\".\"canonical_full_observed\" = \"validation_rollup_daily\".\"signed_in_window\" + \"validation_rollup_daily\".\"late_full_only\" and \"validation_rollup_daily\".\"canonical_full_observed\" + \"validation_rollup_daily\".\"partial_only\" <= \"validation_rollup_daily\".\"opportunity_count\" and \"validation_rollup_daily\".\"canonical_full_observed\" + \"validation_rollup_daily\".\"canonical_partial_only_observed\" <= \"validation_rollup_daily\".\"opportunity_count\" and \"validation_rollup_daily\".\"divergent\" <= \"validation_rollup_daily\".\"opportunity_count\" and \"validation_rollup_daily\".\"arr_lt_500ms\" + \"validation_rollup_daily\".\"arr_lt_1s\" + \"validation_rollup_daily\".\"arr_lt_2s\" + \"validation_rollup_daily\".\"arr_lt_4s\" + \"validation_rollup_daily\".\"arr_lt_8s\" + \"validation_rollup_daily\".\"arr_lt_30s\" + \"validation_rollup_daily\".\"arr_gte_30s\" = \"validation_rollup_daily\".\"canonical_full_observed\""
+          "value": "\"validation_rollup_daily\".\"signed_in_window\" <= \"validation_rollup_daily\".\"opportunity_count\" and \"validation_rollup_daily\".\"signed_in_window\" <= \"validation_rollup_daily\".\"full_in_window_observed\" and \"validation_rollup_daily\".\"confirmed_full_observed\" = \"validation_rollup_daily\".\"full_in_window_observed\" + \"validation_rollup_daily\".\"late_full_only\" and \"validation_rollup_daily\".\"confirmed_full_observed\" + \"validation_rollup_daily\".\"partial_only\" <= \"validation_rollup_daily\".\"validation_observed\" and \"validation_rollup_daily\".\"unconfirmed_full_observed\" + \"validation_rollup_daily\".\"partial_only\" <= \"validation_rollup_daily\".\"validation_observed\" and \"validation_rollup_daily\".\"validation_observed\" <= \"validation_rollup_daily\".\"confirmed_full_observed\" + \"validation_rollup_daily\".\"unconfirmed_full_observed\" + \"validation_rollup_daily\".\"partial_only\" and \"validation_rollup_daily\".\"arr_lt_500ms\" + \"validation_rollup_daily\".\"arr_lt_1s\" + \"validation_rollup_daily\".\"arr_lt_2s\" + \"validation_rollup_daily\".\"arr_lt_4s\" + \"validation_rollup_daily\".\"arr_lt_8s\" + \"validation_rollup_daily\".\"arr_lt_30s\" + \"validation_rollup_daily\".\"arr_gte_30s\" = \"validation_rollup_daily\".\"confirmed_full_observed\""
         }
       },
       "isRLSEnabled": false
@@ -735,6 +720,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "full_in_window_observed": {
+          "name": "full_in_window_observed",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
         "late_full_only": {
           "name": "late_full_only",
           "type": "integer",
@@ -747,20 +738,20 @@
           "primaryKey": false,
           "notNull": true
         },
-        "canonical_full_observed": {
-          "name": "canonical_full_observed",
+        "confirmed_full_observed": {
+          "name": "confirmed_full_observed",
           "type": "integer",
           "primaryKey": false,
           "notNull": true
         },
-        "canonical_partial_only_observed": {
-          "name": "canonical_partial_only_observed",
+        "unconfirmed_full_observed": {
+          "name": "unconfirmed_full_observed",
           "type": "integer",
           "primaryKey": false,
           "notNull": true
         },
-        "divergent": {
-          "name": "divergent",
+        "validation_observed": {
+          "name": "validation_observed",
           "type": "integer",
           "primaryKey": false,
           "notNull": true
@@ -854,84 +845,11 @@
       "checkConstraints": {
         "validation_rollup_hourly_counts_nonneg": {
           "name": "validation_rollup_hourly_counts_nonneg",
-          "value": "\"validation_rollup_hourly\".\"opportunity_count\" >= 0 and \"validation_rollup_hourly\".\"signed_in_window\" >= 0 and \"validation_rollup_hourly\".\"late_full_only\" >= 0 and \"validation_rollup_hourly\".\"partial_only\" >= 0 and \"validation_rollup_hourly\".\"canonical_full_observed\" >= 0 and \"validation_rollup_hourly\".\"canonical_partial_only_observed\" >= 0 and \"validation_rollup_hourly\".\"divergent\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_500ms\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_1s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_2s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_4s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_8s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_30s\" >= 0 and \"validation_rollup_hourly\".\"arr_gte_30s\" >= 0"
+          "value": "\"validation_rollup_hourly\".\"opportunity_count\" >= 0 and \"validation_rollup_hourly\".\"signed_in_window\" >= 0 and \"validation_rollup_hourly\".\"full_in_window_observed\" >= 0 and \"validation_rollup_hourly\".\"late_full_only\" >= 0 and \"validation_rollup_hourly\".\"partial_only\" >= 0 and \"validation_rollup_hourly\".\"confirmed_full_observed\" >= 0 and \"validation_rollup_hourly\".\"unconfirmed_full_observed\" >= 0 and \"validation_rollup_hourly\".\"validation_observed\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_500ms\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_1s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_2s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_4s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_8s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_30s\" >= 0 and \"validation_rollup_hourly\".\"arr_gte_30s\" >= 0"
         },
         "validation_rollup_hourly_classification_consistent": {
           "name": "validation_rollup_hourly_classification_consistent",
-          "value": "\"validation_rollup_hourly\".\"canonical_full_observed\" = \"validation_rollup_hourly\".\"signed_in_window\" + \"validation_rollup_hourly\".\"late_full_only\" and \"validation_rollup_hourly\".\"canonical_full_observed\" + \"validation_rollup_hourly\".\"partial_only\" <= \"validation_rollup_hourly\".\"opportunity_count\" and \"validation_rollup_hourly\".\"canonical_full_observed\" + \"validation_rollup_hourly\".\"canonical_partial_only_observed\" <= \"validation_rollup_hourly\".\"opportunity_count\" and \"validation_rollup_hourly\".\"divergent\" <= \"validation_rollup_hourly\".\"opportunity_count\" and \"validation_rollup_hourly\".\"arr_lt_500ms\" + \"validation_rollup_hourly\".\"arr_lt_1s\" + \"validation_rollup_hourly\".\"arr_lt_2s\" + \"validation_rollup_hourly\".\"arr_lt_4s\" + \"validation_rollup_hourly\".\"arr_lt_8s\" + \"validation_rollup_hourly\".\"arr_lt_30s\" + \"validation_rollup_hourly\".\"arr_gte_30s\" = \"validation_rollup_hourly\".\"canonical_full_observed\""
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.ledger": {
-      "name": "ledger",
-      "schema": "",
-      "columns": {
-        "ledger_index": {
-          "name": "ledger_index",
-          "type": "bigint",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "close_time": {
-          "name": "close_time",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "ledger_hash": {
-          "name": "ledger_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "txn_count": {
-          "name": "txn_count",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "fork_detected": {
-          "name": "fork_detected",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        }
-      },
-      "indexes": {
-        "ledger_close_brin": {
-          "name": "ledger_close_brin",
-          "columns": [
-            {
-              "expression": "close_time",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "brin",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "ledger_index_safe_positive": {
-          "name": "ledger_index_safe_positive",
-          "value": "\"ledger\".\"ledger_index\" > 0 and \"ledger\".\"ledger_index\" <= 9007199254740991"
-        },
-        "ledger_hash_upper_hex": {
-          "name": "ledger_hash_upper_hex",
-          "value": "\"ledger\".\"ledger_hash\" ~ '^[0-9A-F]{64}$'"
-        },
-        "ledger_txn_count_nonneg": {
-          "name": "ledger_txn_count_nonneg",
-          "value": "\"ledger\".\"txn_count\" >= 0"
+          "value": "\"validation_rollup_hourly\".\"signed_in_window\" <= \"validation_rollup_hourly\".\"opportunity_count\" and \"validation_rollup_hourly\".\"signed_in_window\" <= \"validation_rollup_hourly\".\"full_in_window_observed\" and \"validation_rollup_hourly\".\"confirmed_full_observed\" = \"validation_rollup_hourly\".\"full_in_window_observed\" + \"validation_rollup_hourly\".\"late_full_only\" and \"validation_rollup_hourly\".\"confirmed_full_observed\" + \"validation_rollup_hourly\".\"partial_only\" <= \"validation_rollup_hourly\".\"validation_observed\" and \"validation_rollup_hourly\".\"unconfirmed_full_observed\" + \"validation_rollup_hourly\".\"partial_only\" <= \"validation_rollup_hourly\".\"validation_observed\" and \"validation_rollup_hourly\".\"validation_observed\" <= \"validation_rollup_hourly\".\"confirmed_full_observed\" + \"validation_rollup_hourly\".\"unconfirmed_full_observed\" + \"validation_rollup_hourly\".\"partial_only\" and \"validation_rollup_hourly\".\"arr_lt_500ms\" + \"validation_rollup_hourly\".\"arr_lt_1s\" + \"validation_rollup_hourly\".\"arr_lt_2s\" + \"validation_rollup_hourly\".\"arr_lt_4s\" + \"validation_rollup_hourly\".\"arr_lt_8s\" + \"validation_rollup_hourly\".\"arr_lt_30s\" + \"validation_rollup_hourly\".\"arr_gte_30s\" = \"validation_rollup_hourly\".\"confirmed_full_observed\""
         }
       },
       "isRLSEnabled": false
@@ -963,6 +881,18 @@
           "type": "bigint",
           "primaryKey": false,
           "notNull": true
+        },
+        "first_corroborated_at": {
+          "name": "first_corroborated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "parent_hash": {
+          "name": "parent_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -982,21 +912,7 @@
           "with": {}
         }
       },
-      "foreignKeys": {
-        "ledger_branch_ledger_index_ledger_ledger_index_fk": {
-          "name": "ledger_branch_ledger_index_ledger_ledger_index_fk",
-          "tableFrom": "ledger_branch",
-          "tableTo": "ledger",
-          "columnsFrom": [
-            "ledger_index"
-          ],
-          "columnsTo": [
-            "ledger_index"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
+      "foreignKeys": {},
       "compositePrimaryKeys": {
         "ledger_branch_ledger_index_ledger_hash_pk": {
           "name": "ledger_branch_ledger_index_ledger_hash_pk",
@@ -1009,13 +925,122 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
+        "ledger_branch_ledger_index_safe_positive": {
+          "name": "ledger_branch_ledger_index_safe_positive",
+          "value": "\"ledger_branch\".\"ledger_index\" > 0 and \"ledger_branch\".\"ledger_index\" <= 9007199254740991"
+        },
         "ledger_branch_hash_upper_hex": {
           "name": "ledger_branch_hash_upper_hex",
           "value": "\"ledger_branch\".\"ledger_hash\" ~ '^[0-9A-F]{64}$'"
         },
+        "ledger_branch_parent_hash_upper_hex": {
+          "name": "ledger_branch_parent_hash_upper_hex",
+          "value": "\"ledger_branch\".\"parent_hash\" is null or \"ledger_branch\".\"parent_hash\" ~ '^[0-9A-F]{64}$'"
+        },
         "ledger_branch_txn_count_nonneg": {
           "name": "ledger_branch_txn_count_nonneg",
           "value": "\"ledger_branch\".\"txn_count\" >= 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.ledger_fork_validation": {
+      "name": "ledger_fork_validation",
+      "schema": "",
+      "columns": {
+        "validator_master_key": {
+          "name": "validator_master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ledger_index": {
+          "name": "ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ledger_hash": {
+          "name": "ledger_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signing_time": {
+          "name": "signing_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "arrival_time": {
+          "name": "arrival_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "ledger_fork_validation_ledger_brin": {
+          "name": "ledger_fork_validation_ledger_brin",
+          "columns": [
+            {
+              "expression": "ledger_index",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "ledger_fork_validation_validator_master_key_validator_master_key_fk": {
+          "name": "ledger_fork_validation_validator_master_key_validator_master_key_fk",
+          "tableFrom": "ledger_fork_validation",
+          "tableTo": "validator",
+          "columnsFrom": [
+            "validator_master_key"
+          ],
+          "columnsTo": [
+            "master_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "ledger_fork_validation_validator_master_key_ledger_index_ledger_hash_pk": {
+          "name": "ledger_fork_validation_validator_master_key_ledger_index_ledger_hash_pk",
+          "columns": [
+            "validator_master_key",
+            "ledger_index",
+            "ledger_hash"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "ledger_fork_validation_ledger_index_safe_positive": {
+          "name": "ledger_fork_validation_ledger_index_safe_positive",
+          "value": "\"ledger_fork_validation\".\"ledger_index\" > 0 and \"ledger_fork_validation\".\"ledger_index\" <= 9007199254740991"
+        },
+        "ledger_fork_validation_ledger_hash_upper_hex": {
+          "name": "ledger_fork_validation_ledger_hash_upper_hex",
+          "value": "\"ledger_fork_validation\".\"ledger_hash\" ~ '^[0-9A-F]{64}$'"
+        },
+        "ledger_fork_validation_status_check": {
+          "name": "ledger_fork_validation_status_check",
+          "value": "\"ledger_fork_validation\".\"status\" in ('full', 'partial')"
         }
       },
       "isRLSEnabled": false
@@ -1113,9 +1138,9 @@
           "primaryKey": false,
           "notNull": true
         },
-        "amendment_id": {
-          "name": "amendment_id",
-          "type": "text",
+        "flag_ledger_index": {
+          "name": "flag_ledger_index",
+          "type": "bigint",
           "primaryKey": false,
           "notNull": true
         },
@@ -1124,59 +1149,14 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
-        },
-        "vote": {
-          "name": "vote",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "flag_ledger_index": {
-          "name": "flag_ledger_index",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
         }
       },
       "indexes": {
-        "amendment_vote_one_per_flag": {
-          "name": "amendment_vote_one_per_flag",
-          "columns": [
-            {
-              "expression": "validator_master_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "amendment_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "flag_ledger_index",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "amendment_vote_flag_idx": {
           "name": "amendment_vote_flag_idx",
           "columns": [
             {
               "expression": "flag_ledger_index",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "amendment_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -1201,28 +1181,14 @@
           ],
           "onDelete": "no action",
           "onUpdate": "no action"
-        },
-        "amendment_vote_amendment_id_amendment_amendment_id_fk": {
-          "name": "amendment_vote_amendment_id_amendment_amendment_id_fk",
-          "tableFrom": "amendment_vote",
-          "tableTo": "amendment",
-          "columnsFrom": [
-            "amendment_id"
-          ],
-          "columnsTo": [
-            "amendment_id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {
-        "amendment_vote_validator_master_key_amendment_id_changed_at_pk": {
-          "name": "amendment_vote_validator_master_key_amendment_id_changed_at_pk",
+        "amendment_vote_validator_master_key_flag_ledger_index_pk": {
+          "name": "amendment_vote_validator_master_key_flag_ledger_index_pk",
           "columns": [
             "validator_master_key",
-            "amendment_id",
-            "changed_at"
+            "flag_ledger_index"
           ]
         }
       },
@@ -1234,6 +1200,91 @@
           "value": "\"amendment_vote\".\"flag_ledger_index\" > 0 and \"amendment_vote\".\"flag_ledger_index\" <= 9007199254740991"
         }
       },
+      "isRLSEnabled": false
+    },
+    "public.amendment_vote_entry": {
+      "name": "amendment_vote_entry",
+      "schema": "",
+      "columns": {
+        "validator_master_key": {
+          "name": "validator_master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "flag_ledger_index": {
+          "name": "flag_ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "amendment_id": {
+          "name": "amendment_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "amendment_vote_entry_amendment_idx": {
+          "name": "amendment_vote_entry_amendment_idx",
+          "columns": [
+            {
+              "expression": "amendment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "amendment_vote_entry_amendment_id_amendment_amendment_id_fk": {
+          "name": "amendment_vote_entry_amendment_id_amendment_amendment_id_fk",
+          "tableFrom": "amendment_vote_entry",
+          "tableTo": "amendment",
+          "columnsFrom": [
+            "amendment_id"
+          ],
+          "columnsTo": [
+            "amendment_id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "amendment_vote_entry_ballot_fk": {
+          "name": "amendment_vote_entry_ballot_fk",
+          "tableFrom": "amendment_vote_entry",
+          "tableTo": "amendment_vote",
+          "columnsFrom": [
+            "validator_master_key",
+            "flag_ledger_index"
+          ],
+          "columnsTo": [
+            "validator_master_key",
+            "flag_ledger_index"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "amendment_vote_entry_pk": {
+          "name": "amendment_vote_entry_pk",
+          "columns": [
+            "validator_master_key",
+            "flag_ledger_index",
+            "amendment_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.manifest": {
@@ -1501,85 +1552,41 @@
         "node_public_key": {
           "name": "node_public_key",
           "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "epoch_start": {
-          "name": "epoch_start",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
+          "primaryKey": true,
           "notNull": true
         },
         "oldest_ledger": {
           "name": "oldest_ledger",
           "type": "bigint",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true
         },
         "ledger_ranges": {
           "name": "ledger_ranges",
           "type": "integer",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true
         },
         "newest_ledger": {
           "name": "newest_ledger",
           "type": "bigint",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true
         },
         "ledger_count": {
           "name": "ledger_count",
           "type": "bigint",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true
         },
-        "last_seen_at": {
-          "name": "last_seen_at",
+        "last_observed_at": {
+          "name": "last_observed_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
-        },
-        "superseded_at": {
-          "name": "superseded_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
         }
       },
-      "indexes": {
-        "node_coverage_one_current": {
-          "name": "node_coverage_one_current",
-          "columns": [
-            {
-              "expression": "node_public_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"node_coverage\".\"superseded_at\" is null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "node_coverage_superseded_brin": {
-          "name": "node_coverage_superseded_brin",
-          "columns": [
-            {
-              "expression": "superseded_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "brin",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "node_coverage_node_public_key_node_public_key_fk": {
           "name": "node_coverage_node_public_key_node_public_key_fk",
@@ -1595,33 +1602,17 @@
           "onUpdate": "no action"
         }
       },
-      "compositePrimaryKeys": {
-        "node_coverage_node_public_key_epoch_start_pk": {
-          "name": "node_coverage_node_public_key_epoch_start_pk",
-          "columns": [
-            "node_public_key",
-            "epoch_start"
-          ]
-        }
-      },
+      "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
-        "node_coverage_superseded_order": {
-          "name": "node_coverage_superseded_order",
-          "value": "\"node_coverage\".\"superseded_at\" is null or \"node_coverage\".\"superseded_at\" >= \"node_coverage\".\"epoch_start\""
-        },
-        "node_coverage_span_shape": {
-          "name": "node_coverage_span_shape",
-          "value": "(\"node_coverage\".\"oldest_ledger\" is null) = (\"node_coverage\".\"ledger_ranges\" is null)"
-        },
         "node_coverage_oldest_ledger_safe_positive": {
           "name": "node_coverage_oldest_ledger_safe_positive",
-          "value": "\"node_coverage\".\"oldest_ledger\" is null or (\"node_coverage\".\"oldest_ledger\" > 0 and \"node_coverage\".\"oldest_ledger\" <= 9007199254740991)"
+          "value": "\"node_coverage\".\"oldest_ledger\" > 0 and \"node_coverage\".\"oldest_ledger\" <= 9007199254740991"
         },
         "node_coverage_newest_ledger_safe_positive": {
           "name": "node_coverage_newest_ledger_safe_positive",
-          "value": "\"node_coverage\".\"newest_ledger\" is null or (\"node_coverage\".\"newest_ledger\" > 0 and \"node_coverage\".\"newest_ledger\" <= 9007199254740991)"
+          "value": "\"node_coverage\".\"newest_ledger\" > 0 and \"node_coverage\".\"newest_ledger\" <= 9007199254740991"
         }
       },
       "isRLSEnabled": false
@@ -1951,6 +1942,84 @@
       },
       "isRLSEnabled": false
     },
+    "public.node_prune_event": {
+      "name": "node_prune_event",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "observed_at": {
+          "name": "observed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "previous_ledger_count": {
+          "name": "previous_ledger_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "new_ledger_count": {
+          "name": "new_ledger_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "oldest_ledger": {
+          "name": "oldest_ledger",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "node_prune_event_node_public_key_node_public_key_fk": {
+          "name": "node_prune_event_node_public_key_node_public_key_fk",
+          "tableFrom": "node_prune_event",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_prune_event_node_public_key_observed_at_pk": {
+          "name": "node_prune_event_node_public_key_observed_at_pk",
+          "columns": [
+            "node_public_key",
+            "observed_at"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_prune_event_count_decrease": {
+          "name": "node_prune_event_count_decrease",
+          "value": "\"node_prune_event\".\"new_ledger_count\" < \"node_prune_event\".\"previous_ledger_count\""
+        },
+        "node_prune_event_counts_safe_nonneg": {
+          "name": "node_prune_event_counts_safe_nonneg",
+          "value": "\"node_prune_event\".\"previous_ledger_count\" >= 0 and \"node_prune_event\".\"previous_ledger_count\" <= 9007199254740991 and \"node_prune_event\".\"new_ledger_count\" >= 0 and \"node_prune_event\".\"new_ledger_count\" <= 9007199254740991"
+        },
+        "node_prune_event_oldest_ledger_safe_positive": {
+          "name": "node_prune_event_oldest_ledger_safe_positive",
+          "value": "\"node_prune_event\".\"oldest_ledger\" > 0 and \"node_prune_event\".\"oldest_ledger\" <= 9007199254740991"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.node_state": {
       "name": "node_state",
       "schema": "",
@@ -2142,6 +2211,90 @@
       },
       "isRLSEnabled": false
     },
+    "public.node_endpoint_change": {
+      "name": "node_endpoint_change",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "changed_at": {
+          "name": "changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "previous_ip": {
+          "name": "previous_ip",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "previous_peer_port": {
+          "name": "previous_peer_port",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "new_ip": {
+          "name": "new_ip",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "new_peer_port": {
+          "name": "new_peer_port",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "node_endpoint_change_node_public_key_node_public_key_fk": {
+          "name": "node_endpoint_change_node_public_key_node_public_key_fk",
+          "tableFrom": "node_endpoint_change",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_endpoint_change_node_public_key_changed_at_pk": {
+          "name": "node_endpoint_change_node_public_key_changed_at_pk",
+          "columns": [
+            "node_public_key",
+            "changed_at"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_endpoint_change_previous_port_range": {
+          "name": "node_endpoint_change_previous_port_range",
+          "value": "\"node_endpoint_change\".\"previous_peer_port\" between 1 and 65535"
+        },
+        "node_endpoint_change_new_port_range": {
+          "name": "node_endpoint_change_new_port_range",
+          "value": "\"node_endpoint_change\".\"new_peer_port\" between 1 and 65535"
+        },
+        "node_endpoint_change_actual_change": {
+          "name": "node_endpoint_change_actual_change",
+          "value": "\"node_endpoint_change\".\"previous_ip\" is distinct from \"node_endpoint_change\".\"new_ip\" or \"node_endpoint_change\".\"previous_peer_port\" is distinct from \"node_endpoint_change\".\"new_peer_port\""
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.negative_unl": {
       "name": "negative_unl",
       "schema": "",
@@ -2157,12 +2310,6 @@
           "type": "bigint",
           "primaryKey": false,
           "notNull": true
-        },
-        "disabled_from_time": {
-          "name": "disabled_from_time",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
         },
         "disabled_to_index": {
           "name": "disabled_to_index",
@@ -2892,6 +3039,102 @@
   "roles": {},
   "policies": {},
   "views": {
+    "public.ledger": {
+      "columns": {
+        "ledger_index": {
+          "name": "ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "close_time": {
+          "name": "close_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ledger_hash": {
+          "name": "ledger_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "txn_count": {
+          "name": "txn_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "first_corroborated_at": {
+          "name": "first_corroborated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "branch_count": {
+          "name": "branch_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "fork_detected": {
+          "name": "fork_detected",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "definition": "\n    select\n        ledger_index,\n        case when count(*) = 1 then min(close_time) end as close_time,\n        case when count(*) = 1 then min(ledger_hash) end as ledger_hash,\n        case when count(*) = 1 then min(txn_count) end as txn_count,\n        case when count(*) = 1 then min(first_corroborated_at) end as first_corroborated_at,\n        count(*)::bigint as branch_count,\n        count(*) > 1 as fork_detected\n    from ledger_branch\n    group by ledger_index\n",
+      "name": "ledger",
+      "schema": "public",
+      "isExisting": false,
+      "materialized": false
+    },
+    "public.ledger_fork": {
+      "columns": {
+        "ledger_index": {
+          "name": "ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ledger_hash": {
+          "name": "ledger_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "close_time": {
+          "name": "close_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "txn_count": {
+          "name": "txn_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "first_corroborated_at": {
+          "name": "first_corroborated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "branch_count": {
+          "name": "branch_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "definition": "\n    select\n        branch.ledger_index,\n        branch.ledger_hash,\n        branch.close_time,\n        branch.txn_count,\n        branch.first_corroborated_at,\n        fork.branch_count\n    from ledger_branch as branch\n    join (\n        select ledger_index, count(*)::bigint as branch_count\n        from ledger_branch\n        group by ledger_index\n        having count(*) > 1\n    ) as fork on fork.ledger_index = branch.ledger_index\n",
+      "name": "ledger_fork",
+      "schema": "public",
+      "isExisting": false,
+      "materialized": false
+    },
     "public.node_peer_listing_current": {
       "columns": {
         "source_node_public_key": {

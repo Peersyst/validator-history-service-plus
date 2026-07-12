@@ -281,7 +281,6 @@ describeDb('probe compaction', () => {
                 h.db,
                 retentionPolicies({
                     retention: 90,
-                    nodeCoverage: 90,
                     nodePeerListing: 90,
                     hourly: 90,
                     daily: 365,

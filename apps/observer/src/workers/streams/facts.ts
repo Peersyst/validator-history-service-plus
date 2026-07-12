@@ -11,6 +11,7 @@ import {
     Result,
     validatorMasterPublicKeyToString,
     type AmendmentId,
+    type LedgerClose,
     type ManifestObservation,
     type ValidatorMasterPublicKey,
 } from '@vhs-plus/domain';
@@ -19,13 +20,13 @@ import {
     makeIdentityIngestionRejectedEvent,
     makeStreamMessageRejectedEvent,
     type Fact,
+    type FactForTable,
 } from '@vhs-plus/facts';
 import {
     decodeValidatorManifest,
     normalizeStreamManifest,
     rippleTimeToDate,
     verifyValidationSignature,
-    type RawLedgerClosedMessage,
     type RawManifestMessage,
     type RawValidationMessage,
     type VerifiedValidation,
@@ -47,9 +48,16 @@ const MANIFEST_RECEIVED_STREAM_TYPE = 'manifestReceived';
 // the layer that owns wire trust.
 export type ValidationVerifier = (raw: RawValidationMessage) => Result<VerifiedValidation, XrplValidationVerifyError>;
 
+type FactStreamMessage = Exclude<XrplStreamMessage, { readonly type: 'ledger' }>;
+
+/** Outcome of normalizing one parsed ledger stream message before observer corroboration. */
+export type LedgerMessageToCloseResult =
+    | { readonly kind: 'close'; readonly close: LedgerClose }
+    | { readonly kind: 'rejected'; readonly fact: FactForTable<'collector_event'> };
+
 /** Convert one parsed stream message into writer facts. Rejections produce collector diagnostics. */
 export function streamMessageToFacts(args: {
-    readonly message: XrplStreamMessage;
+    readonly message: FactStreamMessage;
     readonly arrivalTime: Date;
     readonly deduper: ValidationDeduper;
     readonly logger: Logger;
@@ -66,11 +74,43 @@ export function streamMessageToFacts(args: {
     switch (args.message.type) {
         case 'validation':
             return validationToFacts(args.message.raw, args);
-        case 'ledger':
-            return ledgerToFacts(args.message.raw, args);
         case 'manifest':
             return manifestToFacts(args.message.raw, args);
     }
+}
+
+/** Normalize one parsed ledger stream message without claiming that its branch is corroborated. */
+export function streamLedgerMessageToClose(args: {
+    readonly message: Extract<XrplStreamMessage, { readonly type: 'ledger' }>;
+    readonly arrivalTime: Date;
+    readonly expectedNetworkId: number | null;
+    readonly logger: Logger;
+}): LedgerMessageToCloseResult {
+    const raw = args.message.raw;
+    if (networkMismatched(raw.networkId, args.expectedNetworkId)) {
+        return { kind: 'rejected', fact: reject(args, LEDGER_CLOSED_STREAM_TYPE, 'network_id_mismatch') };
+    }
+    const ledgerIndex = parseLedgerIndex(raw.ledgerIndex);
+    if (Result.isError(ledgerIndex)) {
+        return { kind: 'rejected', fact: reject(args, LEDGER_CLOSED_STREAM_TYPE, 'invalid_ledger_index') };
+    }
+    const ledgerHash = parseLedgerHash(raw.ledgerHash.toUpperCase());
+    if (Result.isError(ledgerHash)) {
+        return { kind: 'rejected', fact: reject(args, LEDGER_CLOSED_STREAM_TYPE, 'invalid_ledger_hash') };
+    }
+
+    return {
+        kind: 'close',
+        close: {
+            ledgerIndex: ledgerIndex.value,
+            closeTime: rippleTimeToDate(raw.ledgerTime),
+            ledgerHash: ledgerHash.value,
+            txnCount: raw.txnCount,
+            // `ledgerClosed` frames never carry the parent hash, so a live branch is stored with a null
+            // parent and left for exact-hash RPC enrichment. A missing parent never suppresses the branch.
+            parentHash: null,
+        },
+    };
 }
 
 interface ConvertContext {
@@ -187,8 +227,23 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
             facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, validationManifest.reason));
         }
         if (attribution.kind === 'unresolved') {
-            ctx.manifestBackfill.enqueue(raw.validationPublicKey);
-            facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, 'unresolved_signing_key'));
+            const attemptWindowOpened = ctx.manifestBackfill.enqueue(raw.validationPublicKey);
+            if (attemptWindowOpened) {
+                ctx.logger.debug(
+                    {
+                        module: 'streams',
+                        data: { streamType: VALIDATION_RECEIVED_STREAM_TYPE, reason: 'unresolved_signing_key' },
+                    },
+                    'stream validation attribution pending manifest backfill',
+                );
+                facts.push(
+                    makeStreamMessageRejectedEvent({
+                        observedAt: ctx.arrivalTime,
+                        streamType: VALIDATION_RECEIVED_STREAM_TYPE,
+                        reason: 'unresolved_signing_key',
+                    }),
+                );
+            }
             return facts;
         }
         facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, attribution.reason));
@@ -297,32 +352,6 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     });
 
     return facts;
-}
-
-function ledgerToFacts(raw: RawLedgerClosedMessage, ctx: ConvertContext): readonly Fact[] {
-    if (networkMismatched(raw.networkId, ctx.expectedNetworkId)) {
-        return [reject(ctx, LEDGER_CLOSED_STREAM_TYPE, 'network_id_mismatch')];
-    }
-    const ledgerIndex = parseLedgerIndex(raw.ledgerIndex);
-    if (Result.isError(ledgerIndex)) {
-        return [reject(ctx, LEDGER_CLOSED_STREAM_TYPE, 'invalid_ledger_index')];
-    }
-    const ledgerHash = parseLedgerHash(raw.ledgerHash.toUpperCase());
-    if (Result.isError(ledgerHash)) {
-        return [reject(ctx, LEDGER_CLOSED_STREAM_TYPE, 'invalid_ledger_hash')];
-    }
-
-    return [
-        {
-            table: 'ledger',
-            payload: {
-                ledgerIndex: ledgerIndex.value,
-                closeTime: rippleTimeToDate(raw.ledgerTime),
-                ledgerHash: ledgerHash.value,
-                txnCount: raw.txnCount,
-            },
-        },
-    ];
 }
 
 function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly Fact[] {
@@ -465,7 +494,11 @@ function isFarFutureValidationLedger(ledgerIndex: number, agreedLedgerIndex: num
     return agreedLedgerIndex !== null && ledgerIndex > agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS;
 }
 
-function reject(ctx: ConvertContext, streamType: string, reason: string): Fact {
+function reject(
+    ctx: { readonly arrivalTime: Date; readonly logger: Logger },
+    streamType: string,
+    reason: string,
+): FactForTable<'collector_event'> {
     ctx.logger.warn({ module: 'streams', data: { streamType, reason } }, 'stream message rejected by fact converter');
     return makeStreamMessageRejectedEvent({ observedAt: ctx.arrivalTime, streamType, reason });
 }

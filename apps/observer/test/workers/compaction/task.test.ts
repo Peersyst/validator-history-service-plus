@@ -1,5 +1,11 @@
 import { describe, expect, it } from '@jest/globals';
-import { Result, parseLedgerIndex, type LedgerIndex } from '@vhs-plus/domain';
+import {
+    Result,
+    parseLedgerIndex,
+    parsePublisherMasterPublicKey,
+    type LedgerIndex,
+    type PublisherMasterPublicKey,
+} from '@vhs-plus/domain';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import {
     createCompactionTask,
@@ -8,7 +14,13 @@ import {
     type CompactionSummary,
     type ProbeCompactionSummary,
 } from '../../../src/workers/compaction/task.ts';
-import type { LedgerBackfillResult, LedgerBackfillService } from '../../../src/workers/ledger-backfill/service.ts';
+import type {
+    LedgerBackfillResult,
+    LedgerBackfillService,
+    ParentEnrichmentSummary,
+} from '../../../src/workers/ledger-backfill/service.ts';
+
+const idleEnrichment: ParentEnrichmentSummary = { kind: 'idle', attempted: 0, filled: 0, cycleComplete: true };
 
 const ctxLoggerName = 'compaction';
 
@@ -43,6 +55,14 @@ function validationSummary(
 
 function ledgerIndex(value: number): LedgerIndex {
     const result = parseLedgerIndex(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function publisherMasterPublicKey(value: string): PublisherMasterPublicKey {
+    const result = parsePublisherMasterPublicKey(value);
     if (Result.isError(result)) {
         throw result.error;
     }
@@ -93,7 +113,10 @@ function recordingLogger(): { readonly logger: Logger; readonly logs: CapturedLo
 
 interface RecordedStore {
     readonly store: CompactionStore;
-    readonly validationCalls: Array<{ readonly hotWindowLedgers: number }>;
+    readonly validationCalls: Array<{
+        readonly hotWindowLedgers: number;
+        readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
+    }>;
     readonly probeCalls: Array<{ readonly hotWindowMs: number }>;
 }
 
@@ -133,6 +156,10 @@ function recorder(opts: {
 const config = {
     intervalMs: 300000,
     hotWindowLedgers: 1024,
+    configuredPublisherMasterKeys: [
+        publisherMasterPublicKey('ED' + '1'.repeat(64)),
+        publisherMasterPublicKey('ED' + '2'.repeat(64)),
+    ],
     probeHotWindowMs: 3600000,
 };
 
@@ -148,7 +175,7 @@ function taskDeps(
 }
 
 function fixedBackfill(result: LedgerBackfillResult): LedgerBackfillService {
-    return { backfillLedgerIndexes: async () => result };
+    return { backfillLedgerIndexes: async () => result, enrichMissingParentHashes: async () => idleEnrichment };
 }
 
 function recordingBackfill(result: LedgerBackfillResult): {
@@ -163,6 +190,20 @@ function recordingBackfill(result: LedgerBackfillResult): {
                 calls.push({ indexes, signal });
                 return result;
             },
+            enrichMissingParentHashes: async () => idleEnrichment,
+        },
+    };
+}
+
+function orderedBackfill(
+    order: string[],
+    opts: { readonly enrich?: () => Promise<ParentEnrichmentSummary> } = {},
+): LedgerBackfillService {
+    return {
+        backfillLedgerIndexes: async () => ({ kind: 'completed', indexesRequested: 0, branchesRecorded: 0 }),
+        enrichMissingParentHashes: async () => {
+            order.push('enrichment');
+            return opts.enrich ? opts.enrich() : idleEnrichment;
         },
     };
 }
@@ -190,7 +231,12 @@ describe('createCompactionTask', () => {
 
         await task.run(makeCtx(logs.logger));
 
-        expect(r.validationCalls).toEqual([{ hotWindowLedgers: config.hotWindowLedgers }]);
+        expect(r.validationCalls).toEqual([
+            {
+                hotWindowLedgers: config.hotWindowLedgers,
+                configuredPublisherMasterKeys: config.configuredPublisherMasterKeys,
+            },
+        ]);
         expect(r.probeCalls).toEqual([{ hotWindowMs: config.probeHotWindowMs }]);
         expect(logs.logs).toEqual([
             expect.objectContaining({ level: 'info', message: 'validation compaction complete' }),
@@ -329,7 +375,16 @@ describe('createCompactionTask', () => {
         await createCompactionTask(taskDeps(r.store, backfill.service)).run(ctx);
 
         expect(backfill.calls).toEqual([{ indexes: missing, signal: ctx.signal }]);
-        expect(r.validationCalls).toHaveLength(2);
+        expect(r.validationCalls).toEqual([
+            {
+                hotWindowLedgers: config.hotWindowLedgers,
+                configuredPublisherMasterKeys: config.configuredPublisherMasterKeys,
+            },
+            {
+                hotWindowLedgers: config.hotWindowLedgers,
+                configuredPublisherMasterKeys: config.configuredPublisherMasterKeys,
+            },
+        ]);
         expect(logs.logs).toContainEqual(
             expect.objectContaining({ level: 'info', message: 'validation compaction complete' }),
         );
@@ -386,6 +441,68 @@ describe('createCompactionTask', () => {
             expect.objectContaining({
                 level: 'warn',
                 message: 'validation compaction still requires ledger backfill after retry',
+            }),
+        );
+    });
+
+    it('runs parent enrichment before validation and probe compaction', async () => {
+        const order: string[] = [];
+        const store: CompactionStore = {
+            runValidationCompaction: async () => {
+                order.push('validation');
+                return Result.ok(validationSummary());
+            },
+            runProbeCompaction: async () => {
+                order.push('probe');
+                return Result.ok(probeSummary());
+            },
+        };
+        const backfill = orderedBackfill(order);
+
+        await createCompactionTask(taskDeps(store, backfill)).run(makeCtx(recordingLogger().logger));
+
+        expect(order).toEqual(['enrichment', 'validation', 'probe']);
+    });
+
+    it('continues validation and probe compaction when parent enrichment throws', async () => {
+        const r = recorder({ validation: Result.ok(validationSummary()) });
+        const logs = recordingLogger();
+        const backfill = orderedBackfill([], {
+            enrich: async () => {
+                throw new Error('enrichment blew up');
+            },
+        });
+
+        await createCompactionTask(taskDeps(r.store, backfill)).run(makeCtx(logs.logger));
+
+        // A failed enrichment must not suppress validation or probe compaction.
+        expect(r.validationCalls).toHaveLength(1);
+        expect(r.probeCalls).toHaveLength(1);
+        expect(logs.logs).toContainEqual(
+            expect.objectContaining({ level: 'error', message: 'ledger parent enrichment failed' }),
+        );
+    });
+
+    it('logs an info line when parent enrichment attempted work', async () => {
+        const r = recorder({ validation: Result.ok(validationSummary()) });
+        const logs = recordingLogger();
+        const backfill: LedgerBackfillService = {
+            backfillLedgerIndexes: async () => ({ kind: 'completed', indexesRequested: 0, branchesRecorded: 0 }),
+            enrichMissingParentHashes: async () => ({
+                kind: 'attempted',
+                attempted: 4,
+                filled: 3,
+                cycleComplete: false,
+            }),
+        };
+
+        await createCompactionTask(taskDeps(r.store, backfill)).run(makeCtx(logs.logger));
+
+        expect(logs.logs).toContainEqual(
+            expect.objectContaining({
+                level: 'info',
+                message: 'ledger parent enrichment complete',
+                fields: expect.objectContaining({ data: expect.objectContaining({ attempted: 4, filled: 3 }) }),
             }),
         );
     });

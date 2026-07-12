@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, expect, it } from '@jest/globals';
+import { Result, parsePublisherMasterPublicKey, type PublisherMasterPublicKey } from '@vhs-plus/domain';
 import { eq, sql } from 'drizzle-orm';
 import pg from 'pg';
 import { runValidationCompaction as runValidationCompactionRepository } from '../src/repositories/compaction.ts';
@@ -11,7 +12,8 @@ import {
 import { VALIDATION_PARTITION_LEDGERS } from '../src/partitioning.ts';
 import type { Db } from '../src/db.ts';
 import {
-    ledger,
+    ledgerBranch,
+    ledgerForkValidation,
     negativeUnl,
     publisher,
     publisherManifest,
@@ -25,8 +27,17 @@ import {
 } from '../src/schema/index.ts';
 import { describeDb, ensureValidationPartition, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
 
-const PUBLISHER_A = 'A'.repeat(66);
-const PUBLISHER_B = 'B'.repeat(66);
+function publisherMasterPublicKey(value: string): PublisherMasterPublicKey {
+    const result = parsePublisherMasterPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+const PUBLISHER_A = publisherMasterPublicKey(`ED${'A'.repeat(64)}`);
+const PUBLISHER_B = publisherMasterPublicKey(`ED${'B'.repeat(64)}`);
+const PUBLISHER_UNCONFIGURED = publisherMasterPublicKey(`ED${'C'.repeat(64)}`);
 
 // Seeding helpers. Validator master keys are opaque text here: these tests exercise aggregation and
 // retention, not key canonicalization, so short labels keep the fixtures readable.
@@ -47,25 +58,61 @@ function canonicalLedgerHash(value: string): string {
 }
 
 async function seedLedger(db: Db, ledgerIndex: number, closeTime: string, ledgerHash: string): Promise<void> {
-    await db.insert(ledger).values({
+    await db.insert(ledgerBranch).values({
         ledgerIndex,
         closeTime: new Date(closeTime),
         ledgerHash: canonicalLedgerHash(ledgerHash),
         txnCount: 0,
+        firstCorroboratedAt: new Date(closeTime),
     });
 }
 
-async function seedCanonicalLedgerRange(
+async function seedLedgerRange(
     db: Db,
     lowerLedgerIndex: number,
     upperLedgerIndex: number,
     closeTime: Date,
 ): Promise<void> {
     await db.execute(sql`
-        insert into public.ledger (ledger_index, ledger_hash, close_time, txn_count)
-        select candidate, upper(lpad(to_hex(candidate), 64, '0')), ${closeTime}, 0
+        insert into public.ledger_branch (
+            ledger_index, ledger_hash, close_time, txn_count, first_corroborated_at
+        )
+        select candidate, upper(lpad(to_hex(candidate), 64, '0')), ${closeTime}, 0, ${closeTime}
         from generate_series(${lowerLedgerIndex}::bigint, ${upperLedgerIndex - 1}::bigint) candidate
-        on conflict (ledger_index) do nothing
+        on conflict (ledger_index, ledger_hash) do nothing
+    `);
+}
+
+async function seedLedgerWindow(
+    db: Db,
+    lowerLedgerIndex: number,
+    upperLedgerIndex: number,
+    windowStart: Date,
+    windowEnd: Date,
+): Promise<void> {
+    // Ledger index 0 is rejected by ledger_branch_ledger_index_safe_positive (XRPL ledger indexes are
+    // positive). Seed from the first positive index and interpolate across that seeded span, so the oldest
+    // covered ledger still lands on the window's opening hour boundary and the coverage math is unchanged.
+    const seedStart = Math.max(lowerLedgerIndex, 1);
+    await db.execute(sql`
+        with candidates as (
+            select
+                ledger_index,
+                ${windowStart}::timestamptz
+                    + (${windowEnd}::timestamptz - ${windowStart}::timestamptz)
+                        * ((ledger_index - ${seedStart})::double precision
+                            / ${upperLedgerIndex - seedStart}) as close_time
+            from generate_series(
+                ${seedStart}::bigint,
+                ${upperLedgerIndex - 1}::bigint
+            ) generated(ledger_index)
+        )
+        insert into public.ledger_branch (
+            ledger_index, ledger_hash, close_time, txn_count, first_corroborated_at
+        )
+        select ledger_index, upper(lpad(to_hex(ledger_index), 64, '0')), close_time, 0, close_time
+        from candidates
+        on conflict (ledger_index, ledger_hash) do nothing
     `);
 }
 
@@ -100,6 +147,7 @@ async function seedValidation(
         readonly ledgerIndex: number;
         readonly ledgerHash: string;
         readonly status: 'full' | 'partial';
+        readonly signingTime?: string;
         readonly arrivalTime: string;
     },
 ): Promise<void> {
@@ -109,6 +157,7 @@ async function seedValidation(
         ledgerIndex: args.ledgerIndex,
         ledgerHash: canonicalLedgerHash(args.ledgerHash),
         status: args.status,
+        signingTime: args.signingTime === undefined ? null : new Date(args.signingTime),
         arrivalTime: new Date(args.arrivalTime),
     });
 }
@@ -136,16 +185,22 @@ async function partitionNames(db: Db): Promise<string[]> {
 
 async function runValidationCompaction(
     db: Db,
-    opts: { readonly hotWindowLedgers: number },
+    opts: {
+        readonly hotWindowLedgers: number;
+        readonly configuredPublisherMasterKeys?: readonly PublisherMasterPublicKey[];
+    },
 ): ReturnType<typeof runValidationCompactionRepository> {
-    await fillCanonicalFixtureGapsAtExcludedFrontier(db);
-    return runValidationCompactionRepository(db, opts);
+    await fillLedgerFixtureGapsAtExcludedFrontier(db);
+    return runValidationCompactionRepository(db, {
+        hotWindowLedgers: opts.hotWindowLedgers,
+        configuredPublisherMasterKeys: opts.configuredPublisherMasterKeys ?? [PUBLISHER_A],
+    });
 }
 
 // H-02 examples intentionally name only the ledgers relevant to classification. H-03 requires the
-// canonical index range itself to be complete, so fill unnamed indexes at the excluded upper frontier:
+// corroborated index range itself to be complete, so fill unnamed indexes at the excluded upper frontier:
 // they prove continuity without adding rollup opportunities to the hours under assertion.
-async function fillCanonicalFixtureGapsAtExcludedFrontier(db: Db): Promise<void> {
+async function fillLedgerFixtureGapsAtExcludedFrontier(db: Db): Promise<void> {
     const starts = (await partitionNames(db))
         .flatMap((name) => {
             const match = /^validation_p(\d+)$/.exec(name);
@@ -165,7 +220,7 @@ async function fillCanonicalFixtureGapsAtExcludedFrontier(db: Db): Promise<void>
             where v.ledger_index >= ${oldestStart} and v.ledger_index < ${oldestEnd}
             union all
             select min(l.ledger_index) as ledger_index
-            from public.ledger l
+            from public.ledger_branch l
             where l.ledger_index >= ${oldestStart} and l.ledger_index < ${oldestEnd}
         ) anchor
     `);
@@ -174,12 +229,17 @@ async function fillCanonicalFixtureGapsAtExcludedFrontier(db: Db): Promise<void>
     if (typeof lowerRow.ledger_index !== 'number') return;
 
     const frontierResult = await db.execute(sql`
+        with ledger_index_time as (
+            select ledger_index, min(close_time) as close_time
+            from public.ledger_branch
+            where ledger_index >= ${lowerRow.ledger_index}
+            group by ledger_index
+        )
         select coalesce(
             min(close_time) filter (where ledger_index >= ${activeStart}),
             max(close_time) + interval '1 hour'
         ) as close_time
-        from public.ledger
-        where ledger_index >= ${lowerRow.ledger_index}
+        from ledger_index_time
     `);
     const frontierRow = frontierResult.rows[0];
     if (typeof frontierRow !== 'object' || frontierRow === null || !('close_time' in frontierRow)) return;
@@ -192,10 +252,12 @@ async function fillCanonicalFixtureGapsAtExcludedFrontier(db: Db): Promise<void>
     if (frontierCloseTime === null || !Number.isFinite(frontierCloseTime.getTime())) return;
 
     await db.execute(sql`
-        insert into public.ledger (ledger_index, ledger_hash, close_time, txn_count)
-        select candidate, upper(lpad(to_hex(candidate), 64, '0')), ${frontierCloseTime}, 0
+        insert into public.ledger_branch (
+            ledger_index, ledger_hash, close_time, txn_count, first_corroborated_at
+        )
+        select candidate, upper(lpad(to_hex(candidate), 64, '0')), ${frontierCloseTime}, 0, ${frontierCloseTime}
         from generate_series(${lowerRow.ledger_index}::bigint, ${activeStart - 1}::bigint) candidate
-        on conflict (ledger_index) do nothing
+        on conflict (ledger_index, ledger_hash) do nothing
     `);
 }
 
@@ -310,13 +372,91 @@ describeDb('validation compaction', () => {
                 validatorMasterKey: 'VAL_A',
                 opportunityCount: 1,
                 signedInWindow: 0,
+                fullInWindowObserved: 0,
                 lateFullOnly: 0,
                 partialOnly: 0,
-                canonicalFullObserved: 0,
-                canonicalPartialOnlyObserved: 0,
-                divergent: 0,
+                confirmedFullObserved: 0,
+                unconfirmedFullObserved: 0,
+                validationObserved: 0,
             }),
         ]);
+    });
+
+    it('preserves non-UNL and NegativeUNL-observed evidence with zero expected counters', async () => {
+        const db = h.db;
+        const validators = ['VAL_LATE', 'VAL_PARTIAL', 'VAL_OTHER_BRANCH', 'VAL_DISABLED'];
+        await Promise.all(validators.map((masterKey) => seedValidator(db, masterKey)));
+        await seedDefaultUnl(db, ['VAL_DISABLED']);
+        await db.insert(negativeUnl).values({ validatorMasterKey: 'VAL_DISABLED', disabledFromIndex: 100 });
+        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
+        await seedLedger(db, 512, '2026-03-01T02:00:00.000Z', 'h512');
+        await ensureValidationPartition(db, 512);
+
+        await seedValidation(db, {
+            masterKey: 'VAL_LATE',
+            ledgerIndex: 100,
+            ledgerHash: 'h100',
+            status: 'full',
+            arrivalTime: '2026-03-01T01:00:09.000Z',
+        });
+        await seedValidation(db, {
+            masterKey: 'VAL_PARTIAL',
+            ledgerIndex: 100,
+            ledgerHash: 'h100',
+            status: 'partial',
+            arrivalTime: '2026-03-01T01:00:01.000Z',
+        });
+        await seedValidation(db, {
+            masterKey: 'VAL_OTHER_BRANCH',
+            ledgerIndex: 100,
+            ledgerHash: 'other100',
+            status: 'full',
+            arrivalTime: '2026-03-01T01:00:01.000Z',
+        });
+        await seedValidation(db, {
+            masterKey: 'VAL_DISABLED',
+            ledgerIndex: 100,
+            ledgerHash: 'h100',
+            status: 'full',
+            arrivalTime: '2026-03-01T01:00:00.300Z',
+        });
+
+        await runValidationCompaction(db, { hotWindowLedgers: 4096 });
+
+        const rows = await hourlyRows(db);
+        expect(findHour(rows, 'VAL_LATE', '2026-03-01T01:00:00.000Z')).toMatchObject({
+            opportunityCount: 0,
+            signedInWindow: 0,
+            fullInWindowObserved: 0,
+            lateFullOnly: 1,
+            confirmedFullObserved: 1,
+            validationObserved: 1,
+            arrLt30s: 1,
+        });
+        expect(findHour(rows, 'VAL_PARTIAL', '2026-03-01T01:00:00.000Z')).toMatchObject({
+            opportunityCount: 0,
+            signedInWindow: 0,
+            partialOnly: 1,
+            confirmedFullObserved: 0,
+            unconfirmedFullObserved: 0,
+            validationObserved: 1,
+        });
+        expect(findHour(rows, 'VAL_OTHER_BRANCH', '2026-03-01T01:00:00.000Z')).toMatchObject({
+            opportunityCount: 0,
+            signedInWindow: 0,
+            fullInWindowObserved: 0,
+            lateFullOnly: 0,
+            confirmedFullObserved: 0,
+            unconfirmedFullObserved: 1,
+            validationObserved: 1,
+        });
+        expect(findHour(rows, 'VAL_DISABLED', '2026-03-01T01:00:00.000Z')).toMatchObject({
+            opportunityCount: 0,
+            signedInWindow: 0,
+            fullInWindowObserved: 1,
+            confirmedFullObserved: 1,
+            validationObserved: 1,
+        });
     });
 
     it('discovers validation partitions only from the public parent table', async () => {
@@ -347,14 +487,17 @@ describeDb('validation compaction', () => {
         }
     });
 
-    it('requests exact internal canonical-ledger gaps before recompute, drop, or floor advance', async () => {
+    it('requests exact internal corroborated-ledger gaps before recompute, drop, or floor advance', async () => {
         const db = h.db;
-        await seedCanonicalLedgerRange(db, 100, 512, new Date('2026-03-01T01:00:00.000Z'));
-        await db.delete(ledger).where(eq(ledger.ledgerIndex, 200));
+        await seedLedgerRange(db, 100, 512, new Date('2026-03-01T01:00:00.000Z'));
+        await db.delete(ledgerBranch).where(eq(ledgerBranch.ledgerIndex, 200));
         await ensureValidationPartition(db, 100);
         await ensureValidationPartition(db, 512);
 
-        const result = await runValidationCompactionRepository(db, { hotWindowLedgers: 0 });
+        const result = await runValidationCompactionRepository(db, {
+            hotWindowLedgers: 0,
+            configuredPublisherMasterKeys: [PUBLISHER_A],
+        });
 
         expect(result).toEqual({
             kind: 'ledger_backfill_required',
@@ -373,13 +516,16 @@ describeDb('validation compaction', () => {
         ]);
     });
 
-    it('reports the total canonical-ledger gap count while bounding the requested index list', async () => {
+    it('reports the total corroborated-ledger gap count while bounding the requested index list', async () => {
         const db = h.db;
         await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
         await ensureValidationPartition(db, 100);
         await ensureValidationPartition(db, 512);
 
-        const result = await runValidationCompactionRepository(db, { hotWindowLedgers: 0 });
+        const result = await runValidationCompactionRepository(db, {
+            hotWindowLedgers: 0,
+            configuredPublisherMasterKeys: [PUBLISHER_A],
+        });
 
         expect(result.kind).toBe('ledger_backfill_required');
         if (result.kind !== 'ledger_backfill_required') {
@@ -397,7 +543,10 @@ describeDb('validation compaction', () => {
         await ensureValidationPartition(db, 512);
         await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
 
-        const result = await runValidationCompactionRepository(db, { hotWindowLedgers: 0 });
+        const result = await runValidationCompactionRepository(db, {
+            hotWindowLedgers: 0,
+            configuredPublisherMasterKeys: [PUBLISHER_A],
+        });
 
         expect(result).toEqual({
             kind: 'complete',
@@ -414,14 +563,14 @@ describeDb('validation compaction', () => {
         const db = h.db;
         await seedValidator(db, 'VAL_A');
         await seedDefaultUnl(db, ['VAL_A']);
-        await seedCanonicalLedgerRange(db, 100, 1536, new Date('2026-03-01T03:00:00.000Z'));
+        await seedLedgerRange(db, 100, 1536, new Date('2026-03-01T03:00:00.000Z'));
         await db
-            .update(ledger)
+            .update(ledgerBranch)
             .set({
                 ledgerHash: canonicalLedgerHash('h100'),
                 closeTime: new Date('2026-03-01T01:00:00.000Z'),
             })
-            .where(eq(ledger.ledgerIndex, 100));
+            .where(eq(ledgerBranch.ledgerIndex, 100));
         await Promise.all([100, 512, 1024, 1536].map((index) => ensureValidationPartition(db, index)));
 
         const writerReady = createGate();
@@ -441,7 +590,10 @@ describeDb('validation compaction', () => {
         });
         await writerReady.wait;
 
-        const compaction = runValidationCompactionRepository(db, { hotWindowLedgers: 512 });
+        const compaction = runValidationCompactionRepository(db, {
+            hotWindowLedgers: 512,
+            configuredPublisherMasterKeys: [PUBLISHER_A],
+        });
         await waitForAdvisoryWaiter(db);
         releaseWriter.open();
         await writer;
@@ -461,11 +613,14 @@ describeDb('validation compaction', () => {
     it('drops a catalog-derived partition name as an escaped public identifier', async () => {
         const db = h.db;
         const unusualName = 'validation_p0";select 1;--';
-        await seedCanonicalLedgerRange(db, 100, 1536, new Date('2026-03-01T01:00:00.000Z'));
+        await seedLedgerRange(db, 100, 1536, new Date('2026-03-01T01:00:00.000Z'));
         await Promise.all([100, 512, 1024, 1536].map((index) => ensureValidationPartition(db, index)));
         await db.execute(sql`alter table public.validation_p0 rename to ${sql.identifier(unusualName)}`);
 
-        const result = await runValidationCompactionRepository(db, { hotWindowLedgers: 512 });
+        const result = await runValidationCompactionRepository(db, {
+            hotWindowLedgers: 512,
+            configuredPublisherMasterKeys: [PUBLISHER_A],
+        });
         const validatorTable = await db.execute(sql`select to_regclass('public.validator') is not null as present`);
 
         expect(result).toMatchObject({ kind: 'complete', partitionsDropped: 1 });
@@ -475,7 +630,9 @@ describeDb('validation compaction', () => {
 
     it('unions validators across publishers and deduplicates validators listed by both', async () => {
         const db = h.db;
-        await Promise.all(['VAL_A', 'VAL_B', 'VAL_C'].map((masterKey) => seedValidator(db, masterKey)));
+        await Promise.all(
+            ['VAL_A', 'VAL_B', 'VAL_C', 'VAL_UNCONFIGURED'].map((masterKey) => seedValidator(db, masterKey)),
+        );
         await seedUnl(db, {
             publisherId: PUBLISHER_A,
             listSequence: 1,
@@ -490,12 +647,22 @@ describeDb('validation compaction', () => {
             expirationTime: '2026-03-02T00:00:00.000Z',
             validators: ['VAL_B', 'VAL_C'],
         });
+        await seedUnl(db, {
+            publisherId: PUBLISHER_UNCONFIGURED,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T00:00:00.000Z',
+            expirationTime: '2026-03-02T00:00:00.000Z',
+            validators: ['VAL_UNCONFIGURED'],
+        });
         await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
         await seedLedger(db, 512, '2026-03-01T02:00:00.000Z', 'h512');
         await ensureValidationPartition(db, 100);
         await ensureValidationPartition(db, 512);
 
-        const result = await runValidationCompaction(db, { hotWindowLedgers: 4096 });
+        const result = await runValidationCompaction(db, {
+            hotWindowLedgers: 4096,
+            configuredPublisherMasterKeys: [PUBLISHER_A, PUBLISHER_B],
+        });
 
         expect(result.kind).toBe('complete');
         expect(
@@ -507,6 +674,135 @@ describeDb('validation compaction', () => {
             { key: 'VAL_B', opportunities: 1 },
             { key: 'VAL_C', opportunities: 1 },
         ]);
+    });
+
+    it('deduplicates deliveries and matching fork hashes into one confirmed ledger and lowest arrival bucket', async () => {
+        const db = h.db;
+        await Promise.all(
+            ['VAL_BRANCH', 'VAL_BOTH', 'VAL_UNCONFIRMED'].map((masterKey) => seedValidator(db, masterKey)),
+        );
+        await seedDefaultUnl(db, ['VAL_BRANCH', 'VAL_BOTH', 'VAL_UNCONFIRMED']);
+        // Lower-frontier anchor sits just before the covered hour and is therefore not an opportunity.
+        await seedLedger(db, 99, '2026-03-01T00:59:59.000Z', 'h99');
+        // Insert the later branch first. The opportunity still belongs to the earliest branch's hour,
+        // while each validation latency is measured from its own matching branch close.
+        await seedLedger(db, 100, '2026-03-01T02:00:10.000Z', 'fork100');
+        await seedLedger(db, 100, '2026-03-01T01:59:59.000Z', 'h100');
+        await seedLedger(db, 512, '2026-03-01T03:00:00.000Z', 'h512');
+        await ensureValidationPartition(db, 512);
+
+        await seedValidation(db, {
+            masterKey: 'VAL_BRANCH',
+            ledgerIndex: 100,
+            ledgerHash: 'fork100',
+            status: 'full',
+            arrivalTime: '2026-03-01T02:00:17.000Z',
+        });
+        await seedValidation(db, {
+            masterKey: 'VAL_BOTH',
+            ledgerIndex: 100,
+            ledgerHash: 'h100',
+            status: 'full',
+            arrivalTime: '2026-03-01T02:00:02.000Z',
+        });
+        await seedValidation(db, {
+            masterKey: 'VAL_BOTH',
+            ledgerIndex: 100,
+            ledgerHash: 'fork100',
+            status: 'full',
+            arrivalTime: '2026-03-01T02:00:10.300Z',
+        });
+        await insertValidations(db, [
+            {
+                validatorMasterKey: 'VAL_BOTH',
+                ledgerIndex: 100,
+                ledgerHash: 'fork100',
+                status: 'full',
+                arrivalTime: new Date('2026-03-01T02:00:10.300Z'),
+            },
+        ]);
+        await seedValidation(db, {
+            masterKey: 'VAL_UNCONFIRMED',
+            ledgerIndex: 100,
+            ledgerHash: 'other100',
+            status: 'full',
+            arrivalTime: '2026-03-01T02:00:01.000Z',
+        });
+        await seedValidation(db, {
+            masterKey: 'VAL_UNCONFIRMED',
+            ledgerIndex: 100,
+            ledgerHash: 'h100',
+            status: 'partial',
+            arrivalTime: '2026-03-01T02:00:01.500Z',
+        });
+
+        await runValidationCompaction(db, { hotWindowLedgers: 4096 });
+
+        const rows = await hourlyRows(db);
+        expect(findHour(rows, 'VAL_BRANCH', '2026-03-01T01:00:00.000Z')).toMatchObject({
+            opportunityCount: 1,
+            signedInWindow: 1,
+            fullInWindowObserved: 1,
+            confirmedFullObserved: 1,
+            unconfirmedFullObserved: 0,
+            validationObserved: 1,
+            arrLt8s: 1,
+        });
+        expect(findHour(rows, 'VAL_BOTH', '2026-03-01T01:00:00.000Z')).toMatchObject({
+            opportunityCount: 1,
+            signedInWindow: 1,
+            fullInWindowObserved: 1,
+            confirmedFullObserved: 1,
+            validationObserved: 1,
+            arrLt500ms: 1,
+        });
+        expect(findHour(rows, 'VAL_UNCONFIRMED', '2026-03-01T01:00:00.000Z')).toMatchObject({
+            opportunityCount: 1,
+            signedInWindow: 0,
+            fullInWindowObserved: 0,
+            partialOnly: 0,
+            confirmedFullObserved: 0,
+            unconfirmedFullObserved: 1,
+            validationObserved: 1,
+        });
+    });
+
+    it('unions validators from the lists eligible at each corroborated branch close', async () => {
+        const db = h.db;
+        await Promise.all(['VAL_EARLY_BRANCH', 'VAL_LATE_BRANCH'].map((masterKey) => seedValidator(db, masterKey)));
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T00:00:00.000Z',
+            effectiveTime: '2026-03-01T00:00:00.000Z',
+            expirationTime: '2026-03-01T01:30:00.000Z',
+            validators: ['VAL_EARLY_BRANCH'],
+        });
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 2,
+            acceptedAt: '2026-03-01T01:30:00.000Z',
+            effectiveTime: '2026-03-01T01:30:00.000Z',
+            expirationTime: '2026-03-02T00:00:00.000Z',
+            validators: ['VAL_LATE_BRANCH'],
+        });
+        await seedLedger(db, 99, '2026-03-01T00:59:59.000Z', 'h99');
+        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
+        await seedLedger(db, 100, '2026-03-01T02:00:00.000Z', 'fork100');
+        await seedLedger(db, 512, '2026-03-01T03:00:00.000Z', 'h512');
+        await Promise.all([100, 512].map((index) => ensureValidationPartition(db, index)));
+
+        await runValidationCompaction(db, { hotWindowLedgers: 4096 });
+
+        const rows = await hourlyRows(db);
+        expect(findHour(rows, 'VAL_EARLY_BRANCH', '2026-03-01T01:00:00.000Z')).toMatchObject({
+            opportunityCount: 1,
+            validationObserved: 0,
+        });
+        expect(findHour(rows, 'VAL_LATE_BRANCH', '2026-03-01T01:00:00.000Z')).toMatchObject({
+            opportunityCount: 1,
+            validationObserved: 0,
+        });
     });
 
     it('withholds recompute and partition drops when a covered ledger has no eligible UNL list', async () => {
@@ -526,6 +822,128 @@ describeDb('validation compaction', () => {
             partitionsDropped: 0,
         });
         expect(await partitionNames(db)).toContain('validation_p0');
+        expect(await hourlyRows(db)).toHaveLength(0);
+    });
+
+    it('requires every configured publisher and ignores coverage from an unconfigured publisher', async () => {
+        const db = h.db;
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T00:00:00.000Z',
+            expirationTime: '2026-03-02T00:00:00.000Z',
+            validators: [],
+        });
+        await seedUnl(db, {
+            publisherId: PUBLISHER_UNCONFIGURED,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T00:00:00.000Z',
+            expirationTime: '2026-03-02T00:00:00.000Z',
+            validators: [],
+        });
+        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
+        await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
+        await seedLedger(db, 1024, '2026-03-01T03:00:00.000Z', 'h1024');
+        await seedLedger(db, 1536, '2026-03-01T04:00:00.000Z', 'h1536');
+        await Promise.all([100, 600, 1024, 1536].map((index) => ensureValidationPartition(db, index)));
+
+        const result = await runValidationCompaction(db, {
+            hotWindowLedgers: 512,
+            configuredPublisherMasterKeys: [PUBLISHER_A, PUBLISHER_B],
+        });
+
+        expect(result).toMatchObject({
+            kind: 'unl_coverage_required',
+            hoursRecomputed: 0,
+            daysRecomputed: 0,
+            partitionsDropped: 0,
+        });
+        expect(await partitionNames(db)).toContain('validation_p0');
+        expect(await hourlyRows(db)).toHaveLength(0);
+    });
+
+    it('withholds compaction when configured publisher lists are expired or not yet effective', async () => {
+        const db = h.db;
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T00:00:00.000Z',
+            expirationTime: '2026-03-02T00:00:00.000Z',
+            validators: [],
+        });
+        await seedUnl(db, {
+            publisherId: PUBLISHER_B,
+            listSequence: 1,
+            acceptedAt: '2026-02-28T00:00:00.000Z',
+            expirationTime: '2026-03-01T00:30:00.000Z',
+            validators: [],
+        });
+        await seedUnl(db, {
+            publisherId: PUBLISHER_B,
+            listSequence: 2,
+            acceptedAt: '2026-03-01T00:00:00.000Z',
+            effectiveTime: '2026-03-01T05:00:00.000Z',
+            expirationTime: '2026-03-02T00:00:00.000Z',
+            validators: [],
+        });
+        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
+        await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
+        await seedLedger(db, 1024, '2026-03-01T03:00:00.000Z', 'h1024');
+        await seedLedger(db, 1536, '2026-03-01T04:00:00.000Z', 'h1536');
+        await Promise.all([100, 600, 1024, 1536].map((index) => ensureValidationPartition(db, index)));
+
+        const result = await runValidationCompaction(db, {
+            hotWindowLedgers: 512,
+            configuredPublisherMasterKeys: [PUBLISHER_A, PUBLISHER_B],
+        });
+
+        expect(result).toMatchObject({ kind: 'unl_coverage_required', partitionsDropped: 0 });
+        expect(await partitionNames(db)).toContain('validation_p0');
+    });
+
+    it('withholds compaction when no publisher master keys are configured', async () => {
+        const db = h.db;
+        await seedDefaultUnl(db, []);
+        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
+        await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
+        await seedLedger(db, 1024, '2026-03-01T03:00:00.000Z', 'h1024');
+        await seedLedger(db, 1536, '2026-03-01T04:00:00.000Z', 'h1536');
+        await Promise.all([100, 600, 1024, 1536].map((index) => ensureValidationPartition(db, index)));
+
+        const result = await runValidationCompaction(db, {
+            hotWindowLedgers: 512,
+            configuredPublisherMasterKeys: [],
+        });
+
+        expect(result).toMatchObject({ kind: 'unl_coverage_required', partitionsDropped: 0 });
+        expect(await partitionNames(db)).toContain('validation_p0');
+        expect(await hourlyRows(db)).toHaveLength(0);
+    });
+
+    it('requires eligible UNL coverage at every corroborated branch close', async () => {
+        const db = h.db;
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T00:00:00.000Z',
+            expirationTime: '2026-03-01T02:00:05.000Z',
+            validators: [],
+        });
+        await seedLedger(db, 99, '2026-03-01T01:00:00.000Z', 'h99');
+        await seedLedger(db, 100, '2026-03-01T02:00:00.000Z', 'h100');
+        await seedLedger(db, 100, '2026-03-01T02:00:10.000Z', 'fork100');
+        await seedLedger(db, 512, '2026-03-01T03:00:00.000Z', 'h512');
+        await ensureValidationPartition(db, 99);
+        await ensureValidationPartition(db, 512);
+
+        const result = await runValidationCompaction(db, { hotWindowLedgers: 4096 });
+
+        expect(result).toMatchObject({
+            kind: 'unl_coverage_required',
+            hoursRecomputed: 0,
+            daysRecomputed: 0,
+            partitionsDropped: 0,
+        });
         expect(await hourlyRows(db)).toHaveLength(0);
     });
 
@@ -594,6 +1012,63 @@ describeDb('validation compaction', () => {
             { key: 'VAL_NEW', hour: '2026-03-01T01:00:00.000Z' },
             { key: 'VAL_OLD', hour: '2026-03-01T02:00:00.000Z' },
         ]);
+    });
+
+    it('changes only expected counters when an observed validator moves out of and back into UNL', async () => {
+        const db = h.db;
+        await seedValidator(db, 'VAL_MOVING');
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T00:00:00.000Z',
+            effectiveTime: '2026-03-01T00:00:00.000Z',
+            expirationTime: '2026-03-01T01:30:00.000Z',
+            validators: ['VAL_MOVING'],
+        });
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 2,
+            acceptedAt: '2026-03-01T01:30:00.000Z',
+            effectiveTime: '2026-03-01T01:30:00.000Z',
+            expirationTime: '2026-03-01T02:30:00.000Z',
+            validators: [],
+        });
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 3,
+            acceptedAt: '2026-03-01T02:30:00.000Z',
+            effectiveTime: '2026-03-01T02:30:00.000Z',
+            expirationTime: '2026-03-02T00:00:00.000Z',
+            validators: ['VAL_MOVING'],
+        });
+        for (const [ledgerIndex, hour] of [
+            [100, '01'],
+            [101, '02'],
+            [102, '03'],
+        ] as const) {
+            await seedLedger(db, ledgerIndex, `2026-03-01T${hour}:00:00.000Z`, `h${ledgerIndex}`);
+            await seedValidation(db, {
+                masterKey: 'VAL_MOVING',
+                ledgerIndex,
+                ledgerHash: `h${ledgerIndex}`,
+                status: 'full',
+                arrivalTime: `2026-03-01T${hour}:00:00.300Z`,
+            });
+        }
+        await seedLedger(db, 512, '2026-03-01T04:00:00.000Z', 'h512');
+        await ensureValidationPartition(db, 512);
+
+        await runValidationCompaction(db, { hotWindowLedgers: 4096 });
+
+        const rows = (await hourlyRows(db))
+            .filter((row) => row.validatorMasterKey === 'VAL_MOVING')
+            .sort((left, right) => left.hourStart.getTime() - right.hourStart.getTime());
+        expect(rows).toHaveLength(3);
+        expect(rows.map((row) => row.opportunityCount)).toEqual([1, 0, 1]);
+        expect(rows.map((row) => row.signedInWindow)).toEqual([1, 0, 1]);
+        expect(rows.map((row) => row.fullInWindowObserved)).toEqual([1, 1, 1]);
+        expect(rows.map((row) => row.confirmedFullObserved)).toEqual([1, 1, 1]);
+        expect(rows.map((row) => row.validationObserved)).toEqual([1, 1, 1]);
     });
 
     it('excludes NegativeUNL intervals using the half-open ledger range and keeps null open', async () => {
@@ -735,11 +1210,12 @@ describeDb('validation compaction', () => {
         expect(findHour(await hourlyRows(db), 'VAL_A', '2026-03-01T01:00:00.000Z')).toMatchObject({
             opportunityCount: 8,
             signedInWindow: 5,
+            fullInWindowObserved: 5,
             lateFullOnly: 1,
             partialOnly: 2,
-            canonicalFullObserved: 6,
-            canonicalPartialOnlyObserved: 1,
-            divergent: 3,
+            confirmedFullObserved: 6,
+            unconfirmedFullObserved: 1,
+            validationObserved: 8,
             arrLt500ms: 1,
             arrLt1s: 0,
             arrLt2s: 1,
@@ -801,11 +1277,49 @@ describeDb('validation compaction', () => {
             validators: ['VAL_B'],
         });
         await runValidationCompaction(db, { hotWindowLedgers: 4096 });
-        expect(await hourlyRows(db)).toEqual([
+        // Moving VAL_A out of the configured UNL and VAL_B in changes only expected counters. VAL_B is now
+        // the sole expected member (opportunity 2 over ledgers 100 and 101, no observed evidence). VAL_A
+        // keeps an observed-only row: its two in-window full validations for 100 and 101 stay in the
+        // all-validator counters even with zero opportunities, and the stale opportunity=2 row is replaced.
+        const finalHourly = (await hourlyRows(db)).sort((left, right) =>
+            left.validatorMasterKey.localeCompare(right.validatorMasterKey),
+        );
+        expect(finalHourly).toEqual([
+            expect.objectContaining({
+                validatorMasterKey: 'VAL_A',
+                opportunityCount: 0,
+                signedInWindow: 0,
+                fullInWindowObserved: 2,
+                lateFullOnly: 0,
+                partialOnly: 0,
+                confirmedFullObserved: 2,
+                unconfirmedFullObserved: 0,
+                validationObserved: 2,
+                arrLt500ms: 2,
+                arrLt1s: 0,
+                arrLt2s: 0,
+                arrLt4s: 0,
+                arrLt8s: 0,
+                arrLt30s: 0,
+                arrGte30s: 0,
+            }),
             expect.objectContaining({
                 validatorMasterKey: 'VAL_B',
                 opportunityCount: 2,
                 signedInWindow: 0,
+                fullInWindowObserved: 0,
+                lateFullOnly: 0,
+                partialOnly: 0,
+                confirmedFullObserved: 0,
+                unconfirmedFullObserved: 0,
+                validationObserved: 0,
+                arrLt500ms: 0,
+                arrLt1s: 0,
+                arrLt2s: 0,
+                arrLt4s: 0,
+                arrLt8s: 0,
+                arrLt30s: 0,
+                arrGte30s: 0,
             }),
         ]);
     });
@@ -814,6 +1328,7 @@ describeDb('validation compaction', () => {
         const db = h.db;
         const dayStart = new Date('2026-03-01T00:00:00.000Z');
         await seedValidator(db, 'VAL_A');
+        await seedValidator(db, 'VAL_EXTERNAL');
         await seedUnl(db, {
             publisherId: PUBLISHER_A,
             listSequence: 1,
@@ -826,14 +1341,16 @@ describeDb('validation compaction', () => {
             ledgerHash: canonicalLedgerHash(`h${100 + hour}`),
             closeTime: new Date(dayStart.getTime() + hour * 3_600_000),
             txnCount: 0,
+            firstCorroboratedAt: new Date(dayStart.getTime() + hour * 3_600_000),
         }));
-        await db.insert(ledger).values([
+        await db.insert(ledgerBranch).values([
             ...closedLedgers,
             {
                 ledgerIndex: 512,
                 ledgerHash: canonicalLedgerHash('h512'),
                 closeTime: new Date('2026-03-02T00:00:00.000Z'),
                 txnCount: 0,
+                firstCorroboratedAt: new Date('2026-03-02T00:00:00.000Z'),
             },
         ]);
         await ensureValidationPartition(db, 100);
@@ -847,24 +1364,139 @@ describeDb('validation compaction', () => {
                 arrivalTime: new Date(closed.closeTime.getTime() + 300),
             })),
         );
+        const firstClosedLedger = closedLedgers[0];
+        if (firstClosedLedger === undefined) {
+            throw new Error('daily rollup fixture requires at least one closed ledger');
+        }
+        await db.insert(validation).values({
+            validatorMasterKey: 'VAL_EXTERNAL',
+            ledgerIndex: firstClosedLedger.ledgerIndex,
+            ledgerHash: firstClosedLedger.ledgerHash,
+            status: 'full',
+            arrivalTime: new Date(firstClosedLedger.closeTime.getTime() + 300),
+        });
 
         const result = await runValidationCompaction(db, { hotWindowLedgers: 4096 });
 
         expect(result.daysRecomputed).toBe(1);
-        expect(await db.select().from(validationRollupDaily)).toEqual([
-            expect.objectContaining({
+        expect(await db.select().from(validationRollupDaily).orderBy(validationRollupDaily.validatorMasterKey)).toEqual(
+            [
+                expect.objectContaining({
+                    validatorMasterKey: 'VAL_A',
+                    dayStart,
+                    opportunityCount: 24,
+                    signedInWindow: 24,
+                    fullInWindowObserved: 24,
+                    lateFullOnly: 0,
+                    partialOnly: 0,
+                    confirmedFullObserved: 24,
+                    unconfirmedFullObserved: 0,
+                    validationObserved: 24,
+                    arrLt500ms: 24,
+                }),
+                expect.objectContaining({
+                    validatorMasterKey: 'VAL_EXTERNAL',
+                    dayStart,
+                    opportunityCount: 0,
+                    signedInWindow: 0,
+                    fullInWindowObserved: 1,
+                    lateFullOnly: 0,
+                    confirmedFullObserved: 1,
+                    validationObserved: 1,
+                    arrLt500ms: 1,
+                }),
+            ],
+        );
+        expect(findHour(await hourlyRows(db), 'VAL_EXTERNAL', '2026-03-01T00:00:00.000Z')).toMatchObject({
+            opportunityCount: 0,
+            signedInWindow: 0,
+            fullInWindowObserved: 1,
+            confirmedFullObserved: 1,
+        });
+    });
+
+    it('accumulates sub-day windows and rebuilds an exact daily row after crossing midnight', async () => {
+        const db = h.db;
+        const dayStart = new Date('2026-03-01T00:00:00.000Z');
+        const windowMillis = 4 * 60 * 60 * 1000;
+        await seedValidator(db, 'VAL_A');
+        await seedDefaultUnl(db, ['VAL_A']);
+
+        const seedWindow = async (windowIndex: number): Promise<void> => {
+            const partitionStart = windowIndex * VALIDATION_PARTITION_LEDGERS;
+            const windowStart = new Date(dayStart.getTime() + windowIndex * windowMillis);
+            const windowEnd = new Date(windowStart.getTime() + windowMillis);
+            await seedLedgerWindow(
+                db,
+                partitionStart,
+                partitionStart + VALIDATION_PARTITION_LEDGERS,
+                windowStart,
+                windowEnd,
+            );
+            await ensureValidationPartition(db, partitionStart);
+        };
+
+        await seedWindow(0);
+        await seedWindow(1);
+        const daysRecomputed: number[] = [];
+        for (let completedWindow = 0; completedWindow < 6; completedWindow += 1) {
+            if (completedWindow > 0) {
+                await seedWindow(completedWindow + 1);
+            }
+            const result = await runValidationCompaction(db, {
+                hotWindowLedgers: completedWindow === 5 ? VALIDATION_PARTITION_LEDGERS : 0,
+            });
+            expect(result.kind).toBe('complete');
+            expect(result.hoursRecomputed).toBe(4);
+            daysRecomputed.push(result.daysRecomputed);
+        }
+        expect(daysRecomputed).toEqual([0, 0, 0, 0, 0, 1]);
+
+        const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+        const sealedHours = (await hourlyRows(db)).filter(
+            (row) => row.hourStart.getTime() >= dayStart.getTime() && row.hourStart.getTime() < dayEnd.getTime(),
+        );
+        expect(sealedHours).toHaveLength(24);
+        // Window 0 seeds indexes 1..511 because ledger index 0 is not a valid ledger, so six windows
+        // contribute 6 * VALIDATION_PARTITION_LEDGERS - 1 opportunities.
+        expect(sealedHours.reduce((total, row) => total + row.opportunityCount, 0)).toBe(
+            6 * VALIDATION_PARTITION_LEDGERS - 1,
+        );
+
+        const sealedDay = await db.select().from(validationRollupDaily);
+        expect(sealedDay).toEqual([
+            {
                 validatorMasterKey: 'VAL_A',
                 dayStart,
-                opportunityCount: 24,
-                signedInWindow: 24,
+                opportunityCount: 6 * VALIDATION_PARTITION_LEDGERS - 1,
+                signedInWindow: 0,
+                fullInWindowObserved: 0,
                 lateFullOnly: 0,
                 partialOnly: 0,
-                canonicalFullObserved: 24,
-                canonicalPartialOnlyObserved: 0,
-                divergent: 0,
-                arrLt500ms: 24,
-            }),
+                confirmedFullObserved: 0,
+                unconfirmedFullObserved: 0,
+                validationObserved: 0,
+                arrLt500ms: 0,
+                arrLt1s: 0,
+                arrLt2s: 0,
+                arrLt4s: 0,
+                arrLt8s: 0,
+                arrLt30s: 0,
+                arrGte30s: 0,
+            },
         ]);
+
+        // Keep the final pre-midnight partition, add a later sub-day window, and rebuild the prior day.
+        await seedWindow(7);
+        const later = await runValidationCompaction(db, { hotWindowLedgers: VALIDATION_PARTITION_LEDGERS });
+        expect(later).toMatchObject({ kind: 'complete', hoursRecomputed: 8, daysRecomputed: 1 });
+        expect(await db.select().from(validationRollupDaily)).toEqual(sealedDay);
+
+        const hourlyBeforeReplay = await hourlyRows(db);
+        const replay = await runValidationCompaction(db, { hotWindowLedgers: VALIDATION_PARTITION_LEDGERS });
+        expect(replay).toMatchObject({ kind: 'complete', hoursRecomputed: 8, daysRecomputed: 1 });
+        expect(await hourlyRows(db)).toEqual(hourlyBeforeReplay);
+        expect(await db.select().from(validationRollupDaily)).toEqual(sealedDay);
     });
 
     it('aggregates every hourly column across complete partitions', async () => {
@@ -906,7 +1538,7 @@ describeDb('validation compaction', () => {
             status: 'partial',
             arrivalTime: '2026-03-01T01:20:05.000Z',
         });
-        // Validator A, hour 02:00: an in-window full, an unanchored full, and a divergent full.
+        // Validator A, hour 02:00: an in-window full, an unanchored full, and an unconfirmed full.
         await seedValidation(db, {
             masterKey: 'VAL_A',
             ledgerIndex: 600,
@@ -953,11 +1585,12 @@ describeDb('validation compaction', () => {
         expect(a1).toMatchObject({
             opportunityCount: 3,
             signedInWindow: 2,
+            fullInWindowObserved: 2,
             lateFullOnly: 0,
             partialOnly: 1,
-            canonicalFullObserved: 2,
-            canonicalPartialOnlyObserved: 1,
-            divergent: 0,
+            confirmedFullObserved: 2,
+            unconfirmedFullObserved: 0,
+            validationObserved: 3,
             arrLt500ms: 1,
             arrLt1s: 0,
             arrLt2s: 1,
@@ -971,11 +1604,12 @@ describeDb('validation compaction', () => {
         expect(a2).toMatchObject({
             opportunityCount: 2,
             signedInWindow: 1,
+            fullInWindowObserved: 1,
             lateFullOnly: 0,
             partialOnly: 0,
-            canonicalFullObserved: 1,
-            canonicalPartialOnlyObserved: 0,
-            divergent: 1,
+            confirmedFullObserved: 1,
+            unconfirmedFullObserved: 1,
+            validationObserved: 2,
             arrLt500ms: 0,
             arrLt1s: 0,
             arrLt2s: 0,
@@ -989,11 +1623,12 @@ describeDb('validation compaction', () => {
         expect(b1).toMatchObject({
             opportunityCount: 3,
             signedInWindow: 2,
+            fullInWindowObserved: 2,
             lateFullOnly: 0,
             partialOnly: 0,
-            canonicalFullObserved: 2,
-            canonicalPartialOnlyObserved: 0,
-            divergent: 0,
+            confirmedFullObserved: 2,
+            unconfirmedFullObserved: 0,
+            validationObserved: 2,
             arrLt500ms: 1,
             arrLt1s: 1,
             arrLt2s: 0,
@@ -1147,7 +1782,7 @@ describeDb('validation compaction', () => {
         expect(findHour(rows, 'VAL_A', '2026-03-01T02:00:00.000Z')?.signedInWindow).toBe(1);
     });
 
-    it('holds back a UTC day whose lower frontier starts after midnight', async () => {
+    it('seals the observer first partial UTC day after the upper frontier crosses midnight', async () => {
         const db = h.db;
         await seedValidator(db, 'VAL_A');
         await seedDefaultUnl(db, ['VAL_A']);
@@ -1155,7 +1790,7 @@ describeDb('validation compaction', () => {
         await seedLedger(db, 100, '2026-03-01T10:00:00.000Z', 'h100');
         await seedLedger(db, 101, '2026-03-01T11:00:00.000Z', 'h101');
         await seedLedger(db, 102, '2026-03-01T12:00:00.000Z', 'h102');
-        // Active p1 frontier lands on 2026-03-02, making 2026-03-01 a complete day but 2026-03-02 not.
+        // Active p1 crosses midnight, sealing the observer-relative part of 2026-03-01 but not 2026-03-02.
         await seedLedger(db, 512, '2026-03-02T01:00:00.000Z', 'h512');
         await ensureValidationPartition(db, 512);
         await seedValidation(db, {
@@ -1181,8 +1816,19 @@ describeDb('validation compaction', () => {
         });
 
         const result = await runValidationCompaction(db, { hotWindowLedgers: 4096 });
-        expect(result.daysRecomputed).toBe(0);
-        expect(await db.select().from(validationRollupDaily)).toHaveLength(0);
+        expect(result.daysRecomputed).toBe(1);
+        expect(await db.select().from(validationRollupDaily)).toEqual([
+            expect.objectContaining({
+                validatorMasterKey: 'VAL_A',
+                dayStart: new Date('2026-03-01T00:00:00.000Z'),
+                opportunityCount: 3,
+                signedInWindow: 3,
+                fullInWindowObserved: 3,
+                confirmedFullObserved: 3,
+                validationObserved: 3,
+                arrLt500ms: 3,
+            }),
+        ]);
     });
 
     it('drops complete partitions beyond keepCount oldest-first and freezes their rollups', async () => {
@@ -1245,11 +1891,102 @@ describeDb('validation compaction', () => {
         expect(findHour(await hourlyRows(db), 'VAL_A', '2026-03-01T01:00:00.000Z')?.signedInWindow).toBe(2);
     });
 
+    it('archives every validation at a forked index before dropping its raw partition', async () => {
+        const db = h.db;
+        await Promise.all(['VAL_A', 'VAL_B'].map((masterKey) => seedValidator(db, masterKey)));
+        await seedDefaultUnl(db, ['VAL_A', 'VAL_B']);
+        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
+        await seedLedger(db, 100, '2026-03-01T01:00:01.000Z', 'fork100');
+        await seedLedger(db, 101, '2026-03-01T01:01:00.000Z', 'h101');
+        await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
+        await seedLedger(db, 1024, '2026-03-01T03:00:00.000Z', 'h1024');
+        await seedLedger(db, 1536, '2026-03-01T05:00:00.000Z', 'h1536');
+        await Promise.all([100, 600, 1024, 1536].map((index) => ensureValidationPartition(db, index)));
+
+        await db.insert(ledgerForkValidation).values({
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 100,
+            ledgerHash: canonicalLedgerHash('h100'),
+            status: 'partial',
+            signingTime: new Date('2026-03-01T00:59:58.000Z'),
+            arrivalTime: new Date('2026-03-01T01:00:00.100Z'),
+        });
+        await seedValidation(db, {
+            masterKey: 'VAL_A',
+            ledgerIndex: 100,
+            ledgerHash: 'h100',
+            status: 'full',
+            signingTime: '2026-03-01T00:59:59.000Z',
+            arrivalTime: '2026-03-01T01:00:00.300Z',
+        });
+        await seedValidation(db, {
+            masterKey: 'VAL_A',
+            ledgerIndex: 100,
+            ledgerHash: 'fork100',
+            status: 'partial',
+            arrivalTime: '2026-03-01T01:00:01.500Z',
+        });
+        await seedValidation(db, {
+            masterKey: 'VAL_B',
+            ledgerIndex: 100,
+            ledgerHash: 'unconfirmed100',
+            status: 'full',
+            arrivalTime: '2026-03-01T01:00:02.000Z',
+        });
+        await seedValidation(db, {
+            masterKey: 'VAL_B',
+            ledgerIndex: 101,
+            ledgerHash: 'h101',
+            status: 'full',
+            arrivalTime: '2026-03-01T01:01:00.300Z',
+        });
+
+        const result = await runValidationCompaction(db, { hotWindowLedgers: 512 });
+
+        expect(result).toMatchObject({ kind: 'complete', partitionsDropped: 1 });
+        expect(await partitionNames(db)).not.toContain('validation_p0');
+        expect(
+            (await db.select().from(ledgerForkValidation)).map((row) => ({
+                validatorMasterKey: row.validatorMasterKey,
+                ledgerIndex: row.ledgerIndex,
+                ledgerHash: row.ledgerHash,
+                status: row.status,
+                signingTime: row.signingTime,
+                arrivalTime: row.arrivalTime,
+            })),
+        ).toEqual(
+            expect.arrayContaining([
+                {
+                    validatorMasterKey: 'VAL_A',
+                    ledgerIndex: 100,
+                    ledgerHash: canonicalLedgerHash('h100'),
+                    status: 'full',
+                    signingTime: new Date('2026-03-01T00:59:59.000Z'),
+                    arrivalTime: new Date('2026-03-01T01:00:00.300Z'),
+                },
+                expect.objectContaining({
+                    validatorMasterKey: 'VAL_A',
+                    ledgerIndex: 100,
+                    ledgerHash: canonicalLedgerHash('fork100'),
+                    status: 'partial',
+                }),
+                expect.objectContaining({
+                    validatorMasterKey: 'VAL_B',
+                    ledgerIndex: 100,
+                    ledgerHash: canonicalLedgerHash('unconfirmed100'),
+                    status: 'full',
+                }),
+            ]),
+        );
+        expect(await db.select().from(ledgerForkValidation)).toHaveLength(3);
+    });
+
     it('skips a partition drop that cannot take its lock, then drops it on the next run', async () => {
         const db = h.db;
         await seedValidator(db, 'VAL_A');
         await seedDefaultUnl(db, ['VAL_A']);
         await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
+        await seedLedger(db, 100, '2026-03-01T01:00:01.000Z', 'fork100');
         await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
         await seedLedger(db, 1024, '2026-03-01T03:00:00.000Z', 'h1024');
         await seedLedger(db, 1536, '2026-03-01T05:00:00.000Z', 'h1536');
@@ -1280,6 +2017,7 @@ describeDb('validation compaction', () => {
             expect(await db.select().from(validationRetentionState)).toEqual([
                 expect.objectContaining({ rawFloorLedgerIndex: 0 }),
             ]);
+            expect(await db.select().from(ledgerForkValidation)).toHaveLength(0);
         } finally {
             await client.query('rollback');
             client.release();
@@ -1291,6 +2029,14 @@ describeDb('validation compaction', () => {
         expect(await partitionNames(db)).not.toContain('validation_p0');
         expect(await db.select().from(validationRetentionState)).toEqual([
             expect.objectContaining({ rawFloorLedgerIndex: 512 }),
+        ]);
+        expect(await db.select().from(ledgerForkValidation)).toEqual([
+            expect.objectContaining({
+                validatorMasterKey: 'VAL_A',
+                ledgerIndex: 100,
+                ledgerHash: canonicalLedgerHash('h100'),
+                status: 'full',
+            }),
         ]);
     });
 
@@ -1365,7 +2111,10 @@ describeDb('validation compaction', () => {
         await ensureValidationPartition(db, 1536);
 
         // Raw supplies an exact lower anchor, so the compactor requests bounded concrete gaps and preserves p0.
-        const withheld = await runValidationCompactionRepository(db, { hotWindowLedgers: 512 });
+        const withheld = await runValidationCompactionRepository(db, {
+            hotWindowLedgers: 512,
+            configuredPublisherMasterKeys: [PUBLISHER_A],
+        });
         expect(withheld.kind).toBe('ledger_backfill_required');
         if (withheld.kind !== 'ledger_backfill_required') {
             throw new Error('expected enumerable ledger gaps');

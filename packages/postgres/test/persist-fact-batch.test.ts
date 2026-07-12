@@ -27,6 +27,7 @@ import {
 } from './support/pg.ts';
 import {
     amendmentVote,
+    amendmentVoteEntry,
     collectorEvent,
     ledger,
     ledgerBranch,
@@ -73,13 +74,15 @@ const validatorKey = (value = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh
     return result.value;
 };
 
-const ledgerFact = (): FactForTable<'ledger'> => ({
-    table: 'ledger',
+const ledgerFact = (): FactForTable<'ledger_branch'> => ({
+    table: 'ledger_branch',
     payload: {
         ledgerIndex: ledgerIndex(10),
         ledgerHash: ledgerHash(canonicalLedgerHash),
         closeTime: observedAt,
         txnCount: 3,
+        firstCorroboratedAt: new Date('2026-06-26T00:00:02.000Z'),
+        parentHash: null,
     },
 });
 
@@ -234,8 +237,8 @@ describeDb('persist fact batch', () => {
         }
     });
 
-    it('routes ledger facts to the ledger write path', async () => {
-        await persistFactBatch({ table: 'ledger', facts: [ledgerFact()] });
+    it('routes corroborated ledger branch facts to the branch write path', async () => {
+        await persistFactBatch({ table: 'ledger_branch', facts: [ledgerFact()] });
 
         expect(await h.db.select().from(ledger)).toHaveLength(1);
         expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
@@ -312,13 +315,18 @@ describeDb('persist fact batch', () => {
         expect(firstRow(rows).flagLedgerIndex).toBe(256);
     });
 
-    it('routes amendment_vote facts to the amendment vote write path', async () => {
+    it('routes amendment_vote facts to the header-plus-entry write path', async () => {
         await persistFactBatch({ table: 'amendment_vote', facts: [amendmentVoteFact()] });
 
         expect(await h.db.select().from(validator)).toHaveLength(1);
-        const rows = await h.db.select().from(amendmentVote);
-        expect(rows).toHaveLength(1);
-        expect(firstRow(rows).vote).toBe(true);
+        const headers = await h.db.select().from(amendmentVote);
+        expect(headers).toHaveLength(1);
+        expect(firstRow(headers).flagLedgerIndex).toBe(256);
+        const entries = await h.db.select().from(amendmentVoteEntry);
+        expect(entries).toHaveLength(1);
+        expect(firstRow(entries).amendmentId).toBe(
+            '0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF',
+        );
     });
 
     it('routes observer_status facts to the heartbeat write path', async () => {

@@ -5,7 +5,12 @@ import {
     type AmendmentFeatureSnapshotObservation,
     type AmendmentId,
 } from '@vhs-plus/domain';
-import { AmendmentRefreshRejectedReason, makeAmendmentRefreshRejectedEvent, type Fact } from '@vhs-plus/facts';
+import {
+    AmendmentRefreshRejectedReason,
+    makeAmendmentRefreshRejectedEvent,
+    makeAmendmentRefreshSucceededEvent,
+    type Fact,
+} from '@vhs-plus/facts';
 import { FeatureRpcError } from '@vhs-plus/xrpl';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import { createAmendmentRefreshTask, type FetchFeatures } from '../../../src/workers/amendments/task.ts';
@@ -151,6 +156,14 @@ function snapshot(amendments: readonly AmendmentFeatureObservation[]): Amendment
     };
 }
 
+function refreshSucceeded(amendments: readonly AmendmentFeatureObservation[], subject = primaryUrl): Fact {
+    return makeAmendmentRefreshSucceededEvent({
+        observedAt: now(),
+        subject,
+        count: amendments.length,
+    });
+}
+
 describe('createAmendmentRefreshTask', () => {
     it('exposes a one-argument worker fetch seam', () => {
         const argumentCount: 1 = 1 as Parameters<FetchFeatures>['length'];
@@ -200,7 +213,7 @@ describe('createAmendmentRefreshTask', () => {
                 data: { url: primaryUrl, reason: 'feature_rpc_failed' },
             }),
         ]);
-        expect(r.facts).toEqual([]);
+        expect(r.facts).toEqual([refreshSucceeded(amendments, secondaryUrl)]);
         expect(r.snapshots).toEqual([snapshot(amendments)]);
     });
 
@@ -218,7 +231,41 @@ describe('createAmendmentRefreshTask', () => {
 
         expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl]);
         expect(r.snapshots).toEqual([snapshot(first)]);
+        expect(r.facts).toEqual([refreshSucceeded(first)]);
+    });
+
+    it('does not emit success while the feature snapshot store write is still in flight', async () => {
+        const r = recorder();
+        const amendments = [feature()];
+        const fetch = scriptedFetch([{ kind: 'ok', amendments }]);
+        let markStarted: () => void = () => undefined;
+        const started = new Promise<void>((resolve) => {
+            markStarted = resolve;
+        });
+        let releaseStore: () => void = () => undefined;
+        const storeGate = new Promise<void>((resolve) => {
+            releaseStore = resolve;
+        });
+        const store: AmendmentStore = {
+            recordFeatureSnapshot: async (stored) => {
+                r.snapshots.push(stored);
+                markStarted();
+                await storeGate;
+                return Result.ok();
+            },
+        };
+        const task = createAmendmentRefreshTask({
+            ...baseDeps(r, fetch.fetchFeatures),
+            store,
+        });
+
+        const run = task.run(taskContext());
+        await started;
         expect(r.facts).toEqual([]);
+
+        releaseStore();
+        await run;
+        expect(r.facts).toEqual([refreshSucceeded(amendments)]);
     });
 
     it('emits one fetch_failed event when every url has a transport failure', async () => {
@@ -272,7 +319,34 @@ describe('createAmendmentRefreshTask', () => {
         await task.run(taskContext());
 
         expect(r.snapshots).toEqual([snapshot(amendments)]);
-        expect(r.facts).toEqual([]);
+        expect(r.facts).toEqual([refreshSucceeded(amendments)]);
+    });
+
+    it('emits success with zero amendments for an empty feature response', async () => {
+        const r = recorder();
+        const fetch = scriptedFetch([{ kind: 'ok', amendments: [] }]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures));
+
+        await task.run(taskContext());
+
+        expect(r.snapshots).toEqual([snapshot([])]);
+        expect(r.facts).toEqual([refreshSucceeded([])]);
+    });
+
+    it('emits success again when an unchanged feature response is durably replayed', async () => {
+        const r = recorder();
+        const amendments = [feature()];
+        const fetch = scriptedFetch([
+            { kind: 'ok', amendments },
+            { kind: 'ok', amendments },
+        ]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures));
+
+        await task.run(taskContext());
+        await task.run(taskContext());
+
+        expect(r.snapshots).toEqual([snapshot(amendments), snapshot(amendments)]);
+        expect(r.facts).toEqual([refreshSucceeded(amendments), refreshSucceeded(amendments)]);
     });
 
     it('emits store_failed when the feature snapshot cannot be recorded', async () => {
@@ -323,6 +397,29 @@ describe('createAmendmentRefreshTask', () => {
 
         expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl]);
         expect(r.snapshots).toEqual([]);
+        expect(r.facts).toEqual([]);
+    });
+
+    it('emits no success when cancellation arrives as the completed store returns', async () => {
+        const r = recorder();
+        const controller = new AbortController();
+        const amendments = [feature()];
+        const fetch = scriptedFetch([{ kind: 'ok', amendments }]);
+        const store: AmendmentStore = {
+            recordFeatureSnapshot: async (stored) => {
+                r.snapshots.push(stored);
+                controller.abort();
+                return Result.ok();
+            },
+        };
+        const task = createAmendmentRefreshTask({
+            ...baseDeps(r, fetch.fetchFeatures),
+            store,
+        });
+
+        await task.run(taskContext(controller.signal));
+
+        expect(r.snapshots).toEqual([snapshot(amendments)]);
         expect(r.facts).toEqual([]);
     });
 });

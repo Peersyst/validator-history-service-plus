@@ -1,14 +1,15 @@
-// Domain-only rules for node coverage history observations. Callers provide the current coverage
-// row and this module returns the verdict: insert the first epoch, refresh coverage in place, or
-// open a new prune epoch. The store owns coverage state, and IO stays at that boundary.
+// Domain-only rule for node ledger coverage. A crawl reports one node's current ledger span; this
+// module decides whether that observation may update the node's single current coverage row and, when
+// it does, whether the node now reports strictly fewer ledgers than before (a prune). Only a direct
+// observation carrying fully parsed coverage may touch the row; every other observation leaves it
+// untouched. The store owns the persisted current row and the forever prune-event history. IO-free.
 import type { NodePublicKey } from './values/node-public-key.ts';
 
 /**
- * One node's ledger coverage at one crawl. Unlike the changelogs this is not a queued fact: it goes
- * through the store facade, which reads the node's current coverage row and updates it in place or
- * opens a new prune epoch (see {@link decideNodeCoverage}). `direct` lets the store keep a stale
- * lister from opening a false prune epoch. Coverage fields are null when the source did not report
- * `complete_ledgers`.
+ * One node's ledger coverage seen at one crawl. `direct` is true only when the node answered its own
+ * `/crawl` (it reported its own `complete_ledgers`); a listed-only peer is second-hand and never counts
+ * as coverage. Coverage fields are null when the source did not report a parseable `complete_ledgers`
+ * span.
  */
 export interface NodeCoverageObservation {
     readonly nodePublicKey: NodePublicKey;
@@ -20,109 +21,86 @@ export interface NodeCoverageObservation {
     readonly ledgerCount: number | null;
 }
 
-/** The current coverage row fields the prune decision needs. */
+/** The current coverage row's ledger count, the only prior value the prune decision compares against. */
 export interface NodeCoverageCurrent {
-    readonly oldestLedger: number | null;
-    readonly ledgerRanges: number | null;
-    readonly newestLedger: number | null;
     readonly ledgerCount: number | null;
 }
 
-/** A full coverage epoch row's value columns (the span and the in-place liveness columns). */
-export interface NodeCoverageEpoch {
-    readonly oldestLedger: number | null;
-    readonly ledgerRanges: number | null;
-    readonly newestLedger: number | null;
-    readonly ledgerCount: number | null;
+/** The current coverage row values written by a direct, fully parsed observation. */
+export interface NodeCoverageState {
+    readonly oldestLedger: number;
+    readonly newestLedger: number;
+    readonly ledgerRanges: number;
+    readonly ledgerCount: number;
+    readonly lastObservedAt: Date;
 }
 
 /**
- * The in-place update for the current row. `newestLedger`/`ledgerCount` are the resolved values to
- * set (advanced, never moved backward). `oldestLedger`/`ledgerRanges` are present only when filling
- * previously-unknown coverage. Absent means leave the current value untouched.
+ * A prune event: a direct observation reported strictly fewer ledgers than the current row.
+ * `oldestLedger` is the newly reported oldest ledger and is non-null because a prune decision only ever
+ * comes from parsed direct coverage.
  */
-export interface NodeCoveragePatch {
-    readonly newestLedger: number | null;
-    readonly ledgerCount: number | null;
-    readonly oldestLedger?: number;
-    readonly ledgerRanges?: number;
+export interface NodeCoveragePruneEvent {
+    readonly observedAt: Date;
+    readonly previousLedgerCount: number;
+    readonly newLedgerCount: number;
+    readonly oldestLedger: number;
 }
 
-/** Insert the first epoch, supersede the current row and open a new prune epoch, or update in place. */
+/**
+ * The verdict for one coverage observation:
+ * - `skip`: leave the current row (and `last_observed_at`) entirely untouched. Second-hand listings and
+ *   direct responses without parsed coverage never change current coverage.
+ * - `apply`: overwrite the current row with `state`. `prune` is set only when the node reported strictly
+ *   fewer ledgers than the known previous count, which appends one forever prune event.
+ */
 export type NodeCoverageDecision =
-    | { readonly kind: 'insert'; readonly epoch: NodeCoverageEpoch }
-    | { readonly kind: 'open-epoch'; readonly epoch: NodeCoverageEpoch }
-    | { readonly kind: 'update'; readonly patch: NodeCoveragePatch };
+    | { readonly kind: 'skip' }
+    | { readonly kind: 'apply'; readonly state: NodeCoverageState; readonly prune: NodeCoveragePruneEvent | null };
 
 /**
- * Decide how one coverage observation lands against the node's current epoch. The epoch span columns
- * (`oldest`/`ranges`) are authoritative and only a direct, complete observation may set or change
- * them, so the prune history is built exclusively from direct readings and a stale lister can never
- * forge an epoch boundary. `newest`/`count`/`last_seen` are liveness and any observation refreshes
- * them.
+ * Decide how one coverage observation lands against the node's current row.
  *
- * - no current row -> insert the first epoch (with the span only if this first sighting is direct and
- *   complete, otherwise an unknown span that a later direct reading fills in place).
- * - a listed-only or coverage-less observation only refreshes liveness in place (never a prune).
- * - current span unknown -> fill it in place (unknown to known is not a prune).
- * - both spans known and `oldest`/`ranges` differ -> open a new prune epoch.
- * - otherwise -> update the current row's `newest`/`count`/`last_seen` in place.
+ * Only a direct observation whose `complete_ledgers` span fully parsed (all four coverage fields
+ * present) may insert or update the current row. A second-hand listing, or a direct response with a
+ * missing or unparseable span, returns `skip` and leaves the whole current row (including
+ * `last_observed_at`) untouched. Second-hand data still supports discovery, version, and peer-list facts
+ * through their own paths.
  *
- * Forward-only is a within-epoch rule. The `update` branch never moves `newest`/`count` backward,
- * because a stale lister must not pull a live epoch's liveness backward. Opening a prune epoch is the
- * one exemption: the new epoch takes the observation's whole span, `newest`/`count` included, as
- * authoritative. Only a direct reading reaches this branch (`qualified` above gates it), so the node
- * itself just reported its own prune state, and a second-hand lister can never open an epoch. Taking
- * that first-hand span as-is is the observer-relative truth for a fresh epoch, so the branch
- * deliberately does not reuse `advanceCoverage`: its non-advancing arm would pair the superseded
- * epoch's `newest`/`count` with the new epoch's `oldest`/`ranges`, an internally inconsistent row.
+ * When it applies, the current row becomes the observed span as-is: current coverage is a snapshot, not
+ * a forward-only high-water mark, and only a first-hand direct reading reaches this branch. A prune
+ * event is emitted only when the previous count is known and the new count is strictly lower. An
+ * increase, an equal count, an oldest-ledger change, or a range change alone updates the row without
+ * prune history.
  */
 export function decideNodeCoverage(
     current: NodeCoverageCurrent | undefined,
     obs: NodeCoverageObservation,
 ): NodeCoverageDecision {
-    const qualified = obs.direct && obs.oldestLedger !== null && obs.ledgerRanges !== null;
-
-    if (current === undefined) {
-        return {
-            kind: 'insert',
-            epoch: {
-                oldestLedger: qualified ? obs.oldestLedger : null,
-                ledgerRanges: qualified ? obs.ledgerRanges : null,
-                newestLedger: obs.newestLedger,
-                ledgerCount: obs.ledgerCount,
-            },
-        };
+    if (
+        !obs.direct ||
+        obs.oldestLedger === null ||
+        obs.newestLedger === null ||
+        obs.ledgerRanges === null ||
+        obs.ledgerCount === null
+    ) {
+        return { kind: 'skip' };
     }
-
-    const patch = advanceCoverage(current, obs);
-    if (!obs.direct || obs.oldestLedger === null || obs.ledgerRanges === null) {
-        return { kind: 'update', patch };
-    }
-    if (current.oldestLedger === null || current.ledgerRanges === null) {
-        return { kind: 'update', patch: { ...patch, oldestLedger: obs.oldestLedger, ledgerRanges: obs.ledgerRanges } };
-    }
-    if (obs.oldestLedger !== current.oldestLedger || obs.ledgerRanges !== current.ledgerRanges) {
-        return {
-            kind: 'open-epoch',
-            epoch: {
-                oldestLedger: obs.oldestLedger,
-                ledgerRanges: obs.ledgerRanges,
-                newestLedger: obs.newestLedger,
-                ledgerCount: obs.ledgerCount,
-            },
-        };
-    }
-    return { kind: 'update', patch };
-}
-
-// Move newest_ledger (and its paired ledger_count) forward only. A stale lister reporting an older
-// newest must not pull the liveness signal backward, so a non-advancing observation keeps the current
-// values.
-function advanceCoverage(current: NodeCoverageCurrent, obs: NodeCoverageObservation): NodeCoveragePatch {
-    const advances =
-        obs.newestLedger !== null && (current.newestLedger === null || obs.newestLedger >= current.newestLedger);
-    return advances
-        ? { newestLedger: obs.newestLedger, ledgerCount: obs.ledgerCount }
-        : { newestLedger: current.newestLedger, ledgerCount: current.ledgerCount };
+    const state: NodeCoverageState = {
+        oldestLedger: obs.oldestLedger,
+        newestLedger: obs.newestLedger,
+        ledgerRanges: obs.ledgerRanges,
+        ledgerCount: obs.ledgerCount,
+        lastObservedAt: obs.observedAt,
+    };
+    const prune: NodeCoveragePruneEvent | null =
+        current !== undefined && current.ledgerCount !== null && obs.ledgerCount < current.ledgerCount
+            ? {
+                  observedAt: obs.observedAt,
+                  previousLedgerCount: current.ledgerCount,
+                  newLedgerCount: obs.ledgerCount,
+                  oldestLedger: obs.oldestLedger,
+              }
+            : null;
+    return { kind: 'apply', state, prune };
 }

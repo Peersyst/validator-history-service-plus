@@ -1,9 +1,9 @@
+import { Result, type AmendmentFeatureObservation, type AmendmentFeatureSnapshotObservation } from '@vhs-plus/domain';
 import {
-    Result,
-    type AmendmentFeatureObservation,
-    type AmendmentFeatureSnapshotObservation,
-} from '@vhs-plus/domain';
-import { AmendmentRefreshRejectedReason, makeAmendmentRefreshRejectedEvent } from '@vhs-plus/facts';
+    AmendmentRefreshRejectedReason,
+    makeAmendmentRefreshRejectedEvent,
+    makeAmendmentRefreshSucceededEvent,
+} from '@vhs-plus/facts';
 import { collectPublicRpcResponses, fetchFeatureRpc, type FeatureRpcError } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
@@ -73,7 +73,12 @@ async function runAmendmentRefresh(deps: AmendmentRefreshTaskDeps, ctx: TaskCont
             continue;
         }
 
-        await recordSnapshot(deps, attempt.url, { observedAt: deps.now(), amendments: attempt.result.value });
+        await recordSnapshot(
+            deps,
+            attempt.url,
+            { observedAt: deps.now(), amendments: attempt.result.value },
+            ctx.signal,
+        );
         return;
     }
 
@@ -94,8 +99,15 @@ async function recordSnapshot(
     deps: AmendmentRefreshTaskDeps,
     url: string,
     snapshot: AmendmentFeatureSnapshotObservation,
+    signal: AbortSignal,
 ): Promise<void> {
+    if (signal.aborted) {
+        return;
+    }
     const written = await deps.store.recordFeatureSnapshot(snapshot);
+    if (signal.aborted) {
+        return;
+    }
     if (Result.isError(written)) {
         deps.logger.error(
             {
@@ -118,5 +130,12 @@ async function recordSnapshot(
     deps.logger.info(
         { module: 'amendments', data: { url, amendmentCount: snapshot.amendments.length } },
         'amendment feature snapshot recorded',
+    );
+    deps.writer.enqueue(
+        makeAmendmentRefreshSucceededEvent({
+            observedAt: snapshot.observedAt,
+            subject: url,
+            count: snapshot.amendments.length,
+        }),
     );
 }

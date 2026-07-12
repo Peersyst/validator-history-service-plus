@@ -6,12 +6,20 @@ import type {
     NodePublicKey,
 } from '@vhs-plus/domain';
 
+/** One WebSocket scheme and port pair advertised by the directly crawled server. */
+export interface StreamEndpointAdvertisement {
+    readonly scheme: 'ws' | 'wss';
+    readonly port: number;
+}
+
 /** The directly-crawled node's server block. Raw key (base58). Metrics already coerced to numbers. */
 export interface CrawlServer {
     readonly publicKey: string;
     readonly completeLedgers: string | null;
     readonly serverState: string | null;
     readonly version: string | null;
+    readonly networkId: number | null;
+    readonly advertisedEndpoints: readonly StreamEndpointAdvertisement[];
 }
 
 /** One peer listed in a crawled node's `overlay.active`. Raw key (base64 or base58). */
@@ -48,13 +56,14 @@ export type NormalizeKey = (raw: string) => NodePublicKey | null;
 
 /**
  * One stream connection candidate surfaced by a crawl: a node public key plus one preferred public
- * IP. This is never node identity, and it carries no port: `/crawl` peer ports are recursive crawl
- * input only.
+ * IP. This is never node identity. A direct candidate may carry its own server block's WebSocket
+ * advertisements, but `/crawl` peer ports remain recursive crawl input only.
  */
 export interface StreamEndpointCandidate {
     readonly nodePublicKey: NodePublicKey;
     readonly ip: string;
     readonly source: 'direct' | 'listed';
+    readonly advertisedEndpoints?: readonly StreamEndpointAdvertisement[] | undefined;
 }
 
 /**
@@ -78,6 +87,8 @@ export interface CrawlDeps {
     readonly signal: AbortSignal;
     readonly concurrency: number;
     readonly ledgerRangeThreshold: number;
+    /** Configured chain comparison. Null accepts a present or missing reported network ID. */
+    readonly expectedNetworkId: number | null;
 }
 
 /** Output of one crawl run. */

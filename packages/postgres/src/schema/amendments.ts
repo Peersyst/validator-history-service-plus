@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { pgTable, text, bigint, boolean, timestamp, primaryKey, uniqueIndex, index, check } from 'drizzle-orm/pg-core';
+import { pgTable, text, bigint, boolean, timestamp, primaryKey, foreignKey, index, check } from 'drizzle-orm/pg-core';
 import { validator } from './validators.ts';
 
 const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
@@ -26,26 +26,53 @@ export const amendmentStatus = pgTable(
     (t) => [primaryKey({ columns: [t.amendmentId, t.changedAt] })],
 );
 
+// One complete amendment ballot header per validator per flag ledger. The header is the evidence that
+// a complete ballot was observed (including an empty one, which has zero entries). The flag ledger is
+// the durable identity, so it keys the row; changed_at stays non-identity time data.
 export const amendmentVote = pgTable(
     'amendment_vote',
     {
         validatorMasterKey: text('validator_master_key')
             .notNull()
             .references(() => validator.masterKey),
-        amendmentId: text('amendment_id')
-            .notNull()
-            .references(() => amendment.amendmentId),
-        changedAt: timestamp('changed_at', { withTimezone: true }).notNull(),
-        vote: boolean('vote').notNull(), // true = yes, false = an observed no
         flagLedgerIndex: bigint('flag_ledger_index', { mode: 'number' }).notNull(),
+        changedAt: timestamp('changed_at', { withTimezone: true }).notNull(),
     },
     (t) => [
-        primaryKey({ columns: [t.validatorMasterKey, t.amendmentId, t.changedAt] }),
-        uniqueIndex('amendment_vote_one_per_flag').on(t.validatorMasterKey, t.amendmentId, t.flagLedgerIndex),
-        index('amendment_vote_flag_idx').on(t.flagLedgerIndex, t.amendmentId),
+        primaryKey({ columns: [t.validatorMasterKey, t.flagLedgerIndex] }),
+        index('amendment_vote_flag_idx').on(t.flagLedgerIndex),
         check(
             'amendment_vote_flag_ledger_index_safe_positive',
             sql`${t.flagLedgerIndex} > 0 and ${t.flagLedgerIndex} <= ${maxSafeIntegerSql}`,
         ),
+    ],
+);
+
+// One row per yes vote in a complete ballot. Presence here is a yes; absence from the parent ballot is
+// a no. The composite foreign key ties every entry to its header, so entries cannot outlive the ballot,
+// and the amendment foreign key keeps yes votes interned. No row is ever written for a no vote.
+export const amendmentVoteEntry = pgTable(
+    'amendment_vote_entry',
+    {
+        validatorMasterKey: text('validator_master_key').notNull(),
+        flagLedgerIndex: bigint('flag_ledger_index', { mode: 'number' }).notNull(),
+        amendmentId: text('amendment_id')
+            .notNull()
+            .references(() => amendment.amendmentId),
+    },
+    (t) => [
+        // Explicit short names: the auto-generated composite FK and PK names both exceed the Postgres
+        // 63-char identifier limit and truncate to the same string, which aborts the migration with a
+        // duplicate-constraint error. Naming them keeps the constraints distinct and stable.
+        primaryKey({
+            name: 'amendment_vote_entry_pk',
+            columns: [t.validatorMasterKey, t.flagLedgerIndex, t.amendmentId],
+        }),
+        foreignKey({
+            name: 'amendment_vote_entry_ballot_fk',
+            columns: [t.validatorMasterKey, t.flagLedgerIndex],
+            foreignColumns: [amendmentVote.validatorMasterKey, amendmentVote.flagLedgerIndex],
+        }),
+        index('amendment_vote_entry_amendment_idx').on(t.amendmentId),
     ],
 );

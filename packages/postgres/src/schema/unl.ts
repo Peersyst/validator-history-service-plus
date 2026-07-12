@@ -115,7 +115,6 @@ export const negativeUnl = pgTable(
             .notNull()
             .references(() => validator.masterKey),
         disabledFromIndex: bigint('disabled_from_index', { mode: 'number' }).notNull(),
-        disabledFromTime: timestamp('disabled_from_time', { withTimezone: true }),
         disabledToIndex: bigint('disabled_to_index', { mode: 'number' }), // null = still disabled
         disabledToTime: timestamp('disabled_to_time', { withTimezone: true }),
     },

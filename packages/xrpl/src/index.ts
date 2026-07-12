@@ -11,6 +11,7 @@ export type {
     DirectEndpoint,
     NormalizeKey,
     RawCrawl,
+    StreamEndpointAdvertisement,
     StreamEndpointCandidate,
 } from './crawl/types.ts';
 export type { NodePeerListingSnapshot } from '@vhs-plus/domain';
@@ -30,6 +31,13 @@ export {
     type ValidatedLedgerCloseRpcArgs,
     type ValidatedLedgerCloseRpcReason,
 } from './rpc/validated-ledger-close.ts';
+export {
+    fetchLedgerParentRpc,
+    LedgerParentRpcError,
+    type LedgerParent,
+    type LedgerParentRpcArgs,
+    type LedgerParentRpcReason,
+} from './rpc/ledger-parent.ts';
 export { collectPublicRpcResponses } from './rpc/rpc.ts';
 export type { PublicRpcEndpointFetch, PublicRpcResponseAttempt, PublicRpcResponseCollection } from './rpc/rpc.ts';
 export { fetchAndParseValidatorList } from './validator-list.ts';
@@ -41,14 +49,15 @@ export type {
     StreamName,
     XrplStreamMessage,
 } from './streams/types.ts';
-export { parseStreamMessage } from './streams/messages.ts';
+export { createStreamMessageParser, parseStreamMessage, type StreamMessageParser } from './streams/messages.ts';
 export { verifyValidationSignature, XrplValidationVerifyError } from './streams/validation.ts';
 export type { VerifiedValidation } from './streams/validation.ts';
 export { normalizeStreamManifest } from './streams/manifest.ts';
-export { candidateStreamUrls } from './streams/endpoints.ts';
+export { advertisedStreamUrls, candidateStreamUrls } from './streams/endpoints.ts';
 export type { StreamEndpointDefaults } from './streams/endpoints.ts';
 export { createXrplStreamClient, StreamSubscribeError } from './streams/client.ts';
 export type { ConnectedXrplStream, XrplStreamClient } from './streams/client.ts';
+export { StreamIdentityError } from './streams/server-info.ts';
 export { createXrplPeerProbeClient, ProbeConnectError, ProbeHandshakeError } from './probe/client.ts';
 export type {
     ConnectedPeerProbe,

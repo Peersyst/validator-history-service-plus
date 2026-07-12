@@ -11,7 +11,12 @@ import {
     type ValidatorMasterPublicKey,
     type ValidatorSigningPublicKey,
 } from '@vhs-plus/domain';
-import { IdentityIngestionEventReason, identityIngestionRejection, type Fact } from '@vhs-plus/facts';
+import {
+    IdentityIngestionEventReason,
+    identityIngestionRejection,
+    makeUnlRefreshSucceededEvent,
+    type Fact,
+} from '@vhs-plus/facts';
 import type { ParsedUnlSnapshot, ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
 import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-manifest.ts';
@@ -313,6 +318,68 @@ describe('createUnlTask', () => {
             expect.objectContaining({
                 payload: expect.objectContaining({ reason: IdentityIngestionEventReason.unlExpiredWhenFetched }),
             }),
+            makeUnlRefreshSucceededEvent({ observedAt: now(), subject: publisher.uri, count: 1 }),
+        ]);
+    });
+
+    it('emits one success with zero entries for an empty publisher response', async () => {
+        const r = recorder();
+        const task = createUnlTask(baseDeps(r, async () => Result.ok([])));
+
+        await task.run(ctx);
+
+        expect(r.snapshots).toEqual([]);
+        expect(r.facts).toEqual([
+            makeUnlRefreshSucceededEvent({ observedAt: now(), subject: publisher.uri, count: 0 }),
+        ]);
+    });
+
+    it('emits one success after every fresh snapshot stores and sums their response entries', async () => {
+        const r = recorder();
+        const first = snapshotWithManifest();
+        const second = snapshotWithManifest();
+        const task = createUnlTask(baseDeps(r, async () => Result.ok([parsed(first), parsed(second)])));
+
+        await task.run(ctx);
+
+        expect(r.snapshots).toEqual([first, second]);
+        expect(r.facts).toEqual([
+            makeUnlRefreshSucceededEvent({ observedAt: now(), subject: publisher.uri, count: 2 }),
+        ]);
+    });
+
+    it('does not emit success while a publisher snapshot store write is still in flight', async () => {
+        const r = recorder();
+        const snapshot = snapshotWithManifest();
+        let markStarted: () => void = () => undefined;
+        const started = new Promise<void>((resolve) => {
+            markStarted = resolve;
+        });
+        let releaseStore: () => void = () => undefined;
+        const storeGate = new Promise<void>((resolve) => {
+            releaseStore = resolve;
+        });
+        const store: UnlStore = {
+            recordPublisherUnlSnapshot: async (stored) => {
+                r.snapshots.push(stored);
+                markStarted();
+                await storeGate;
+                return Result.ok([]);
+            },
+        };
+        const task = createUnlTask({
+            ...baseDeps(r, async () => Result.ok([parsed(snapshot)])),
+            store,
+        });
+
+        const run = task.run(ctx);
+        await started;
+        expect(r.facts).toEqual([]);
+
+        releaseStore();
+        await run;
+        expect(r.facts).toEqual([
+            makeUnlRefreshSucceededEvent({ observedAt: now(), subject: publisher.uri, count: 1 }),
         ]);
     });
 
@@ -379,7 +446,9 @@ describe('createUnlTask', () => {
 
         await task.run(ctx);
 
-        expect(r.facts).toHaveLength(0);
+        expect(r.facts).toEqual([
+            makeUnlRefreshSucceededEvent({ observedAt: now(), subject: publisher.uri, count: 1 }),
+        ]);
         expect(r.manifests).toEqual([
             {
                 evidence: 'verified',
@@ -394,7 +463,7 @@ describe('createUnlTask', () => {
         ]);
     });
 
-    it('does not warm an embedded manifest the store rejected', async () => {
+    it('uses response entries for success even when the store accepts no embedded manifests', async () => {
         const r = recorder();
         const snapshot = snapshotWithManifest();
         r.acceptOnly([]);
@@ -404,6 +473,53 @@ describe('createUnlTask', () => {
 
         expect(r.snapshots).toEqual([snapshot]);
         expect(r.manifests).toEqual([]);
+        expect(r.facts).toEqual([
+            makeUnlRefreshSucceededEvent({ observedAt: now(), subject: publisher.uri, count: 1 }),
+        ]);
+    });
+
+    it('emits success again when the same publisher response is durably replayed', async () => {
+        const r = recorder();
+        const snapshot = unlSnapshot({
+            entries: [{ validatorMasterKey: masterKey, manifest: null }],
+        });
+        const task = createUnlTask(baseDeps(r, async () => Result.ok([parsed(snapshot)])));
+
+        await task.run(ctx);
+        await task.run(ctx);
+
+        expect(r.snapshots).toEqual([snapshot, snapshot]);
+        expect(r.facts).toEqual([
+            makeUnlRefreshSucceededEvent({ observedAt: now(), subject: publisher.uri, count: 1 }),
+            makeUnlRefreshSucceededEvent({ observedAt: now(), subject: publisher.uri, count: 1 }),
+        ]);
+    });
+
+    it('emits no success when any fresh snapshot store write fails', async () => {
+        const r = recorder();
+        const first = snapshotWithManifest();
+        const second = snapshotWithManifest();
+        let writes = 0;
+        const store: UnlStore = {
+            recordPublisherUnlSnapshot: async (snapshot) => {
+                r.snapshots.push(snapshot);
+                writes++;
+                return writes === 1 ? Result.err(new StoreError('PostgresOperationFailed')) : Result.ok([]);
+            },
+        };
+        const task = createUnlTask({
+            ...baseDeps(r, async () => Result.ok([parsed(first), parsed(second)])),
+            store,
+        });
+
+        await task.run(ctx);
+
+        expect(r.snapshots).toEqual([first, second]);
+        expect(r.facts).toEqual([
+            expect.objectContaining({
+                payload: expect.objectContaining({ reason: IdentityIngestionEventReason.unlStoreFailed }),
+            }),
+        ]);
     });
 
     it('does not warm or diagnose when cancellation arrives as the completed store returns', async () => {

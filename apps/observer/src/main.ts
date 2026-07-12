@@ -82,14 +82,29 @@ async function main(): Promise<void> {
         timeoutMs: config.ledgerBackfillTimeoutMs,
         concurrency: config.ledgerBackfillConcurrency,
         store: {
-            recordLedgerCloses: async (closes) => {
-                const result = await store.ledgerBackfill.recordLedgerCloses(closes);
+            recordCorroboratedLedgerBranches: async (branches) => {
+                const result = await store.ledgerBackfill.recordCorroboratedLedgerBranches(branches);
                 if (Result.isError(result)) {
                     throw result.error;
                 }
             },
+            loadBranchesMissingParentHash: async (args) => {
+                const result = await store.ledgerBackfill.loadBranchesMissingParentHash(args);
+                if (Result.isError(result)) {
+                    throw result.error;
+                }
+                return result.value;
+            },
+            fillLedgerBranchParentHash: async (args) => {
+                const result = await store.ledgerBackfill.fillLedgerBranchParentHash(args);
+                if (Result.isError(result)) {
+                    throw result.error;
+                }
+                return result.value;
+            },
         },
         logger,
+        now,
     });
 
     const writer = new Writer({
@@ -198,6 +213,7 @@ async function main(): Promise<void> {
             intervalMs: config.crawlIntervalMs,
             concurrency: config.crawlConcurrency,
             ledgerRangeThreshold: config.crawlLedgerRangeThreshold,
+            expectedNetworkId: config.expectedNetworkId,
             logger,
             onSuccessfulCrawl: (data) => {
                 streamCandidates.applyCrawlSnapshot(data.streamCandidates);
@@ -251,6 +267,7 @@ async function main(): Promise<void> {
             ledgerBackfill,
             intervalMs: config.compactionIntervalMs,
             hotWindowLedgers: config.validationHotWindowLedgers,
+            configuredPublisherMasterKeys: config.unlPublishers.map((publisher) => publisher.publisherPublicKey),
             probeHotWindowMs: config.probeHotWindowMs,
         }),
     );
@@ -263,7 +280,6 @@ async function main(): Promise<void> {
             intervalMs: config.retentionIntervalMs,
             days: {
                 retention: config.retentionDays,
-                nodeCoverage: config.nodeCoverageRetentionDays,
                 nodePeerListing: config.nodePeerListingRetentionDays,
                 hourly: config.rollupHourlyRetentionDays,
                 daily: config.rollupDailyRetentionDays,

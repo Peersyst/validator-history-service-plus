@@ -1,4 +1,11 @@
-import type { CrawlIncompleteReason, LedgerIndex, NodePublicKey } from '@vhs-plus/domain';
+import {
+    ledgerHashToString,
+    ledgerIndexToNumber,
+    type CrawlIncompleteReason,
+    type LedgerHash,
+    type LedgerIndex,
+    type NodePublicKey,
+} from '@vhs-plus/domain';
 import type { FactForTable, FactTable } from './envelope.ts';
 
 /** Diagnostic event a collector (or the writer itself) records so ingestion health is queryable. */
@@ -82,6 +89,34 @@ export const ValidationRejectedReason = {
 } as const;
 export type ValidationRejectedReason = (typeof ValidationRejectedReason)[keyof typeof ValidationRejectedReason];
 
+/** Stable reason recorded when exact-hash enrichment observes a second, different parent for one branch. */
+export const LedgerParentConflictReason = {
+    differentParentHash: 'different_parent_hash',
+} as const;
+export type LedgerParentConflictReason =
+    (typeof LedgerParentConflictReason)[keyof typeof LedgerParentConflictReason];
+
+/**
+ * Build the conflict event persisted when exact-hash `ledger` enrichment reports a non-null parent that
+ * differs from the parent already stored for one `(ledger_index, ledger_hash)` branch. The first stored
+ * parent is preserved, never overwritten, so this event is the only record of the divergence.
+ * `subject` is `<ledger_index>#<ledger_hash>`, keeping the branch identity queryable without merging it
+ * into node or validator subject vocabularies.
+ */
+export function ledgerParentConflict(args: {
+    readonly observedAt: Date;
+    readonly ledgerIndex: LedgerIndex;
+    readonly ledgerHash: LedgerHash;
+}): CollectorEvent {
+    return {
+        observedAt: args.observedAt,
+        kind: 'ledger_parent_conflict',
+        subject: `${ledgerIndexToNumber(args.ledgerIndex)}#${ledgerHashToString(args.ledgerHash)}`,
+        ledgerIndex: args.ledgerIndex,
+        reason: LedgerParentConflictReason.differentParentHash,
+    };
+}
+
 /**
  * Build the aggregate diagnostic payload for one validation batch rejected by the raw-retention fence.
  * `ledgerIndex` is the highest rejected index, the closest stale ledger to the committed floor.
@@ -137,6 +172,64 @@ export function makeWriterFlushStalledEvent(args: {
             kind: 'writer_flush_stalled',
             subject: args.table,
             count: args.consecutiveFailures,
+        },
+    };
+}
+
+/** Build the sample diagnostic fact for one successfully processed UNL publisher response. */
+export function makeUnlRefreshSucceededEvent(args: {
+    readonly observedAt: Date;
+    readonly subject: string;
+    readonly count: number;
+}): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        payload: {
+            observedAt: args.observedAt,
+            kind: 'unl_refresh_succeeded',
+            subject: args.subject,
+            ledgerIndex: null,
+            reason: null,
+            count: args.count,
+        },
+    };
+}
+
+/** Build the sample diagnostic fact for one successfully processed NegativeUNL response. */
+export function makeNegativeUnlRefreshSucceededEvent(args: {
+    readonly observedAt: Date;
+    readonly subject: string;
+    readonly ledgerIndex: LedgerIndex;
+    readonly count: number;
+}): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        payload: {
+            observedAt: args.observedAt,
+            kind: 'negative_unl_refresh_succeeded',
+            subject: args.subject,
+            ledgerIndex: args.ledgerIndex,
+            reason: null,
+            count: args.count,
+        },
+    };
+}
+
+/** Build the sample diagnostic fact for one successfully processed amendment feature response. */
+export function makeAmendmentRefreshSucceededEvent(args: {
+    readonly observedAt: Date;
+    readonly subject: string;
+    readonly count: number;
+}): FactForTable<'collector_event'> {
+    return {
+        table: 'collector_event',
+        payload: {
+            observedAt: args.observedAt,
+            kind: 'amendment_refresh_succeeded',
+            subject: args.subject,
+            ledgerIndex: null,
+            reason: null,
+            count: args.count,
         },
     };
 }

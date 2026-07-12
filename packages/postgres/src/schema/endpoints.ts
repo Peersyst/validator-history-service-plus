@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { pgTable, text, integer, timestamp, check } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, timestamp, check, primaryKey } from 'drizzle-orm/pg-core';
 import { node } from './nodes.ts';
 
 // One current endpoint row per node, existing ONLY for direct nodes (nodes the observer reached
@@ -21,4 +21,32 @@ export const nodeEndpoint = pgTable(
         lastGeoCheckAt: timestamp('last_geo_check_at', { withTimezone: true }), // null = never geolocated
     },
     (t) => [check('node_endpoint_port_range', sql`${t.port} between 1 and 65535`)],
+);
+
+// Forever history: one row per real direct endpoint move (a changed IP or peer port), keyed by
+// (node, changed_at) so replaying the same crawl stays idempotent. Initial discovery and unchanged
+// refreshes append nothing (decideNodeEndpointChange). The previous and new endpoint must differ, and
+// both peer ports stay in the network range. Kept forever, never routed through generic retention.
+export const nodeEndpointChange = pgTable(
+    'node_endpoint_change',
+    {
+        nodePublicKey: text('node_public_key')
+            .notNull()
+            .references(() => node.publicKey),
+        changedAt: timestamp('changed_at', { withTimezone: true }).notNull(),
+        previousIp: text('previous_ip').notNull(),
+        previousPeerPort: integer('previous_peer_port').notNull(),
+        newIp: text('new_ip').notNull(),
+        newPeerPort: integer('new_peer_port').notNull(),
+    },
+    (t) => [
+        primaryKey({ columns: [t.nodePublicKey, t.changedAt] }),
+        check('node_endpoint_change_previous_port_range', sql`${t.previousPeerPort} between 1 and 65535`),
+        check('node_endpoint_change_new_port_range', sql`${t.newPeerPort} between 1 and 65535`),
+        // A change row exists only for a real move, so the previous and new endpoint must differ.
+        check(
+            'node_endpoint_change_actual_change',
+            sql`${t.previousIp} is distinct from ${t.newIp} or ${t.previousPeerPort} is distinct from ${t.newPeerPort}`,
+        ),
+    ],
 );

@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { pgTable, text, bigint, timestamp, primaryKey, index, check, uniqueIndex } from 'drizzle-orm/pg-core';
+import { pgTable, text, bigint, timestamp, primaryKey, index, check } from 'drizzle-orm/pg-core';
 
 const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
 
@@ -35,6 +35,9 @@ export const validation = pgTable(
     ],
 );
 
+// The flag ledger is the durable identity of a version signal, so it keys the row. changed_at stays
+// useful time data but is not identity: two different flag ledgers can share one changed_at and both
+// must survive. A separate one-per-flag unique index would be redundant with this primary key.
 export const validatorStatus = pgTable(
     'validator_status',
     {
@@ -46,8 +49,7 @@ export const validatorStatus = pgTable(
         flagLedgerIndex: bigint('flag_ledger_index', { mode: 'number' }).notNull(),
     },
     (t) => [
-        primaryKey({ columns: [t.masterKey, t.changedAt] }),
-        uniqueIndex('validator_status_one_per_flag').on(t.masterKey, t.flagLedgerIndex),
+        primaryKey({ columns: [t.masterKey, t.flagLedgerIndex] }),
         index('validator_status_flag_idx').on(t.flagLedgerIndex),
         check(
             'validator_status_flag_ledger_index_safe_positive',

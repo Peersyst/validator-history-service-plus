@@ -83,7 +83,13 @@ export function toUintOrNull(value: unknown): number | null {
     return n !== null && Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
+/** Parse an integer number or decimal digit string into the valid TCP port range. */
 export function toPortOrNull(value: unknown): number | null {
-    const port = typeof value === 'number' && Number.isInteger(value) ? value : null;
-    return port !== null && port >= 1 && port <= 65535 ? port : null;
+    const port =
+        typeof value === 'number'
+            ? value
+            : typeof value === 'string' && /^\d+$/.test(value)
+              ? Number(value)
+              : null;
+    return port !== null && Number.isSafeInteger(port) && port >= 1 && port <= 65535 ? port : null;
 }

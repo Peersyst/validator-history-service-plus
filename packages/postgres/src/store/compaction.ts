@@ -1,4 +1,4 @@
-import { Result } from '@vhs-plus/domain';
+import { Result, type PublisherMasterPublicKey } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
 import type { ObserverStoreError } from '../errors.ts';
 import { runValidationCompaction, type ValidationCompactionSummary } from '../repositories/compaction.ts';
@@ -9,6 +9,7 @@ import { runOp } from './op.ts';
 export interface PostgresCompactionStore {
     runValidationCompaction(opts: {
         readonly hotWindowLedgers: number;
+        readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
     }): Promise<Result<ValidationCompactionSummary, ObserverStoreError>>;
     runProbeCompaction(opts: {
         readonly hotWindowMs: number;
@@ -25,7 +26,9 @@ export function createPostgresCompactionStore(db: Db, now: () => Date): Postgres
             return runOp('runValidationCompaction', () => runValidationCompaction(db, opts));
         },
         runProbeCompaction(opts) {
-            return runOp('runProbeCompaction', () => runProbeCompaction(db, { hotWindowMs: opts.hotWindowMs, now: now() }));
+            return runOp('runProbeCompaction', () =>
+                runProbeCompaction(db, { hotWindowMs: opts.hotWindowMs, now: now() }),
+            );
         },
     };
 }

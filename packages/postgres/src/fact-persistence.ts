@@ -1,7 +1,7 @@
 import type { FactTable, PersistFactBatch } from '@vhs-plus/facts';
 import { getTableColumns, type Table } from 'drizzle-orm';
 import type { Db } from './db.ts';
-import { recordLedgerCloses } from './repositories/ledgers.ts';
+import { recordCorroboratedLedgerBranches } from './repositories/ledgers.ts';
 import { recordAmendmentVoteObservations } from './repositories/amendments.ts';
 import { recordManifestObservations } from './repositories/manifests.ts';
 import { recordNodeProbes } from './repositories/nodes.ts';
@@ -10,7 +10,7 @@ import { recordValidationObservations, recordValidatorStatusObservations } from 
 import {
     amendmentVote,
     collectorEvent,
-    ledger,
+    ledgerBranch,
     manifest,
     nodeProbe,
     observerStatus,
@@ -24,7 +24,7 @@ import {
 // this correct when a fact family gains a column. Counting defaulted columns a projection never sends
 // (collector_event.id) only makes the bound conservative.
 const schemaByFactTable = {
-    ledger,
+    ledger_branch: ledgerBranch,
     validation,
     manifest,
     validator_status: validatorStatus,
@@ -54,8 +54,8 @@ export interface PersistFactBatchOptions {
 export function createPersistFactBatch(db: Db, opts: PersistFactBatchOptions): PersistFactBatch {
     return async (batch) => {
         switch (batch.table) {
-            case 'ledger':
-                return recordLedgerCloses(
+            case 'ledger_branch':
+                return recordCorroboratedLedgerBranches(
                     db,
                     batch.facts.map((f) => f.payload),
                 );

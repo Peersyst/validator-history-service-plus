@@ -123,16 +123,23 @@ export async function ensureProbePartition(db: Db, observedAt: Date): Promise<vo
     await db.execute(sql.raw(probePartitionDdl(probePartitionStart(observedAt))));
 }
 
+// Every physical table in foreign-key-safe order: each referencing table is truncated before the table
+// it references, so the reset holds even without CASCADE. The rare-history tables (node_prune_event,
+// node_endpoint_change) and the ballot entry table (amendment_vote_entry) are included alongside their
+// parents. TRUNCATE on the partitioned parents (validation, node_probe) empties every child partition.
 export async function truncateAll(db: Db): Promise<void> {
     await db.execute(sql`TRUNCATE TABLE
-        validation_retention_state,
         validation_rollup_hourly, validation_rollup_daily,
         node_probe_rollup_hourly, node_probe_rollup_daily,
-        validation, validator_status, validator,
-        amendment_vote, amendment_status, manifest, amendment,
-        node_geo, node_version, node_state, node_coverage, node_probe, node_endpoint, node_connection_session, node,
-        unl_list_entry, unl_list, negative_unl, publisher,
-        ledger, observer_status, crawl_run, collector_event
+        validation, validator_status, ledger_fork_validation,
+        amendment_vote_entry, amendment_vote, amendment_status, amendment,
+        node_geo, node_version, node_state, node_coverage, node_prune_event,
+        node_peer_listing, node_connection_session, node_probe,
+        node_endpoint_change, node_endpoint,
+        unl_list_entry, unl_list, publisher_manifest, publisher,
+        negative_unl, manifest, validator, node,
+        ledger_branch, observer_status, crawl_run, collector_event,
+        validation_retention_state
         RESTART IDENTITY CASCADE`);
 }
 

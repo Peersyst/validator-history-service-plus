@@ -14,7 +14,9 @@ import {
     type FactForTable,
 } from '@vhs-plus/facts';
 import {
+    advertisedStreamUrls,
     candidateStreamUrls,
+    StreamIdentityError,
     StreamSubscribeError,
     type ConnectedXrplStream,
     type StreamEndpointCandidate,
@@ -53,11 +55,12 @@ interface ActiveSession {
     readonly sessionId: NodeConnectionSessionId;
     readonly stream: ConnectedXrplStream;
     readonly endpointUrl: string;
+    readonly preferredIp: string;
 }
 
 type CandidateState =
-    | { readonly kind: 'idle' }
-    | { readonly kind: 'connecting'; readonly abort: AbortController }
+    | { readonly kind: 'idle'; readonly previousFailures: number }
+    | { readonly kind: 'connecting'; readonly abort: AbortController; readonly previousFailures: number }
     | {
           readonly kind: 'active';
           readonly session: ActiveSession;
@@ -70,9 +73,21 @@ interface CandidateEntry {
     candidate: StreamEndpointCandidate;
     state: CandidateState;
     lastGoodUrl: string | null;
+    readonly attemptedPreferredIps: string[];
+    immediatePreferredIpBudgetExhausted: boolean;
 }
 
-type EndpointFailure = 'connect-failed' | 'subscribe-failed';
+interface RemovedCandidateRetryHistory {
+    readonly attemptedPreferredIps: readonly string[];
+    readonly consecutiveFailures: number;
+    readonly immediatePreferredIpBudgetExhausted: boolean;
+    readonly nextAttemptAt: number;
+}
+
+type EndpointFailure =
+    | { readonly kind: 'connect-failed' }
+    | { readonly kind: 'identity-failed'; readonly reason: StreamIdentityError['reason'] }
+    | { readonly kind: 'subscribe-failed' };
 
 interface SubscribedEndpoint {
     readonly url: string;
@@ -99,6 +114,10 @@ const SESSION_CLOSE_RETRY_DELAY_MS = 1_000;
 // base so a brief drop recovers fast. A shorter-lived session counts as another consecutive
 // failure, so a node that accepts the subscribe and then drops keeps backing off.
 const STABLE_SESSION_MS = 60_000;
+// Bound endpoint churn per present node and recently removed node history independently. Exhausting
+// the per-failure-streak IP budget is one-way until a stable session resets it.
+const ATTEMPTED_PREFERRED_IP_CAPACITY = 8;
+const REMOVED_CANDIDATE_RETRY_CAPACITY = 1024;
 
 /**
  * The stream worker: owns one connection state machine per crawl-discovered candidate
@@ -112,6 +131,7 @@ export class StreamSupervisor implements Component {
     private readonly deps: StreamSupervisorDeps;
     private readonly messageDispatch: MessageDispatch;
     private readonly entries = new Map<NodePublicKey, CandidateEntry>();
+    private readonly removedCandidateRetries = new Map<NodePublicKey, RemovedCandidateRetryHistory>();
     private readonly attempts = new Set<Promise<void>>();
     private timer?: NodeJS.Timeout | undefined;
     private running = false;
@@ -152,12 +172,13 @@ export class StreamSupervisor implements Component {
             if (entry.state.kind === 'active') {
                 entry.state.session.stream.close();
             }
-            entry.state = { kind: 'idle' };
+            entry.state = { kind: 'idle', previousFailures: 0 };
         }
         this.deps.ledgerQuorum.clear();
         this.deps.agreedLedger.clearAgreedLedger();
         this.deps.health.setConnectedNodes(0);
         await Promise.all([...this.attempts]);
+        this.removedCandidateRetries.clear();
 
         // One bulk write fits the signal-handler budget regardless of session count. A dead DB at
         // SIGTERM must not block shutdown: log and continue, the reap-on-start pass closes the
@@ -181,9 +202,10 @@ export class StreamSupervisor implements Component {
         }
         const snapshot = this.deps.candidates.snapshot();
         const byKey = new Map(snapshot.map((c) => [c.nodePublicKey, c]));
+        const nowMs = this.deps.now().getTime();
 
-        // A candidate that left the registry stops pending attempts and cooldown state, but an
-        // already-open subscribed session stays open.
+        // A candidate that left the registry stops pending attempts but retains bounded node-level
+        // retry history. An already-open subscribed session stays open.
         for (const [key, entry] of this.entries) {
             if (byKey.has(key) || entry.state.kind === 'active') {
                 continue;
@@ -191,6 +213,7 @@ export class StreamSupervisor implements Component {
             if (entry.state.kind === 'connecting') {
                 entry.state.abort.abort();
             }
+            this.rememberRemovedCandidateRetry(key, entry, nowMs);
             this.entries.delete(key);
             this.deps.ledgerQuorum.evict(key);
         }
@@ -199,38 +222,66 @@ export class StreamSupervisor implements Component {
             const key = candidate.nodePublicKey;
             const entry = this.entries.get(key);
             if (entry === undefined) {
-                this.entries.set(key, { candidate, state: { kind: 'idle' }, lastGoodUrl: null });
+                const retained = this.takeRemovedCandidateRetry(key);
+                const attemptedPreferredIps = [...(retained?.attemptedPreferredIps ?? [])];
+                const retryStillDue =
+                    retained !== undefined &&
+                    (retained.immediatePreferredIpBudgetExhausted || attemptedPreferredIps.includes(candidate.ip)) &&
+                    retained.nextAttemptAt > nowMs;
+                this.entries.set(key, {
+                    candidate,
+                    state: retryStillDue
+                        ? {
+                              kind: 'cooldown',
+                              nextAttemptAt: retained.nextAttemptAt,
+                              consecutiveFailures: retained.consecutiveFailures,
+                          }
+                        : { kind: 'idle', previousFailures: retained?.consecutiveFailures ?? 0 },
+                    lastGoodUrl: null,
+                    attemptedPreferredIps,
+                    immediatePreferredIpBudgetExhausted: retained?.immediatePreferredIpBudgetExhausted ?? false,
+                });
                 continue;
             }
+            if (entry.lastGoodUrl !== null && !this.isCurrentCandidateUrl(candidate, entry.lastGoodUrl)) {
+                entry.lastGoodUrl = null;
+            }
             if (entry.candidate.ip !== candidate.ip) {
-                // A preferred-IP change resets the backoff (due immediately) and drops the
-                // last-good endpoint hint so reconnects stop dialing an address the crawl no
-                // longer reports. An in-flight attempt to the old IP is aborted for the same
-                // reason. Active sessions are untouched until they drop on their own.
+                // A newly observed preferred IP gets one immediate opportunity during the current
+                // node failure streak. Rotating back to an already-attempted IP preserves cooldown,
+                // so crawl churn cannot reset canonical node-level escalation.
                 entry.lastGoodUrl = null;
                 if (entry.state.kind === 'connecting') {
                     entry.state.abort.abort();
                 }
-                if (entry.state.kind === 'cooldown' || entry.state.kind === 'connecting') {
-                    entry.state = { kind: 'idle' };
+                if (entry.state.kind !== 'active' && this.claimImmediatePreferredIp(entry, candidate.ip)) {
+                    entry.state = { kind: 'idle', previousFailures: this.previousFailures(entry.state) };
+                } else if (entry.state.kind === 'connecting') {
+                    const consecutiveFailures = Math.max(1, entry.state.previousFailures);
+                    entry.state = {
+                        kind: 'cooldown',
+                        nextAttemptAt: nowMs + this.cooldownDelayMs(consecutiveFailures),
+                        consecutiveFailures,
+                    };
                 }
             }
             entry.candidate = candidate;
         }
 
-        const nowMs = this.deps.now().getTime();
         let connecting = this.countByStateKind('connecting');
         let started = 0;
-        // Survey every never-attempted candidate before retries. A single insertion-ordered scan lets
-        // early cooldown entries repeatedly reclaim slots and starve later nodes in a large fleet.
-        for (const stateKind of ['idle', 'cooldown'] as const) {
+        // Restore previously proven sessions before surveying new nodes. Unproven retries stay behind
+        // the idle survey so failing early entries cannot starve later nodes in a large fleet.
+        for (const priority of ['proven-cooldown', 'idle', 'unproven-cooldown'] as const) {
             for (const entry of this.entries.values()) {
                 if (connecting >= this.deps.connectConcurrency) break;
-                if (stateKind === 'idle') {
-                    if (entry.state.kind !== 'idle') continue;
-                } else if (entry.state.kind !== 'cooldown' || entry.state.nextAttemptAt > nowMs) {
-                    continue;
-                }
+                const eligible =
+                    priority === 'idle'
+                        ? entry.state.kind === 'idle'
+                        : entry.state.kind === 'cooldown' &&
+                          entry.state.nextAttemptAt <= nowMs &&
+                          (priority === 'proven-cooldown') === (entry.lastGoodUrl !== null);
+                if (!eligible) continue;
                 this.startAttempt(entry);
                 connecting++;
                 started++;
@@ -264,10 +315,16 @@ export class StreamSupervisor implements Component {
         return count;
     }
 
+    private isCurrentCandidateUrl(candidate: StreamEndpointCandidate, url: string): boolean {
+        const advertisedEndpoints = candidate.source === 'direct' ? (candidate.advertisedEndpoints ?? []) : [];
+        return candidateStreamUrls(candidate.ip, this.deps.endpointDefaults, advertisedEndpoints).includes(url);
+    }
+
     private startAttempt(entry: CandidateEntry): void {
-        const previousFailures = entry.state.kind === 'cooldown' ? entry.state.consecutiveFailures : 0;
+        const previousFailures = this.previousFailures(entry.state);
+        this.rememberAttemptedPreferredIp(entry, entry.candidate.ip);
         const abort = new AbortController();
-        entry.state = { kind: 'connecting', abort };
+        entry.state = { kind: 'connecting', abort, previousFailures };
         const attempt = this.runAttempt(entry, abort, previousFailures).catch((error: unknown) => {
             // runAttempt handles its own failures. This is a supervisor bug backstop.
             this.deps.logger.error(
@@ -284,56 +341,73 @@ export class StreamSupervisor implements Component {
         });
     }
 
-    /** Try the last good endpoint first, then race the configured fanout in bounded pairs. */
+    /** Try a verified last-good URL first, otherwise finish direct advertisements before fallbacks. */
     private async runAttempt(entry: CandidateEntry, abort: AbortController, previousFailures: number): Promise<void> {
         const candidate = entry.candidate;
-        const prioritized = prioritizeStreamUrls(
-            candidateStreamUrls(candidate.ip, this.deps.endpointDefaults),
-            entry.lastGoodUrl,
+        const advertisedUrls =
+            candidate.source === 'direct'
+                ? advertisedStreamUrls(candidate.ip, candidate.advertisedEndpoints ?? [])
+                : [];
+        const advertisedSet = new Set(advertisedUrls);
+        const fallbackUrls = prioritizeFallbackStreamUrls(
+            candidateStreamUrls(candidate.ip, this.deps.endpointDefaults).filter((url) => !advertisedSet.has(url)),
         );
-        // Survey the proven public WS endpoints across the whole fleet before spending timeout budgets
-        // on a complete per-node fanout. A failed node keeps the full ws/wss fallback on its retry.
-        const urls = previousFailures === 0 && entry.lastGoodUrl === null ? initialSurveyUrls(prioritized) : prioritized;
+        const fallbackAttemptUrls = previousFailures === 0 ? initialSurveyUrls(fallbackUrls) : fallbackUrls;
+        const urlGroups =
+            entry.lastGoodUrl === null
+                ? [advertisedUrls, fallbackAttemptUrls]
+                : [prioritizeLastGoodUrl([...advertisedUrls, ...fallbackUrls], entry.lastGoodUrl)];
 
         let attemptedUrls = 0;
         let sawSubscribeStage = false;
-        for (let offset = 0; offset < urls.length; offset += ENDPOINT_RACE_WIDTH) {
-            if (abort.signal.aborted) return;
-            const batch = urls.slice(offset, offset + ENDPOINT_RACE_WIDTH);
-            attemptedUrls += batch.length;
-            const raced = await this.raceEndpointBatch(entry, batch, abort);
-            sawSubscribeStage ||= raced.sawSubscribeStage;
-            if (raced.endpoint === null) continue;
+        let lastIdentityReason: StreamIdentityError['reason'] | null = null;
+        for (const urls of urlGroups) {
+            for (let offset = 0; offset < urls.length; offset += ENDPOINT_RACE_WIDTH) {
+                if (abort.signal.aborted) return;
+                const batch = urls.slice(offset, offset + ENDPOINT_RACE_WIDTH);
+                attemptedUrls += batch.length;
+                const raced = await this.raceEndpointBatch(entry, batch, abort);
+                sawSubscribeStage ||= raced.sawSubscribeStage;
+                lastIdentityReason = raced.lastIdentityReason ?? lastIdentityReason;
+                if (raced.endpoint === null) continue;
 
-            const activation = await this.activateEndpoint(entry, raced.endpoint, abort, previousFailures);
-            if (activation === 'active' || activation === 'cancelled') return;
-            this.enqueueDiagnostic(
-                makeStreamConnectFailedEvent({
-                    observedAt: this.deps.now(),
-                    nodePublicKey: candidate.nodePublicKey,
-                    reason: 'session_open_failed',
-                    attemptedUrls,
-                }),
-            );
-            this.enterCooldown(entry, abort, previousFailures + 1);
-            return;
+                const activation = await this.activateEndpoint(entry, raced.endpoint, abort, previousFailures);
+                if (activation === 'active' || activation === 'cancelled') return;
+                this.enqueueDiagnostic(
+                    makeStreamConnectFailedEvent({
+                        observedAt: this.deps.now(),
+                        nodePublicKey: candidate.nodePublicKey,
+                        reason: 'session_open_failed',
+                        attemptedUrls,
+                    }),
+                );
+                this.enterCooldown(entry, abort, previousFailures + 1);
+                return;
+            }
         }
         if (abort.signal.aborted) return;
 
         this.enqueueDiagnostic(
-            sawSubscribeStage
-                ? makeStreamSubscribeFailedEvent({
+            lastIdentityReason !== null
+                ? makeStreamConnectFailedEvent({
                       observedAt: this.deps.now(),
                       nodePublicKey: candidate.nodePublicKey,
-                      reason: 'all_endpoints_failed',
+                      reason: lastIdentityReason,
                       attemptedUrls,
                   })
-                : makeStreamConnectFailedEvent({
-                      observedAt: this.deps.now(),
-                      nodePublicKey: candidate.nodePublicKey,
-                      reason: 'all_endpoints_failed',
-                      attemptedUrls,
-                  }),
+                : sawSubscribeStage
+                  ? makeStreamSubscribeFailedEvent({
+                        observedAt: this.deps.now(),
+                        nodePublicKey: candidate.nodePublicKey,
+                        reason: 'all_endpoints_failed',
+                        attemptedUrls,
+                    })
+                  : makeStreamConnectFailedEvent({
+                        observedAt: this.deps.now(),
+                        nodePublicKey: candidate.nodePublicKey,
+                        reason: 'all_endpoints_failed',
+                        attemptedUrls,
+                    }),
         );
         this.enterCooldown(entry, abort, previousFailures + 1);
     }
@@ -342,18 +416,29 @@ export class StreamSupervisor implements Component {
         entry: CandidateEntry,
         urls: readonly string[],
         parentAbort: AbortController,
-    ): Promise<{ readonly endpoint: SubscribedEndpoint | null; readonly sawSubscribeStage: boolean }> {
+    ): Promise<{
+        readonly endpoint: SubscribedEndpoint | null;
+        readonly sawSubscribeStage: boolean;
+        readonly lastIdentityReason: StreamIdentityError['reason'] | null;
+    }> {
         const controllers = urls.map(() => new AbortController());
         const abortChildren = () => controllers.forEach((controller) => controller.abort());
         parentAbort.signal.addEventListener('abort', abortChildren, { once: true });
         const pending = new Map(
-            urls.map((url, index) => [
-                index,
-                this.connectEndpoint(entry, url, controllers[index]!.signal).then((result) => ({ index, result })),
-            ]),
+            urls.map((url, index) => {
+                const controller = controllers[index];
+                if (controller === undefined) {
+                    throw new Error('endpoint controller missing for candidate URL');
+                }
+                return [
+                    index,
+                    this.connectEndpoint(entry, url, controller.signal).then((result) => ({ index, result })),
+                ] as const;
+            }),
         );
         let winner: SubscribedEndpoint | null = null;
         let sawSubscribeStage = false;
+        let lastIdentityReason: StreamIdentityError['reason'] | null = null;
         try {
             while (pending.size > 0) {
                 const settled = await Promise.race(pending.values());
@@ -365,14 +450,24 @@ export class StreamSupervisor implements Component {
                     });
                     break;
                 }
-                sawSubscribeStage ||= settled.result.failure === 'subscribe-failed';
+                if (settled.result.failure?.kind === 'subscribe-failed') {
+                    sawSubscribeStage = true;
+                }
+                if (settled.result.failure?.kind === 'identity-failed') {
+                    lastIdentityReason = settled.result.failure.reason;
+                }
             }
             const losers = await Promise.all(pending.values());
             for (const loser of losers) {
                 if (loser.result.endpoint !== null) loser.result.endpoint.stream.close();
-                sawSubscribeStage ||= loser.result.failure === 'subscribe-failed';
+                if (loser.result.failure?.kind === 'subscribe-failed') {
+                    sawSubscribeStage = true;
+                }
+                if (loser.result.failure?.kind === 'identity-failed') {
+                    lastIdentityReason = loser.result.failure.reason;
+                }
             }
-            return { endpoint: winner, sawSubscribeStage };
+            return { endpoint: winner, sawSubscribeStage, lastIdentityReason };
         } finally {
             parentAbort.signal.removeEventListener('abort', abortChildren);
         }
@@ -391,6 +486,7 @@ export class StreamSupervisor implements Component {
         try {
             const stream = await this.deps.client.connect({
                 url,
+                expectedNodeKey: node,
                 signal,
                 onSubscribed: () => {
                     this.deps.logger.debug({ module: 'streams', data: { node, url } }, 'stream subscribed');
@@ -426,7 +522,7 @@ export class StreamSupervisor implements Component {
             });
             if (signal.aborted || this.entries.get(node) !== entry) {
                 stream.close();
-                return { endpoint: null, failure: 'connect-failed' };
+                return { endpoint: null, failure: { kind: 'connect-failed' } };
             }
             return {
                 endpoint: {
@@ -446,7 +542,12 @@ export class StreamSupervisor implements Component {
             this.deps.logger.debug({ module: 'streams', data: { node, url, error: message } }, 'endpoint failed');
             return {
                 endpoint: null,
-                failure: error instanceof StreamSubscribeError ? 'subscribe-failed' : 'connect-failed',
+                failure:
+                    error instanceof StreamIdentityError
+                        ? { kind: 'identity-failed', reason: error.reason }
+                        : error instanceof StreamSubscribeError
+                          ? { kind: 'subscribe-failed' }
+                          : { kind: 'connect-failed' },
             };
         }
     }
@@ -486,10 +587,17 @@ export class StreamSupervisor implements Component {
                 { module: 'streams', data: { node, supersededSessionId: opened.value.supersededSessionId } },
                 'closed a stale open connection session as superseded',
             );
-            this.enqueueDiagnostic(makeStreamSessionSupersededEvent({ observedAt: this.deps.now(), nodePublicKey: node }));
+            this.enqueueDiagnostic(
+                makeStreamSessionSupersededEvent({ observedAt: this.deps.now(), nodePublicKey: node }),
+            );
         }
 
-        const session = { sessionId: opened.value.sessionId, stream, endpointUrl: url };
+        const session = {
+            sessionId: opened.value.sessionId,
+            stream,
+            endpointUrl: url,
+            preferredIp: entry.candidate.ip,
+        };
         endpoint.activate(session);
         entry.state = { kind: 'active', session, connectedAtMs: this.deps.now().getTime(), previousFailures };
         entry.lastGoodUrl = url;
@@ -527,14 +635,24 @@ export class StreamSupervisor implements Component {
             // keep corroborating the agreed ledger index after the node stops reporting.
             this.deps.ledgerQuorum.evict(node);
             const nowMs = this.deps.now().getTime();
+            const stable = nowMs - entry.state.connectedAtMs >= STABLE_SESSION_MS;
+            const consecutiveFailures = stable ? 1 : entry.state.previousFailures + 1;
+            if (stable) {
+                entry.attemptedPreferredIps.splice(0);
+                entry.immediatePreferredIpBudgetExhausted = false;
+                this.rememberAttemptedPreferredIp(entry, session.preferredIp);
+            }
+            const cooldown = {
+                kind: 'cooldown' as const,
+                nextAttemptAt: nowMs + this.cooldownDelayMs(consecutiveFailures),
+                consecutiveFailures,
+            };
             if (this.running && this.deps.candidates.snapshot().some((c) => c.nodePublicKey === node)) {
-                const stable = nowMs - entry.state.connectedAtMs >= STABLE_SESSION_MS;
-                const consecutiveFailures = stable ? 1 : entry.state.previousFailures + 1;
-                entry.state = {
-                    kind: 'cooldown',
-                    nextAttemptAt: nowMs + this.cooldownDelayMs(consecutiveFailures),
-                    consecutiveFailures,
-                };
+                if (this.claimImmediatePreferredIp(entry, entry.candidate.ip)) {
+                    entry.state = { kind: 'idle', previousFailures: consecutiveFailures };
+                } else {
+                    entry.state = cooldown;
+                }
                 this.enqueueDiagnostic(
                     makeStreamReconnectScheduledEvent({
                         observedAt: this.deps.now(),
@@ -543,6 +661,8 @@ export class StreamSupervisor implements Component {
                     }),
                 );
             } else {
+                entry.state = cooldown;
+                this.rememberRemovedCandidateRetry(node, entry, nowMs);
                 this.entries.delete(node);
             }
             this.deps.health.setConnectedNodes(this.countByStateKind('active'));
@@ -611,6 +731,72 @@ export class StreamSupervisor implements Component {
         return Math.min(this.deps.attemptBackoffBaseMs * 2 ** (consecutiveFailures - 1), this.deps.attemptBackoffMaxMs);
     }
 
+    private previousFailures(state: CandidateState): number {
+        switch (state.kind) {
+            case 'idle':
+            case 'connecting':
+            case 'active':
+                return state.previousFailures;
+            case 'cooldown':
+                return state.consecutiveFailures;
+        }
+    }
+
+    private rememberAttemptedPreferredIp(entry: CandidateEntry, ip: string): void {
+        if (entry.attemptedPreferredIps.includes(ip)) {
+            return;
+        }
+        if (entry.attemptedPreferredIps.length >= ATTEMPTED_PREFERRED_IP_CAPACITY) {
+            entry.immediatePreferredIpBudgetExhausted = true;
+            return;
+        }
+        entry.attemptedPreferredIps.push(ip);
+        if (entry.attemptedPreferredIps.length === ATTEMPTED_PREFERRED_IP_CAPACITY) {
+            entry.immediatePreferredIpBudgetExhausted = true;
+        }
+    }
+
+    private claimImmediatePreferredIp(entry: CandidateEntry, ip: string): boolean {
+        if (entry.immediatePreferredIpBudgetExhausted || entry.attemptedPreferredIps.includes(ip)) {
+            return false;
+        }
+        if (entry.attemptedPreferredIps.length >= ATTEMPTED_PREFERRED_IP_CAPACITY) {
+            entry.immediatePreferredIpBudgetExhausted = true;
+            return false;
+        }
+        return true;
+    }
+
+    private rememberRemovedCandidateRetry(node: NodePublicKey, entry: CandidateEntry, nowMs: number): void {
+        const consecutiveFailures = this.previousFailures(entry.state);
+        if (consecutiveFailures === 0) {
+            return;
+        }
+        const nextAttemptAt =
+            entry.state.kind === 'cooldown'
+                ? entry.state.nextAttemptAt
+                : nowMs + this.cooldownDelayMs(consecutiveFailures);
+        this.removedCandidateRetries.delete(node);
+        this.removedCandidateRetries.set(node, {
+            attemptedPreferredIps: [...entry.attemptedPreferredIps],
+            consecutiveFailures,
+            immediatePreferredIpBudgetExhausted: entry.immediatePreferredIpBudgetExhausted,
+            nextAttemptAt,
+        });
+        if (this.removedCandidateRetries.size > REMOVED_CANDIDATE_RETRY_CAPACITY) {
+            const oldest = this.removedCandidateRetries.keys().next();
+            if (!oldest.done) {
+                this.removedCandidateRetries.delete(oldest.value);
+            }
+        }
+    }
+
+    private takeRemovedCandidateRetry(node: NodePublicKey): RemovedCandidateRetryHistory | undefined {
+        const retained = this.removedCandidateRetries.get(node);
+        this.removedCandidateRetries.delete(node);
+        return retained;
+    }
+
     // Collector events are sample facts, and the writer's sample contract is drop-oldest under
     // pressure, never throw. The helper is not a guard: it names the call site as diagnostic
     // emission so product-fact dispatch and telemetry stay visually distinct.
@@ -628,7 +814,7 @@ function initialSurveyUrls(urls: readonly string[]): readonly string[] {
     return fast.length > 0 ? fast : urls;
 }
 
-function prioritizeStreamUrls(urls: readonly string[], lastGoodUrl: string | null): readonly string[] {
+function prioritizeFallbackStreamUrls(urls: readonly string[]): readonly string[] {
     const priorityByPort = new Map([
         [51233, 0],
         [6006, 1],
@@ -637,8 +823,6 @@ function prioritizeStreamUrls(urls: readonly string[], lastGoodUrl: string | nul
     return urls
         .map((url, index) => ({ url, index }))
         .sort((a, b) => {
-            if (a.url === lastGoodUrl) return -1;
-            if (b.url === lastGoodUrl) return 1;
             const aUrl = new URL(a.url);
             const bUrl = new URL(b.url);
             const aProtocol = aUrl.protocol === 'ws:' ? 0 : 1;
@@ -649,6 +833,10 @@ function prioritizeStreamUrls(urls: readonly string[], lastGoodUrl: string | nul
             return aPort - bPort || a.index - b.index;
         })
         .map(({ url }) => url);
+}
+
+function prioritizeLastGoodUrl(urls: readonly string[], lastGoodUrl: string): readonly string[] {
+    return urls.includes(lastGoodUrl) ? [lastGoodUrl, ...urls.filter((url) => url !== lastGoodUrl)] : urls;
 }
 
 // Unref'd so a detached close retry never holds the process open past shutdown.

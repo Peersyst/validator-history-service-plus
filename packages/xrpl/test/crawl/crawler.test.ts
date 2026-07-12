@@ -12,6 +12,8 @@ function server(publicKey: string, completeLedgers: string, extra: Partial<RawCr
         completeLedgers,
         serverState: 'full',
         version: '2.0.0',
+        networkId: null,
+        advertisedEndpoints: [],
         ...extra,
     };
 }
@@ -79,6 +81,7 @@ const deps = (fetchCrawl: CrawlFetcher) => ({
     signal: new AbortController().signal,
     concurrency: 4,
     ledgerRangeThreshold: 100000,
+    expectedNetworkId: null,
 });
 
 function byKey(data: { observations: readonly NodeObservation[] }) {
@@ -324,6 +327,73 @@ describe('crawl', () => {
         expect(data.result).toBe('timeout');
         expect(data.nodesDiscovered).toBe(0);
     });
+
+    it('accepts matching and missing direct network ids', async () => {
+        const matching = await crawl(
+            [{ host: 'matching' }],
+            {
+                ...deps(async () => ({
+                    ok: true,
+                    node: { thisNode: server('M', '100-200', { networkId: 21337 }), peers: [] },
+                    peerPort: 51235,
+                })),
+                expectedNetworkId: 21337,
+            },
+        );
+        const missing = await crawl(
+            [{ host: 'missing' }],
+            {
+                ...deps(async () => ({
+                    ok: true,
+                    node: { thisNode: server('N', '100-200'), peers: [] },
+                    peerPort: 51235,
+                })),
+                expectedNetworkId: 21337,
+            },
+        );
+
+        expect(matching.result).toBe('success');
+        expect([...byKey(matching).keys()]).toEqual(['M']);
+        expect(missing.result).toBe('success');
+        expect([...byKey(missing).keys()]).toEqual(['N']);
+    });
+
+    it('counts a direct network mismatch as failed without recording or recursing through the response', async () => {
+        const visited: string[] = [];
+        const mismatched: RawCrawl = {
+            thisNode: server('S', '100-200', { networkId: 21337 }),
+            peers: [
+                {
+                    publicKey: 'P',
+                    ip: '45.55.10.7',
+                    port: 51235,
+                    completeLedgers: '100-200',
+                    version: '2.0.0',
+                },
+            ],
+        };
+        const data = await crawl(
+            [{ host: '45.55.10.1', port: 51235 }],
+            {
+                ...deps(async (host) => {
+                    visited.push(host);
+                    return { ok: true, node: mismatched, peerPort: 51235 };
+                }),
+                expectedNetworkId: 0,
+            },
+        );
+
+        expect(visited).toEqual(['45.55.10.1']);
+        expect(data).toMatchObject({
+            observations: [],
+            peerListings: [],
+            nodesDiscovered: 0,
+            result: 'error',
+            failedFetches: 1,
+            streamCandidates: [],
+            directEndpoints: [],
+        });
+    });
 });
 
 describe('stream candidates', () => {
@@ -495,6 +565,56 @@ describe('stream candidates', () => {
         expect(candidates.get('A')).toEqual({ nodePublicKey: 'A', ip: '45.55.10.1', source: 'direct' });
         // L was only ever listed. The later sighting (.11 via A) wins over the earlier one (.10).
         expect(candidates.get('L')).toEqual({ nodePublicKey: 'L', ip: '45.55.10.11', source: 'listed' });
+    });
+
+    it('carries direct server advertisements only on the corresponding direct candidate', async () => {
+        const endpointGraph: Record<string, RawCrawl> = {
+            seed: {
+                thisNode: server('S', '100-200', {
+                    advertisedEndpoints: [{ scheme: 'wss', port: 444 }],
+                }),
+                peers: [
+                    {
+                        publicKey: 'D',
+                        ip: '45.55.10.4',
+                        port: 51235,
+                        completeLedgers: '100-200',
+                        version: '2.0.0',
+                    },
+                    {
+                        publicKey: 'L',
+                        ip: '45.55.10.8',
+                        port: null,
+                        completeLedgers: '100-200',
+                        version: '2.0.0',
+                    },
+                ],
+            },
+            '45.55.10.4': {
+                thisNode: server('D', '100-200', {
+                    advertisedEndpoints: [
+                        { scheme: 'ws', port: 6006 },
+                        { scheme: 'wss', port: 443 },
+                    ],
+                }),
+                peers: [],
+            },
+        };
+
+        const data = await crawl([{ host: 'seed', port: 51235 }], deps(fetcherFor(endpointGraph)));
+        const candidates = candidatesByKey(data);
+
+        expect(candidates.get('D')).toEqual({
+            nodePublicKey: 'D',
+            ip: '45.55.10.4',
+            source: 'direct',
+            advertisedEndpoints: [
+                { scheme: 'ws', port: 6006 },
+                { scheme: 'wss', port: 443 },
+            ],
+        });
+        expect(candidates.get('L')).toEqual({ nodePublicKey: 'L', ip: '45.55.10.8', source: 'listed' });
+        expect(candidates.has('S')).toBe(false);
     });
 });
 

@@ -3,7 +3,11 @@ import { Result } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, identityIngestionRejection } from '@vhs-plus/facts';
 import { parseStreamMessage, XrplValidationVerifyError, type XrplStreamMessage } from '@vhs-plus/xrpl';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
-import { streamMessageToFacts, type ValidationVerifier } from '../../../src/workers/streams/facts.ts';
+import {
+    streamLedgerMessageToClose,
+    streamMessageToFacts,
+    type ValidationVerifier,
+} from '../../../src/workers/streams/facts.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
 import type { ManifestBackfill, SigningKeyResolver } from '../../../src/workers/streams/identity.ts';
 import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
@@ -96,6 +100,22 @@ function parsed(json: unknown): XrplStreamMessage {
     return result.message;
 }
 
+function parsedFactMessage(json: unknown): Exclude<XrplStreamMessage, { readonly type: 'ledger' }> {
+    const message = parsed(json);
+    if (message.type === 'ledger') {
+        throw new Error('expected a validation or manifest stream message');
+    }
+    return message;
+}
+
+function parsedLedgerMessage(json: unknown): Extract<XrplStreamMessage, { readonly type: 'ledger' }> {
+    const message = parsed(json);
+    if (message.type !== 'ledger') {
+        throw new Error('expected a ledger stream message');
+    }
+    return message;
+}
+
 interface RecordedWarn {
     readonly fields: ErrorLogFields;
     readonly message: string;
@@ -173,13 +193,30 @@ function makeConvertContext(overrides: ConvertOverrides = {}) {
 function convert(json: unknown, deduper = createValidationDeduper(), overrides: ConvertOverrides = {}) {
     const logs = recordingLogger();
     const facts = streamMessageToFacts({
-        message: parsed(json),
+        message: parsedFactMessage(json),
         arrivalTime,
         deduper,
         logger: logs.logger,
         ...makeConvertContext(overrides),
     });
     return { facts, warns: logs.warns, deduper };
+}
+
+function convertLedger(json: unknown, expectedNetworkId: number | null = null) {
+    const logs = recordingLogger();
+    const result = streamLedgerMessageToClose({
+        message: parsedLedgerMessage(json),
+        arrivalTime,
+        expectedNetworkId,
+        logger: logs.logger,
+    });
+    return { result, warns: logs.warns };
+}
+
+function withoutNetworkId<T extends { readonly network_id?: unknown }>(input: T): Omit<T, 'network_id'> {
+    const { network_id: ignoredNetworkId, ...rest } = input;
+    void ignoredNetworkId;
+    return rest;
 }
 
 describe('streamMessageToFacts', () => {
@@ -517,7 +554,7 @@ describe('streamMessageToFacts', () => {
             }),
         ]);
         expect(enqueued).toEqual([capturedValidation.validation_public_key]);
-        expect(first.warns).toHaveLength(1);
+        expect(first.warns).toEqual([]);
 
         signingKeys.seed([
             {
@@ -528,6 +565,37 @@ describe('streamMessageToFacts', () => {
         ]);
         const second = convert(withDerivedFacts, deduper, { signingKeys, manifestBackfill, verifyValidation });
         expect(second.facts.map((fact) => fact.table)).toEqual(['validation', 'validator_status', 'amendment_vote']);
+    });
+
+    it('emits one unresolved-key diagnostic per new manifest-backfill attempt window', () => {
+        const deduper = createValidationDeduper();
+        const signingKeys = new SigningKeyResolverCache();
+        const enqueued: string[] = [];
+        const manifestBackfill: ManifestBackfill = {
+            enqueue: (key) => {
+                enqueued.push(key);
+                return enqueued.length === 1;
+            },
+        };
+
+        const first = convert(capturedValidation, deduper, { signingKeys, manifestBackfill });
+        const relayedCopy = convert(capturedValidation, deduper, { signingKeys, manifestBackfill });
+
+        expect(first.facts).toEqual([
+            expect.objectContaining({
+                table: 'collector_event',
+                payload: expect.objectContaining({
+                    kind: 'stream_message_rejected',
+                    subject: 'validationReceived',
+                    reason: 'unresolved_signing_key',
+                }),
+            }),
+        ]);
+        expect(first.warns).toEqual([]);
+        expect(relayedCopy.facts).toEqual([]);
+        expect(relayedCopy.warns).toEqual([]);
+        // Every unresolved copy asks the backfill seam, so a later copy can open a new window after backoff.
+        expect(enqueued).toEqual([capturedValidation.validation_public_key, capturedValidation.validation_public_key]);
     });
 
     it('uses a verified validation-carried manifest for attribution without backfill', () => {
@@ -814,13 +882,27 @@ describe('streamMessageToFacts', () => {
             payload: { kind: 'stream_message_rejected', subject: 'validationReceived', reason: 'network_id_mismatch' },
         });
 
-        const ledger = convert({ ...capturedLedgerClosed, network_id: 1 }, createValidationDeduper(), {
+        const ledger = convertLedger({ ...capturedLedgerClosed, network_id: 1 }, 0);
+        expect(ledger.result).toMatchObject({
+            kind: 'rejected',
+            fact: {
+                table: 'collector_event',
+                payload: { kind: 'stream_message_rejected', subject: 'ledgerClosed', reason: 'network_id_mismatch' },
+            },
+        });
+    });
+
+    it('accepts validation, ledger, and manifest messages when network_id is missing', () => {
+        const validation = convert(withoutNetworkId(capturedValidation), createValidationDeduper(), {
             expectedNetworkId: 0,
         });
-        expect(ledger.facts[0]).toMatchObject({
-            table: 'collector_event',
-            payload: { kind: 'stream_message_rejected', subject: 'ledgerClosed', reason: 'network_id_mismatch' },
-        });
+        expect(validation.facts[0]).toMatchObject({ table: 'validation' });
+
+        const ledger = convertLedger(withoutNetworkId(capturedLedgerClosed), 0);
+        expect(ledger.result).toMatchObject({ kind: 'close' });
+
+        const manifest = convert(documentedShapeManifest, createValidationDeduper(), { expectedNetworkId: 0 });
+        expect(manifest.facts[0]).toMatchObject({ table: 'manifest' });
     });
 
     it('ignores stale validations behind the latest observed ledger window', () => {
@@ -850,20 +932,23 @@ describe('streamMessageToFacts', () => {
     });
 
     it('converts a captured ledger close, ignoring fee and reserve fields', () => {
-        const { facts } = convert(capturedLedgerClosed);
+        const { result } = convertLedger(capturedLedgerClosed);
 
-        expect(facts).toHaveLength(1);
-        expect(facts[0]).toMatchObject({
-            table: 'ledger',
-            payload: {
+        expect(result).toMatchObject({
+            kind: 'close',
+            close: {
                 ledgerIndex: 105308231,
                 closeTime: new Date('2026-07-01T20:46:11.000Z'),
                 ledgerHash: 'D382A045346FC1BA91E0D7DECFA5B0FA5D6B7B024BEAC2F64931C57014E4F01E',
                 txnCount: 31,
+                // `ledgerClosed` carries no parent hash, so a live close is normalized with a null parent.
+                parentHash: null,
             },
         });
-        expect(facts[0] !== undefined && 'feeBase' in facts[0].payload).toBe(false);
-        expect(facts[0] !== undefined && 'reserveBase' in facts[0].payload).toBe(false);
+        if (result.kind !== 'close') throw new Error('expected a normalized ledger close');
+        expect('firstCorroboratedAt' in result.close).toBe(false);
+        expect('feeBase' in result.close).toBe(false);
+        expect('reserveBase' in result.close).toBe(false);
     });
 
     it('dedups a lowercase hash copy against its uppercase original', () => {

@@ -1,5 +1,9 @@
 import { Result, type UnlSnapshotObservation } from '@vhs-plus/domain';
-import { IdentityIngestionEventReason, makeIdentityIngestionRejectedEvent } from '@vhs-plus/facts';
+import {
+    IdentityIngestionEventReason,
+    makeIdentityIngestionRejectedEvent,
+    makeUnlRefreshSucceededEvent,
+} from '@vhs-plus/facts';
 import { fetchAndParseValidatorList, type ParsedUnlSnapshot, type ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
@@ -31,6 +35,8 @@ export interface UnlTaskDeps {
     readonly now: () => Date;
     readonly fetchUnlSnapshots?: FetchUnlSnapshots;
 }
+
+type SnapshotWriteOutcome = 'recorded' | 'rejected' | 'aborted';
 
 export function createUnlTask(opts: UnlTaskDeps): ScheduledTask {
     return {
@@ -80,6 +86,9 @@ async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void>
                 );
                 return;
             }
+            let recordedSnapshots = 0;
+            let acceptedEntryCount = 0;
+            let storeRejected = false;
             for (const { snapshot, expired } of parsed.value) {
                 if (ctx.signal.aborted) {
                     return;
@@ -98,8 +107,30 @@ async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void>
                     );
                     continue;
                 }
-                await writeSnapshot(opts, snapshot, publisher.uri, acceptedAt, ctx.signal);
+                const outcome = await writeSnapshot(opts, snapshot, publisher.uri, acceptedAt, ctx.signal);
+                if (outcome === 'aborted') {
+                    return;
+                }
+                if (outcome === 'rejected') {
+                    storeRejected = true;
+                    continue;
+                }
+                recordedSnapshots++;
+                acceptedEntryCount += snapshot.entries.length;
             }
+            if (ctx.signal.aborted || storeRejected) {
+                return;
+            }
+            if (parsed.value.length > 0 && recordedSnapshots === 0) {
+                return;
+            }
+            opts.writer.enqueue(
+                makeUnlRefreshSucceededEvent({
+                    observedAt: acceptedAt,
+                    subject: publisher.uri,
+                    count: acceptedEntryCount,
+                }),
+            );
         } catch (error) {
             if (ctx.signal.aborted) {
                 return;
@@ -123,13 +154,13 @@ async function writeSnapshot(
     subject: string,
     observedAt: Date,
     signal: AbortSignal,
-): Promise<void> {
+): Promise<SnapshotWriteOutcome> {
     if (signal.aborted) {
-        return;
+        return 'aborted';
     }
     const written = await opts.store.recordPublisherUnlSnapshot(snapshot);
     if (signal.aborted) {
-        return;
+        return 'aborted';
     }
     if (Result.isError(written)) {
         const reason = storeFailureReason(written.error);
@@ -138,7 +169,7 @@ async function writeSnapshot(
             'unl snapshot store failed',
         );
         opts.writer.enqueue(makeIdentityIngestionRejectedEvent({ observedAt, subject, reason }));
-        return;
+        return 'rejected';
     }
     opts.logger.info(
         {
@@ -153,6 +184,7 @@ async function writeSnapshot(
     for (const manifest of written.value) {
         opts.signingKeys.applyManifest(manifest);
     }
+    return 'recorded';
 }
 
 async function runLimited(tasks: readonly (() => Promise<void>)[], concurrency: number): Promise<void> {

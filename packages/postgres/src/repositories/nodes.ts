@@ -12,7 +12,6 @@ import {
     type NodeConnectionSessionClose,
     type NodeConnectionSessionId,
     type NodeConnectionSessionStart,
-    type NodeCoverageEpoch,
     type NodeCoverageObservation,
     type NodeGeoLatest,
     type NodeGeoObservation,
@@ -31,10 +30,11 @@ import {
     nodeCoverage,
     nodeGeo,
     nodeProbe,
+    nodePruneEvent,
     nodeState,
     nodeVersion,
 } from '../schema/index.ts';
-import { upsertNodeEndpoints, type DirectCrawlEndpoint, type NodeEndpointInsert } from './endpoints.ts';
+import { applyNodeEndpoints, type DirectCrawlEndpoint, type NodeEndpointInsert } from './endpoints.ts';
 import { applyNodePeerListingSnapshots } from './node-peer-listings.ts';
 import { recordCollectorEvents } from './ops.ts';
 
@@ -44,7 +44,8 @@ export type NodeInsert = typeof node.$inferInsert;
 export type NodeVersionInsert = typeof nodeVersion.$inferInsert;
 export type NodeStateInsert = typeof nodeState.$inferInsert;
 export type NodeGeoInsert = typeof nodeGeo.$inferInsert;
-type NodeCoverageRow = typeof nodeCoverage.$inferSelect;
+type NodeCoverageInsert = typeof nodeCoverage.$inferInsert;
+export type NodePruneEventInsert = typeof nodePruneEvent.$inferInsert;
 export type NodeProbeInsert = typeof nodeProbe.$inferInsert;
 export type NodeConnectionSessionInsert = typeof nodeConnectionSession.$inferInsert;
 
@@ -166,8 +167,9 @@ export async function closeOpenNodeConnectionSessions(
 /**
  * Apply one crawl's node observations, direct endpoints, and successful direct-crawl peer snapshots in
  * one transaction. Peer targets are anchored even when discovery policy excluded their observations.
- * Version and state changelogs are appended only when changed, coverage is applied against its current
- * epoch, and only first-hand direct endpoints are stored.
+ * Version and state changelogs are appended only when changed, coverage updates the single current row
+ * only for direct parsed readings (appending a prune event on a real count decrease), and only
+ * first-hand direct endpoints are stored (appending an endpoint-change row on a real move).
  */
 export async function recordNodeObservations(
     db: Db,
@@ -199,8 +201,8 @@ export async function recordNodeObservations(
         await appendNodeStates(tx, changedNodeStateRows(observations, latest.states));
         await applyNodePeerListingSnapshots(tx, peerListings);
         await applyNodeCoverage(tx, observations.map(toCoverageObservation));
-        // Endpoints are anchored by the identity insert above, so they must be upserted after it.
-        await upsertNodeEndpoints(tx, endpointRows);
+        // Endpoints are anchored by the identity insert above, so they must be applied after it.
+        await applyNodeEndpoints(tx, endpointRows);
     });
 }
 
@@ -349,91 +351,72 @@ async function loadLatestNodeChangelogs(db: Db, keys: readonly string[]): Promis
 }
 
 /**
- * Apply coverage observations against each node's current epoch: insert a first epoch, update the
- * current row in place, or supersede it and open a new prune epoch. The domain decides
- * ({@link decideNodeCoverage}). This only executes the verdict. Pruning is rare, so the few
- * supersedes run one by one (each carries its own observation time), while the common insert/update
- * path is one batched upsert keyed on the `(node, epoch_start)` primary key. The caller anchors the
- * node identities before this runs.
+ * Apply coverage observations against each node's single current row. The domain decides
+ * ({@link decideNodeCoverage}): only a direct reading with fully parsed coverage updates the current row
+ * (and its `last_observed_at`), and a strict ledger-count decrease also appends one forever prune event.
+ * Second-hand listings and direct responses without parsed coverage leave the row untouched. A batch is
+ * folded in observation-time order so several sightings for one node compare each new reading against the
+ * previous accepted state, and prune events are keyed by (node, observed_at) so replay is idempotent. The
+ * caller anchors the node identities before this runs.
  */
 async function applyNodeCoverage(db: Db, observations: readonly NodeCoverageObservation[]): Promise<void> {
     if (observations.length === 0) return;
 
-    const keys = [...new Set(observations.map((o) => nodePublicKeyToString(o.nodePublicKey)))];
+    const ordered = [...observations].sort((a, b) => a.observedAt.getTime() - b.observedAt.getTime());
+    const keys = [...new Set(ordered.map((o) => nodePublicKeyToString(o.nodePublicKey)))];
     const currentRows = await db
-        .select()
+        .select({ nodePublicKey: nodeCoverage.nodePublicKey, ledgerCount: nodeCoverage.ledgerCount })
         .from(nodeCoverage)
-        .where(and(inArray(nodeCoverage.nodePublicKey, keys), isNull(nodeCoverage.supersededAt)));
-    const currentByKey = new Map<string, NodeCoverageRow>(currentRows.map((r) => [r.nodePublicKey, r]));
+        .where(inArray(nodeCoverage.nodePublicKey, keys));
+    const currentByKey = new Map<string, number | null>(currentRows.map((r) => [r.nodePublicKey, r.ledgerCount]));
 
-    // Fold sequentially: each decision becomes the node's in-memory current row, so a batch that
-    // carries several observations for one node behaves like the same observations applied one
-    // crawl at a time. Pending rows are keyed by the (node, epoch_start) primary key with
-    // last-wins, so the single upsert below never touches one row twice.
-    const rowKey = (key: string, epochStart: Date): string => `${key}|${epochStart.getTime()}`;
-    const supersedes: Array<{ key: string; at: Date }> = [];
-    const rowsByPk = new Map<string, NodeCoverageRow>();
-    for (const obs of observations) {
+    // Fold sequentially so a batch behaves like the same observations applied one crawl at a time. The
+    // current row is last-wins per node; every accepted decrease still appends its own prune event.
+    const stateByKey = new Map<string, NodeCoverageInsert>();
+    const pruneRows: NodePruneEventInsert[] = [];
+    for (const obs of ordered) {
         const key = nodePublicKeyToString(obs.nodePublicKey);
-        const current = currentByKey.get(key);
-        const decision = decideNodeCoverage(current, obs);
-        let next: NodeCoverageRow;
-        switch (decision.kind) {
-            case 'insert':
-                next = epochRow(key, obs.observedAt, decision.epoch);
-                break;
-            case 'open-epoch': {
-                supersedes.push({ key, at: obs.observedAt });
-                // A current row synthesized earlier in this batch is not in the database yet, so
-                // the supersede UPDATE below cannot close it. Close the pending row directly.
-                const pending = current === undefined ? undefined : rowsByPk.get(rowKey(key, current.epochStart));
-                if (pending !== undefined) {
-                    rowsByPk.set(rowKey(key, pending.epochStart), { ...pending, supersededAt: obs.observedAt });
-                }
-                next = epochRow(key, obs.observedAt, decision.epoch);
-                break;
-            }
-            case 'update':
-                if (current === undefined) continue; // unreachable: 'update' implies a current row
-                next = {
-                    nodePublicKey: key,
-                    epochStart: current.epochStart,
-                    oldestLedger: decision.patch.oldestLedger ?? current.oldestLedger,
-                    ledgerRanges: decision.patch.ledgerRanges ?? current.ledgerRanges,
-                    newestLedger: decision.patch.newestLedger,
-                    ledgerCount: decision.patch.ledgerCount,
-                    lastSeenAt: obs.observedAt,
-                    supersededAt: null,
-                };
-                break;
-        }
-        currentByKey.set(key, next);
-        rowsByPk.set(rowKey(key, next.epochStart), next);
-    }
-    const rows = [...rowsByPk.values()];
-
-    // Close pruned epochs before inserting their replacements, so the one-open-row index never
-    // sees two open rows for the same node.
-    for (const s of supersedes) {
-        await db
-            .update(nodeCoverage)
-            .set({ supersededAt: s.at })
-            .where(and(eq(nodeCoverage.nodePublicKey, s.key), isNull(nodeCoverage.supersededAt)));
-    }
-
-    await db
-        .insert(nodeCoverage)
-        .values(rows)
-        .onConflictDoUpdate({
-            target: [nodeCoverage.nodePublicKey, nodeCoverage.epochStart],
-            set: {
-                oldestLedger: sql`excluded.oldest_ledger`,
-                ledgerRanges: sql`excluded.ledger_ranges`,
-                newestLedger: sql`excluded.newest_ledger`,
-                ledgerCount: sql`excluded.ledger_count`,
-                lastSeenAt: sql`excluded.last_seen_at`,
-            },
+        const decision = decideNodeCoverage({ ledgerCount: currentByKey.get(key) ?? null }, obs);
+        if (decision.kind === 'skip') continue;
+        stateByKey.set(key, {
+            nodePublicKey: key,
+            oldestLedger: decision.state.oldestLedger,
+            ledgerRanges: decision.state.ledgerRanges,
+            newestLedger: decision.state.newestLedger,
+            ledgerCount: decision.state.ledgerCount,
+            lastObservedAt: decision.state.lastObservedAt,
         });
+        currentByKey.set(key, decision.state.ledgerCount);
+        if (decision.prune !== null) {
+            pruneRows.push({
+                nodePublicKey: key,
+                observedAt: decision.prune.observedAt,
+                previousLedgerCount: decision.prune.previousLedgerCount,
+                newLedgerCount: decision.prune.newLedgerCount,
+                oldestLedger: decision.prune.oldestLedger,
+            });
+        }
+    }
+
+    if (pruneRows.length > 0) {
+        await db.insert(nodePruneEvent).values(pruneRows).onConflictDoNothing();
+    }
+    const stateRows = [...stateByKey.values()];
+    if (stateRows.length > 0) {
+        await db
+            .insert(nodeCoverage)
+            .values(stateRows)
+            .onConflictDoUpdate({
+                target: nodeCoverage.nodePublicKey,
+                set: {
+                    oldestLedger: sql`excluded.oldest_ledger`,
+                    ledgerRanges: sql`excluded.ledger_ranges`,
+                    newestLedger: sql`excluded.newest_ledger`,
+                    ledgerCount: sql`excluded.ledger_count`,
+                    lastObservedAt: sql`excluded.last_observed_at`,
+                },
+            });
+    }
 }
 
 /** The node's latest persisted geo row in the shape {@link decideNodeGeoChange} compares, or null. */
@@ -591,19 +574,6 @@ function toCoverageObservation(o: NodeObservation): NodeCoverageObservation {
         newestLedger: o.newestLedger ?? null,
         ledgerRanges: o.ledgerRanges ?? null,
         ledgerCount: o.ledgerCount ?? null,
-    };
-}
-
-function epochRow(key: string, observedAt: Date, epoch: NodeCoverageEpoch): NodeCoverageRow {
-    return {
-        nodePublicKey: key,
-        epochStart: observedAt,
-        oldestLedger: epoch.oldestLedger,
-        ledgerRanges: epoch.ledgerRanges,
-        newestLedger: epoch.newestLedger,
-        ledgerCount: epoch.ledgerCount,
-        lastSeenAt: observedAt,
-        supersededAt: null,
     };
 }
 

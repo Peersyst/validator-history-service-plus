@@ -67,7 +67,7 @@ type RecordedCallFor<Table extends Fact['table']> = Extract<RecordedCall, { read
 
 function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
     switch (batch.table) {
-        case 'ledger':
+        case 'ledger_branch':
             calls.push({ table: batch.table, facts: [...batch.facts] });
             break;
         case 'validation':
@@ -135,13 +135,15 @@ function recordingLogger(): { logger: Logger; errorCount: () => number } {
     };
 }
 
-const ledgerFact = (id: number): FactForTable<'ledger'> => ({
-    table: 'ledger',
+const ledgerBranchFact = (id: number): FactForTable<'ledger_branch'> => ({
+    table: 'ledger_branch',
     payload: {
         ledgerIndex: ledgerIndex(id),
         closeTime: observedAt,
         ledgerHash: ledgerHash(id),
         txnCount: id,
+        firstCorroboratedAt: observedAt,
+        parentHash: null,
     },
 });
 
@@ -183,15 +185,15 @@ describe('writer', () => {
         });
 
         writer.enqueue(validationFact(1));
-        writer.enqueue(ledgerFact(2));
+        writer.enqueue(ledgerBranchFact(2));
         writer.enqueue(validationFact(3));
         await writer.flush();
 
         const validations = findCall(calls, 'validation');
-        const ledgers = findCall(calls, 'ledger');
+        const ledgerBranches = findCall(calls, 'ledger_branch');
         expect(calls).toHaveLength(2);
         expect(validations?.facts.map((f) => f.payload.ledgerIndex)).toEqual([1, 3]);
-        expect(ledgers?.facts.map((f) => f.payload.ledgerIndex)).toEqual([2]);
+        expect(ledgerBranches?.facts.map((f) => f.payload.ledgerIndex)).toEqual([2]);
     });
 
     it('does nothing when the queue is empty', async () => {
@@ -242,7 +244,7 @@ describe('writer', () => {
             });
             await writer.start();
 
-            writer.enqueue(ledgerFact(1));
+            writer.enqueue(ledgerBranchFact(1));
             jest.advanceTimersByTime(100);
             await flush();
 
@@ -265,7 +267,7 @@ describe('writer', () => {
         });
 
         writer.enqueue(validationFact(1)); // oldest sample, dropped
-        writer.enqueue(manifestFact(2)); // changelog table, never dropped
+        writer.enqueue(ledgerBranchFact(2)); // corroborated branch, never dropped
         writer.enqueue(validationFact(3)); // dropped
         writer.enqueue(validationFact(4));
         writer.enqueue(validationFact(5)); // pushes length to 5 over capacity 3
@@ -273,7 +275,7 @@ describe('writer', () => {
 
         const validations = findCall(calls, 'validation')?.facts.map((f) => f.payload.ledgerIndex);
         expect(validations).toEqual([4, 5]);
-        expect(findCall(calls, 'manifest')?.facts.map((f) => f.payload.seq)).toEqual([2]);
+        expect(findCall(calls, 'ledger_branch')?.facts.map((f) => f.payload.ledgerIndex)).toEqual([2]);
     });
 
     it('records dropped sample facts as a collector_event', async () => {
@@ -362,7 +364,7 @@ describe('writer', () => {
         });
         await writer.start();
 
-        writer.enqueue(ledgerFact(1));
+        writer.enqueue(ledgerBranchFact(1));
         await writer.stop();
 
         expect(calls).toHaveLength(1);
@@ -387,7 +389,7 @@ describe('writer', () => {
             drainRetryDelayMs: 1,
         });
         await writer.start();
-        writer.enqueue(ledgerFact(1));
+        writer.enqueue(ledgerBranchFact(1));
 
         await writer.stop();
 
@@ -413,13 +415,13 @@ describe('writer', () => {
             now: fixedClock(),
         });
         await writer.start();
-        writer.enqueue(ledgerFact(1));
+        writer.enqueue(ledgerBranchFact(1));
 
         await writer.stop();
 
         expect(attempts).toBe(6);
         expect(calls).toHaveLength(6);
-        expect(calls.every((call) => call.table === 'ledger' && call.facts.length === 1)).toBe(true);
+        expect(calls.every((call) => call.table === 'ledger_branch' && call.facts.length === 1)).toBe(true);
     });
 
     it('reports the retained fact count when cancellation follows shutdown stall escalation', async () => {
@@ -441,7 +443,7 @@ describe('writer', () => {
             now: fixedClock(),
         });
         await writer.start();
-        writer.enqueue(ledgerFact(1));
+        writer.enqueue(ledgerBranchFact(1));
 
         await expect(writer.stop({ signal: controller.signal })).rejects.toEqual(
             expect.objectContaining({
@@ -468,7 +470,7 @@ describe('writer', () => {
             drainRetryDelayMs: 60_000,
         });
         await writer.start();
-        writer.enqueue(ledgerFact(1));
+        writer.enqueue(ledgerBranchFact(1));
 
         const stopped = writer.stop({ signal: controller.signal });
         await flush();
@@ -483,7 +485,7 @@ describe('writer', () => {
                 lastErrorTag: 'Error',
             }),
         );
-        expect(() => writer.enqueue(ledgerFact(2))).toThrow(WriterNotAcceptingError);
+        expect(() => writer.enqueue(ledgerBranchFact(2))).toThrow(WriterNotAcceptingError);
         const error = await stopped.catch((cause: unknown) => cause);
         expect(error).toBeInstanceOf(WriterDrainError);
         expect(error).not.toHaveProperty('cause');
@@ -502,7 +504,7 @@ describe('writer', () => {
                     first = false;
                     await gate;
                 }
-                if (batch.table === 'ledger') {
+                if (batch.table === 'ledger_branch') {
                     persisted.push(...batch.facts.map((fact) => Number(fact.payload.ledgerIndex)));
                 }
             },
@@ -513,9 +515,9 @@ describe('writer', () => {
             drainRetryDelayMs: 1,
         });
         await writer.start();
-        writer.enqueue(ledgerFact(1));
+        writer.enqueue(ledgerBranchFact(1));
         const activeFlush = writer.flush();
-        writer.enqueue(ledgerFact(2));
+        writer.enqueue(ledgerBranchFact(2));
 
         const firstStop = writer.stop();
         const secondStop = writer.stop();
@@ -539,11 +541,11 @@ describe('writer', () => {
         });
 
         writer.enqueue(validationFact(1));
-        writer.enqueue(ledgerFact(2));
+        writer.enqueue(ledgerBranchFact(2));
         await writer.flush();
 
         expect(errorCount()).toBe(1);
-        expect(calls.some((c) => c.table === 'ledger')).toBe(true);
+        expect(calls.some((c) => c.table === 'ledger_branch')).toBe(true);
     });
 
     it('retries failed batches on a later flush', async () => {
@@ -566,12 +568,12 @@ describe('writer', () => {
         });
 
         writer.enqueue(validationFact(1));
-        writer.enqueue(ledgerFact(2));
+        writer.enqueue(ledgerBranchFact(2));
         await writer.flush();
         await writer.flush();
 
         expect(errorCount()).toBe(1);
-        expect(calls.map((c) => c.table)).toEqual(['validation', 'ledger', 'validation']);
+        expect(calls.map((c) => c.table)).toEqual(['validation', 'ledger_branch', 'validation']);
         const retried = calls[2];
         if (retried?.table !== 'validation') {
             throw new Error('expected retried validation facts');

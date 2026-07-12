@@ -1,17 +1,19 @@
 // Structural twin guard for the two flag-ledger changelog folds. decideValidatorStatusTransitions and
-// decideAmendmentVoteTransitions share one skeleton (flag-ledger sort, same-flag first-evidence-wins
-// conflict handling that does not flip in-batch memory, stale fence, accepted-only memory update). Their
-// fold bodies legitimately differ (a scalar version compare vs a presence/absence two-loop over a nested
-// map), so this file does not compare implementations. It drives both folds through one shared case
-// matrix expressed only in the skeleton semantics and asserts they produce the same verdict, so a silent
+// decideAmendmentBallots share one skeleton (flag-ledger sort, same-flag first-evidence-wins conflict
+// handling that does not flip in-batch memory, stale fence, accepted-only memory update). Their fold
+// bodies compare a different value (a scalar server version there, a canonical amendment set here), so
+// this file does not compare implementations. It drives both folds through one shared case matrix
+// expressed only in the skeleton semantics and asserts they produce the same verdict, so a silent
 // divergence in the shared skeleton fails CI instead of living only in the twin-warning prose on each
-// fold header.
+// fold header. The ballot fold now stores a whole set as one value, so the earlier divergence (a first
+// no-with-no-prior was inert for the old per-amendment vote fold) is gone: a first observation now
+// emits for both folds, which the first-observation cases below pin.
 import { describe, expect, it } from '@jest/globals';
 import {
-    decideAmendmentVoteTransitions,
+    decideAmendmentBallots,
     decideValidatorStatusTransitions,
+    type AmendmentBallotCurrent,
     type AmendmentId,
-    type AmendmentVoteCurrent,
     type AmendmentVoteSetObservation,
     type LedgerIndex,
     type ValidatorMasterPublicKey,
@@ -21,7 +23,7 @@ import {
 } from '../src/index.ts';
 
 // Two abstract belief states the skeleton moves between. Each fold binds them to its own payload: the
-// status fold to two server versions, the vote fold to presence (yes) and absence (no) of one amendment.
+// status fold to two server versions, the ballot fold to a non-empty set (X) and the empty set (Y).
 type Marker = 'X' | 'Y';
 
 interface Signal {
@@ -35,19 +37,26 @@ interface PriorState {
     readonly flagLedgerIndex: number;
 }
 
-interface NormalizedEntry {
+interface NormalizedWrite {
     readonly marker: Marker;
     readonly flagLedgerIndex: number;
     readonly changedAt: Date;
 }
 
+// Conflicts are compared by identity only (flag ledger and changed time): the two folds legitimately
+// carry a different rejected payload, but the shared skeleton must agree on which observation conflicts.
+interface NormalizedConflict {
+    readonly flagLedgerIndex: number;
+    readonly changedAt: Date;
+}
+
 interface NormalizedDecision {
-    readonly transitions: readonly NormalizedEntry[];
-    readonly conflicts: readonly NormalizedEntry[];
+    readonly transitions: readonly NormalizedWrite[];
+    readonly conflicts: readonly NormalizedConflict[];
 }
 
 // A fold seen only through the shared skeleton: a prior belief and a batch of signals in, normalized
-// transitions and conflicts out. The concrete payload stays hidden behind the marker mapping so the case
+// writes and conflicts out. The concrete payload stays hidden behind the marker mapping so the case
 // matrix cannot accidentally lean on either fold's private divergence.
 interface TwinFold {
     readonly name: string;
@@ -82,27 +91,29 @@ const statusFold: TwinFold = {
             flagLedgerIndex: signal.flagLedgerIndex as LedgerIndex,
         }));
         const decision = decideValidatorStatusTransitions(observations, latest);
-        const normalize = (t: { version: string; flagLedgerIndex: number; changedAt: Date }): NormalizedEntry => ({
-            marker: versionToMarker(t.version),
-            flagLedgerIndex: t.flagLedgerIndex,
-            changedAt: t.changedAt,
-        });
-        return { transitions: decision.transitions.map(normalize), conflicts: decision.conflicts.map(normalize) };
+        return {
+            transitions: decision.transitions.map((t) => ({
+                marker: versionToMarker(t.version),
+                flagLedgerIndex: t.flagLedgerIndex,
+                changedAt: t.changedAt,
+            })),
+            conflicts: decision.conflicts.map((c) => ({ flagLedgerIndex: c.flagLedgerIndex, changedAt: c.changedAt })),
+        };
     },
 };
 
-// Vote fold binding: X is a yes (the amendment is present in the observed set), Y is a no (absent). A
-// prior is a recorded vote for the single amendment, so the presence/absence two-loop sees the same
+// Ballot fold binding: X is a non-empty set (the amendment is present), Y is the empty set (absent). A
+// prior is a recorded complete ballot for the single amendment, so the whole-set fold sees the same
 // skeleton moves as the scalar fold.
-const voteFold: TwinFold = {
-    name: 'decideAmendmentVoteTransitions',
+const ballotFold: TwinFold = {
+    name: 'decideAmendmentBallots',
     decide(prior, signals) {
-        const latest = new Map<string, Map<string, AmendmentVoteCurrent>>();
+        const latest = new Map<string, AmendmentBallotCurrent>();
         for (const state of prior) {
-            latest.set(
-                validatorKey,
-                new Map([[amendmentA, { vote: state.marker === 'X', flagLedgerIndex: state.flagLedgerIndex }]]),
-            );
+            latest.set(validatorKey, {
+                flagLedgerIndex: state.flagLedgerIndex,
+                amendmentIds: state.marker === 'X' ? [amendmentA] : [],
+            });
         }
         const observations: AmendmentVoteSetObservation[] = signals.map((signal) => ({
             validatorMasterKey: validatorA,
@@ -110,13 +121,15 @@ const voteFold: TwinFold = {
             changedAt: signal.changedAt,
             amendmentIds: signal.marker === 'X' ? [amendmentA] : [],
         }));
-        const decision = decideAmendmentVoteTransitions(observations, latest);
-        const normalize = (t: { vote: boolean; flagLedgerIndex: number; changedAt: Date }): NormalizedEntry => ({
-            marker: t.vote ? 'X' : 'Y',
-            flagLedgerIndex: t.flagLedgerIndex,
-            changedAt: t.changedAt,
-        });
-        return { transitions: decision.transitions.map(normalize), conflicts: decision.conflicts.map(normalize) };
+        const decision = decideAmendmentBallots(observations, latest);
+        return {
+            transitions: decision.ballots.map((b) => ({
+                marker: b.amendmentIds.length > 0 ? ('X' as const) : ('Y' as const),
+                flagLedgerIndex: b.flagLedgerIndex,
+                changedAt: b.changedAt,
+            })),
+            conflicts: decision.conflicts.map((c) => ({ flagLedgerIndex: c.flagLedgerIndex, changedAt: c.changedAt })),
+        };
     },
 };
 
@@ -135,10 +148,20 @@ interface Case {
 }
 
 // Every case is expressed only in the shared skeleton (prior belief plus flag-ledger signals) so both
-// folds must agree. Cases that would exercise a fold's private divergence (a first observation with no
-// prior emits for the scalar fold but a no-with-no-prior is inert for the vote fold) are deliberately
-// absent: they are not shared semantics.
+// folds must agree.
 const cases: readonly Case[] = [
+    {
+        name: 'emits a first write with no prior belief (X)',
+        prior: [],
+        signals: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }],
+        expected: { transitions: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }], conflicts: [] },
+    },
+    {
+        name: 'emits a first write with no prior belief (Y)',
+        prior: [],
+        signals: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 }],
+        expected: { transitions: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 }], conflicts: [] },
+    },
     {
         name: 'fences a signal strictly older than the latest evidence',
         prior: [{ marker: 'X', flagLedgerIndex: BASE }],
@@ -149,10 +172,10 @@ const cases: readonly Case[] = [
         name: 'reports a same-flag contradiction against persisted evidence, first evidence wins',
         prior: [{ marker: 'X', flagLedgerIndex: BASE }],
         signals: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 }],
-        expected: { transitions: [], conflicts: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 }] },
+        expected: { transitions: [], conflicts: [{ flagLedgerIndex: BASE, changedAt: t0 }] },
     },
     {
-        name: 'emits a transition when the belief changed at a newer flag',
+        name: 'emits a write when the belief changed at a newer flag',
         prior: [{ marker: 'X', flagLedgerIndex: BASE }],
         signals: [{ marker: 'Y', flagLedgerIndex: NEW, changedAt: t0 }],
         expected: { transitions: [{ marker: 'Y', flagLedgerIndex: NEW, changedAt: t0 }], conflicts: [] },
@@ -172,7 +195,7 @@ const cases: readonly Case[] = [
         ],
         expected: {
             transitions: [{ marker: 'Y', flagLedgerIndex: NEW, changedAt: t1 }],
-            conflicts: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 }],
+            conflicts: [{ flagLedgerIndex: BASE, changedAt: t0 }],
         },
     },
     {
@@ -184,11 +207,11 @@ const cases: readonly Case[] = [
         ],
         expected: {
             transitions: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }],
-            conflicts: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t1 }],
+            conflicts: [{ flagLedgerIndex: BASE, changedAt: t1 }],
         },
     },
     {
-        name: 'updates in-batch memory on an accepted transition, so a same-marker refresh emits nothing',
+        name: 'updates in-batch memory on an accepted write, so a same-marker refresh emits nothing',
         prior: [],
         signals: [
             { marker: 'X', flagLedgerIndex: BASE, changedAt: t0 },
@@ -202,16 +225,16 @@ describe('twin flag-ledger folds share one skeleton', () => {
     for (const testCase of cases) {
         it(testCase.name, () => {
             const status = statusFold.decide(testCase.prior, testCase.signals);
-            const vote = voteFold.decide(testCase.prior, testCase.signals);
+            const ballot = ballotFold.decide(testCase.prior, testCase.signals);
             // Both folds must reach the shared expected verdict and therefore agree with each other. If
             // one skeleton diverges its own assertion fails and names which twin broke.
             expect(status).toEqual(testCase.expected);
-            expect(vote).toEqual(testCase.expected);
+            expect(ballot).toEqual(testCase.expected);
         });
     }
 
     it('carries an accepted belief across calls so a persisted refresh at a newer flag is inert', () => {
-        for (const fold of [statusFold, voteFold]) {
+        for (const fold of [statusFold, ballotFold]) {
             const first = fold.decide([], [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }]);
             expect(first).toEqual({
                 transitions: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }],

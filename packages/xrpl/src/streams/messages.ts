@@ -1,4 +1,9 @@
-import { parseManifestSequence, parseValidatorSigningPublicKey, Result } from '@vhs-plus/domain';
+import {
+    parseManifestSequence,
+    parseValidatorSigningPublicKey,
+    Result,
+    type ValidatorSigningPublicKey,
+} from '@vhs-plus/domain';
 import { rippleTimeToDate } from '../time.ts';
 import {
     asRecord,
@@ -14,6 +19,7 @@ const VALIDATION_MESSAGE_TYPE = 'validationReceived';
 const MANIFEST_MESSAGE_TYPE = 'manifestReceived';
 const LEDGER_MESSAGE_TYPE = 'ledgerClosed';
 const MAX_UINT32 = 0xffffffff;
+const VALIDATION_PUBLIC_KEY_CACHE_CAPACITY = 1024;
 
 /**
  * Outcome of structurally parsing one WebSocket frame. Response frames belong to the pre-subscribe
@@ -26,6 +32,11 @@ export type ParseStreamMessageResult =
     | { readonly kind: 'message'; readonly message: XrplStreamMessage }
     | { readonly kind: 'ignored' }
     | { readonly kind: 'rejected'; readonly reason: string; readonly streamType?: string | null };
+
+/** A stateful stream parser whose internal resources share the parser instance's lifetime. */
+export type StreamMessageParser = (json: unknown) => ParseStreamMessageResult;
+
+type ValidatorSigningPublicKeyParser = typeof parseValidatorSigningPublicKey;
 
 function rejected(reason: string, streamType: string | null): ParseStreamMessageResult {
     return { kind: 'rejected', reason, streamType };
@@ -47,6 +58,60 @@ function parseOptionalNetworkId(record: Record<string, unknown>): ParsedNetworkI
 
 /** Parse unknown stream JSON into a typed message. Wire-type coercions are owned here, not in domain parsers. */
 export function parseStreamMessage(json: unknown): ParseStreamMessageResult {
+    return parseStreamMessageWith(json, parseValidatorSigningPublicKey);
+}
+
+/**
+ * Create a stream parser that reuses successful validator signing-key parses across relayed messages.
+ * The parser keeps at most 1,024 successful raw key strings and never retains rejected boundary input.
+ */
+export function createStreamMessageParser(): StreamMessageParser {
+    return createStreamMessageParserWithSigningKeyParser(parseValidatorSigningPublicKey);
+}
+
+/**
+ * Package-internal composition seam for the canonical signing-key parser. It is deliberately absent
+ * from the package barrel so application callers receive only the fully composed parser factory.
+ */
+export function createStreamMessageParserWithSigningKeyParser(
+    parseCanonicalSigningKey: ValidatorSigningPublicKeyParser,
+): StreamMessageParser {
+    const validationPublicKeys = new Map<string, ValidatorSigningPublicKey>();
+
+    function parseValidationPublicKey(input: unknown) {
+        if (typeof input !== 'string') {
+            return parseCanonicalSigningKey(input);
+        }
+
+        const cached = validationPublicKeys.get(input);
+        if (cached !== undefined) {
+            validationPublicKeys.delete(input);
+            validationPublicKeys.set(input, cached);
+            return Result.ok(cached);
+        }
+
+        const parsed = parseCanonicalSigningKey(input);
+        if (Result.isError(parsed)) {
+            return parsed;
+        }
+
+        validationPublicKeys.set(input, parsed.value);
+        if (validationPublicKeys.size > VALIDATION_PUBLIC_KEY_CACHE_CAPACITY) {
+            const oldest = validationPublicKeys.keys().next();
+            if (!oldest.done) {
+                validationPublicKeys.delete(oldest.value);
+            }
+        }
+        return parsed;
+    }
+
+    return (json) => parseStreamMessageWith(json, parseValidationPublicKey);
+}
+
+function parseStreamMessageWith(
+    json: unknown,
+    parseValidationPublicKey: ValidatorSigningPublicKeyParser,
+): ParseStreamMessageResult {
     const record = asRecord(json);
     if (record === null) {
         return rejected('not_an_object', null);
@@ -58,7 +123,7 @@ export function parseStreamMessage(json: unknown): ParseStreamMessageResult {
         case RESPONSE_MESSAGE_TYPE:
             return { kind: 'ignored' };
         case VALIDATION_MESSAGE_TYPE:
-            return parseValidationMessage(record);
+            return parseValidationMessage(record, parseValidationPublicKey);
         case MANIFEST_MESSAGE_TYPE:
             return parseManifestMessage(record);
         case LEDGER_MESSAGE_TYPE:
@@ -68,13 +133,16 @@ export function parseStreamMessage(json: unknown): ParseStreamMessageResult {
     }
 }
 
-function parseValidationMessage(record: Record<string, unknown>): ParseStreamMessageResult {
+function parseValidationMessage(
+    record: Record<string, unknown>,
+    parseValidationPublicKey: ValidatorSigningPublicKeyParser,
+): ParseStreamMessageResult {
     const networkId = parseOptionalNetworkId(record);
     if (networkId.kind === 'rejected') {
         return rejected('invalid_network_id', VALIDATION_MESSAGE_TYPE);
     }
 
-    const validationPublicKey = parseValidatorSigningPublicKey(record.validation_public_key);
+    const validationPublicKey = parseValidationPublicKey(record.validation_public_key);
     if (Result.isError(validationPublicKey)) {
         return rejected('invalid_validation_public_key', VALIDATION_MESSAGE_TYPE);
     }

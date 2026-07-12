@@ -1,4 +1,6 @@
 import WebSocket from 'ws';
+import type { NodePublicKey } from '@vhs-plus/domain';
+import { buildServerInfoMessage, parseServerInfoResponse, SERVER_INFO_ID, StreamIdentityError } from './server-info.ts';
 import { buildSubscribeMessage, isSubscribeRejection, isSubscribeSuccess, SUBSCRIBE_ID } from './subscribe.ts';
 
 /** Options for building a stream client. `WebSocketImpl` is an injection seam for tests. */
@@ -22,8 +24,10 @@ export interface ConnectedXrplStream {
     close(code?: number, reason?: string): void;
 }
 
+/** Inputs and lifecycle callbacks for one expected-node stream connection attempt. */
 export interface XrplStreamConnectArgs {
     readonly url: string;
+    readonly expectedNodeKey: NodePublicKey;
     readonly signal: AbortSignal;
     readonly onSubscribed: () => void;
     readonly onMessage: (json: unknown) => void;
@@ -32,8 +36,8 @@ export interface XrplStreamConnectArgs {
 }
 
 /**
- * One socket, one subscription. `connect` resolves only after the node acknowledges the public
- * subscribe command, and it never reconnects internally: the app supervisor owns active set policy.
+ * One socket, one identity check, one subscription. `connect` resolves only after the same socket
+ * proves the expected crawl key and acknowledges subscribe. The app supervisor owns reconnect policy.
  */
 export interface XrplStreamClient {
     connect(args: XrplStreamConnectArgs): Promise<ConnectedXrplStream>;
@@ -47,13 +51,13 @@ export function createXrplStreamClient(opts: XrplStreamClientOptions): XrplStrea
             if (args.signal.aborted) {
                 return Promise.reject(new Error('stream connect aborted'));
             }
-            return new StreamSubscribeAttempt(args, opts.connectTimeoutMs, WebSocketImpl).result;
+            return new StreamConnectAttempt(args, opts.connectTimeoutMs, WebSocketImpl).result;
         },
     };
 }
 
-/** Owns the mutable state for one socket from construction through subscribe acknowledgement. */
-class StreamSubscribeAttempt {
+/** Owns the mutable state for one socket from construction through verified subscribe acknowledgement. */
+class StreamConnectAttempt {
     readonly result: Promise<ConnectedXrplStream>;
 
     private readonly args: XrplStreamConnectArgs;
@@ -61,32 +65,35 @@ class StreamSubscribeAttempt {
     private readonly resolve: (stream: ConnectedXrplStream) => void;
     private readonly reject: (error: Error) => void;
     private opened = false;
+    private identityVerified = false;
     private subscribed = false;
+    private messageCallbacksEnabled = false;
     private settled = false;
-    // One shared deadline for the whole connect. Armed at construction so a slow handshake and a slow
-    // subscribe spend the same budget: the total time to settle never exceeds connectTimeoutMs (not ~2x).
+    // One shared deadline for the whole connect. Armed at construction so handshake, identity, and
+    // subscribe spend one budget: total settlement never exceeds connectTimeoutMs.
     private budgetTimer: NodeJS.Timeout | undefined;
 
     constructor(args: XrplStreamConnectArgs, connectTimeoutMs: number, WebSocketImpl: typeof WebSocket) {
         this.args = args;
-        let resolve!: (stream: ConnectedXrplStream) => void;
-        let reject!: (error: Error) => void;
+        let resolveResult: ((stream: ConnectedXrplStream) => void) | undefined;
+        let rejectResult: ((error: Error) => void) | undefined;
         this.result = new Promise((res, rej) => {
-            resolve = res;
-            reject = rej;
+            resolveResult = res;
+            rejectResult = rej;
         });
-        this.resolve = resolve;
-        this.reject = reject;
-        // At construction the remaining budget is the full timeout, so ws gets connectTimeoutMs to
-        // complete the TCP/WS handshake. Whatever it spends is deducted from the shared deadline below.
+        if (resolveResult === undefined || rejectResult === undefined) {
+            throw new Error('stream connection promise did not initialize synchronously');
+        }
+        this.resolve = resolveResult;
+        this.reject = rejectResult;
+        // At construction the remaining budget is the full timeout. Handshake, identity, and subscribe
+        // all spend this one original budget rather than arming a new phase timeout.
         this.ws = new WebSocketImpl(args.url, { handshakeTimeout: connectTimeoutMs });
         this.args.signal.addEventListener('abort', this.handleAbort, { once: true });
         this.ws.on('open', this.handleOpen);
         this.ws.on('message', this.handleMessage);
         this.ws.on('close', this.handleClose);
         this.ws.on('error', this.handleError);
-        // The subscribe wait is the time left after the handshake: the deadline keeps running from here,
-        // it is not restarted on open, so handshake plus subscribe stay inside one connectTimeoutMs.
         this.budgetTimer = setTimeout(this.handleBudgetExpiry, connectTimeoutMs);
     }
 
@@ -113,27 +120,59 @@ class StreamSubscribeAttempt {
     };
 
     private readonly handleBudgetExpiry = (): void => {
-        // Before open the handshake never finished; after open the subscribe command never acknowledged.
-        this.fail(this.opened ? new StreamSubscribeError('timeout') : new Error('stream connect timed out'));
+        if (!this.opened) {
+            this.fail(new Error('stream connect timed out'));
+            return;
+        }
+        if (!this.identityVerified) {
+            this.fail(new StreamIdentityError('node_identity_timeout'));
+            return;
+        }
+        this.fail(new StreamSubscribeError('timeout'));
     };
 
     private readonly handleOpen = (): void => {
+        if (this.settled || this.opened) {
+            return;
+        }
         this.opened = true;
-        this.ws.send(buildSubscribeMessage(SUBSCRIBE_ID));
+        this.ws.send(buildServerInfoMessage(SERVER_INFO_ID));
     };
 
     private readonly handleMessage = (data: WebSocket.RawData): void => {
-        if (this.subscribed) {
-            this.args.onMessage(parseSocketFrame(data));
+        const json = parseSocketFrame(data);
+        if (this.subscribed && this.messageCallbacksEnabled) {
+            this.args.onMessage(json);
             return;
         }
-        // Once settled as a failure the socket is terminating: drop late pre-subscribe frames so a
-        // success arriving after fail() can never resolve a connection the supervisor was told rejected.
+        // Once settled as a failure the socket is terminating. Every pre-active notification is also
+        // consumed here, so it cannot reach dispatch, health, facts, or quorum before admission succeeds.
         if (this.settled) {
             return;
         }
-        this.handlePreSubscribeMessage(parseSocketFrame(data));
+        if (!this.identityVerified) {
+            this.handleIdentityMessage(json);
+            return;
+        }
+        this.handlePreSubscribeMessage(json);
     };
+
+    private handleIdentityMessage(json: unknown): void {
+        const response = parseServerInfoResponse(json, SERVER_INFO_ID);
+        if (response.kind === 'ignored') {
+            return;
+        }
+        if (response.kind === 'rejected') {
+            this.fail(response.error);
+            return;
+        }
+        if (response.nodePublicKey !== this.args.expectedNodeKey) {
+            this.fail(new StreamIdentityError('node_identity_mismatch'));
+            return;
+        }
+        this.identityVerified = true;
+        this.ws.send(buildSubscribeMessage(SUBSCRIBE_ID));
+    }
 
     private handlePreSubscribeMessage(json: unknown): void {
         if (this.settled) {
@@ -153,15 +192,23 @@ class StreamSubscribeAttempt {
             return;
         }
         this.subscribed = true;
+        this.messageCallbacksEnabled = true;
         this.settled = true;
         this.cleanupPending();
         this.args.onSubscribed();
-        this.resolve({ url: this.args.url, close: (code, reason) => this.ws.close(code, reason) });
+        this.resolve({
+            url: this.args.url,
+            close: (code, reason) => {
+                this.messageCallbacksEnabled = false;
+                this.ws.close(code, reason);
+            },
+        });
     }
 
     private readonly handleClose = (code: number, reason: Buffer): void => {
         if (!this.subscribed) {
-            this.fail(new Error(`socket closed before subscribe (code ${code})`));
+            const stage = this.identityVerified ? 'subscribe' : 'identity';
+            this.fail(new Error(`socket closed before ${stage} (code ${code})`));
             return;
         }
         this.args.onClose({ code, reason: String(reason) });

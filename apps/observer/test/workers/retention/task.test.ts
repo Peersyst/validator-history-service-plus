@@ -53,7 +53,7 @@ function recorder(result: Result<readonly RetentionOutcome[], RetentionStoreErro
     };
 }
 
-const windows: RetentionDays = { retention: 90, nodeCoverage: 90, nodePeerListing: 90, hourly: 7, daily: 0 };
+const windows: RetentionDays = { retention: 90, nodePeerListing: 90, hourly: 7, daily: 0 };
 
 const config = { intervalMs: 86_400_000, days: windows };
 
@@ -78,7 +78,7 @@ describe('createRetentionTask', () => {
     it('calls pruneExpired once with the configured windows and logs info with per-table counts on deletion', async () => {
         const r = recorder(
             Result.ok([
-                { label: 'ledger', deleted: 12, keptForever: false },
+                { label: 'ledger_branch', deleted: 12, keptForever: false },
                 { label: 'crawl_run', deleted: 0, keptForever: false },
                 { label: 'validation_rollup_daily', deleted: 0, keptForever: true },
             ]),
@@ -94,7 +94,7 @@ describe('createRetentionTask', () => {
                 level: 'info',
                 message: 'retention prune complete',
                 // keptForever tables are omitted from the log; the rest are keyed by table name.
-                fields: { module: 'retention', data: { ledger: 12, crawl_run: 0 } },
+                fields: { module: 'retention', data: { ledger_branch: 12, crawl_run: 0 } },
             }),
         ]);
     });
@@ -102,7 +102,7 @@ describe('createRetentionTask', () => {
     it('logs debug when nothing was deleted', async () => {
         const r = recorder(
             Result.ok([
-                { label: 'ledger', deleted: 0, keptForever: false },
+                { label: 'ledger_branch', deleted: 0, keptForever: false },
                 { label: 'validation_rollup_daily', deleted: 0, keptForever: true },
             ]),
         );

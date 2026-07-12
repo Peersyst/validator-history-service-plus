@@ -12,12 +12,11 @@ export interface RetentionOutcome {
 }
 
 /**
- * Retention windows in days. `retention` is shared by the flat ops and operational tables. Node coverage
- * epochs and rollups keep independent windows so each history class can be tuned without changing another.
+ * Retention windows in days. `retention` is shared by the flat ops and operational tables. Peer-listing
+ * intervals and rollups keep independent windows so each history class can be tuned without changing another.
  */
 export interface RetentionDays {
     readonly retention: number;
-    readonly nodeCoverage: number;
     readonly nodePeerListing: number;
     readonly hourly: number;
     readonly daily: number;

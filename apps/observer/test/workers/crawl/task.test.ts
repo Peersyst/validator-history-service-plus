@@ -8,7 +8,7 @@ import {
     type NodePublicKey,
 } from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
-import type { CrawlFetcher, DirectEndpoint, RawCrawl } from '@vhs-plus/xrpl';
+import type { CrawlFetcher, DirectEndpoint, RawCrawl, StreamEndpointCandidate } from '@vhs-plus/xrpl';
 import { createCrawlTask } from '../../../src/workers/crawl/task.ts';
 import type { CrawlStore } from '../../../src/workers/crawl/store.ts';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
@@ -39,12 +39,15 @@ function recordingLogger(): { readonly logger: Logger; readonly errors: readonly
     };
 }
 
-function server(publicKey: string) {
+function server(publicKey: string, extra: Partial<RawCrawl['thisNode']> = {}) {
     return {
         publicKey,
         completeLedgers: '100-200',
         serverState: 'full',
         version: '2.0.0',
+        networkId: null,
+        advertisedEndpoints: [],
+        ...extra,
     };
 }
 
@@ -91,6 +94,7 @@ const baseDeps = (r: ReturnType<typeof recorder>, fetchCrawl: CrawlFetcher) => (
     intervalMs: 120000,
     concurrency: 4,
     ledgerRangeThreshold: 100000,
+    expectedNetworkId: null,
     logger: silentLogger,
     now,
 });
@@ -193,6 +197,74 @@ describe('createCrawlTask', () => {
         expect(r.observations).toHaveLength(1);
         expect(snapshots).toHaveLength(1);
         expect(snapshots[0]).toEqual([{ nodePublicKey: 'P', ip: '45.55.10.7', source: 'listed' }]);
+    });
+
+    it('treats a null expected network id as no comparison and preserves direct endpoint advertisements', async () => {
+        const r = recorder();
+        const snapshots: Array<readonly StreamEndpointCandidate[]> = [];
+        const advertisedGraph: CrawlFetcher = async (host) => {
+            const graph: Record<string, RawCrawl> = {
+                seed: {
+                    thisNode: server('S'),
+                    peers: [
+                        {
+                            publicKey: 'P',
+                            ip: '45.55.10.7',
+                            port: 51235,
+                            completeLedgers: '100-200',
+                            version: '2.0.0',
+                        },
+                    ],
+                },
+                '45.55.10.7': {
+                    thisNode: server('P', {
+                        networkId: 21337,
+                        advertisedEndpoints: [{ scheme: 'wss', port: 443 }],
+                    }),
+                    peers: [],
+                },
+            };
+            const node = graph[host];
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
+        };
+        const task = createCrawlTask({
+            ...baseDeps(r, advertisedGraph),
+            onSuccessfulCrawl: (data) => {
+                snapshots.push([...data.streamCandidates]);
+            },
+        });
+
+        await task.run(ctx);
+
+        expect(r.calls).toEqual(['start', 'end:success']);
+        expect(snapshots).toEqual([
+            [
+                {
+                    nodePublicKey: 'P',
+                    ip: '45.55.10.7',
+                    source: 'direct',
+                    advertisedEndpoints: [{ scheme: 'wss', port: 443 }],
+                },
+            ],
+        ]);
+    });
+
+    it('passes a configured expected network id into the crawl comparison', async () => {
+        const r = recorder();
+        const task = createCrawlTask({
+            ...baseDeps(r, async () => ({
+                ok: true,
+                node: { thisNode: server('S', { networkId: 21337 }), peers: [] },
+                peerPort: 51235,
+            })),
+            expectedNetworkId: 0,
+        });
+
+        await task.run(ctx);
+
+        expect(r.calls).toEqual(['start', 'end:error']);
+        expect(r.observations).toEqual([[]]);
+        expect(r.peerListings).toEqual([[]]);
     });
 
     it('does not call the successful-crawl handler after a failed or timed-out crawl', async () => {

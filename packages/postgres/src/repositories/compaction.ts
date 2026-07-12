@@ -1,9 +1,21 @@
-import { Result, parseLedgerIndex, type LedgerIndex } from '@vhs-plus/domain';
-import { and, gte, lt, max, min, sql } from 'drizzle-orm';
+import {
+    Result,
+    parseLedgerIndex,
+    publisherMasterPublicKeyToString,
+    type LedgerIndex,
+    type PublisherMasterPublicKey,
+} from '@vhs-plus/domain';
+import { and, gte, lt, min, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { distinctCount, isLockTimeoutError } from './compaction-helpers.ts';
 import { VALIDATION_PARTITION_LEDGERS, validationPartitionEnd } from '../partitioning.ts';
-import { ledger, validation, validationRollupDaily, validationRollupHourly } from '../schema/index.ts';
+import {
+    ledgerBranch,
+    ledgerForkValidation,
+    validation,
+    validationRollupDaily,
+    validationRollupHourly,
+} from '../schema/index.ts';
 import {
     acquireValidationRetentionExclusiveLock,
     advanceValidationRawFloor,
@@ -23,7 +35,7 @@ interface ValidationCompactionCounters {
     readonly partitionsSkippedOnLock: number;
     /**
      * True when partition drops were withheld because the oldest complete partition has no raw or
-     * canonical-ledger fact from which exact missing indexes can be enumerated safely.
+     * corroborated-ledger fact from which exact missing indexes can be enumerated safely.
      */
     readonly dropsWithheldNoCoverage: boolean;
 }
@@ -89,14 +101,20 @@ const MAX_REPORTED_MISSING_LEDGER_INDEXES = 100;
  */
 export async function runValidationCompaction(
     db: Db,
-    opts: { readonly hotWindowLedgers: number },
+    opts: {
+        readonly hotWindowLedgers: number;
+        readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
+    },
 ): Promise<ValidationCompactionSummary> {
+    if (opts.configuredPublisherMasterKeys.length === 0) {
+        return unlCoverageRequiredSummary();
+    }
     return db.transaction(async (tx) => {
         await acquireValidationRetentionExclusiveLock(tx);
         // READ COMMITTED takes a fresh snapshot after the advisory fence has waited for prior validation
         // writers. SHARE locks then freeze every external evidence table until rollup, DROP, and floor commit.
         await tx.execute(sql`lock table
-            public.ledger,
+            public.ledger_branch,
             public.unl_list,
             public.unl_list_entry,
             public.negative_unl
@@ -117,7 +135,7 @@ export async function runValidationCompaction(
         const oldestPresentStart = oldestPartition.start;
         const activeStart = activePartition.start;
 
-        const ledgerGaps = await findMissingCanonicalLedgerIndexes(tx, oldestPresentStart, activeStart);
+        const ledgerGaps = await findMissingLedgerIndexes(tx, oldestPresentStart, activeStart);
         if (ledgerGaps.kind === 'unanchored') {
             return emptyCompleteSummary(true);
         }
@@ -146,19 +164,24 @@ export async function runValidationCompaction(
         const coveredHours = coveredHourRange(coverage);
         if (
             coveredHours !== null &&
-            !(await hasUnlCoverageForEveryLedger(tx, coveredHours, oldestPresentStart, activeStart))
+            !(await hasUnlCoverageForEveryBranch(
+                tx,
+                coveredHours,
+                oldestPresentStart,
+                activeStart,
+                opts.configuredPublisherMasterKeys,
+            ))
         ) {
-            return {
-                kind: 'unl_coverage_required',
-                hoursRecomputed: 0,
-                daysRecomputed: 0,
-                partitionsDropped: 0,
-                partitionsSkippedOnLock: 0,
-                dropsWithheldNoCoverage: false,
-            };
+            return unlCoverageRequiredSummary();
         }
 
-        const recompute = await recomputeRollups(tx, coveredHours, oldestPresentStart, activeStart);
+        const recompute = await recomputeRollups(
+            tx,
+            coveredHours,
+            oldestPresentStart,
+            activeStart,
+            opts.configuredPublisherMasterKeys,
+        );
         const initialRawFloorLedgerIndex =
             rawFloorLedgerIndex === 0 ? Math.max(0, oldestPresentStart) : rawFloorLedgerIndex;
         const drop = await dropExpiredPartitions(tx, partitions, opts.hotWindowLedgers, initialRawFloorLedgerIndex);
@@ -190,6 +213,17 @@ function emptyCompleteSummary(dropsWithheldNoCoverage: boolean): ValidationCompa
     };
 }
 
+function unlCoverageRequiredSummary(): ValidationCompactionSummary {
+    return {
+        kind: 'unl_coverage_required',
+        hoursRecomputed: 0,
+        daysRecomputed: 0,
+        partitionsDropped: 0,
+        partitionsSkippedOnLock: 0,
+        dropsWithheldNoCoverage: false,
+    };
+}
+
 type LedgerGapCheck =
     | { readonly kind: 'complete' }
     | { readonly kind: 'unanchored' }
@@ -200,11 +234,11 @@ type LedgerGapCheck =
       };
 
 /**
- * Find exact canonical-ledger gaps from the first observed fact in the oldest complete partition to
+ * Find exact corroborated-ledger gaps from the first observed fact in the oldest complete partition to
  * the active partition boundary. The caller holds SHARE locks on every external evidence table so this
  * result remains consistent with later rollup reads while the validation advisory lock fences raw writers.
  */
-async function findMissingCanonicalLedgerIndexes(
+async function findMissingLedgerIndexes(
     db: Db,
     oldestPresentStart: number,
     activeStart: number,
@@ -215,9 +249,9 @@ async function findMissingCanonicalLedgerIndexes(
         .from(validation)
         .where(and(gte(validation.ledgerIndex, oldestPresentStart), lt(validation.ledgerIndex, oldestPresentEnd)));
     const [ledgerAnchor] = await db
-        .select({ value: min(ledger.ledgerIndex) })
-        .from(ledger)
-        .where(and(gte(ledger.ledgerIndex, oldestPresentStart), lt(ledger.ledgerIndex, oldestPresentEnd)));
+        .select({ value: min(ledgerBranch.ledgerIndex) })
+        .from(ledgerBranch)
+        .where(and(gte(ledgerBranch.ledgerIndex, oldestPresentStart), lt(ledgerBranch.ledgerIndex, oldestPresentEnd)));
     const anchors = [validationAnchor?.value, ledgerAnchor?.value].flatMap((value) =>
         value === null || value === undefined ? [] : [value],
     );
@@ -230,8 +264,11 @@ async function findMissingCanonicalLedgerIndexes(
             candidate.ledger_index::float8 as ledger_index,
             count(*) over ()::float8 as total
         from generate_series(${lowerLedgerIndex}::bigint, ${activeStart - 1}::bigint) candidate(ledger_index)
-        left join public.ledger l on l.ledger_index = candidate.ledger_index
-        where l.ledger_index is null
+        left join (
+            select distinct ledger_index
+            from public.ledger_branch
+        ) corroborated on corroborated.ledger_index = candidate.ledger_index
+        where corroborated.ledger_index is null
         order by candidate.ledger_index
         limit ${MAX_REPORTED_MISSING_LEDGER_INDEXES}
     `);
@@ -243,23 +280,23 @@ async function findMissingCanonicalLedgerIndexes(
     let total: number | null = null;
     for (const row of res.rows) {
         if (typeof row !== 'object' || row === null || !('ledger_index' in row) || !('total' in row)) {
-            throw new Error('canonical ledger gap query returned an invalid row');
+            throw new Error('corroborated ledger gap query returned an invalid row');
         }
         const ledgerIndexResult = parseLedgerIndex(row.ledger_index);
         if (Result.isError(ledgerIndexResult)) {
-            throw new Error('canonical ledger gap query returned an invalid ledger index');
+            throw new Error('corroborated ledger gap query returned an invalid ledger index');
         }
         if (typeof row.total !== 'number' || !Number.isSafeInteger(row.total) || row.total <= 0) {
-            throw new Error('canonical ledger gap query returned an invalid total');
+            throw new Error('corroborated ledger gap query returned an invalid total');
         }
         if (total !== null && total !== row.total) {
-            throw new Error('canonical ledger gap query returned inconsistent totals');
+            throw new Error('corroborated ledger gap query returned inconsistent totals');
         }
         total = row.total;
         indexes.push(ledgerIndexResult.value);
     }
     if (total === null) {
-        throw new Error('canonical ledger gap query returned rows without a total');
+        throw new Error('corroborated ledger gap query returned rows without a total');
     }
     return { kind: 'missing', total, indexes };
 }
@@ -284,19 +321,19 @@ async function loadPartitionLayout(db: Db): Promise<readonly PartitionLayout[]> 
 }
 
 /**
- * Establish the covered close-time window. coverageUpper is the min close of the active partition: the
- * frontier where writing is still happening. When the active partition holds no ledger rows yet, the
- * frontier collapses to the newest complete close; the hour containing that close is still excluded by
- * the hourEnd <= coverageUpper test, so no partial hour leaks in. coverageLower is the min close of the
- * oldest present partition. Returns null when there are no ledger rows to anchor either frontier.
+ * Establish the covered close-time window from one deterministic anchor per ledger index. The anchor is
+ * the earliest corroborated branch close time, which is commutative and never chooses a winning hash.
+ * coverageUpper is the minimum anchor in the active partition, where writing is still happening. When
+ * the active partition has no ledger index yet, the frontier collapses to the newest complete anchor;
+ * the hour containing it remains excluded. coverageLower is the minimum anchor in the oldest partition.
  */
 async function loadCoverage(db: Db, oldestPresentStart: number, activeStart: number): Promise<Coverage | null> {
     const activeEnd = validationPartitionEnd(activeStart);
     const oldestEnd = validationPartitionEnd(oldestPresentStart);
 
-    const activeMin = await boundedCloseTime(db, activeStart, activeEnd, min);
-    const completeMax = await boundedCloseTime(db, oldestPresentStart, activeStart, max);
-    const oldestMin = await boundedCloseTime(db, oldestPresentStart, oldestEnd, min);
+    const activeMin = await boundedOpportunityTime(db, activeStart, activeEnd, 'min');
+    const completeMax = await boundedOpportunityTime(db, oldestPresentStart, activeStart, 'max');
+    const oldestMin = await boundedOpportunityTime(db, oldestPresentStart, oldestEnd, 'min');
 
     const upper = activeMin ?? completeMax;
     if (upper === null || oldestMin === null) return null;
@@ -304,47 +341,87 @@ async function loadCoverage(db: Db, oldestPresentStart: number, activeStart: num
     return { upper, lower: oldestMin };
 }
 
-// close_time is a mode:'date' timestamptz column, so drizzle's min/max decode through the column and
-// return a Date (or null over an empty index range), matching the frontier the Coverage window needs.
-async function boundedCloseTime(
+async function boundedOpportunityTime(
     db: Db,
     fromLedgerIndex: number,
     toLedgerIndex: number,
-    aggregate: typeof min | typeof max,
+    aggregate: 'min' | 'max',
 ): Promise<Date | null> {
-    const [row] = await db
-        .select({ value: aggregate(ledger.closeTime) })
-        .from(ledger)
-        .where(and(gte(ledger.ledgerIndex, fromLedgerIndex), lt(ledger.ledgerIndex, toLedgerIndex)));
-    return row?.value ?? null;
+    const aggregateExpression = aggregate === 'min' ? sql`min(anchor.close_time)` : sql`max(anchor.close_time)`;
+    const result = await db.execute(sql`
+        select ${aggregateExpression} as value
+        from (
+            select min(branch.close_time) as close_time
+            from public.ledger_branch branch
+            where branch.ledger_index >= ${fromLedgerIndex}
+                and branch.ledger_index < ${toLedgerIndex}
+            group by branch.ledger_index
+        ) anchor
+    `);
+    const row = result.rows[0];
+    if (typeof row !== 'object' || row === null || !('value' in row)) {
+        throw new Error('ledger opportunity-time aggregate returned an invalid row');
+    }
+    if (row.value === null) {
+        return null;
+    }
+    const value = row.value instanceof Date ? row.value : typeof row.value === 'string' ? new Date(row.value) : null;
+    if (value === null || !Number.isFinite(value.getTime())) {
+        throw new Error('ledger opportunity-time aggregate returned an invalid timestamp');
+    }
+    return value;
 }
 
-/** Every canonical ledger in the fully covered range needs at least one eligible publisher list. */
-async function hasUnlCoverageForEveryLedger(
+/** Every branch of each covered index needs an eligible publisher list at that branch's close time. */
+async function hasUnlCoverageForEveryBranch(
     db: Db,
     range: CoveredHourRange,
     oldestPresentStart: number,
     activeStart: number,
+    configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[],
 ): Promise<boolean> {
-    const [row] = await db
-        .select({
-            missing: sql<boolean>`coalesce(bool_or(not exists (
-                select 1
-                from unl_list ul
-                where coalesce(ul.effective_time, ul.accepted_at) <= ${ledger.closeTime}
-                    and ${ledger.closeTime} < ul.expiration_time
-            )), false)`,
-        })
-        .from(ledger)
-        .where(
-            and(
-                gte(ledger.ledgerIndex, oldestPresentStart),
-                lt(ledger.ledgerIndex, activeStart),
-                gte(ledger.closeTime, range.first),
-                lt(ledger.closeTime, range.end),
-            ),
-        );
-    return row?.missing === false;
+    const configuredPublisherRows = toConfiguredPublisherRows(configuredPublisherMasterKeys);
+    const result = await db.execute(sql`
+        with configured_publishers(publisher_id) as (
+            select distinct publisher_id
+            from (values ${configuredPublisherRows}) configured(publisher_id)
+        ),
+        covered_indexes as (
+            select branch.ledger_index
+            from public.ledger_branch branch
+            where branch.ledger_index >= ${oldestPresentStart}
+                and branch.ledger_index < ${activeStart}
+            group by branch.ledger_index
+            having min(branch.close_time) >= ${range.first}
+                and min(branch.close_time) < ${range.end}
+        ),
+        covered_branches as (
+            select branch.ledger_index, branch.ledger_hash, branch.close_time
+            from covered_indexes covered
+            join public.ledger_branch branch on branch.ledger_index = covered.ledger_index
+        ),
+        selected_lists as (
+            select branch.ledger_index, branch.ledger_hash, configured.publisher_id, selected.list_sequence
+            from covered_branches branch
+            cross join configured_publishers configured
+            left join lateral (
+                select ul.list_sequence
+                from public.unl_list ul
+                where ul.publisher_id = configured.publisher_id
+                    and coalesce(ul.effective_time, ul.accepted_at) <= branch.close_time
+                    and branch.close_time < ul.expiration_time
+                order by ul.list_sequence desc
+                limit 1
+            ) selected on true
+        )
+        select coalesce(bool_and(selected_lists.list_sequence is not null), true) as complete
+        from selected_lists
+    `);
+    const row = result.rows[0];
+    if (typeof row !== 'object' || row === null || !('complete' in row) || typeof row.complete !== 'boolean') {
+        throw new Error('branch UNL coverage query returned an invalid row');
+    }
+    return row.complete;
 }
 
 /**
@@ -359,6 +436,7 @@ async function recomputeRollups(
     coveredHours: CoveredHourRange | null,
     oldestPresentStart: number,
     activeStart: number,
+    configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[],
 ): Promise<{ hoursRecomputed: number; daysRecomputed: number }> {
     if (coveredHours === null) {
         return { hoursRecomputed: 0, daysRecomputed: 0 };
@@ -377,6 +455,7 @@ async function recomputeRollups(
         activeStart,
         firstCoveredHour: coveredHours.first,
         coveredEnd: coveredHours.end,
+        configuredPublisherMasterKeys,
     });
     const daysRecomputed = await replaceDailyRollups(db, {
         firstCoveredHour: coveredHours.first,
@@ -386,8 +465,10 @@ async function recomputeRollups(
 }
 
 /**
- * Build one classification per expected validator and canonical ledger, then sum those opportunities by
- * hour. The expected set is the union of each publisher's highest-sequence eligible list, minus NegativeUNL.
+ * Build one classification per candidate validator and ledger index, then sum by hour. Candidates are the
+ * union of configured-publisher membership and raw observations. Membership alone controls opportunities;
+ * observed classifications cover every candidate. The earliest branch close anchors the time bucket, while
+ * validation latency stays relative to its matching branch and never selects a winning hash.
  */
 async function insertHourlyRollups(
     db: Db,
@@ -396,101 +477,153 @@ async function insertHourlyRollups(
         readonly activeStart: number;
         readonly firstCoveredHour: Date;
         readonly coveredEnd: Date;
+        readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
     },
 ): Promise<number> {
+    const configuredPublisherRows = toConfiguredPublisherRows(args.configuredPublisherMasterKeys);
     const res = await db.execute(
         sql`insert into validation_rollup_hourly (
                 validator_master_key, hour_start,
-                opportunity_count, signed_in_window, late_full_only, partial_only,
-                canonical_full_observed, canonical_partial_only_observed, divergent,
+                opportunity_count, signed_in_window, full_in_window_observed, late_full_only, partial_only,
+                confirmed_full_observed, unconfirmed_full_observed, validation_observed,
                 arr_lt_500ms, arr_lt_1s, arr_lt_2s, arr_lt_4s, arr_lt_8s, arr_lt_30s, arr_gte_30s
             )
-            with covered_ledgers as (
-                select
-                    l.ledger_index,
-                    l.ledger_hash,
-                    l.close_time,
-                    to_timestamp(floor(extract(epoch from l.close_time) / ${HOUR_BUCKET_SECONDS}) * ${HOUR_BUCKET_SECONDS}) as hour_start
-                from ledger l
-                where l.ledger_index >= ${args.oldestPresentStart}
-                    and l.ledger_index < ${args.activeStart}
-                    and l.close_time >= ${args.firstCoveredHour}
-                    and l.close_time < ${args.coveredEnd}
+            with configured_publishers(publisher_id) as (
+                select distinct publisher_id
+                from (values ${configuredPublisherRows}) configured(publisher_id)
             ),
-            eligible_lists as (
+            ledger_indexes as (
                 select
-                    cl.ledger_index,
-                    ul.publisher_id,
-                    max(ul.list_sequence) as list_sequence
-                from covered_ledgers cl
-                join unl_list ul
-                    on coalesce(ul.effective_time, ul.accepted_at) <= cl.close_time
-                    and cl.close_time < ul.expiration_time
-                group by cl.ledger_index, ul.publisher_id
+                    branch.ledger_index,
+                    to_timestamp(
+                        floor(extract(epoch from min(branch.close_time)) / ${HOUR_BUCKET_SECONDS})
+                            * ${HOUR_BUCKET_SECONDS}
+                    ) as hour_start
+                from public.ledger_branch branch
+                where branch.ledger_index >= ${args.oldestPresentStart}
+                    and branch.ledger_index < ${args.activeStart}
+                group by branch.ledger_index
+                having min(branch.close_time) >= ${args.firstCoveredHour}
+                    and min(branch.close_time) < ${args.coveredEnd}
             ),
-            opportunities as (
+            corroborated_branches as (
+                select branch.ledger_index, branch.ledger_hash, branch.close_time
+                from public.ledger_branch branch
+                join ledger_indexes ledger_index on ledger_index.ledger_index = branch.ledger_index
+            ),
+            selected_lists as (
+                select
+                    branch.ledger_index,
+                    branch.ledger_hash,
+                    configured.publisher_id,
+                    selected.list_sequence
+                from corroborated_branches branch
+                cross join configured_publishers configured
+                join lateral (
+                    select ul.list_sequence
+                    from public.unl_list ul
+                    where ul.publisher_id = configured.publisher_id
+                        and coalesce(ul.effective_time, ul.accepted_at) <= branch.close_time
+                        and branch.close_time < ul.expiration_time
+                    order by ul.list_sequence desc
+                    limit 1
+                ) selected on true
+            ),
+            expected_membership as (
                 select distinct
-                    cl.ledger_index,
-                    cl.ledger_hash,
-                    cl.close_time,
-                    cl.hour_start,
+                    ledger_index.ledger_index,
                     ule.validator_master_key
-                from covered_ledgers cl
-                join eligible_lists el on el.ledger_index = cl.ledger_index
+                from ledger_indexes ledger_index
+                join selected_lists selected on selected.ledger_index = ledger_index.ledger_index
                 join unl_list_entry ule
-                    on ule.publisher_id = el.publisher_id
-                    and ule.list_sequence = el.list_sequence
+                    on ule.publisher_id = selected.publisher_id
+                    and ule.list_sequence = selected.list_sequence
                 where not exists (
                     select 1
                     from negative_unl nu
                     where nu.validator_master_key = ule.validator_master_key
-                        and nu.disabled_from_index <= cl.ledger_index
-                        and (nu.disabled_to_index is null or cl.ledger_index < nu.disabled_to_index)
+                        and nu.disabled_from_index <= ledger_index.ledger_index
+                        and (nu.disabled_to_index is null or ledger_index.ledger_index < nu.disabled_to_index)
                 )
+            ),
+            observed_validators as (
+                select distinct raw_validation.ledger_index, raw_validation.validator_master_key
+                from validation raw_validation
+                join ledger_indexes ledger_index on ledger_index.ledger_index = raw_validation.ledger_index
+                where raw_validation.ledger_index >= ${args.oldestPresentStart}
+                    and raw_validation.ledger_index < ${args.activeStart}
+            ),
+            candidates as (
+                select expected.ledger_index, expected.validator_master_key
+                from expected_membership expected
+                union
+                select observed.ledger_index, observed.validator_master_key
+                from observed_validators observed
             ),
             evidence as (
                 select
-                    o.ledger_index,
-                    o.close_time,
-                    o.hour_start,
-                    o.validator_master_key,
+                    candidate.ledger_index,
+                    ledger_index.hour_start,
+                    candidate.validator_master_key,
+                    (expected.validator_master_key is not null) as expected,
                     coalesce(bool_or(v.status = 'full'), false) as any_full,
                     coalesce(bool_or(v.status = 'partial'), false) as any_partial,
-                    coalesce(bool_or(v.status = 'full' and v.ledger_hash = o.ledger_hash), false) as canonical_full,
-                    coalesce(bool_or(v.status = 'partial' and v.ledger_hash = o.ledger_hash), false) as canonical_partial,
-                    coalesce(bool_or(v.ledger_hash <> o.ledger_hash), false) as divergent,
-                    min(v.arrival_time) filter (
-                        where v.status = 'full' and v.ledger_hash = o.ledger_hash
-                    ) as first_canonical_full
-                from opportunities o
+                    coalesce(bool_or(v.status = 'full' and matching_branch.ledger_hash is not null), false)
+                        as confirmed_full,
+                    coalesce(bool_or(v.status = 'full' and matching_branch.ledger_hash is null), false)
+                        as unconfirmed_full,
+                    coalesce(bool_or(v.status in ('full', 'partial')), false) as validation_observed,
+                    coalesce(bool_or(
+                        v.status = 'full'
+                        and matching_branch.ledger_hash is not null
+                        and v.arrival_time <= matching_branch.close_time + make_interval(secs => 8)
+                    ), false) as full_in_window,
+                    min(extract(epoch from (v.arrival_time - matching_branch.close_time))) filter (
+                        where v.status = 'full' and matching_branch.ledger_hash is not null
+                    ) as confirmed_full_latency_seconds
+                from candidates candidate
+                join ledger_indexes ledger_index on ledger_index.ledger_index = candidate.ledger_index
+                left join expected_membership expected
+                    on expected.ledger_index = candidate.ledger_index
+                    and expected.validator_master_key = candidate.validator_master_key
                 left join validation v
-                    on v.validator_master_key = o.validator_master_key
-                    and v.ledger_index = o.ledger_index
-                group by o.ledger_index, o.ledger_hash, o.close_time, o.hour_start, o.validator_master_key
+                    on v.validator_master_key = candidate.validator_master_key
+                    and v.ledger_index = candidate.ledger_index
+                    and v.ledger_index >= ${args.oldestPresentStart}
+                    and v.ledger_index < ${args.activeStart}
+                left join public.ledger_branch matching_branch
+                    on matching_branch.ledger_index = v.ledger_index
+                    and matching_branch.ledger_hash = v.ledger_hash
+                group by
+                    candidate.ledger_index,
+                    ledger_index.hour_start,
+                    candidate.validator_master_key,
+                    expected.validator_master_key
             ),
             classified as (
                 select
                     validator_master_key,
                     hour_start,
-                    1 as opportunity_count,
-                    (canonical_full and first_canonical_full <= close_time + make_interval(secs => 8))::int as signed_in_window,
-                    (canonical_full and first_canonical_full > close_time + make_interval(secs => 8))::int as late_full_only,
+                    expected::int as opportunity_count,
+                    (expected and full_in_window)::int as signed_in_window,
+                    full_in_window::int as full_in_window_observed,
+                    (confirmed_full and not full_in_window)::int as late_full_only,
                     ((not any_full) and any_partial)::int as partial_only,
-                    canonical_full::int as canonical_full_observed,
-                    (canonical_partial and not canonical_full)::int as canonical_partial_only_observed,
-                    divergent::int as divergent,
-                    (canonical_full and extract(epoch from (first_canonical_full - close_time)) < 0.5)::int as arr_lt_500ms,
-                    (canonical_full and extract(epoch from (first_canonical_full - close_time)) >= 0.5
-                        and extract(epoch from (first_canonical_full - close_time)) < 1)::int as arr_lt_1s,
-                    (canonical_full and extract(epoch from (first_canonical_full - close_time)) >= 1
-                        and extract(epoch from (first_canonical_full - close_time)) < 2)::int as arr_lt_2s,
-                    (canonical_full and extract(epoch from (first_canonical_full - close_time)) >= 2
-                        and extract(epoch from (first_canonical_full - close_time)) < 4)::int as arr_lt_4s,
-                    (canonical_full and extract(epoch from (first_canonical_full - close_time)) >= 4
-                        and extract(epoch from (first_canonical_full - close_time)) < 8)::int as arr_lt_8s,
-                    (canonical_full and extract(epoch from (first_canonical_full - close_time)) >= 8
-                        and extract(epoch from (first_canonical_full - close_time)) < 30)::int as arr_lt_30s,
-                    (canonical_full and extract(epoch from (first_canonical_full - close_time)) >= 30)::int as arr_gte_30s
+                    confirmed_full::int as confirmed_full_observed,
+                    unconfirmed_full::int as unconfirmed_full_observed,
+                    validation_observed::int as validation_observed,
+                    (confirmed_full and confirmed_full_latency_seconds < 0.5)::int as arr_lt_500ms,
+                    (confirmed_full and confirmed_full_latency_seconds >= 0.5
+                        and confirmed_full_latency_seconds < 1)::int as arr_lt_1s,
+                    (confirmed_full and confirmed_full_latency_seconds >= 1
+                        and confirmed_full_latency_seconds < 2)::int as arr_lt_2s,
+                    (confirmed_full and confirmed_full_latency_seconds >= 2
+                        and confirmed_full_latency_seconds < 4)::int as arr_lt_4s,
+                    (confirmed_full and confirmed_full_latency_seconds >= 4
+                        and confirmed_full_latency_seconds < 8)::int as arr_lt_8s,
+                    (confirmed_full and confirmed_full_latency_seconds >= 8
+                        and confirmed_full_latency_seconds < 30)::int as arr_lt_30s,
+                    (confirmed_full and confirmed_full_latency_seconds >= 30)::int as arr_gte_30s
                 from evidence
             )
             select
@@ -498,11 +631,12 @@ async function insertHourlyRollups(
                 hour_start,
                 sum(opportunity_count)::int,
                 sum(signed_in_window)::int,
+                sum(full_in_window_observed)::int,
                 sum(late_full_only)::int,
                 sum(partial_only)::int,
-                sum(canonical_full_observed)::int,
-                sum(canonical_partial_only_observed)::int,
-                sum(divergent)::int,
+                sum(confirmed_full_observed)::int,
+                sum(unconfirmed_full_observed)::int,
+                sum(validation_observed)::int,
                 sum(arr_lt_500ms)::int,
                 sum(arr_lt_1s)::int,
                 sum(arr_lt_2s)::int,
@@ -517,31 +651,38 @@ async function insertHourlyRollups(
     return distinctCount(res.rows, 'hour_start');
 }
 
-/** Replace complete UTC days by summing the hourly decomposable counters. */
+/**
+ * Replace every UTC day closed by the upper coverage frontier by summing persisted hourly counters.
+ *
+ * Hourly rows are the carry-forward state between sub-day compaction runs. A run commits each covered
+ * hour before any source partition can drop, and runtime config keeps hourly rows for at least two days.
+ * Therefore, when the upper frontier crosses midnight, hours written by earlier runs are still present.
+ * Starting at the day containing firstCoveredHour deliberately includes those rows. On the observer's
+ * first partial day there are no earlier observer-relative facts, so the same sum remains exact.
+ */
 async function replaceDailyRollups(
     db: Db,
     args: { readonly firstCoveredHour: Date; readonly coveredEnd: Date },
 ): Promise<number> {
-    const firstCompleteDay = ceilToDayUtc(args.firstCoveredHour);
-    const lastCompleteDay = new Date(floorToDayUtc(args.coveredEnd).getTime() - MILLIS_PER_DAY);
-    if (firstCompleteDay.getTime() > lastCompleteDay.getTime()) {
+    const firstDayToRebuild = floorToDayUtc(args.firstCoveredHour);
+    const completeDaysEnd = floorToDayUtc(args.coveredEnd);
+    if (firstDayToRebuild.getTime() >= completeDaysEnd.getTime()) {
         return 0;
     }
-    const completeDaysEnd = new Date(lastCompleteDay.getTime() + MILLIS_PER_DAY);
 
     await db
         .delete(validationRollupDaily)
         .where(
             and(
-                gte(validationRollupDaily.dayStart, firstCompleteDay),
+                gte(validationRollupDaily.dayStart, firstDayToRebuild),
                 lt(validationRollupDaily.dayStart, completeDaysEnd),
             ),
         );
     const res = await db.execute(
         sql`insert into validation_rollup_daily (
                 validator_master_key, day_start,
-                opportunity_count, signed_in_window, late_full_only, partial_only,
-                canonical_full_observed, canonical_partial_only_observed, divergent,
+                opportunity_count, signed_in_window, full_in_window_observed, late_full_only, partial_only,
+                confirmed_full_observed, unconfirmed_full_observed, validation_observed,
                 arr_lt_500ms, arr_lt_1s, arr_lt_2s, arr_lt_4s, arr_lt_8s, arr_lt_30s, arr_gte_30s
             )
             select
@@ -549,11 +690,12 @@ async function replaceDailyRollups(
                 to_timestamp(floor(extract(epoch from h.hour_start) / ${DAY_BUCKET_SECONDS}) * ${DAY_BUCKET_SECONDS}) as day_start,
                 sum(h.opportunity_count)::int,
                 sum(h.signed_in_window)::int,
+                sum(h.full_in_window_observed)::int,
                 sum(h.late_full_only)::int,
                 sum(h.partial_only)::int,
-                sum(h.canonical_full_observed)::int,
-                sum(h.canonical_partial_only_observed)::int,
-                sum(h.divergent)::int,
+                sum(h.confirmed_full_observed)::int,
+                sum(h.unconfirmed_full_observed)::int,
+                sum(h.validation_observed)::int,
                 sum(h.arr_lt_500ms)::int,
                 sum(h.arr_lt_1s)::int,
                 sum(h.arr_lt_2s)::int,
@@ -562,7 +704,7 @@ async function replaceDailyRollups(
                 sum(h.arr_lt_30s)::int,
                 sum(h.arr_gte_30s)::int
             from validation_rollup_hourly h
-            where h.hour_start >= ${firstCompleteDay}
+            where h.hour_start >= ${firstDayToRebuild}
                 and h.hour_start < ${completeDaysEnd}
             group by h.validator_master_key, 2
             returning day_start`,
@@ -601,6 +743,7 @@ async function dropExpiredPartitions(
     for (const partition of partitions.slice(0, dropCount)) {
         try {
             await db.transaction(async (savepoint) => {
+                await archiveForkValidations(savepoint, partition.start, validationPartitionEnd(partition.start));
                 await savepoint.execute(sql`drop table ${sql.identifier('public')}.${sql.identifier(partition.name)}`);
             });
             partitionsDropped += 1;
@@ -616,8 +759,71 @@ async function dropExpiredPartitions(
     return { partitionsDropped, partitionsSkippedOnLock, rawFloorLedgerIndex };
 }
 
+/**
+ * Preserve every raw validation at a forked index before its partition is dropped. The source row has
+ * already passed the raw table's full-beats-partial merge. The matching conflict rule makes this copy
+ * idempotent and still promotes an archived partial if a later full reached the raw row before DROP.
+ */
+async function archiveForkValidations(db: Db, fromLedgerIndex: number, toLedgerIndex: number): Promise<void> {
+    await db.execute(sql`
+        insert into ${ledgerForkValidation} (
+            validator_master_key,
+            ledger_index,
+            ledger_hash,
+            status,
+            signing_time,
+            arrival_time
+        )
+        select
+            raw_validation.validator_master_key,
+            raw_validation.ledger_index,
+            raw_validation.ledger_hash,
+            raw_validation.status,
+            raw_validation.signing_time,
+            raw_validation.arrival_time
+        from ${validation} raw_validation
+        where raw_validation.ledger_index >= ${fromLedgerIndex}
+            and raw_validation.ledger_index < ${toLedgerIndex}
+            and exists (
+                select 1
+                from ${ledgerBranch} branch
+                where branch.ledger_index = raw_validation.ledger_index
+                group by branch.ledger_index
+                having count(*) > 1
+            )
+        on conflict (validator_master_key, ledger_index, ledger_hash) do update
+        set
+            status = case
+                when ${ledgerForkValidation.status} = 'full' or excluded.status = 'full' then 'full'
+                else ${ledgerForkValidation.status}
+            end,
+            signing_time = case
+                when ${ledgerForkValidation.status} = 'partial' and excluded.status = 'full'
+                    then excluded.signing_time
+                else ${ledgerForkValidation.signingTime}
+            end,
+            arrival_time = case
+                when ${ledgerForkValidation.status} = 'partial' and excluded.status = 'full'
+                    then excluded.arrival_time
+                else ${ledgerForkValidation.arrivalTime}
+            end
+    `);
+}
+
 // Private row builders and merge rules
 //
+function toConfiguredPublisherRows(configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[]) {
+    if (configuredPublisherMasterKeys.length === 0) {
+        throw new Error('configured publisher rows require at least one publisher');
+    }
+    return sql.join(
+        configuredPublisherMasterKeys.map(
+            (publisherMasterKey) => sql`(${publisherMasterPublicKeyToString(publisherMasterKey)})`,
+        ),
+        sql`, `,
+    );
+}
+
 /** Parse the aligned start ledger index from a partition's `FOR VALUES FROM (...) TO (...)` bound. */
 function partitionStartFromBound(bound: string): number {
     const match = /FROM \('?(-?\d+)'?\)/.exec(bound);
@@ -643,12 +849,6 @@ function ceilToHourUtc(d: Date): Date {
 /** Largest hour-bucket boundary at or before the given instant, epoch-floored to match the SQL side. */
 function floorToHourUtc(d: Date): Date {
     return new Date(Math.floor(d.getTime() / MILLIS_PER_HOUR) * MILLIS_PER_HOUR);
-}
-
-/** Smallest UTC day boundary at or after the given instant. */
-function ceilToDayUtc(d: Date): Date {
-    const floor = floorToDayUtc(d);
-    return floor.getTime() < d.getTime() ? new Date(floor.getTime() + MILLIS_PER_DAY) : floor;
 }
 
 /** Largest UTC day boundary at or before the given instant. */

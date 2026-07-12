@@ -77,48 +77,60 @@ export const nodeState = pgTable(
     ],
 );
 
-// One current coverage row per node (updated in place every crawl) plus a new row per prune event.
-// `oldest_ledger`/`ledger_ranges` define the epoch. `newest_ledger`/`ledger_count`/`last_seen_at`
-// are refreshed in place and carry the liveness signal. The partial unique index enforces one open
-// row per node, the same one-open-row rule `negative_unl` uses.
+// One current coverage row per node, keyed by node_public_key. This is current state, not history:
+// only a direct observation with fully parsed coverage (decideNodeCoverage) inserts or updates it, so
+// every column is a first-hand reading and all four span columns are always present together. A prune
+// (a direct ledger-count decrease) appends a `node_prune_event` instead of superseding this row.
 export const nodeCoverage = pgTable(
     'node_coverage',
     {
         nodePublicKey: text('node_public_key')
-            .notNull()
+            .primaryKey()
             .references(() => node.publicKey),
-        epochStart: timestamp('epoch_start', { withTimezone: true }).notNull(),
-        oldestLedger: bigint('oldest_ledger', { mode: 'number' }),
-        ledgerRanges: integer('ledger_ranges'),
-        newestLedger: bigint('newest_ledger', { mode: 'number' }),
-        ledgerCount: bigint('ledger_count', { mode: 'number' }),
-        lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).notNull(),
-        supersededAt: timestamp('superseded_at', { withTimezone: true }), // null = current row
+        oldestLedger: bigint('oldest_ledger', { mode: 'number' }).notNull(),
+        ledgerRanges: integer('ledger_ranges').notNull(),
+        newestLedger: bigint('newest_ledger', { mode: 'number' }).notNull(),
+        ledgerCount: bigint('ledger_count', { mode: 'number' }).notNull(),
+        lastObservedAt: timestamp('last_observed_at', { withTimezone: true }).notNull(),
     },
     (t) => [
-        primaryKey({ columns: [t.nodePublicKey, t.epochStart] }),
-        uniqueIndex('node_coverage_one_current')
-            .on(t.nodePublicKey)
-            .where(sql`${t.supersededAt} is null`),
-        // Retention prunes closed epochs by superseded_at across every node. Epoch rows are written in
-        // chronological order, so a compact BRIN supports the range cutoff without duplicating the table.
-        index('node_coverage_superseded_brin').using('brin', t.supersededAt),
-        // A row is only ever superseded by a later observation, so a supersede that predates its own
-        // epoch fails loudly here, the same interval backstop `node_connection_session` uses.
-        check('node_coverage_superseded_order', sql`${t.supersededAt} is null or ${t.supersededAt} >= ${t.epochStart}`),
-        // The epoch span is set as a unit: `decideNodeCoverage` only writes `oldest_ledger` and
-        // `ledger_ranges` together (both from a direct, complete reading) or leaves both null until
-        // one arrives, so one-set-one-null is an impossible span. `newest_ledger`/`ledger_count` are
-        // deliberately left out: they are liveness carried straight from the observation with
-        // independent nullability, so a node reporting one without the other is a legitimate shape.
-        check('node_coverage_span_shape', sql`(${t.oldestLedger} is null) = (${t.ledgerRanges} is null)`),
         check(
             'node_coverage_oldest_ledger_safe_positive',
-            sql`${t.oldestLedger} is null or (${t.oldestLedger} > 0 and ${t.oldestLedger} <= ${maxSafeIntegerSql})`,
+            sql`${t.oldestLedger} > 0 and ${t.oldestLedger} <= ${maxSafeIntegerSql}`,
         ),
         check(
             'node_coverage_newest_ledger_safe_positive',
-            sql`${t.newestLedger} is null or (${t.newestLedger} > 0 and ${t.newestLedger} <= ${maxSafeIntegerSql})`,
+            sql`${t.newestLedger} > 0 and ${t.newestLedger} <= ${maxSafeIntegerSql}`,
+        ),
+    ],
+);
+
+// Forever history: one row per direct ledger-count decrease (a prune), keyed by (node, observed_at) so
+// replaying the same crawl stays idempotent. `new_ledger_count < previous_ledger_count` is the defining
+// invariant; `oldest_ledger` is the newly reported oldest and is non-null because a prune decision only
+// ever comes from parsed direct coverage. This rare history is kept forever, never routed through
+// generic retention.
+export const nodePruneEvent = pgTable(
+    'node_prune_event',
+    {
+        nodePublicKey: text('node_public_key')
+            .notNull()
+            .references(() => node.publicKey),
+        observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
+        previousLedgerCount: bigint('previous_ledger_count', { mode: 'number' }).notNull(),
+        newLedgerCount: bigint('new_ledger_count', { mode: 'number' }).notNull(),
+        oldestLedger: bigint('oldest_ledger', { mode: 'number' }).notNull(),
+    },
+    (t) => [
+        primaryKey({ columns: [t.nodePublicKey, t.observedAt] }),
+        check('node_prune_event_count_decrease', sql`${t.newLedgerCount} < ${t.previousLedgerCount}`),
+        check(
+            'node_prune_event_counts_safe_nonneg',
+            sql`${t.previousLedgerCount} >= 0 and ${t.previousLedgerCount} <= ${maxSafeIntegerSql} and ${t.newLedgerCount} >= 0 and ${t.newLedgerCount} <= ${maxSafeIntegerSql}`,
+        ),
+        check(
+            'node_prune_event_oldest_ledger_safe_positive',
+            sql`${t.oldestLedger} > 0 and ${t.oldestLedger} <= ${maxSafeIntegerSql}`,
         ),
     ],
 );

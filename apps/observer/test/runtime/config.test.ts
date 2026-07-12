@@ -56,7 +56,6 @@ describe('config', () => {
         expect(config.rollupHourlyRetentionDays).toBe(7);
         expect(config.rollupDailyRetentionDays).toBe(0);
         expect(config.retentionDays).toBe(90);
-        expect(config.nodeCoverageRetentionDays).toBe(90);
         expect(config.nodePeerListingRetentionDays).toBe(90);
         expect(config.retentionIntervalMs).toBe(86400000);
         expect(config.unlPublishers.map((publisher) => publisher.name)).toEqual(['Ripple', 'XRPLF']);
@@ -336,7 +335,6 @@ describe('config', () => {
             ROLLUP_HOURLY_RETENTION_DAYS: '30',
             ROLLUP_DAILY_RETENTION_DAYS: '365',
             RETENTION_DAYS: '14',
-            NODE_COVERAGE_RETENTION_DAYS: '120',
             NODE_PEER_LISTING_RETENTION_DAYS: '45',
             RETENTION_INTERVAL_MS: '43200000',
         });
@@ -345,7 +343,6 @@ describe('config', () => {
         expect(config.rollupHourlyRetentionDays).toBe(30);
         expect(config.rollupDailyRetentionDays).toBe(365);
         expect(config.retentionDays).toBe(14);
-        expect(config.nodeCoverageRetentionDays).toBe(120);
         expect(config.nodePeerListingRetentionDays).toBe(45);
         expect(config.retentionIntervalMs).toBe(43200000);
     });
@@ -398,10 +395,6 @@ describe('config', () => {
         expect(() => loadConfig({ ...baseEnv, RETENTION_DAYS: '-5' })).toThrow(/Invalid RETENTION_DAYS/);
         // RETENTION_DAYS of 0 is the keep-forever escape hatch, not an error.
         expect(loadConfig({ ...baseEnv, RETENTION_DAYS: '0' }).retentionDays).toBe(0);
-        expect(() => loadConfig({ ...baseEnv, NODE_COVERAGE_RETENTION_DAYS: '-5' })).toThrow(
-            /Invalid NODE_COVERAGE_RETENTION_DAYS/,
-        );
-        expect(loadConfig({ ...baseEnv, NODE_COVERAGE_RETENTION_DAYS: '0' }).nodeCoverageRetentionDays).toBe(0);
         expect(() => loadConfig({ ...baseEnv, NODE_PEER_LISTING_RETENTION_DAYS: '-5' })).toThrow(
             /Invalid NODE_PEER_LISTING_RETENTION_DAYS/,
         );

@@ -158,6 +158,32 @@ describe('createGeoTask', () => {
         expect(calls.loadArgs).toHaveLength(3);
     });
 
+    it('runs the startup retry on the nominal scheduler tick when runOnStart began a few milliseconds later', async () => {
+        const key = nodeKey(9);
+        const schedulerPhaseMs = Date.parse('2026-07-09T12:00:00.000Z');
+        const clock = { ms: schedulerPhaseMs + 5 };
+        const targets: { nodePublicKey: NodePublicKey; ip: string }[] = [];
+        const { store, calls } = makeStore({ targets });
+        const { lookup, ips } = scriptedLookup(() => ({ kind: 'not-found' }));
+        const task = createGeoTask(
+            baseDeps({
+                intervalMs: 3_600_000,
+                now: () => new Date(clock.ms),
+                store,
+                geoLookup: lookup,
+            }),
+        );
+
+        await task.run(ctx()); // runOnStart executes just after the scheduler establishes its timer phase
+        targets.push({ nodePublicKey: key, ip: '9.9.9.9' });
+
+        clock.ms = schedulerPhaseMs + 10 * 60_000;
+        await task.run(ctx());
+
+        expect(calls.loadArgs).toHaveLength(2);
+        expect(ips).toEqual(['9.9.9.9']);
+    });
+
     it('emits load_failed and starts no lookups when target load fails', async () => {
         const { store } = makeStore({ loadFails: true });
         const { lookup, ips } = scriptedLookup(() => ({ kind: 'not-found' }));
