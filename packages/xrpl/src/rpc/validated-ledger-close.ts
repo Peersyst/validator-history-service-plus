@@ -130,18 +130,11 @@ function parseValidatedLedgerClose(
         return invalid('invalid_transactions', 'ledger RPC result must include a transactions array');
     }
 
-    // The validated header carries `parent_hash`, so backfilled branches keep their ancestry for free.
-    // Parsing stays lenient: a missing or malformed parent must not suppress the branch fact this
-    // response corroborates, so it degrades to null and later exact-hash enrichment can fill it.
-    const parsedParent = parseLedgerHash(ledger.parent_hash);
-    const parentHash = Result.isError(parsedParent) ? null : parsedParent.value;
-
     return Result.ok({
         ledgerIndex: parsedIndex.value,
         ledgerHash: topLevelHash.value,
         closeTime,
         txnCount: ledger.transactions.length,
-        parentHash,
     });
 }
 

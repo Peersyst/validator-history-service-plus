@@ -1,6 +1,8 @@
 import { describe, expect, it } from '@jest/globals';
 import {
     Result,
+    parseLedgerIndex,
+    parseValidatorMasterPublicKey,
     type LedgerIndex,
     type NegativeUnlSnapshotObservation,
     type ValidatorMasterPublicKey,
@@ -14,7 +16,11 @@ import {
 import { NegativeUnlRpcError, type NegativeUnlRpcSnapshot } from '@vhs-plus/xrpl';
 import type { AgreedLedgerReader, AgreedLedgerSnapshot } from '../../../src/runtime/agreed-ledger.ts';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
-import { createNegativeUnlTask, type FetchNegativeUnl } from '../../../src/workers/negative-unl/task.ts';
+import {
+    createNegativeUnlTask,
+    type FetchNegativeUnl,
+    type WaitForNegativeUnlRetry,
+} from '../../../src/workers/negative-unl/task.ts';
 import type { NegativeUnlStore, NegativeUnlStoreError } from '../../../src/workers/negative-unl/store.ts';
 import { silentLogger } from '../../support/logger.ts';
 
@@ -23,32 +29,32 @@ const ledgerCloseTime = new Date('2026-07-07T00:00:03.000Z');
 const primaryUrl = 'https://rpc-one.example';
 const secondaryUrl = 'https://rpc-two.example';
 const tertiaryUrl = 'https://rpc-three.example';
-const validatorMasterKey = 'validator-master-key' as ValidatorMasterPublicKey;
-
-const now = (): Date => new Date(observedAt);
+const immediateRetryWait: WaitForNegativeUnlRetry = async () => 'elapsed';
 
 type NegativeUnlRpcReason = ConstructorParameters<typeof NegativeUnlRpcError>[0];
 
 type NegativeUnlFetchStep =
-    | {
-          readonly kind: 'ok';
-          readonly snapshot: NegativeUnlRpcSnapshot;
-          readonly abort?: AbortController;
-      }
-    | {
-          readonly kind: 'error';
-          readonly reason: NegativeUnlRpcReason;
-          readonly abort?: AbortController;
-      };
+    | { readonly kind: 'ok'; readonly snapshot: NegativeUnlRpcSnapshot; readonly abort?: AbortController }
+    | { readonly kind: 'error'; readonly reason: NegativeUnlRpcReason; readonly abort?: AbortController };
 
 class StoreError extends Error {
-    readonly _tag: NegativeUnlStoreError['_tag'];
+    readonly _tag: NegativeUnlStoreError['_tag'] = 'PostgresOperationFailed';
+}
 
-    constructor(tag: NegativeUnlStoreError['_tag'] = 'PostgresOperationFailed') {
-        super(tag);
-        this.name = 'StoreError';
-        this._tag = tag;
+function index(value: number): LedgerIndex {
+    const parsed = parseLedgerIndex(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
     }
+    return parsed.value;
+}
+
+function validatorKey(): ValidatorMasterPublicKey {
+    const parsed = parseValidatorMasterPublicKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
 }
 
 function taskContext(signal = new AbortController().signal) {
@@ -93,15 +99,12 @@ function recorder() {
             return storeResults.shift() ?? Result.ok();
         },
     };
-
     return {
         facts,
         snapshots,
         store,
         writer: { enqueue: (fact: Fact) => facts.push(fact) },
-        failNextStore: (error: NegativeUnlStoreError) => {
-            storeResults.push(Result.err(error));
-        },
+        failNextStore: () => storeResults.push(Result.err(new StoreError())),
     };
 }
 
@@ -130,21 +133,27 @@ function fakeAgreedLedger(initialSnapshot: AgreedLedgerSnapshot | null = agreedL
 function baseDeps(
     r: ReturnType<typeof recorder>,
     fetchNegativeUnl: FetchNegativeUnl,
-    rpcUrls: readonly string[] = [primaryUrl],
-    agreedLedger: AgreedLedgerReader = fakeAgreedLedger().agreedLedger,
-    opts: { readonly graceMs?: number; readonly now?: () => Date } = {},
+    opts: {
+        readonly rpcUrls?: readonly string[];
+        readonly agreedLedger?: AgreedLedgerReader;
+        readonly graceMs?: number;
+        readonly now?: () => Date;
+        readonly waitForRetry?: WaitForNegativeUnlRetry;
+        readonly logger?: Logger;
+    } = {},
 ) {
     return {
-        rpcUrls,
-        checkIntervalMs: 60000,
+        rpcUrls: opts.rpcUrls ?? [primaryUrl],
+        checkIntervalMs: 60_000,
         graceMs: opts.graceMs ?? 0,
-        timeoutMs: 2500,
+        timeoutMs: 2_500,
         writer: r.writer,
         store: r.store,
-        agreedLedger,
-        logger: silentLogger,
-        now: opts.now ?? now,
+        agreedLedger: opts.agreedLedger ?? fakeAgreedLedger().agreedLedger,
+        logger: opts.logger ?? silentLogger,
+        now: opts.now ?? (() => new Date(observedAt)),
         fetchNegativeUnl,
+        waitForRetry: opts.waitForRetry ?? immediateRetryWait,
     };
 }
 
@@ -169,39 +178,21 @@ function scriptedFetch(steps: readonly NegativeUnlFetchStep[]): {
     return { fetchNegativeUnl, calls };
 }
 
-function ledgerIndex(value: number): LedgerIndex {
-    return value as LedgerIndex;
-}
-
 function rpcSnapshot(value: number, entries: NegativeUnlRpcSnapshot['entries'] = [negativeUnlEntry()]) {
-    return {
-        ledgerIndex: ledgerIndex(value),
-        ledgerCloseTime,
-        entries,
-    };
+    return { ledgerIndex: index(value), ledgerCloseTime, entries };
 }
 
 function negativeUnlEntry(): NegativeUnlRpcSnapshot['entries'][number] {
-    return {
-        validatorMasterKey,
-        firstLedgerSequence: ledgerIndex(900),
-    };
+    return { validatorMasterKey: validatorKey(), firstLedgerSequence: index(250) };
 }
 
-function observed(snapshot: NegativeUnlRpcSnapshot): NegativeUnlSnapshotObservation {
-    return {
-        ...snapshot,
-        observedAt: now(),
-    };
+function observed(snapshot: NegativeUnlRpcSnapshot, at: Date = observedAt): NegativeUnlSnapshotObservation {
+    return { ...snapshot, observedAt: new Date(at) };
 }
 
-function refreshSucceeded(
-    snapshot: NegativeUnlRpcSnapshot,
-    subject = primaryUrl,
-    successObservedAt: Date = now(),
-): Fact {
+function refreshSucceeded(snapshot: NegativeUnlRpcSnapshot, subject = primaryUrl, at: Date = observedAt): Fact {
     return makeNegativeUnlRefreshSucceededEvent({
-        observedAt: successObservedAt,
+        observedAt: new Date(at),
         subject,
         ledgerIndex: snapshot.ledgerIndex,
         count: snapshot.entries.length,
@@ -209,643 +200,277 @@ function refreshSucceeded(
 }
 
 describe('createNegativeUnlTask', () => {
-    it('exposes a one-argument worker fetch seam', () => {
-        const argumentCount: 1 = 1 as Parameters<FetchNegativeUnl>['length'];
-
-        expect(argumentCount).toBe(1);
-    });
-
-    it('does not run on start or fetch when no rpc urls are configured', async () => {
+    it('does not run on start or fetch when no RPC URLs are configured', async () => {
         const r = recorder();
         const fetch = scriptedFetch([]);
-        const task = createNegativeUnlTask({
-            ...baseDeps(r, fetch.fetchNegativeUnl, []),
-            rpcUrls: [],
-        });
+        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, { rpcUrls: [] }));
 
         await task.run(taskContext());
 
         expect(task.runOnStart).toBe(false);
-        expect(fetch.calls).toHaveLength(0);
-        expect(r.facts).toEqual([]);
-        expect(r.snapshots).toEqual([]);
-    });
-
-    it('does not fetch when the agreed ledger state has no current agreed ledger', async () => {
-        const r = recorder();
-        const fetch = scriptedFetch([]);
-        const clock = fakeAgreedLedger(null);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger));
-
-        await task.run(taskContext());
-
         expect(fetch.calls).toEqual([]);
         expect(r.facts).toEqual([]);
-        expect(r.snapshots).toEqual([]);
     });
 
-    it('does not fetch before the agreed ledger reaches the NegativeUNL target ledger', async () => {
+    it('does not fetch before the observer agrees on the exact target after a flag ledger', async () => {
         const r = recorder();
         const fetch = scriptedFetch([]);
         const clock = fakeAgreedLedger(agreedLedgerSnapshot(256));
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger));
+        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, { agreedLedger: clock.agreedLedger }));
 
         await task.run(taskContext());
 
         expect(fetch.calls).toEqual([]);
-        expect(r.facts).toEqual([]);
-        expect(r.snapshots).toEqual([]);
     });
 
-    it('waits for grace after the agreed ledger reaches the NegativeUNL target', async () => {
+    it('waits for grace, then requests exactly flag ledger plus one', async () => {
         const r = recorder();
-        const fetch = scriptedFetch([{ kind: 'ok', snapshot: rpcSnapshot(260) }]);
-        const clock = fakeAgreedLedger(agreedLedgerSnapshot(257, observedAt));
+        const snapshot = rpcSnapshot(257);
+        const fetch = scriptedFetch([{ kind: 'ok', snapshot }]);
         let nowMs = observedAt.getTime() + 999;
         const task = createNegativeUnlTask(
-            baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger, {
-                graceMs: 1000,
+            baseDeps(r, fetch.fetchNegativeUnl, {
+                graceMs: 1_000,
                 now: () => new Date(nowMs),
             }),
         );
 
         await task.run(taskContext());
-        nowMs = observedAt.getTime() + 1000;
+        nowMs += 1;
         await task.run(taskContext());
 
-        expect(fetch.calls).toHaveLength(1);
-        expect(r.snapshots).toEqual([{ ...rpcSnapshot(260), observedAt: new Date(observedAt.getTime() + 1000) }]);
-        expect(r.facts).toEqual([
-            refreshSucceeded(rpcSnapshot(260), primaryUrl, new Date(observedAt.getTime() + 1000)),
-        ]);
+        expect(fetch.calls).toEqual([expect.objectContaining({ url: primaryUrl, timeoutMs: 2_500, ledgerIndex: 257 })]);
+        expect(r.snapshots).toEqual([observed(snapshot, new Date(nowMs))]);
     });
 
-    it('does not start grace at the flag ledger before the target ledger is eligible', async () => {
-        const r = recorder();
-        const targetObservedAt = new Date(observedAt.getTime() + 5000);
-        const fetch = scriptedFetch([{ kind: 'ok', snapshot: rpcSnapshot(513) }]);
-        const clock = fakeAgreedLedger(agreedLedgerSnapshot(512, observedAt));
-        let nowMs = observedAt.getTime() + 2000;
-        const task = createNegativeUnlTask(
-            baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger, {
-                graceMs: 1000,
-                now: () => new Date(nowMs),
-            }),
-        );
-
-        await task.run(taskContext());
-        expect(fetch.calls).toHaveLength(0);
-
-        clock.setCurrent(agreedLedgerSnapshot(513, targetObservedAt));
-        nowMs = targetObservedAt.getTime() + 999;
-        await task.run(taskContext());
-        expect(fetch.calls).toHaveLength(0);
-
-        nowMs = targetObservedAt.getTime() + 1000;
-        await task.run(taskContext());
-
-        expect(fetch.calls).toHaveLength(1);
-        expect(r.snapshots).toEqual([{ ...rpcSnapshot(513), observedAt: new Date(nowMs) }]);
-        expect(r.facts).toEqual([refreshSucceeded(rpcSnapshot(513), primaryUrl, new Date(nowMs))]);
-    });
-
-    it('resets grace when a later target arrives before the previous target is due', async () => {
-        const r = recorder();
-        const laterObservedAt = new Date(observedAt.getTime() + 700);
-        const fetch = scriptedFetch([{ kind: 'ok', snapshot: rpcSnapshot(513) }]);
-        const clock = fakeAgreedLedger(agreedLedgerSnapshot(257, observedAt));
-        let nowMs = observedAt.getTime();
-        const task = createNegativeUnlTask(
-            baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger, {
-                graceMs: 1000,
-                now: () => new Date(nowMs),
-            }),
-        );
-
-        await task.run(taskContext());
-        clock.setCurrent(agreedLedgerSnapshot(513, laterObservedAt));
-        nowMs = observedAt.getTime() + 1000;
-        await task.run(taskContext());
-        expect(fetch.calls).toHaveLength(0);
-
-        nowMs = laterObservedAt.getTime() + 1000;
-        await task.run(taskContext());
-
-        expect(fetch.calls).toHaveLength(1);
-        expect(r.snapshots).toEqual([{ ...rpcSnapshot(513), observedAt: new Date(nowMs) }]);
-        expect(r.facts).toEqual([refreshSucceeded(rpcSnapshot(513), primaryUrl, new Date(nowMs))]);
-    });
-
-    it('warns on a failed url and stores a valid response from the pool', async () => {
+    it('accepts the first valid exact-target source and does not query later URLs', async () => {
         const r = recorder();
         const logs = recordingLogger();
-        const snapshot = rpcSnapshot(260);
+        const snapshot = rpcSnapshot(257);
         const fetch = scriptedFetch([
             { kind: 'error', reason: 'negative_unl_rpc_failed' },
             { kind: 'ok', snapshot },
         ]);
-        const task = createNegativeUnlTask({
-            ...baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl, secondaryUrl]),
-            logger: logs.logger,
-        });
-        const ctx = taskContext();
-
-        await task.run(ctx);
-
-        expect(fetch.calls).toEqual([
-            expect.objectContaining({ url: primaryUrl, timeoutMs: 2500, signal: ctx.signal }),
-            expect.objectContaining({ url: secondaryUrl, timeoutMs: 2500, signal: ctx.signal }),
-        ]);
-        expect(logs.warns).toEqual([
-            expect.objectContaining({
-                module: 'negative-unl',
-                data: { url: primaryUrl, reason: 'negative_unl_rpc_failed' },
+        const task = createNegativeUnlTask(
+            baseDeps(r, fetch.fetchNegativeUnl, {
+                rpcUrls: [primaryUrl, secondaryUrl, tertiaryUrl],
+                logger: logs.logger,
             }),
+        );
+
+        await task.run(taskContext());
+
+        expect(fetch.calls.map((call) => [call.url, call.ledgerIndex])).toEqual([
+            [primaryUrl, 257],
+            [secondaryUrl, 257],
         ]);
-        expect(r.facts).toEqual([refreshSucceeded(snapshot, secondaryUrl)]);
         expect(r.snapshots).toEqual([observed(snapshot)]);
+        expect(r.facts).toEqual([refreshSucceeded(snapshot, secondaryUrl)]);
+        expect(logs.warns).toHaveLength(1);
     });
 
-    it('stores a valid response after an invalid response and emits no rejection event', async () => {
+    it('rejects a non-target snapshot from the fetch seam and continues through the pool', async () => {
         const r = recorder();
-        const snapshot = rpcSnapshot(260);
+        const exact = rpcSnapshot(257);
         const fetch = scriptedFetch([
-            { kind: 'error', reason: 'negative_unl_rpc_invalid' },
-            { kind: 'ok', snapshot },
+            { kind: 'ok', snapshot: rpcSnapshot(9_000_000) },
+            { kind: 'ok', snapshot: exact },
         ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl, secondaryUrl]));
+        const task = createNegativeUnlTask(
+            baseDeps(r, fetch.fetchNegativeUnl, { rpcUrls: [primaryUrl, secondaryUrl] }),
+        );
 
         await task.run(taskContext());
 
         expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl, secondaryUrl]);
-        expect(r.snapshots).toEqual([observed(snapshot)]);
-        expect(r.facts).toEqual([refreshSucceeded(snapshot, secondaryUrl)]);
+        expect(r.snapshots).toEqual([observed(exact)]);
+        expect(r.facts).toEqual([refreshSucceeded(exact, secondaryUrl)]);
     });
 
-    it('stores the highest-ledger valid response regardless of URL order', async () => {
+    it('waits five seconds and retries the same exact target once before succeeding', async () => {
         const r = recorder();
-        const first = rpcSnapshot(260);
-        const second = rpcSnapshot(265);
+        const snapshot = rpcSnapshot(257);
         const fetch = scriptedFetch([
-            { kind: 'ok', snapshot: first },
-            { kind: 'ok', snapshot: second },
+            { kind: 'error', reason: 'negative_unl_rpc_failed' },
+            { kind: 'ok', snapshot },
         ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl, secondaryUrl]));
+        const waits: Array<{ readonly delayMs: number; readonly signal: AbortSignal }> = [];
+        const waitForRetry: WaitForNegativeUnlRetry = async (delayMs, opts) => {
+            waits.push({ delayMs, signal: opts.signal });
+            return 'elapsed';
+        };
+        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, { waitForRetry }));
         const ctx = taskContext();
 
         await task.run(ctx);
 
-        expect(fetch.calls).toEqual([
-            expect.objectContaining({ url: primaryUrl, timeoutMs: 2500, signal: ctx.signal }),
-            expect.objectContaining({ url: secondaryUrl, timeoutMs: 2500, signal: ctx.signal }),
-        ]);
-        expect(r.snapshots).toEqual([observed(second)]);
-        expect(r.facts).toEqual([refreshSucceeded(second, secondaryUrl)]);
-    });
-
-    it('does not emit success while the selected snapshot store write is still in flight', async () => {
-        const r = recorder();
-        const snapshot = rpcSnapshot(260);
-        const fetch = scriptedFetch([{ kind: 'ok', snapshot }]);
-        let markStarted: () => void = () => undefined;
-        const started = new Promise<void>((resolve) => {
-            markStarted = resolve;
-        });
-        let releaseStore: () => void = () => undefined;
-        const storeGate = new Promise<void>((resolve) => {
-            releaseStore = resolve;
-        });
-        const store: NegativeUnlStore = {
-            recordNegativeUnlSnapshot: async (stored) => {
-                r.snapshots.push(stored);
-                markStarted();
-                await storeGate;
-                return Result.ok();
-            },
-        };
-        const task = createNegativeUnlTask({
-            ...baseDeps(r, fetch.fetchNegativeUnl),
-            store,
-        });
-
-        const run = task.run(taskContext());
-        await started;
-        expect(r.facts).toEqual([]);
-
-        releaseStore();
-        await run;
+        expect(waits).toEqual([{ delayMs: 5_000, signal: ctx.signal }]);
+        expect(fetch.calls.map((call) => call.ledgerIndex)).toEqual([257, 257]);
+        expect(r.snapshots).toEqual([observed(snapshot)]);
         expect(r.facts).toEqual([refreshSucceeded(snapshot)]);
     });
 
-    it('emits one fetch_failed event when every url has a transport failure', async () => {
+    it('skips the exact target after two failed pool passes and does not retry it again', async () => {
         const r = recorder();
         const fetch = scriptedFetch([
             { kind: 'error', reason: 'negative_unl_rpc_failed' },
             { kind: 'error', reason: 'negative_unl_rpc_failed' },
+            { kind: 'error', reason: 'negative_unl_rpc_failed' },
+            { kind: 'error', reason: 'negative_unl_rpc_failed' },
         ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl, secondaryUrl]));
+        const task = createNegativeUnlTask(
+            baseDeps(r, fetch.fetchNegativeUnl, { rpcUrls: [primaryUrl, secondaryUrl] }),
+        );
 
         await task.run(taskContext());
+        await task.run(taskContext());
 
+        expect(fetch.calls).toHaveLength(4);
         expect(r.snapshots).toEqual([]);
         expect(r.facts).toEqual([
             makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
+                observedAt,
                 subject: null,
-                reason: NegativeUnlReadRejectedReason.fetchFailed,
-                count: 2,
+                reason: NegativeUnlReadRejectedReason.targetUnavailableAfterRetry,
+                ledgerIndex: index(257),
+                count: 4,
             }),
         ]);
     });
 
-    it('retries the same target after transport failure and stores a later success', async () => {
+    it('attributes a skipped target to the last invalid source across both passes', async () => {
         const r = recorder();
-        const snapshot = rpcSnapshot(260);
         const fetch = scriptedFetch([
+            { kind: 'error', reason: 'negative_unl_rpc_invalid' },
             { kind: 'error', reason: 'negative_unl_rpc_failed' },
-            { kind: 'ok', snapshot },
+            { kind: 'error', reason: 'negative_unl_rpc_failed' },
+            { kind: 'error', reason: 'negative_unl_rpc_invalid' },
         ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl));
+        const task = createNegativeUnlTask(
+            baseDeps(r, fetch.fetchNegativeUnl, { rpcUrls: [primaryUrl, secondaryUrl] }),
+        );
 
         await task.run(taskContext());
-        await task.run(taskContext());
 
-        expect(fetch.calls).toHaveLength(2);
-        expect(r.snapshots).toEqual([observed(snapshot)]);
         expect(r.facts).toEqual([
             makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
-                subject: null,
-                reason: NegativeUnlReadRejectedReason.fetchFailed,
-                count: 1,
+                observedAt,
+                subject: secondaryUrl,
+                reason: NegativeUnlReadRejectedReason.targetUnavailableAfterRetry,
+                ledgerIndex: index(257),
+                count: 4,
             }),
-            refreshSucceeded(snapshot),
         ]);
     });
 
-    it('retains an attempted target after transport failure when the agreed ledger state advances', async () => {
+    it('advances to a later flag window after an earlier target is skipped', async () => {
         const r = recorder();
-        const clock = fakeAgreedLedger(agreedLedgerSnapshot(257));
-        const snapshot = rpcSnapshot(260);
+        const later = rpcSnapshot(513);
         const fetch = scriptedFetch([
             { kind: 'error', reason: 'negative_unl_rpc_failed' },
-            { kind: 'ok', snapshot },
+            { kind: 'error', reason: 'negative_unl_rpc_failed' },
+            { kind: 'ok', snapshot: later },
         ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger));
+        const clock = fakeAgreedLedger(agreedLedgerSnapshot(257));
+        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, { agreedLedger: clock.agreedLedger }));
 
         await task.run(taskContext());
         clock.setCurrent(agreedLedgerSnapshot(513));
         await task.run(taskContext());
 
-        expect(fetch.calls).toHaveLength(2);
-        expect(r.snapshots).toEqual([observed(snapshot)]);
-        expect(r.facts).toEqual([
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
-                subject: null,
-                reason: NegativeUnlReadRejectedReason.fetchFailed,
-                count: 1,
-            }),
-            refreshSucceeded(snapshot),
-        ]);
+        expect(fetch.calls.map((call) => call.ledgerIndex)).toEqual([257, 257, 513]);
+        expect(r.snapshots).toEqual([observed(later)]);
     });
 
-    it('retains an attempted target after invalid responses when the agreed ledger state advances', async () => {
+    it('uses only the latest logical target when the agreed ledger is already far ahead', async () => {
         const r = recorder();
-        const clock = fakeAgreedLedger(agreedLedgerSnapshot(257));
-        const snapshot = rpcSnapshot(260);
-        const fetch = scriptedFetch([
-            { kind: 'error', reason: 'negative_unl_rpc_invalid' },
-            { kind: 'ok', snapshot },
-        ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger));
-
-        await task.run(taskContext());
-        clock.setCurrent(agreedLedgerSnapshot(513));
-        await task.run(taskContext());
-
-        expect(fetch.calls).toHaveLength(2);
-        expect(r.snapshots).toEqual([observed(snapshot)]);
-        expect(r.facts).toEqual([
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
-                subject: primaryUrl,
-                reason: NegativeUnlReadRejectedReason.responseInvalid,
-                count: 1,
-            }),
-            refreshSucceeded(snapshot),
-        ]);
-    });
-
-    it('attributes a whole-pool invalid response event to the last invalid answering url', async () => {
-        const r = recorder();
-        const fetch = scriptedFetch([
-            { kind: 'error', reason: 'negative_unl_rpc_invalid' },
-            { kind: 'error', reason: 'negative_unl_rpc_failed' },
-        ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl, secondaryUrl]));
-
-        await task.run(taskContext());
-
-        expect(r.snapshots).toEqual([]);
-        expect(r.facts).toEqual([
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
-                subject: primaryUrl,
-                reason: NegativeUnlReadRejectedReason.responseInvalid,
-                count: 2,
-            }),
-        ]);
-    });
-
-    it('uses the latest reached flag ledger target when the agreed ledger is already far ahead', async () => {
-        const r = recorder();
+        const snapshot = rpcSnapshot(1025);
+        const fetch = scriptedFetch([{ kind: 'ok', snapshot }]);
         const clock = fakeAgreedLedger(agreedLedgerSnapshot(1025));
-        const fetch = scriptedFetch([{ kind: 'ok', snapshot: rpcSnapshot(1024) }]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger));
+        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, { agreedLedger: clock.agreedLedger }));
 
         await task.run(taskContext());
 
-        expect(r.snapshots).toEqual([]);
-        expect(r.facts).toEqual([
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
-                subject: primaryUrl,
-                reason: NegativeUnlReadRejectedReason.staleRead,
-                ledgerIndex: ledgerIndex(1024),
-            }),
-        ]);
-    });
-
-    it('rejects snapshots below the target ledger and emits one stale_read event when none qualify', async () => {
-        const r = recorder();
-        const fetch = scriptedFetch([
-            { kind: 'ok', snapshot: rpcSnapshot(256) },
-            { kind: 'ok', snapshot: rpcSnapshot(255) },
-        ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl, secondaryUrl]));
-
-        await task.run(taskContext());
-
-        expect(r.snapshots).toEqual([]);
-        expect(r.facts).toEqual([
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
-                subject: secondaryUrl,
-                reason: NegativeUnlReadRejectedReason.staleRead,
-                ledgerIndex: ledgerIndex(255),
-            }),
-        ]);
-    });
-
-    it('retries the same target after stale responses and stores a later fresh response', async () => {
-        const r = recorder();
-        const snapshot = rpcSnapshot(260);
-        const fetch = scriptedFetch([
-            { kind: 'ok', snapshot: rpcSnapshot(256) },
-            { kind: 'ok', snapshot },
-        ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl));
-
-        await task.run(taskContext());
-        await task.run(taskContext());
-
-        expect(fetch.calls).toHaveLength(2);
+        expect(fetch.calls.map((call) => call.ledgerIndex)).toEqual([1025]);
         expect(r.snapshots).toEqual([observed(snapshot)]);
-        expect(r.facts).toEqual([
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
-                subject: primaryUrl,
-                reason: NegativeUnlReadRejectedReason.staleRead,
-                ledgerIndex: ledgerIndex(256),
-            }),
-            refreshSucceeded(snapshot),
-        ]);
     });
 
-    it('retains an attempted target after stale responses when the agreed ledger state advances', async () => {
+    it('does not revisit an older handled target when the agreed ledger regresses', async () => {
         const r = recorder();
-        const clock = fakeAgreedLedger(agreedLedgerSnapshot(257));
-        const snapshot = rpcSnapshot(260);
-        const fetch = scriptedFetch([
-            { kind: 'ok', snapshot: rpcSnapshot(256) },
-            { kind: 'ok', snapshot },
-        ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger));
-
-        await task.run(taskContext());
-        clock.setCurrent(agreedLedgerSnapshot(513));
-        await task.run(taskContext());
-
-        expect(fetch.calls).toHaveLength(2);
-        expect(r.snapshots).toEqual([observed(snapshot)]);
-        expect(r.facts).toEqual([
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
-                subject: primaryUrl,
-                reason: NegativeUnlReadRejectedReason.staleRead,
-                ledgerIndex: ledgerIndex(256),
-            }),
-            refreshSucceeded(snapshot),
-        ]);
-    });
-
-    it('emits one stale_read event when stale and failed responses are mixed', async () => {
-        const r = recorder();
-        const fetch = scriptedFetch([
-            { kind: 'error', reason: 'negative_unl_rpc_failed' },
-            { kind: 'ok', snapshot: rpcSnapshot(256) },
-            { kind: 'error', reason: 'negative_unl_rpc_invalid' },
-        ]);
-        const task = createNegativeUnlTask(
-            baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl, secondaryUrl, tertiaryUrl]),
-        );
-
-        await task.run(taskContext());
-
-        expect(r.snapshots).toEqual([]);
-        expect(r.facts).toEqual([
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
-                subject: secondaryUrl,
-                reason: NegativeUnlReadRejectedReason.staleRead,
-                ledgerIndex: ledgerIndex(256),
-            }),
-        ]);
-    });
-
-    it('ignores stale pool responses and stores the highest candidate at or above the target', async () => {
-        const r = recorder();
-        const freshest = rpcSnapshot(260);
-        const fetch = scriptedFetch([
-            { kind: 'ok', snapshot: freshest },
-            { kind: 'ok', snapshot: rpcSnapshot(256) },
-            { kind: 'ok', snapshot: rpcSnapshot(259) },
-        ]);
-        const task = createNegativeUnlTask(
-            baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl, secondaryUrl, tertiaryUrl]),
-        );
-
-        await task.run(taskContext());
-
-        expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl, secondaryUrl, tertiaryUrl]);
-        expect(r.snapshots).toEqual([observed(freshest)]);
-        expect(r.facts).toEqual([refreshSucceeded(freshest)]);
-    });
-
-    it('marks a target complete only after store success', async () => {
-        const r = recorder();
-        const failed = rpcSnapshot(260);
-        const retry = rpcSnapshot(261);
-        const fetch = scriptedFetch([
-            { kind: 'ok', snapshot: failed },
-            { kind: 'ok', snapshot: retry },
-        ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl));
-
-        r.failNextStore(new StoreError());
-        await task.run(taskContext());
-        await task.run(taskContext());
-        await task.run(taskContext());
-
-        expect(fetch.calls).toHaveLength(2);
-        expect(r.snapshots).toEqual([observed(failed), observed(retry)]);
-        expect(r.facts).toEqual([
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
-                subject: primaryUrl,
-                reason: NegativeUnlReadRejectedReason.storeFailed,
-                ledgerIndex: ledgerIndex(260),
-            }),
-            refreshSucceeded(retry),
-        ]);
-    });
-
-    it('retains an attempted target after store failure when the agreed ledger state advances', async () => {
-        const r = recorder();
-        const clock = fakeAgreedLedger(agreedLedgerSnapshot(257));
-        const failed = rpcSnapshot(260);
-        const retry = rpcSnapshot(261);
-        const fetch = scriptedFetch([
-            { kind: 'ok', snapshot: failed },
-            { kind: 'ok', snapshot: retry },
-        ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger));
-
-        r.failNextStore(new StoreError());
-        await task.run(taskContext());
-        clock.setCurrent(agreedLedgerSnapshot(513));
-        await task.run(taskContext());
-
-        expect(fetch.calls).toHaveLength(2);
-        expect(r.snapshots).toEqual([observed(failed), observed(retry)]);
-        expect(r.facts).toEqual([
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: now(),
-                subject: primaryUrl,
-                reason: NegativeUnlReadRejectedReason.storeFailed,
-                ledgerIndex: ledgerIndex(260),
-            }),
-            refreshSucceeded(retry),
-        ]);
-    });
-
-    it('emits success for a store result with no changed-row detail and does not refetch the target', async () => {
-        const r = recorder();
-        const snapshot = rpcSnapshot(260);
+        const snapshot = rpcSnapshot(513);
         const fetch = scriptedFetch([{ kind: 'ok', snapshot }]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl));
+        const clock = fakeAgreedLedger(agreedLedgerSnapshot(513));
+        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, { agreedLedger: clock.agreedLedger }));
 
         await task.run(taskContext());
+        clock.setCurrent(agreedLedgerSnapshot(257));
         await task.run(taskContext());
 
-        expect(fetch.calls).toHaveLength(1);
+        expect(fetch.calls.map((call) => call.ledgerIndex)).toEqual([513]);
         expect(r.snapshots).toEqual([observed(snapshot)]);
-        expect(r.facts).toEqual([refreshSucceeded(snapshot)]);
     });
 
-    it('emits success when a restarted task durably replays the same accepted snapshot', async () => {
-        const r = recorder();
-        const snapshot = rpcSnapshot(260);
-        const fetch = scriptedFetch([
-            { kind: 'ok', snapshot },
-            { kind: 'ok', snapshot },
-        ]);
-        const firstTask = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl));
-        const restartedTask = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl));
-
-        await firstTask.run(taskContext());
-        await restartedTask.run(taskContext());
-
-        expect(fetch.calls).toHaveLength(2);
-        expect(r.snapshots).toEqual([observed(snapshot), observed(snapshot)]);
-        expect(r.facts).toEqual([refreshSucceeded(snapshot), refreshSucceeded(snapshot)]);
-    });
-
-    it('marks target windows covered by a far-future accepted snapshot as complete', async () => {
-        const r = recorder();
-        const clock = fakeAgreedLedger(agreedLedgerSnapshot(257));
-        const highSnapshot = rpcSnapshot(2000);
-        const nextWindowSnapshot = rpcSnapshot(2050);
-        const fetch = scriptedFetch([
-            { kind: 'ok', snapshot: highSnapshot },
-            { kind: 'ok', snapshot: nextWindowSnapshot },
-        ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger));
-
-        await task.run(taskContext());
-        clock.setCurrent(agreedLedgerSnapshot(513));
-        await task.run(taskContext());
-        clock.setCurrent(agreedLedgerSnapshot(1793));
-        await task.run(taskContext());
-        clock.setCurrent(agreedLedgerSnapshot(2049));
-        await task.run(taskContext());
-
-        expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl, primaryUrl]);
-        expect(r.snapshots).toEqual([observed(highSnapshot), observed(nextWindowSnapshot)]);
-        expect(r.facts).toEqual([refreshSucceeded(highSnapshot), refreshSucceeded(nextWindowSnapshot)]);
-    });
-
-    it('does not let an exact flag-ledger snapshot complete the following target window', async () => {
-        const r = recorder();
-        const clock = fakeAgreedLedger(agreedLedgerSnapshot(257));
-        const flagLedgerSnapshot = rpcSnapshot(512);
-        const nextTargetSnapshot = rpcSnapshot(520);
-        const fetch = scriptedFetch([
-            { kind: 'ok', snapshot: flagLedgerSnapshot },
-            { kind: 'ok', snapshot: nextTargetSnapshot },
-        ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl], clock.agreedLedger));
-
-        await task.run(taskContext());
-        clock.setCurrent(agreedLedgerSnapshot(513));
-        await task.run(taskContext());
-
-        expect(fetch.calls).toHaveLength(2);
-        expect(r.snapshots).toEqual([observed(flagLedgerSnapshot), observed(nextTargetSnapshot)]);
-        expect(r.facts).toEqual([refreshSucceeded(flagLedgerSnapshot), refreshSucceeded(nextTargetSnapshot)]);
-    });
-
-    it('stops after an abort during pool iteration and emits nothing after shutdown', async () => {
+    it('cancels during the retry wait without a second fetch or diagnostic', async () => {
         const r = recorder();
         const controller = new AbortController();
-        const fetch = scriptedFetch([
-            { kind: 'error', reason: 'negative_unl_rpc_failed', abort: controller },
-            { kind: 'ok', snapshot: rpcSnapshot(270) },
-        ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, [primaryUrl, secondaryUrl]));
+        const fetch = scriptedFetch([{ kind: 'error', reason: 'negative_unl_rpc_failed' }]);
+        const waitForRetry: WaitForNegativeUnlRetry = async (_delayMs, opts) => {
+            controller.abort();
+            expect(opts.signal).toBe(controller.signal);
+            return 'aborted';
+        };
+        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, { waitForRetry }));
 
         await task.run(taskContext(controller.signal));
 
         expect(fetch.calls).toHaveLength(1);
-        expect(r.snapshots).toEqual([]);
         expect(r.facts).toEqual([]);
+        expect(r.snapshots).toEqual([]);
     });
 
-    it('emits no success when cancellation arrives as the completed store returns', async () => {
+    it('does not mark a target handled until its store write succeeds', async () => {
+        const r = recorder();
+        const snapshot = rpcSnapshot(257);
+        const fetch = scriptedFetch([
+            { kind: 'ok', snapshot },
+            { kind: 'ok', snapshot },
+        ]);
+        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl));
+        r.failNextStore();
+
+        await task.run(taskContext());
+        await task.run(taskContext());
+        await task.run(taskContext());
+
+        expect(fetch.calls).toHaveLength(2);
+        expect(r.snapshots).toEqual([observed(snapshot), observed(snapshot)]);
+        expect(r.facts).toEqual([
+            makeNegativeUnlReadRejectedEvent({
+                observedAt,
+                subject: primaryUrl,
+                reason: NegativeUnlReadRejectedReason.storeFailed,
+                ledgerIndex: index(257),
+            }),
+            refreshSucceeded(snapshot),
+        ]);
+    });
+
+    it('stores an empty exact-target entryNotFound snapshot as a normal read', async () => {
+        const r = recorder();
+        const snapshot = rpcSnapshot(257, []);
+        const fetch = scriptedFetch([{ kind: 'ok', snapshot }]);
+        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl));
+
+        await task.run(taskContext());
+
+        expect(r.snapshots).toEqual([observed(snapshot)]);
+        expect(r.facts).toEqual([refreshSucceeded(snapshot)]);
+    });
+
+    it('emits no success when cancellation arrives as the store returns', async () => {
         const r = recorder();
         const controller = new AbortController();
-        const snapshot = rpcSnapshot(280);
+        const snapshot = rpcSnapshot(257);
         const fetch = scriptedFetch([{ kind: 'ok', snapshot }]);
         const store: NegativeUnlStore = {
             recordNegativeUnlSnapshot: async (stored) => {
@@ -854,26 +479,11 @@ describe('createNegativeUnlTask', () => {
                 return Result.ok();
             },
         };
-        const task = createNegativeUnlTask({
-            ...baseDeps(r, fetch.fetchNegativeUnl),
-            store,
-        });
+        const task = createNegativeUnlTask({ ...baseDeps(r, fetch.fetchNegativeUnl), store });
 
         await task.run(taskContext(controller.signal));
 
         expect(r.snapshots).toEqual([observed(snapshot)]);
         expect(r.facts).toEqual([]);
-    });
-
-    it('stores an empty entryNotFound-shaped snapshot as a normal NegativeUNL read when it meets the target', async () => {
-        const r = recorder();
-        const snapshot = rpcSnapshot(280, []);
-        const fetch = scriptedFetch([{ kind: 'ok', snapshot }]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl));
-
-        await task.run(taskContext());
-
-        expect(r.snapshots).toEqual([observed(snapshot)]);
-        expect(r.facts).toEqual([refreshSucceeded(snapshot)]);
     });
 });

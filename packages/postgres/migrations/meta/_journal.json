@@ -8,13 +8,6 @@
       "when": 1783824758346,
       "tag": "0000_init",
       "breakpoints": true
-    },
-    {
-      "idx": 1,
-      "version": "7",
-      "when": 1783932082852,
-      "tag": "0001_stream_stale_close_reason",
-      "breakpoints": true
     }
   ]
 }

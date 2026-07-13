@@ -1,4 +1,10 @@
-import { Result, parseLedgerIndex, type LedgerIndex, type NegativeUnlEntryObservation } from '@vhs-plus/domain';
+import {
+    Result,
+    ledgerIndexToNumber,
+    parseLedgerIndex,
+    type LedgerIndex,
+    type NegativeUnlEntryObservation,
+} from '@vhs-plus/domain';
 import { validatorMasterKeyFromHex } from '../keys.ts';
 import { rippleTimeToDate } from '../time.ts';
 import {
@@ -39,17 +45,23 @@ export interface NegativeUnlRpcSnapshot {
     readonly entries: readonly NegativeUnlEntryObservation[];
 }
 
-/** Fetch a validated ledger and the NegativeUNL singleton pinned to that same ledger index. */
+/** Exact validated ledger requested for one NegativeUNL snapshot. */
+export interface NegativeUnlRpcArgs extends JsonRpcPostArgs {
+    readonly ledgerIndex: LedgerIndex;
+}
+
+/** Fetch an exact validated ledger and the NegativeUNL singleton pinned to that same ledger index. */
 export async function fetchNegativeUnlRpc(
-    args: JsonRpcPostArgs,
+    args: NegativeUnlRpcArgs,
     requester?: HttpRequester,
 ): Promise<Result<NegativeUnlRpcSnapshot, NegativeUnlRpcError>> {
-    const ledgerResponse = await postNegativeUnlRpc(args, ledgerRequestBody(), requester);
+    const targetLedgerIndex = ledgerIndexToNumber(args.ledgerIndex);
+    const ledgerResponse = await postNegativeUnlRpc(args, ledgerRequestBody(targetLedgerIndex), requester);
     if (Result.isError(ledgerResponse)) {
         return Result.err(ledgerResponse.error);
     }
 
-    const ledger = parseValidatedLedger(ledgerResponse.value);
+    const ledger = parseValidatedLedger(ledgerResponse.value, targetLedgerIndex);
     if (Result.isError(ledger)) {
         return Result.err(ledger.error);
     }
@@ -75,10 +87,10 @@ export async function fetchNegativeUnlRpc(
     });
 }
 
-function ledgerRequestBody(): JsonRpcRequestBody {
+function ledgerRequestBody(ledgerIndex: number): JsonRpcRequestBody {
     return {
         method: 'ledger',
-        params: [{ ledger_index: 'validated', transactions: false, expand: false, accounts: false }],
+        params: [{ ledger_index: ledgerIndex, transactions: false, expand: false, accounts: false }],
     };
 }
 
@@ -103,6 +115,7 @@ async function postNegativeUnlRpc(
 
 function parseValidatedLedger(
     root: Record<string, unknown>,
+    targetLedgerIndex: number,
 ): Result<
     { readonly ledgerIndex: LedgerIndex; readonly ledgerIndexNumber: number; readonly ledgerCloseTime: Date },
     NegativeUnlRpcError
@@ -120,7 +133,7 @@ function parseValidatedLedger(
 
     const validated = validateOptionalValidated(
         result,
-        'ledger RPC answered with unvalidated data for the validated ledger request',
+        'ledger RPC answered with unvalidated data for the exact ledger request',
     );
     if (Result.isError(validated)) {
         return Result.err(validated.error);
@@ -134,6 +147,9 @@ function parseValidatedLedger(
     const ledgerIndex = parseLedgerIndex(ledgerIndexNumber);
     if (Result.isError(ledgerIndex)) {
         return invalid(ledgerIndex.error.message);
+    }
+    if (ledgerIndexNumber !== targetLedgerIndex) {
+        return invalid('ledger RPC answered for a different ledger than the requested index');
     }
 
     const ledger = asRecord(result.ledger);

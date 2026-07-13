@@ -1,4 +1,4 @@
-import { Result, nodePublicKeyToString, type NodeGeoObservation, type NodePublicKey } from '@vhs-plus/domain';
+import { Result, nodePublicKeyToString, type NodePublicKey } from '@vhs-plus/domain';
 import { GeoRefreshRejectedReason, makeGeoRefreshRejectedEvent } from '@vhs-plus/facts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
@@ -142,17 +142,16 @@ async function processGeoTarget(
     const at = deps.now();
     switch (result.kind) {
         case 'found':
-            await recordGeoReading(deps, target, result, at, signal);
-            await markChecked(deps, target, at, signal);
+            await applyLookupResult(deps, target, result.reading, at, signal);
             return;
         case 'not-found':
             // Permanent fact about the IP: stamp the check so the node backs off for the staleness window
             // instead of retrying every tick, and raise no diagnostic.
-            await markChecked(deps, target, at, signal);
+            await applyLookupResult(deps, target, null, at, signal);
             return;
         case 'error':
             // A hard lookup error may mean geo is down for every node, so back off AND raise a diagnostic.
-            await markChecked(deps, target, at, signal);
+            await applyLookupResult(deps, target, null, at, signal);
             if (signal.aborted) {
                 return;
             }
@@ -167,48 +166,37 @@ async function processGeoTarget(
     }
 }
 
-async function recordGeoReading(
+async function applyLookupResult(
     deps: GeoTaskDeps,
     target: GeoTarget,
-    result: Extract<GeoLookupResult, { kind: 'found' }>,
+    reading: Extract<GeoLookupResult, { kind: 'found' }>['reading'] | null,
     at: Date,
     signal: AbortSignal,
 ): Promise<void> {
     if (signal.aborted) {
         return;
     }
-    const observation: NodeGeoObservation = {
+    const applied = await deps.store.applyGeoLookupResult({
         nodePublicKey: target.nodePublicKey,
-        observedAt: at,
-        ip: target.ip,
-        lat: result.reading.lat,
-        lon: result.reading.lon,
-        country: result.reading.country,
-        countryCode: result.reading.countryCode,
-        region: result.reading.region,
-        regionCode: result.reading.regionCode,
-    };
-    const written = await deps.store.recordNodeGeo(observation);
+        expectedIp: target.ip,
+        checkedAt: at,
+        reading,
+    });
     if (signal.aborted) {
         return;
     }
-    if (Result.isError(written)) {
-        emitStoreFailed(deps, target, at, written.error);
-    }
-}
-
-// markGeoChecked runs on every lookup branch (found, not-found, error) so a no-change or failed reading
-// still records its check and backs off. A store failure here is the geo store_failed diagnostic.
-async function markChecked(deps: GeoTaskDeps, target: GeoTarget, at: Date, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) {
+    if (Result.isError(applied)) {
+        emitStoreFailed(deps, target, at, applied.error);
         return;
     }
-    const marked = await deps.store.markGeoChecked({ nodePublicKey: target.nodePublicKey, checkedAt: at });
-    if (signal.aborted) {
-        return;
-    }
-    if (Result.isError(marked)) {
-        emitStoreFailed(deps, target, at, marked.error);
+    if (applied.value.kind === 'stale-target') {
+        deps.logger.debug(
+            {
+                module: 'geo',
+                data: { nodePublicKey: nodePublicKeyToString(target.nodePublicKey), expectedIp: target.ip },
+            },
+            'geo lookup result ignored because node endpoint changed',
+        );
     }
 }
 

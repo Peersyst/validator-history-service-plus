@@ -9,12 +9,7 @@ import {
 } from '@vhs-plus/domain';
 import type { Fact, FactBatch, FactForTable, PersistFactBatch } from '@vhs-plus/facts';
 import type { Logger } from '../../src/runtime/logger.ts';
-import {
-    Writer,
-    WriterDrainError,
-    WriterNotAcceptingError,
-    WriterQueueFullError,
-} from '../../src/writer/writer.ts';
+import { Writer, WriterDrainError, WriterNotAcceptingError, WriterQueueFullError } from '../../src/writer/writer.ts';
 import { silentLogger } from '../support/logger.ts';
 
 const flush = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
@@ -143,7 +138,6 @@ const ledgerBranchFact = (id: number): FactForTable<'ledger_branch'> => ({
         ledgerHash: ledgerHash(id),
         txnCount: id,
         firstCorroboratedAt: observedAt,
-        parentHash: null,
     },
 });
 
@@ -736,9 +730,7 @@ describe('writer', () => {
             await writer.flush();
         }
 
-        const validationCalls = calls.filter(
-            (c): c is RecordedCallFor<'validation'> => c.table === 'validation',
-        );
+        const validationCalls = calls.filter((c): c is RecordedCallFor<'validation'> => c.table === 'validation');
         // Every persisted chunk respects the batchSize bound.
         expect(validationCalls.every((c) => c.facts.length <= 2)).toBe(true);
         // At least one chunk carries more than one fact, proving real chunking rather than one-fact-at-a-time.

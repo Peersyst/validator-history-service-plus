@@ -1,4 +1,4 @@
-import { decideNodeEndpointChange, nodePublicKeyToString, type NodePublicKey } from '@vhs-plus/domain';
+import { decideNodeEndpointChange, type NodePublicKey } from '@vhs-plus/domain';
 import { and, eq, gte, inArray, lt, or, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { nodeEndpoint, nodeEndpointChange } from '../schema/index.ts';
@@ -82,7 +82,12 @@ export async function applyNodeEndpoints(db: Db, rows: readonly NodeEndpointInse
         const current = foldByKey.get(row.nodePublicKey);
         const decision = decideNodeEndpointChange(
             current === undefined ? undefined : { ip: current.ip, peerPort: current.port },
-            { nodePublicKey: row.nodePublicKey as NodePublicKey, observedAt: row.lastSeen, ip: row.ip, peerPort: row.port },
+            {
+                nodePublicKey: row.nodePublicKey as NodePublicKey,
+                observedAt: row.lastSeen,
+                ip: row.ip,
+                peerPort: row.port,
+            },
         );
         switch (decision.kind) {
             case 'initial':
@@ -151,17 +156,6 @@ export async function applyNodeEndpoints(db: Db, rows: readonly NodeEndpointInse
         });
 }
 
-/** Stamp a geo check regardless of whether geo changed, so a no-change reading still backs off for the window. */
-export async function markGeoChecked(
-    db: Db,
-    args: { readonly nodePublicKey: NodePublicKey; readonly checkedAt: Date },
-): Promise<void> {
-    await db
-        .update(nodeEndpoint)
-        .set({ lastGeoCheckAt: args.checkedAt })
-        .where(eq(nodeEndpoint.nodePublicKey, nodePublicKeyToString(args.nodePublicKey)));
-}
-
 // Public reads
 //
 /** Direct, recently-seen nodes to probe. `recencyCutoff = now - recencyMs`. */
@@ -228,7 +222,12 @@ async function assertNodeEndpointChangeReplayOrConflict(db: Db, row: NodeEndpoin
             newPeerPort: nodeEndpointChange.newPeerPort,
         })
         .from(nodeEndpointChange)
-        .where(and(eq(nodeEndpointChange.nodePublicKey, row.nodePublicKey), eq(nodeEndpointChange.changedAt, row.changedAt)))
+        .where(
+            and(
+                eq(nodeEndpointChange.nodePublicKey, row.nodePublicKey),
+                eq(nodeEndpointChange.changedAt, row.changedAt),
+            ),
+        )
         .limit(1);
     const current = existing[0];
     if (

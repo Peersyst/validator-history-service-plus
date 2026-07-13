@@ -942,7 +942,6 @@ describe('streamMessageToFacts', () => {
                 ledgerHash: 'D382A045346FC1BA91E0D7DECFA5B0FA5D6B7B024BEAC2F64931C57014E4F01E',
                 txnCount: 31,
                 // `ledgerClosed` carries no parent hash, so a live close is normalized with a null parent.
-                parentHash: null,
             },
         });
         if (result.kind !== 'close') throw new Error('expected a normalized ledger close');

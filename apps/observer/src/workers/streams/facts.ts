@@ -106,9 +106,6 @@ export function streamLedgerMessageToClose(args: {
             closeTime: rippleTimeToDate(raw.ledgerTime),
             ledgerHash: ledgerHash.value,
             txnCount: raw.txnCount,
-            // `ledgerClosed` frames never carry the parent hash, so a live branch is stored with a null
-            // parent and left for exact-hash RPC enrichment. A missing parent never suppresses the branch.
-            parentHash: null,
         },
     };
 }

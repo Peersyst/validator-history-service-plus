@@ -13,9 +13,6 @@ export const ledgerBranch = pgTable(
         closeTime: timestamp('close_time', { withTimezone: true }).notNull(),
         txnCount: bigint('txn_count', { mode: 'number' }).notNull(),
         firstCorroboratedAt: timestamp('first_corroborated_at', { withTimezone: true }).notNull(),
-        // Parent ledger hash from the header, filled by exact-hash `ledger` RPC enrichment. Null until
-        // ancestry is fetched, so a failed enrichment never suppresses the corroborated branch fact.
-        parentHash: text('parent_hash'),
     },
     (t) => [
         primaryKey({ columns: [t.ledgerIndex, t.ledgerHash] }),
@@ -25,10 +22,6 @@ export const ledgerBranch = pgTable(
             sql`${t.ledgerIndex} > 0 and ${t.ledgerIndex} <= ${maxSafeIntegerSql}`,
         ),
         check('ledger_branch_hash_upper_hex', sql`${t.ledgerHash} ~ '^[0-9A-F]{64}$'`),
-        check(
-            'ledger_branch_parent_hash_upper_hex',
-            sql`${t.parentHash} is null or ${t.parentHash} ~ '^[0-9A-F]{64}$'`,
-        ),
         check('ledger_branch_txn_count_nonneg', sql`${t.txnCount} >= 0`),
     ],
 );

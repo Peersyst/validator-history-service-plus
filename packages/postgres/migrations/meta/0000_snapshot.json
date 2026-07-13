@@ -887,12 +887,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
-        },
-        "parent_hash": {
-          "name": "parent_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -932,10 +926,6 @@
         "ledger_branch_hash_upper_hex": {
           "name": "ledger_branch_hash_upper_hex",
           "value": "\"ledger_branch\".\"ledger_hash\" ~ '^[0-9A-F]{64}$'"
-        },
-        "ledger_branch_parent_hash_upper_hex": {
-          "name": "ledger_branch_parent_hash_upper_hex",
-          "value": "\"ledger_branch\".\"parent_hash\" is null or \"ledger_branch\".\"parent_hash\" ~ '^[0-9A-F]{64}$'"
         },
         "ledger_branch_txn_count_nonneg": {
           "name": "ledger_branch_txn_count_nonneg",
@@ -1540,7 +1530,7 @@
         },
         "node_connection_session_close_reason_check": {
           "name": "node_connection_session_close_reason_check",
-          "value": "\"node_connection_session\".\"close_reason\" is null or \"node_connection_session\".\"close_reason\" in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded')"
+          "value": "\"node_connection_session\".\"close_reason\" is null or \"node_connection_session\".\"close_reason\" in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded', 'stale')"
         }
       },
       "isRLSEnabled": false

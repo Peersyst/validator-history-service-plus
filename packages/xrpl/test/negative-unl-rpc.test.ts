@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from '@jest/globals';
-import { Result, ledgerIndexToNumber } from '@vhs-plus/domain';
+import { Result, ledgerIndexToNumber, parseLedgerIndex, type LedgerIndex } from '@vhs-plus/domain';
 import { validatorMasterKeyFromHex } from '../src/keys.ts';
 import { fetchNegativeUnlRpc, NEGATIVE_UNL_KEYLET_INDEX } from '../src/rpc/negative-unl.ts';
 import type { BoundedHttpResponse, HttpRequester, HttpResponseBody } from '../src/response-body.ts';
@@ -142,8 +142,27 @@ function okNegativeUnlResponse(mutator?: (body: Record<string, unknown>) => void
 
 function fetchWithRoutes(routes: Readonly<Record<string, Route>>) {
     const routed = requesterRouting(routes);
-    const result = fetchNegativeUnlRpc({ url: 'http://rpc.test', timeoutMs: 5000 }, routed.requester);
+    const result = fetchNegativeUnlRpc(
+        { url: 'http://rpc.test', timeoutMs: 5000, ledgerIndex: fixtureLedgerIndex() },
+        routed.requester,
+    );
     return { ...routed, result };
+}
+
+function fixtureLedgerIndex(): LedgerIndex {
+    return ledgerIndex(105433827);
+}
+
+function indexBeforeFixture(): LedgerIndex {
+    return ledgerIndex(105433826);
+}
+
+function ledgerIndex(value: number): LedgerIndex {
+    const parsed = parseLedgerIndex(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
 }
 
 function ledgerResult(body: Record<string, unknown>): Record<string, unknown> {
@@ -242,11 +261,33 @@ describe('fetchNegativeUnlRpc', () => {
         expect(calls.map((call) => call.url)).toEqual(['http://rpc.test', 'http://rpc.test']);
         expect(calls[0]?.body).toEqual({
             method: 'ledger',
-            params: [{ ledger_index: 'validated', transactions: false, expand: false, accounts: false }],
+            params: [{ ledger_index: 105433827, transactions: false, expand: false, accounts: false }],
         });
         expect(calls[1]?.body).toEqual({
             method: 'ledger_entry',
             params: [{ index: NEGATIVE_UNL_KEYLET_INDEX, ledger_index: 105433827 }],
+        });
+    });
+
+    it('rejects a ledger response that does not match the requested exact index before reading the entry', async () => {
+        const routed = requesterRouting({
+            ledger: okLedgerResponse(),
+            ledger_entry: okNegativeUnlResponse(),
+        });
+
+        const result = await fetchNegativeUnlRpc(
+            { url: 'http://rpc.test', timeoutMs: 5_000, ledgerIndex: indexBeforeFixture() },
+            routed.requester,
+        );
+
+        expect(Result.isError(result)).toBe(true);
+        if (Result.isError(result)) {
+            expect(result.error.reason).toBe('negative_unl_rpc_invalid');
+        }
+        expect(routed.calls).toHaveLength(1);
+        expect(routed.calls[0]?.body).toEqual({
+            method: 'ledger',
+            params: [{ ledger_index: 105433826, transactions: false, expand: false, accounts: false }],
         });
     });
 
@@ -587,7 +628,12 @@ describe('fetchNegativeUnlRpc', () => {
         });
 
         const result = await fetchNegativeUnlRpc(
-            { url: 'http://rpc.test', timeoutMs: 5000, signal: controller.signal },
+            {
+                url: 'http://rpc.test',
+                timeoutMs: 5000,
+                ledgerIndex: fixtureLedgerIndex(),
+                signal: controller.signal,
+            },
             routed.requester,
         );
 

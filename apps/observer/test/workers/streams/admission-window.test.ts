@@ -92,6 +92,8 @@ function gateAdmits(ledgerIndex: number, agreedLedgerIndex: number, hotWindowLed
     quorum.report('N1' as NodePublicKey, {
         ledgerIndex: parsedIndex.value,
         ledgerHash: parsedHash.value,
+        closeTime: new Date('2026-07-01T00:00:00.000Z'),
+        txnCount: 1,
         observedAt: new Date('2026-07-01T00:00:00.000Z'),
     });
     return quorum.admitValidation(ledgerIndex) === 'admitted';

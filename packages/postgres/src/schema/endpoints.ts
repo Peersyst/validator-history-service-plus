@@ -7,8 +7,9 @@ import { node } from './nodes.ts';
 // the observer could not contact it. `ip`/`port` and `last_seen` are connection context owned by the
 // crawl path; `last_geo_check_at` is owned by the geo worker. The two writers must never clobber each
 // other's columns: the crawl upsert sets ip/port/last_seen (and resets last_geo_check_at only on an IP
-// change), the geo worker stamps last_geo_check_at only. `port` is the peer port that answered /crawl
-// (2459 or 51235), never a stream WebSocket port. Current-only and never pruned.
+// change), the geo worker stamps last_geo_check_at only when the current IP still matches its lookup
+// target, atomically with any geo changelog write. `port` is the peer port that answered /crawl (2459
+// or 51235), never a stream WebSocket port. Current-only and never pruned.
 export const nodeEndpoint = pgTable(
     'node_endpoint',
     {
@@ -22,7 +23,6 @@ export const nodeEndpoint = pgTable(
     },
     (t) => [check('node_endpoint_port_range', sql`${t.port} between 1 and 65535`)],
 );
-
 // Forever history: one row per real direct endpoint move (a changed IP or peer port), keyed by
 // (node, changed_at) so replaying the same crawl stays idempotent. Initial discovery and unchanged
 // refreshes append nothing (decideNodeEndpointChange). The previous and new endpoint must differ, and

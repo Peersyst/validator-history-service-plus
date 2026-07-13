@@ -238,7 +238,6 @@ describeDb('observer store', () => {
             closeTime: new Date('2026-01-01T00:00:01.000Z'),
             txnCount: 3,
             firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-            parentHash: null,
         };
 
         await store.persistFactBatch({ table: 'ledger_branch', facts: [ledgerFact(payload)] });
@@ -256,7 +255,6 @@ describeDb('observer store', () => {
             closeTime: new Date('2026-01-01T00:00:01.000Z'),
             txnCount: 3,
             firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-            parentHash: null,
         };
 
         const result = await store.ledgerBackfill.recordCorroboratedLedgerBranches([branch]);
@@ -264,36 +262,6 @@ describeDb('observer store', () => {
         expect(Result.isOk(result)).toBe(true);
         expect(await h.db.select().from(ledger)).toHaveLength(1);
         expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
-    });
-
-    it('exposes Result-safe parent-enrichment read and fill seams', async () => {
-        const key = { ledgerIndex: ledgerIndex(10), ledgerHash: ledgerHash('A'.repeat(64)) };
-        await store.ledgerBackfill.recordCorroboratedLedgerBranches([
-            {
-                ...key,
-                closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                txnCount: 3,
-                firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-                parentHash: null,
-            },
-        ]);
-
-        const page = await store.ledgerBackfill.loadBranchesMissingParentHash({ after: null, through: null, limit: 100 });
-        expect(Result.isOk(page)).toBe(true);
-        if (Result.isOk(page)) {
-            expect(page.value.keys).toEqual([key]);
-        }
-
-        const fill = await store.ledgerBackfill.fillLedgerBranchParentHash({
-            key,
-            parentHash: ledgerHash('C'.repeat(64)),
-            observedAt: new Date('2026-01-01T01:00:00.000Z'),
-        });
-        expect(Result.isOk(fill)).toBe(true);
-        if (Result.isOk(fill)) {
-            expect(fill.value).toBe('filled');
-        }
-        expect(firstRow(await h.db.select().from(ledgerBranch)).parentHash).toBe('C'.repeat(64));
     });
 
     it('persists validation facts and creates validator anchors', async () => {
@@ -800,27 +768,22 @@ describeDb('observer store', () => {
         expect(firstRow(changeRows)).toMatchObject({ previousIp: '1.1.1.1', newIp: '2.2.2.2' });
     });
 
-    it('geo store wraps unexpected recordNodeGeo failures in a tagged error', async () => {
+    it('geo store wraps unexpected applyGeoLookupResult failures in a tagged error', async () => {
         const broken = createPostgresStore(h.connectionString);
         await broken.close();
 
-        const recorded = await broken.geo.recordNodeGeo({
+        const recorded = await broken.geo.applyGeoLookupResult({
             nodePublicKey: nodeKeyBytes(10),
-            observedAt: new Date('2026-06-01T00:00:00.000Z'),
-            ip: '1.1.1.1',
-            lat: 1,
-            lon: 2,
-            country: 'US',
-            countryCode: 'US',
-            region: 'OR',
-            regionCode: 'OR',
+            expectedIp: '1.1.1.1',
+            checkedAt: new Date('2026-06-01T00:00:00.000Z'),
+            reading: null,
         });
 
         expect(Result.isError(recorded)).toBe(true);
         if (!Result.isError(recorded)) {
             throw new Error('expected geo record to fail');
         }
-        expect(recorded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'recordNodeGeo' });
+        expect(recorded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'applyGeoLookupResult' });
     });
 
     it('probe store wraps unexpected loadProbeTargets failures in a tagged error', async () => {

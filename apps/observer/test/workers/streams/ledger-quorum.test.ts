@@ -15,7 +15,13 @@ function report(ledgerIndex: number, ledgerHash = 'A'.repeat(64), observedAt = n
     if (Result.isError(parsedHash)) {
         throw parsedHash.error;
     }
-    return { ledgerIndex: parsedIndex.value, ledgerHash: parsedHash.value, observedAt };
+    return {
+        ledgerIndex: parsedIndex.value,
+        ledgerHash: parsedHash.value,
+        closeTime: new Date('2026-07-01T00:00:00.000Z'),
+        txnCount: 1,
+        observedAt,
+    };
 }
 
 describe('ledger quorum', () => {
@@ -39,6 +45,16 @@ describe('ledger quorum', () => {
             expect(quorum.report(node('N1'), report(100))).toBe(false);
             expect(quorum.report(node('N2'), report(100))).toBe(true);
             expect(quorum.report(node('N2'), report(100))).toBe(false);
+        });
+
+        it('does not combine matching hashes with different retained metadata', () => {
+            const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
+            const first = report(100);
+            const second = { ...report(100), txnCount: 2 };
+
+            expect(quorum.report(node('N1'), first)).toBe(false);
+            expect(quorum.report(node('N2'), second)).toBe(false);
+            expect(quorum.report(node('N3'), first)).toBe(true);
         });
 
         it('replaces a node vote when that node changes hash at the same index', () => {

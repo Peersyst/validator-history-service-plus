@@ -23,11 +23,17 @@ import {
 import { makeProbeRejectedEvent, ProbeRejectedReason } from '@vhs-plus/facts';
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { probePartitionDdl, probePartitionName, probePartitionStart, retainedRawLowerBound } from '../probe-partitioning.ts';
+import {
+    probePartitionDdl,
+    probePartitionName,
+    probePartitionStart,
+    retainedRawLowerBound,
+} from '../probe-partitioning.ts';
 import {
     node,
     nodeConnectionSession,
     nodeCoverage,
+    nodeEndpoint,
     nodeGeo,
     nodeProbe,
     nodePruneEvent,
@@ -54,6 +60,17 @@ export interface OpenedNodeConnectionSession {
     readonly sessionId: NodeConnectionSessionId;
     readonly supersededSessionId: NodeConnectionSessionId | null;
 }
+
+/** Input for atomically applying one GeoIP lookup result to the endpoint that was looked up. */
+export interface ApplyNodeGeoLookupResultArgs {
+    readonly nodePublicKey: NodePublicKey;
+    readonly expectedIp: string;
+    readonly checkedAt: Date;
+    readonly reading: Omit<NodeGeoObservation, 'nodePublicKey' | 'observedAt' | 'ip'> | null;
+}
+
+/** Whether a GeoIP result was applied or its endpoint target had already changed. */
+export type ApplyNodeGeoLookupResult = { readonly kind: 'applied' } | { readonly kind: 'stale-target' };
 
 // Persistence projections
 //
@@ -207,20 +224,43 @@ export async function recordNodeObservations(
 }
 
 /**
- * Record one node geo reading. In one transaction: anchor the identity (FK backstop, a probe/stream can
- * see a node before a crawl retry persists it), read the node's latest geo row, apply
- * {@link decideNodeGeoChange}, and append only when it is a change (no latest, IP change, or geo change).
- * `markGeoChecked` is a separate call so a no-change reading still stamps its check.
+ * Apply one GeoIP lookup result only while the node's current endpoint still has the looked-up IP. The
+ * guarded endpoint stamp and an optional changed `node_geo` row share one transaction, so an IP move
+ * makes the result a no-op and a failed geo write rolls the stamp back for retry.
  */
-export async function recordNodeGeo(db: Db, observation: NodeGeoObservation): Promise<void> {
-    await db.transaction(async (tx) => {
-        await insertNodeIdentities(
-            tx,
-            toNodeAnchors([{ nodePublicKey: observation.nodePublicKey, observedAt: observation.observedAt }]),
-        );
-        const latest = await loadLatestNodeGeo(tx, nodePublicKeyToString(observation.nodePublicKey));
-        if (!decideNodeGeoChange(latest, observation).append) return;
-        await appendNodeGeo(tx, [toNodeGeoRow(observation)]);
+export async function applyNodeGeoLookupResult(
+    db: Db,
+    args: ApplyNodeGeoLookupResultArgs,
+): Promise<ApplyNodeGeoLookupResult> {
+    return db.transaction(async (tx) => {
+        const stamped = await tx
+            .update(nodeEndpoint)
+            .set({ lastGeoCheckAt: args.checkedAt })
+            .where(
+                and(
+                    eq(nodeEndpoint.nodePublicKey, nodePublicKeyToString(args.nodePublicKey)),
+                    eq(nodeEndpoint.ip, args.expectedIp),
+                ),
+            )
+            .returning({ nodePublicKey: nodeEndpoint.nodePublicKey });
+        if (stamped.length === 0) {
+            return { kind: 'stale-target' };
+        }
+        if (args.reading === null) {
+            return { kind: 'applied' };
+        }
+
+        const observation: NodeGeoObservation = {
+            nodePublicKey: args.nodePublicKey,
+            observedAt: args.checkedAt,
+            ip: args.expectedIp,
+            ...args.reading,
+        };
+        const latest = await loadLatestNodeGeo(tx, nodePublicKeyToString(args.nodePublicKey));
+        if (decideNodeGeoChange(latest, observation).append) {
+            await appendNodeGeo(tx, [toNodeGeoRow(observation)]);
+        }
+        return { kind: 'applied' };
     });
 }
 

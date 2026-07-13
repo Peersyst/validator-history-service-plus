@@ -16,12 +16,10 @@ import {
     AmendmentRefreshRejectedReason,
     GeoRefreshRejectedReason,
     IdentityIngestionEventReason,
-    LedgerParentConflictReason,
     NegativeUnlReadRejectedReason,
     ProbeRejectedReason,
     ValidationRejectedReason,
     identityIngestionRejection,
-    ledgerParentConflict,
     validationRetentionRejection,
     makeBackpressureEvent,
     makeAmendmentRefreshSucceededEvent,
@@ -174,13 +172,11 @@ describe('fact', () => {
                 closeTime: new Date('2026-06-25T00:00:00.000Z'),
                 txnCount: 3,
                 firstCorroboratedAt,
-                parentHash: null,
             },
         };
 
         expect(shapeByTable[fact.table]).toBe('changelog');
         expect(fact.payload.firstCorroboratedAt).toBe(firstCorroboratedAt);
-        expect(fact.payload.parentHash).toBeNull();
     });
 
     it('node_probe facts are sample-shaped envelopes narrowed to NodeProbeObservation by their table', () => {
@@ -315,24 +311,6 @@ describe('fact', () => {
         expect(fact.payload).toEqual(payload);
     });
 
-    it('builds a fixed ledger parent-conflict event keyed by index#hash with a stable reason', () => {
-        const observedAt = new Date('2026-06-26T00:00:00.000Z');
-        const event = ledgerParentConflict({
-            observedAt,
-            ledgerIndex: ledgerIndex(105433827),
-            ledgerHash: ledgerHash(canonicalLedgerHash),
-        });
-
-        expect(event).toEqual({
-            observedAt,
-            kind: 'ledger_parent_conflict',
-            subject: `105433827#${canonicalLedgerHash}`,
-            ledgerIndex: ledgerIndex(105433827),
-            reason: LedgerParentConflictReason.differentParentHash,
-        });
-        expect(LedgerParentConflictReason.differentParentHash).toBe('different_parent_hash');
-    });
-
     it('builds UNL refresh success events as sample facts with the accepted entry count', () => {
         const observedAt = new Date('2026-06-26T00:00:00.000Z');
 
@@ -425,6 +403,10 @@ describe('fact', () => {
             ledgerIndex: index,
             count: 4,
         });
+    });
+
+    it('exposes a stable terminal reason for an exact NegativeUNL target skipped after retry', () => {
+        expect(NegativeUnlReadRejectedReason.targetUnavailableAfterRetry).toBe('target_unavailable_after_retry');
     });
 
     it('normalizes null and absent NegativeUNL ledger indexes like collector event row projection', () => {

@@ -229,7 +229,7 @@ describe('message dispatch', () => {
         const [ledgerBranch] = h.facts.filter((f) => f.table === 'ledger_branch');
         // The live corroborated branch is enqueued immediately with a null parent; enrichment fills it later.
         expect(ledgerBranch).toMatchObject({
-            payload: { firstCorroboratedAt: new Date(h.clock.ms), parentHash: null },
+            payload: { firstCorroboratedAt: new Date(h.clock.ms) },
         });
         expect(health().ledgerStreamLastMsg).not.toBeNull();
         expect(health().validationsStreamLastMsg).toBeNull();

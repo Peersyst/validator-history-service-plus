@@ -10,8 +10,8 @@ const migrationsDirectory = join(packageDirectory, 'migrations');
 
 // The complete physical catalog after the fact-model-hardening merge: 34 tables plus 3 views. The
 // baseline is a single regenerated fresh-only migration, so every table must appear as a CREATE TABLE
-// and every view as a CREATE VIEW. Later schema changes land as additive migrations on top of the
-// frozen baseline, because an applied migration's hash must never change under a live database.
+// and every view as a CREATE VIEW. This preproduction baseline is intentionally squashed before a
+// clean database start, so its SQL and metadata must remain the only migration artifacts.
 const expectedTables = [
     'validation',
     'validator',
@@ -85,17 +85,13 @@ const nodePeerListingCurrentViewDefinition =
     'CREATE VIEW "public"."node_peer_listing_current" AS (select "source_node_public_key", "listed_node_public_key", "epoch_start", "last_seen_at" from "node_peer_listing" where "node_peer_listing"."superseded_at" is null);';
 
 describe('Drizzle schema loader', () => {
-    it('keeps the frozen baseline plus additive migrations and their metadata', () => {
+    it('keeps one squashed fresh-only baseline and its metadata', () => {
         expect(
             readdirSync(migrationsDirectory)
                 .filter((entry) => entry.endsWith('.sql'))
                 .sort(),
-        ).toEqual(['0000_init.sql', '0001_stream_stale_close_reason.sql']);
-        expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual([
-            '0000_snapshot.json',
-            '0001_snapshot.json',
-            '_journal.json',
-        ]);
+        ).toEqual(['0000_init.sql']);
+        expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual(['0000_snapshot.json', '_journal.json']);
 
         const baseline = readFileSync(join(migrationsDirectory, '0000_init.sql'), 'utf8');
 
@@ -131,9 +127,7 @@ describe('Drizzle schema loader', () => {
             'CONSTRAINT "amendment_vote_validator_master_key_flag_ledger_index_pk" PRIMARY KEY("validator_master_key","flag_ledger_index")',
         );
         expect(baseline).toContain('CREATE TABLE "amendment_vote_entry" (');
-        expect(baseline).toContain(
-            'REFERENCES "public"."amendment_vote"("validator_master_key","flag_ledger_index")',
-        );
+        expect(baseline).toContain('REFERENCES "public"."amendment_vote"("validator_master_key","flag_ledger_index")');
         expect(baseline).not.toContain('amendment_vote_one_per_flag');
         expect(baseline).not.toContain('"vote" boolean');
 
@@ -153,9 +147,8 @@ describe('Drizzle schema loader', () => {
         expect(baseline).toContain('validation_rollup_hourly_classification_consistent');
         expect(baseline).toContain('validation_rollup_daily_classification_consistent');
 
-        // Packet 07: nullable parent_hash on ledger_branch with the uppercase-hex backstop.
-        expect(baseline).toContain('"parent_hash" text');
-        expect(baseline).toContain('ledger_branch_parent_hash_upper_hex');
+        expect(baseline).not.toContain('"parent_hash" text');
+        expect(baseline).not.toContain('ledger_branch_parent_hash_upper_hex');
 
         // Packet 08: negative_unl drops disabled_from_time but keeps disabled_to_time and lifecycle.
         expect(baseline).not.toContain('disabled_from_time');
@@ -174,14 +167,8 @@ describe('Drizzle schema loader', () => {
         expect(baseline).toContain('"enabled" boolean NOT NULL');
         expect(baseline).not.toContain('"supported" boolean');
 
-        // The stale close reason arrived as an additive migration: the frozen baseline keeps the old
-        // vocabulary and 0001 widens the check constraint in place.
-        const staleMigration = readFileSync(
-            join(migrationsDirectory, '0001_stream_stale_close_reason.sql'),
-            'utf8',
-        );
-        expect(staleMigration).toContain('DROP CONSTRAINT "node_connection_session_close_reason_check"');
-        expect(staleMigration).toContain(
+        // The stale close reason is part of the single fresh-only baseline after the preproduction squash.
+        expect(baseline).toContain(
             "in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded', 'stale')",
         );
 
@@ -189,10 +176,7 @@ describe('Drizzle schema loader', () => {
         expect(journal).toMatchObject({
             version: '7',
             dialect: 'postgresql',
-            entries: [
-                { idx: 0, version: '7', tag: '0000_init', breakpoints: true },
-                { idx: 1, version: '7', tag: '0001_stream_stale_close_reason', breakpoints: true },
-            ],
+            entries: [{ idx: 0, version: '7', tag: '0000_init', breakpoints: true }],
         });
         const baselineSnapshot: unknown = JSON.parse(
             readFileSync(join(migrationsDirectory, 'meta/0000_snapshot.json'), 'utf8'),
@@ -288,7 +272,7 @@ describe('Drizzle schema loader', () => {
             expect(migrationSql).toContain('CREATE VIEW "public"."ledger_fork"');
             expect(migrationSql).not.toContain('CREATE TABLE "ledger" (');
             expect(migrationSql).toContain('"last_observed_at" timestamp with time zone NOT NULL');
-            expect(migrationSql).toContain('"parent_hash" text');
+            expect(migrationSql).not.toContain('"parent_hash" text');
             expect(migrationSql).toContain('"raw_floor_ledger_index" bigint DEFAULT 0 NOT NULL');
             expect(migrationSql).toContain('validation_retention_state_singleton');
             expect(migrationSql).not.toContain('"signed_full" integer NOT NULL');

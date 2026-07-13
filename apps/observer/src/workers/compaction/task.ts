@@ -67,12 +67,6 @@ export function createCompactionTask(deps: CompactionTaskDeps): ScheduledTask {
 }
 
 async function runCompaction(deps: CompactionTaskDeps, ctx: TaskContext): Promise<void> {
-    // Parent enrichment runs first but is fenced by its own try/catch so a failed or slow enrichment
-    // never suppresses validation compaction, probe compaction, or the raw-partition deletion policy.
-    await runParentEnrichment(deps, ctx);
-    if (ctx.signal.aborted) {
-        return;
-    }
     // The two steps are independent: each catches and logs its own failure and never blocks the next, so
     // a validation-compaction failure cannot starve probe compaction. The next tick retries.
     await runValidationCompaction(deps, ctx);
@@ -82,35 +76,6 @@ async function runCompaction(deps: CompactionTaskDeps, ctx: TaskContext): Promis
         return;
     }
     await runProbeCompaction(deps, ctx);
-}
-
-async function runParentEnrichment(deps: CompactionTaskDeps, ctx: TaskContext): Promise<void> {
-    try {
-        const summary = await deps.ledgerBackfill.enrichMissingParentHashes(ctx.signal);
-        // Steady-state ticks attempt nothing, so stay silent then and reserve a log for real activity.
-        // The service already logs its own load failures and per-source rejections.
-        if (summary.attempted > 0) {
-            ctx.logger.info(
-                {
-                    module: 'compaction',
-                    data: {
-                        kind: summary.kind,
-                        attempted: summary.attempted,
-                        filled: summary.filled,
-                        cycleComplete: summary.cycleComplete,
-                    },
-                },
-                'ledger parent enrichment complete',
-            );
-        }
-    } catch (error: unknown) {
-        // Swallow so the rest of the compaction tick proceeds. Parent enrichment is best-effort and
-        // must never gate validation rollups, probe compaction, or raw partition deletion.
-        ctx.logger.error(
-            { module: 'compaction', err: error, data: { step: 'parent-enrichment' } },
-            'ledger parent enrichment failed',
-        );
-    }
 }
 
 async function runValidationCompaction(deps: CompactionTaskDeps, ctx: TaskContext): Promise<void> {

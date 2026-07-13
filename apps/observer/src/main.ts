@@ -89,20 +89,6 @@ async function main(): Promise<void> {
                     throw result.error;
                 }
             },
-            loadBranchesMissingParentHash: async (args) => {
-                const result = await store.ledgerBackfill.loadBranchesMissingParentHash(args);
-                if (Result.isError(result)) {
-                    throw result.error;
-                }
-                return result.value;
-            },
-            fillLedgerBranchParentHash: async (args) => {
-                const result = await store.ledgerBackfill.fillLedgerBranchParentHash(args);
-                if (Result.isError(result)) {
-                    throw result.error;
-                }
-                return result.value;
-            },
         },
         logger,
         now,

@@ -15,18 +15,14 @@ describe('ledger persistence schema', () => {
             'close_time',
             'txn_count',
             'first_corroborated_at',
-            'parent_hash',
         ]);
         expect(config.checks.map((constraint) => constraint.name)).toEqual(
             expect.arrayContaining([
                 'ledger_branch_ledger_index_safe_positive',
                 'ledger_branch_hash_upper_hex',
-                'ledger_branch_parent_hash_upper_hex',
                 'ledger_branch_txn_count_nonneg',
             ]),
         );
-        const parentHash = config.columns.find((column) => column.name === 'parent_hash');
-        expect(parentHash?.notNull).toBe(false);
     });
 
     it('exposes one index-grain summary view and one branch-grain fork view', () => {

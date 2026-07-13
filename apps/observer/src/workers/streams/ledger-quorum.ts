@@ -7,8 +7,8 @@ import {
 } from '@vhs-plus/domain';
 
 // The index and hash have deliberately different trust rules. The index keeps the existing progress
-// order statistic, including one-source startup progress. A hash always needs
-// max(2, ceil(activeReporters * QUORUM_FRACTION)) independent node votes before persistence.
+// order statistic, including one-source startup progress. A complete retained ledger tuple always
+// needs max(2, ceil(activeReporters * QUORUM_FRACTION)) independent node votes before persistence.
 const QUORUM_FRACTION = 0.1;
 
 // A lone node reporting a `ledgerClosed` this far past the agreed ledger index is worth signalling once
@@ -30,21 +30,23 @@ export const VALIDATION_AHEAD_SLACK_LEDGERS = 16;
 export interface LedgerReport {
     readonly ledgerIndex: LedgerIndex;
     readonly ledgerHash: LedgerHash;
+    readonly closeTime: Date;
+    readonly txnCount: number;
     readonly observedAt: Date;
 }
 
 /**
  * The ledger quorum: the observer's chain-head trust policy. Index progress may initialize from one
- * source and then self-heals through the active-set order statistic. Exact hashes always require the
- * independent-source threshold before persistence. It also gates validation facts around the agreed
+ * source and then self-heals through the active-set order statistic. Complete retained ledger tuples
+ * always require the independent-source threshold before persistence. It also gates validation facts around the agreed
  * index and flags a lone node reporting far past it. Observer-relative: this is what this observer's
  * connections reported, not global network truth.
  */
 export interface LedgerQuorum {
     /**
-     * Record one node vote for an index/hash pair and recompute index progress. Returns true when this
-     * branch reaches the hash threshold and its fact should be offered to the writer, including a retry
-     * after explicit queue rejection.
+     * Record one node vote for a complete ledger branch tuple and recompute index progress. Returns true
+     * when the tuple reaches the source threshold and its fact should be offered to the writer, including
+     * a retry after explicit queue rejection.
      */
     report(node: NodePublicKey, report: LedgerReport): boolean;
     /** Read the retained first threshold-crossing time after `report` returns true. */
@@ -94,13 +96,13 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
     // value here, recomputed after every update, so a value installed while a liar dominated a tiny
     // startup quorum self-heals as more connections report. Entries are evicted when a connection is torn
     // down so a stale report cannot keep corroborating.
-    const latestReportsByNode = new Map<NodePublicKey, { readonly ledgerIndex: number; readonly ledgerHash: string }>();
-    const hashVotesByLedgerIndex = new Map<
+    const latestReportsByNode = new Map<NodePublicKey, { readonly ledgerIndex: number; readonly branchKey: string }>();
+    const branchVotesByLedgerIndex = new Map<
         number,
         {
             readonly byNode: Map<NodePublicKey, string>;
             readonly emittedHashes: Set<string>;
-            readonly firstCorroboratedAtByHash: Map<string, Date>;
+            readonly firstCorroboratedAtByBranch: Map<string, Date>;
         }
     >();
     let agreedLedgerIndex: number | null = null;
@@ -137,9 +139,9 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
         }
         const oldest = agreedLedgerIndex - hotWindowLedgers;
         const newest = agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS;
-        for (const ledgerIndex of hashVotesByLedgerIndex.keys()) {
+        for (const ledgerIndex of branchVotesByLedgerIndex.keys()) {
             if (ledgerIndex < oldest || ledgerIndex > newest) {
-                hashVotesByLedgerIndex.delete(ledgerIndex);
+                branchVotesByLedgerIndex.delete(ledgerIndex);
             }
         }
     }
@@ -152,7 +154,8 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
         report(node, report) {
             const ledgerIndex = ledgerIndexToNumber(report.ledgerIndex);
             const ledgerHash = ledgerHashToString(report.ledgerHash);
-            latestReportsByNode.set(node, { ledgerIndex, ledgerHash });
+            const branchKey = ledgerReportKey(report);
+            latestReportsByNode.set(node, { ledgerIndex, branchKey });
             recompute();
             pruneHashVotes();
             if (
@@ -162,42 +165,43 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
             ) {
                 return false;
             }
-            let votes = hashVotesByLedgerIndex.get(ledgerIndex);
+            let votes = branchVotesByLedgerIndex.get(ledgerIndex);
             if (votes === undefined) {
-                votes = { byNode: new Map(), emittedHashes: new Set(), firstCorroboratedAtByHash: new Map() };
-                hashVotesByLedgerIndex.set(ledgerIndex, votes);
+                votes = { byNode: new Map(), emittedHashes: new Set(), firstCorroboratedAtByBranch: new Map() };
+                branchVotesByLedgerIndex.set(ledgerIndex, votes);
             }
             // A first far-ahead report is kept only as that node's latest report, not in the bounded
             // per-index window. If corroboration later moves the agreed index to it, rebuild those current
             // votes here so the first reporter still counts without retaining arbitrary far indexes.
             for (const [reportingNode, latest] of latestReportsByNode) {
                 if (latest.ledgerIndex === ledgerIndex) {
-                    votes.byNode.set(reportingNode, latest.ledgerHash);
+                    votes.byNode.set(reportingNode, latest.branchKey);
                 }
             }
-            votes.byNode.set(node, ledgerHash);
+            votes.byNode.set(node, branchKey);
             if (votes.emittedHashes.has(ledgerHash)) {
                 return false;
             }
             let matchingVotes = 0;
-            for (const votedHash of votes.byNode.values()) {
-                if (votedHash === ledgerHash) {
+            for (const votedBranch of votes.byNode.values()) {
+                if (votedBranch === branchKey) {
                     matchingVotes += 1;
                 }
             }
             if (matchingVotes < hashThreshold()) {
                 return false;
             }
-            if (!votes.firstCorroboratedAtByHash.has(ledgerHash)) {
-                votes.firstCorroboratedAtByHash.set(ledgerHash, new Date(report.observedAt.getTime()));
+            if (!votes.firstCorroboratedAtByBranch.has(branchKey)) {
+                votes.firstCorroboratedAtByBranch.set(branchKey, new Date(report.observedAt.getTime()));
             }
             votes.emittedHashes.add(ledgerHash);
             return true;
         },
         firstCorroboratedAt(report) {
             const ledgerIndex = ledgerIndexToNumber(report.ledgerIndex);
-            const ledgerHash = ledgerHashToString(report.ledgerHash);
-            const observedAt = hashVotesByLedgerIndex.get(ledgerIndex)?.firstCorroboratedAtByHash.get(ledgerHash);
+            const observedAt = branchVotesByLedgerIndex
+                .get(ledgerIndex)
+                ?.firstCorroboratedAtByBranch.get(ledgerReportKey(report));
             if (observedAt === undefined) {
                 throw new Error('ledger branch has no corroboration timestamp');
             }
@@ -206,18 +210,18 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
         retryCorroboration(report) {
             const ledgerIndex = ledgerIndexToNumber(report.ledgerIndex);
             const ledgerHash = ledgerHashToString(report.ledgerHash);
-            hashVotesByLedgerIndex.get(ledgerIndex)?.emittedHashes.delete(ledgerHash);
+            branchVotesByLedgerIndex.get(ledgerIndex)?.emittedHashes.delete(ledgerHash);
         },
         evict(node) {
             latestReportsByNode.delete(node);
-            for (const [ledgerIndex, votes] of hashVotesByLedgerIndex) {
+            for (const [ledgerIndex, votes] of branchVotesByLedgerIndex) {
                 votes.byNode.delete(node);
                 if (
                     votes.byNode.size === 0 &&
                     votes.emittedHashes.size === 0 &&
-                    votes.firstCorroboratedAtByHash.size === 0
+                    votes.firstCorroboratedAtByBranch.size === 0
                 ) {
-                    hashVotesByLedgerIndex.delete(ledgerIndex);
+                    branchVotesByLedgerIndex.delete(ledgerIndex);
                 }
             }
             recompute();
@@ -225,7 +229,7 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
         },
         clear() {
             latestReportsByNode.clear();
-            hashVotesByLedgerIndex.clear();
+            branchVotesByLedgerIndex.clear();
             agreedLedgerIndex = null;
         },
         agreedLedgerIndex() {
@@ -268,4 +272,8 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
             return true;
         },
     };
+}
+
+function ledgerReportKey(report: LedgerReport): string {
+    return `${ledgerHashToString(report.ledgerHash)}\0${report.closeTime.getTime()}\0${report.txnCount}`;
 }

@@ -14,13 +14,7 @@ import {
     type CompactionSummary,
     type ProbeCompactionSummary,
 } from '../../../src/workers/compaction/task.ts';
-import type {
-    LedgerBackfillResult,
-    LedgerBackfillService,
-    ParentEnrichmentSummary,
-} from '../../../src/workers/ledger-backfill/service.ts';
-
-const idleEnrichment: ParentEnrichmentSummary = { kind: 'idle', attempted: 0, filled: 0, cycleComplete: true };
+import type { LedgerBackfillResult, LedgerBackfillService } from '../../../src/workers/ledger-backfill/service.ts';
 
 const ctxLoggerName = 'compaction';
 
@@ -175,7 +169,7 @@ function taskDeps(
 }
 
 function fixedBackfill(result: LedgerBackfillResult): LedgerBackfillService {
-    return { backfillLedgerIndexes: async () => result, enrichMissingParentHashes: async () => idleEnrichment };
+    return { backfillLedgerIndexes: async () => result };
 }
 
 function recordingBackfill(result: LedgerBackfillResult): {
@@ -190,20 +184,6 @@ function recordingBackfill(result: LedgerBackfillResult): {
                 calls.push({ indexes, signal });
                 return result;
             },
-            enrichMissingParentHashes: async () => idleEnrichment,
-        },
-    };
-}
-
-function orderedBackfill(
-    order: string[],
-    opts: { readonly enrich?: () => Promise<ParentEnrichmentSummary> } = {},
-): LedgerBackfillService {
-    return {
-        backfillLedgerIndexes: async () => ({ kind: 'completed', indexesRequested: 0, branchesRecorded: 0 }),
-        enrichMissingParentHashes: async () => {
-            order.push('enrichment');
-            return opts.enrich ? opts.enrich() : idleEnrichment;
         },
     };
 }
@@ -441,68 +421,6 @@ describe('createCompactionTask', () => {
             expect.objectContaining({
                 level: 'warn',
                 message: 'validation compaction still requires ledger backfill after retry',
-            }),
-        );
-    });
-
-    it('runs parent enrichment before validation and probe compaction', async () => {
-        const order: string[] = [];
-        const store: CompactionStore = {
-            runValidationCompaction: async () => {
-                order.push('validation');
-                return Result.ok(validationSummary());
-            },
-            runProbeCompaction: async () => {
-                order.push('probe');
-                return Result.ok(probeSummary());
-            },
-        };
-        const backfill = orderedBackfill(order);
-
-        await createCompactionTask(taskDeps(store, backfill)).run(makeCtx(recordingLogger().logger));
-
-        expect(order).toEqual(['enrichment', 'validation', 'probe']);
-    });
-
-    it('continues validation and probe compaction when parent enrichment throws', async () => {
-        const r = recorder({ validation: Result.ok(validationSummary()) });
-        const logs = recordingLogger();
-        const backfill = orderedBackfill([], {
-            enrich: async () => {
-                throw new Error('enrichment blew up');
-            },
-        });
-
-        await createCompactionTask(taskDeps(r.store, backfill)).run(makeCtx(logs.logger));
-
-        // A failed enrichment must not suppress validation or probe compaction.
-        expect(r.validationCalls).toHaveLength(1);
-        expect(r.probeCalls).toHaveLength(1);
-        expect(logs.logs).toContainEqual(
-            expect.objectContaining({ level: 'error', message: 'ledger parent enrichment failed' }),
-        );
-    });
-
-    it('logs an info line when parent enrichment attempted work', async () => {
-        const r = recorder({ validation: Result.ok(validationSummary()) });
-        const logs = recordingLogger();
-        const backfill: LedgerBackfillService = {
-            backfillLedgerIndexes: async () => ({ kind: 'completed', indexesRequested: 0, branchesRecorded: 0 }),
-            enrichMissingParentHashes: async () => ({
-                kind: 'attempted',
-                attempted: 4,
-                filled: 3,
-                cycleComplete: false,
-            }),
-        };
-
-        await createCompactionTask(taskDeps(r.store, backfill)).run(makeCtx(logs.logger));
-
-        expect(logs.logs).toContainEqual(
-            expect.objectContaining({
-                level: 'info',
-                message: 'ledger parent enrichment complete',
-                fields: expect.objectContaining({ data: expect.objectContaining({ attempted: 4, filled: 3 }) }),
             }),
         );
     });

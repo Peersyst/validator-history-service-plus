@@ -134,7 +134,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
     }
 
     /**
-     * Ledger messages update index progress and cast one node vote for their index/hash branch. Index
+     * Ledger messages update index progress and cast one node vote for their complete retained tuple. Index
      * progress can start from one source, while a ledger close is enqueued only on the transition where
      * its hash reaches quorum. The agreed ledger state uses the stricter clock-safe index view.
      */
@@ -164,7 +164,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
         }
 
         // A normalized ledger close passed network-id and hash validation. Only then does this node's
-        // report count toward index progress and hash quorum. The far-future
+        // report count toward index progress and branch quorum. The far-future
         // signal is checked before the report overwrites the node's prior entry; the agreed index read
         // here is still the pre-report value the warn line quotes. A network-id or hash rejection produces
         // only a diagnostic and returned above.
@@ -184,6 +184,8 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
         const ledgerReport = {
             ledgerIndex: conversion.close.ledgerIndex,
             ledgerHash: conversion.close.ledgerHash,
+            closeTime: conversion.close.closeTime,
+            txnCount: conversion.close.txnCount,
             observedAt: arrivalTime,
         };
         const branchCorroborated = deps.ledgerQuorum.report(node, ledgerReport);

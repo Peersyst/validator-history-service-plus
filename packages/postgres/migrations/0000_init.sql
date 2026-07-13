@@ -128,11 +128,9 @@ CREATE TABLE "ledger_branch" (
 	"close_time" timestamp with time zone NOT NULL,
 	"txn_count" bigint NOT NULL,
 	"first_corroborated_at" timestamp with time zone NOT NULL,
-	"parent_hash" text,
 	CONSTRAINT "ledger_branch_ledger_index_ledger_hash_pk" PRIMARY KEY("ledger_index","ledger_hash"),
 	CONSTRAINT "ledger_branch_ledger_index_safe_positive" CHECK ("ledger_branch"."ledger_index" > 0 and "ledger_branch"."ledger_index" <= 9007199254740991),
 	CONSTRAINT "ledger_branch_hash_upper_hex" CHECK ("ledger_branch"."ledger_hash" ~ '^[0-9A-F]{64}$'),
-	CONSTRAINT "ledger_branch_parent_hash_upper_hex" CHECK ("ledger_branch"."parent_hash" is null or "ledger_branch"."parent_hash" ~ '^[0-9A-F]{64}$'),
 	CONSTRAINT "ledger_branch_txn_count_nonneg" CHECK ("ledger_branch"."txn_count" >= 0)
 );
 --> statement-breakpoint
@@ -206,7 +204,7 @@ CREATE TABLE "node_connection_session" (
 	"close_code" integer,
 	CONSTRAINT "node_connection_session_interval_order" CHECK ("node_connection_session"."closed_at" is null or "node_connection_session"."closed_at" >= "node_connection_session"."opened_at"),
 	CONSTRAINT "node_connection_session_close_lifecycle" CHECK (("node_connection_session"."closed_at" is null and "node_connection_session"."close_reason" is null and "node_connection_session"."close_code" is null) or ("node_connection_session"."closed_at" is not null and "node_connection_session"."close_reason" is not null)),
-	CONSTRAINT "node_connection_session_close_reason_check" CHECK ("node_connection_session"."close_reason" is null or "node_connection_session"."close_reason" in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded'))
+	CONSTRAINT "node_connection_session_close_reason_check" CHECK ("node_connection_session"."close_reason" is null or "node_connection_session"."close_reason" in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded', 'stale'))
 );
 --> statement-breakpoint
 CREATE TABLE "node_coverage" (

@@ -10,7 +10,7 @@ import {
     loadValidationRawFloor,
 } from '../src/repositories/validation-retention.ts';
 import { VALIDATION_PARTITION_LEDGERS } from '../src/partitioning.ts';
-import type { Db } from '../src/db.ts';
+import { createDb, type Db } from '../src/db.ts';
 import {
     ledgerBranch,
     ledgerForkValidation,
@@ -535,6 +535,33 @@ describeDb('validation compaction', () => {
         expect(result.missingLedgerIndexes).toHaveLength(100);
         expect(result.missingLedgerIndexes[0]).toBe(101);
         expect(result.missingLedgerIndexes.at(-1)).toBe(200);
+    });
+
+    it('finds exact gaps across a huge sparse span without enumerating the numerical range', async () => {
+        const activeStart = 1_000_000_000;
+        const db = h.db;
+        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
+        await ensureValidationPartition(db, 100);
+        await ensureValidationPartition(db, activeStart);
+
+        const boundedRuntime = createDb(h.connectionString, { pool: { queryTimeoutMillis: 1_000 } });
+        try {
+            const result = await runValidationCompactionRepository(boundedRuntime.db, {
+                hotWindowLedgers: 0,
+                configuredPublisherMasterKeys: [PUBLISHER_A],
+            });
+
+            expect(result.kind).toBe('ledger_backfill_required');
+            if (result.kind !== 'ledger_backfill_required') {
+                throw new Error('expected bounded ledger gaps');
+            }
+            expect(result.missingLedgerIndexCount).toBe(999_999_899);
+            expect(result.missingLedgerIndexes).toHaveLength(100);
+            expect(result.missingLedgerIndexes[0]).toBe(101);
+            expect(result.missingLedgerIndexes.at(-1)).toBe(200);
+        } finally {
+            await boundedRuntime.close();
+        }
     });
 
     it('withholds drops without requesting backfill when the oldest complete partition has no lower anchor', async () => {

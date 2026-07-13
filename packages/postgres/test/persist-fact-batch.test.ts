@@ -82,7 +82,6 @@ const ledgerFact = (): FactForTable<'ledger_branch'> => ({
         closeTime: observedAt,
         txnCount: 3,
         firstCorroboratedAt: new Date('2026-06-26T00:00:02.000Z'),
-        parentHash: null,
     },
 });
 
@@ -324,9 +323,7 @@ describeDb('persist fact batch', () => {
         expect(firstRow(headers).flagLedgerIndex).toBe(256);
         const entries = await h.db.select().from(amendmentVoteEntry);
         expect(entries).toHaveLength(1);
-        expect(firstRow(entries).amendmentId).toBe(
-            '0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF',
-        );
+        expect(firstRow(entries).amendmentId).toBe('0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF');
     });
 
     it('routes observer_status facts to the heartbeat write path', async () => {

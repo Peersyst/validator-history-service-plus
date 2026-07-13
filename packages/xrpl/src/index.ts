@@ -22,6 +22,7 @@ export {
     fetchNegativeUnlRpc,
     NegativeUnlRpcError,
     NEGATIVE_UNL_KEYLET_INDEX,
+    type NegativeUnlRpcArgs,
     type NegativeUnlRpcSnapshot,
 } from './rpc/negative-unl.ts';
 export { fetchFeatureRpc, FeatureRpcError } from './rpc/feature.ts';
@@ -31,13 +32,6 @@ export {
     type ValidatedLedgerCloseRpcArgs,
     type ValidatedLedgerCloseRpcReason,
 } from './rpc/validated-ledger-close.ts';
-export {
-    fetchLedgerParentRpc,
-    LedgerParentRpcError,
-    type LedgerParent,
-    type LedgerParentRpcArgs,
-    type LedgerParentRpcReason,
-} from './rpc/ledger-parent.ts';
 export { collectPublicRpcResponses } from './rpc/rpc.ts';
 export type { PublicRpcEndpointFetch, PublicRpcResponseAttempt, PublicRpcResponseCollection } from './rpc/rpc.ts';
 export { fetchAndParseValidatorList } from './validator-list.ts';

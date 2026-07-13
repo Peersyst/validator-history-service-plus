@@ -260,16 +260,34 @@ async function findMissingLedgerIndexes(
     }
     const lowerLedgerIndex = Math.min(...anchors);
     const res = await db.execute(sql`
-        select
-            candidate.ledger_index::float8 as ledger_index,
-            count(*) over ()::float8 as total
-        from generate_series(${lowerLedgerIndex}::bigint, ${activeStart - 1}::bigint) candidate(ledger_index)
-        left join (
-            select distinct ledger_index
+        with corroborated as (
+            select ledger_index
             from public.ledger_branch
-        ) corroborated on corroborated.ledger_index = candidate.ledger_index
-        where corroborated.ledger_index is null
-        order by candidate.ledger_index
+            where ledger_index >= ${lowerLedgerIndex}
+                and ledger_index < ${activeStart}
+            group by ledger_index
+        ), boundaries as (
+            select ledger_index
+            from corroborated
+            union all
+            select ${activeStart}::bigint
+        ), candidate_gaps as (
+            select
+                lag(ledger_index, 1, ${lowerLedgerIndex - 1}::bigint)
+                    over (order by ledger_index) + 1 as gap_start,
+                ledger_index - 1 as gap_end
+            from boundaries
+        ), gaps as (
+            select gap_start, gap_end
+            from candidate_gaps
+            where gap_start <= gap_end
+        )
+        select
+            gap_start::float8 as gap_start,
+            gap_end::float8 as gap_end,
+            sum(gap_end - gap_start + 1) over ()::float8 as total
+        from gaps
+        order by gap_start
         limit ${MAX_REPORTED_MISSING_LEDGER_INDEXES}
     `);
     if (res.rows.length === 0) {
@@ -279,24 +297,44 @@ async function findMissingLedgerIndexes(
     const indexes: LedgerIndex[] = [];
     let total: number | null = null;
     for (const row of res.rows) {
-        if (typeof row !== 'object' || row === null || !('ledger_index' in row) || !('total' in row)) {
-            throw new Error('corroborated ledger gap query returned an invalid row');
+        if (
+            typeof row !== 'object' ||
+            row === null ||
+            !('gap_start' in row) ||
+            !('gap_end' in row) ||
+            !('total' in row)
+        ) {
+            throw new Error('corroborated ledger gap-range query returned an invalid row');
         }
-        const ledgerIndexResult = parseLedgerIndex(row.ledger_index);
-        if (Result.isError(ledgerIndexResult)) {
-            throw new Error('corroborated ledger gap query returned an invalid ledger index');
+        const gapStartResult = parseLedgerIndex(row.gap_start);
+        const gapEndResult = parseLedgerIndex(row.gap_end);
+        if (Result.isError(gapStartResult) || Result.isError(gapEndResult)) {
+            throw new Error('corroborated ledger gap-range query returned an invalid range');
+        }
+        if (gapEndResult.value < gapStartResult.value) {
+            throw new Error('corroborated ledger gap-range query returned a reversed range');
         }
         if (typeof row.total !== 'number' || !Number.isSafeInteger(row.total) || row.total <= 0) {
-            throw new Error('corroborated ledger gap query returned an invalid total');
+            throw new Error('corroborated ledger gap-range query returned an invalid total');
         }
         if (total !== null && total !== row.total) {
-            throw new Error('corroborated ledger gap query returned inconsistent totals');
+            throw new Error('corroborated ledger gap-range query returned inconsistent totals');
         }
         total = row.total;
-        indexes.push(ledgerIndexResult.value);
+        for (
+            let ledgerIndexNumber: number = gapStartResult.value;
+            ledgerIndexNumber <= gapEndResult.value && indexes.length < MAX_REPORTED_MISSING_LEDGER_INDEXES;
+            ledgerIndexNumber += 1
+        ) {
+            const ledgerIndexResult = parseLedgerIndex(ledgerIndexNumber);
+            if (Result.isError(ledgerIndexResult)) {
+                throw new Error('corroborated ledger gap range contained an invalid ledger index');
+            }
+            indexes.push(ledgerIndexResult.value);
+        }
     }
     if (total === null) {
-        throw new Error('corroborated ledger gap query returned rows without a total');
+        throw new Error('corroborated ledger gap-range query returned rows without a total');
     }
     return { kind: 'missing', total, indexes };
 }

@@ -15,7 +15,6 @@ import {
     type AmendmentFeatureObservation,
     type AmendmentFeatureSnapshotObservation,
     type CrawlRunId,
-    type LedgerHash,
     type LedgerIndex,
     type NegativeUnlSnapshotObservation,
     type PublisherMasterPublicKey,
@@ -160,17 +159,6 @@ function ledgerHash(value: string) {
         throw result.error;
     }
     return result.value;
-}
-
-function missingParentBranch(index: number, hash: string) {
-    return {
-        ledgerIndex: ledgerIndex(index),
-        ledgerHash: ledgerHash(hash),
-        closeTime: new Date('2026-01-01T00:00:01.000Z'),
-        txnCount: 1,
-        firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-        parentHash: null as LedgerHash | null,
-    };
 }
 
 function serverVersion(value: string) {
@@ -602,7 +590,6 @@ describeDb('repositories', () => {
                 ledgerHash: ledgerHash('A'.repeat(64)),
                 txnCount: 3,
                 firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
-                parentHash: null,
             };
             await ledgers.recordCorroboratedLedgerBranches(h.db, [branch]);
             await ledgers.recordCorroboratedLedgerBranches(h.db, [
@@ -615,7 +602,6 @@ describeDb('repositories', () => {
 
             const persisted = firstRow(await h.db.select().from(ledgerBranch));
             expect(persisted.txnCount).toBe(3);
-            expect(persisted.parentHash).toBeNull();
             expect(persisted.firstCorroboratedAt.toISOString()).toBe('2026-01-01T00:00:02.000Z');
             expect(await h.db.select().from(ledger)).toEqual([
                 expect.objectContaining({
@@ -636,7 +622,6 @@ describeDb('repositories', () => {
                 ledgerHash: ledgerHash('A'.repeat(64)),
                 txnCount: 3,
                 firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
-                parentHash: null,
             };
 
             await ledgers.recordCorroboratedLedgerBranches(h.db, [
@@ -668,7 +653,6 @@ describeDb('repositories', () => {
                         ledgerHash: ledgerHash('A'.repeat(64)),
                         txnCount: 3,
                         firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-                        parentHash: null,
                     },
                     {
                         ledgerIndex: ledgerIndex(numericIndex),
@@ -676,7 +660,6 @@ describeDb('repositories', () => {
                         ledgerHash: ledgerHash('B'.repeat(64)),
                         txnCount: 4,
                         firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
-                        parentHash: null,
                     },
                 ];
                 await ledgers.recordCorroboratedLedgerBranches(h.db, reverse ? branches.reverse() : branches);
@@ -722,7 +705,6 @@ describeDb('repositories', () => {
                 ledgerHash: ledgerHash('A'.repeat(64)),
                 txnCount: 3,
                 firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-                parentHash: null,
             };
             const branchB = {
                 ledgerIndex: ledgerIndex(5),
@@ -730,7 +712,6 @@ describeDb('repositories', () => {
                 ledgerHash: ledgerHash('B'.repeat(64)),
                 txnCount: 4,
                 firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
-                parentHash: null,
             };
 
             await Promise.all([
@@ -756,7 +737,6 @@ describeDb('repositories', () => {
                 ledgerHash: ledgerHash('A'.repeat(64)),
                 txnCount: 3,
                 firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
-                parentHash: null,
             };
 
             await Promise.all([
@@ -778,7 +758,6 @@ describeDb('repositories', () => {
                 ledgerHash: ledgerHash('A'.repeat(64)),
                 txnCount: 3,
                 firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-                parentHash: null,
             };
             const invalid = {
                 ledgerIndex: ledgerIndex(5),
@@ -786,272 +765,12 @@ describeDb('repositories', () => {
                 ledgerHash: ledgerHash('B'.repeat(64)),
                 txnCount: -1,
                 firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
-                parentHash: null,
             };
 
             await expectRejectsWithCode(ledgers.recordCorroboratedLedgerBranches(h.db, [valid, invalid]), '23514');
 
             expect(await h.db.select().from(ledgerBranch)).toHaveLength(0);
             expect(await h.db.select().from(ledger)).toHaveLength(0);
-        });
-
-        it('rejects a non-null parent hash that is not canonical uppercase 64-hex', async () => {
-            await expectRejectsWithCode(
-                ledgers.recordCorroboratedLedgerBranches(h.db, [
-                    {
-                        ledgerIndex: ledgerIndex(5),
-                        closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                        ledgerHash: ledgerHash('A'.repeat(64)),
-                        txnCount: 3,
-                        firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-                        parentHash: 'not-a-canonical-hash' as unknown as LedgerHash,
-                    },
-                ]),
-                '23514',
-            );
-            expect(await h.db.select().from(ledgerBranch)).toHaveLength(0);
-        });
-
-        it('inserts a backfilled branch with its parsed parent immediately', async () => {
-            await ledgers.recordCorroboratedLedgerBranches(h.db, [
-                {
-                    ledgerIndex: ledgerIndex(7),
-                    closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                    ledgerHash: ledgerHash('A'.repeat(64)),
-                    txnCount: 3,
-                    firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-                    parentHash: ledgerHash('C'.repeat(64)),
-                },
-            ]);
-
-            expect(firstRow(await h.db.select().from(ledgerBranch)).parentHash).toBe('C'.repeat(64));
-        });
-
-        it('records a conflicting historical parent while preserving first branch evidence', async () => {
-            const branch = {
-                ledgerIndex: ledgerIndex(7),
-                closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                ledgerHash: ledgerHash('A'.repeat(64)),
-                txnCount: 3,
-                firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
-                parentHash: ledgerHash('C'.repeat(64)),
-            };
-            await ledgers.recordCorroboratedLedgerBranches(h.db, [branch]);
-            await ledgers.recordCorroboratedLedgerBranches(h.db, [
-                { ...branch, firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z') },
-            ]);
-            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
-
-            await ledgers.recordCorroboratedLedgerBranches(h.db, [
-                {
-                    ...branch,
-                    closeTime: new Date('2026-01-01T00:00:09.000Z'),
-                    txnCount: 99,
-                    firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z'),
-                    parentHash: ledgerHash('D'.repeat(64)),
-                },
-            ]);
-
-            expect(firstRow(await h.db.select().from(ledgerBranch))).toMatchObject({
-                closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                txnCount: 3,
-                firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z'),
-                parentHash: 'C'.repeat(64),
-            });
-            expect(await h.db.select().from(collectorEvent)).toEqual([
-                expect.objectContaining({
-                    kind: 'ledger_parent_conflict',
-                    subject: `7#${'A'.repeat(64)}`,
-                    ledgerIndex: 7,
-                    reason: 'different_parent_hash',
-                }),
-            ]);
-        });
-
-        it('deduplicates exact in-batch parent replay without recording a conflict', async () => {
-            const branch = {
-                ledgerIndex: ledgerIndex(7),
-                closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                ledgerHash: ledgerHash('A'.repeat(64)),
-                txnCount: 3,
-                firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
-                parentHash: ledgerHash('C'.repeat(64)),
-            };
-
-            await ledgers.recordCorroboratedLedgerBranches(h.db, [
-                branch,
-                { ...branch, firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z') },
-            ]);
-
-            expect(firstRow(await h.db.select().from(ledgerBranch))).toMatchObject({
-                firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-                parentHash: 'C'.repeat(64),
-            });
-            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
-        });
-
-        it('records one in-batch conflict and deterministically preserves the first parent', async () => {
-            const branch = {
-                ledgerIndex: ledgerIndex(7),
-                closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                ledgerHash: ledgerHash('A'.repeat(64)),
-                txnCount: 3,
-                firstCorroboratedAt: new Date('2026-01-01T00:00:04.000Z'),
-                parentHash: ledgerHash('C'.repeat(64)),
-            };
-
-            await ledgers.recordCorroboratedLedgerBranches(h.db, [
-                branch,
-                {
-                    ...branch,
-                    closeTime: new Date('2026-01-01T00:00:09.000Z'),
-                    txnCount: 99,
-                    firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z'),
-                    parentHash: ledgerHash('D'.repeat(64)),
-                },
-            ]);
-
-            expect(firstRow(await h.db.select().from(ledgerBranch))).toMatchObject({
-                closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                txnCount: 3,
-                firstCorroboratedAt: new Date('2026-01-01T00:00:02.000Z'),
-                parentHash: 'C'.repeat(64),
-            });
-            expect(await h.db.select().from(collectorEvent)).toEqual([
-                expect.objectContaining({
-                    kind: 'ledger_parent_conflict',
-                    subject: `7#${'A'.repeat(64)}`,
-                    ledgerIndex: 7,
-                    reason: 'different_parent_hash',
-                }),
-            ]);
-        });
-
-        it('fillLedgerBranchParentHash fills a null once, replays idempotently, and never rewrites close data', async () => {
-            const key = { ledgerIndex: ledgerIndex(10), ledgerHash: ledgerHash('A'.repeat(64)) };
-            await ledgers.recordCorroboratedLedgerBranches(h.db, [
-                {
-                    ...key,
-                    closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                    txnCount: 3,
-                    firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-                    parentHash: null,
-                },
-            ]);
-            const parent = ledgerHash('C'.repeat(64));
-            const observedAt = new Date('2026-01-01T01:00:00.000Z');
-
-            expect(await ledgers.fillLedgerBranchParentHash(h.db, { key, parentHash: parent, observedAt })).toBe(
-                'filled',
-            );
-            expect(await ledgers.fillLedgerBranchParentHash(h.db, { key, parentHash: parent, observedAt })).toBe(
-                'unchanged',
-            );
-
-            const row = firstRow(await h.db.select().from(ledgerBranch));
-            expect(row.parentHash).toBe('C'.repeat(64));
-            expect(row.closeTime.toISOString()).toBe('2026-01-01T00:00:01.000Z');
-            expect(row.txnCount).toBe(3);
-            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
-        });
-
-        it('fillLedgerBranchParentHash preserves first evidence and records one conflict on a different parent', async () => {
-            const key = { ledgerIndex: ledgerIndex(10), ledgerHash: ledgerHash('A'.repeat(64)) };
-            await ledgers.recordCorroboratedLedgerBranches(h.db, [
-                {
-                    ...key,
-                    closeTime: new Date('2026-01-01T00:00:01.000Z'),
-                    txnCount: 3,
-                    firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-                    parentHash: null,
-                },
-            ]);
-            const first = ledgerHash('C'.repeat(64));
-            const second = ledgerHash('D'.repeat(64));
-            const observedAt = new Date('2026-01-01T01:00:00.000Z');
-
-            await ledgers.fillLedgerBranchParentHash(h.db, { key, parentHash: first, observedAt });
-            expect(await ledgers.fillLedgerBranchParentHash(h.db, { key, parentHash: second, observedAt })).toBe(
-                'conflict',
-            );
-
-            expect(firstRow(await h.db.select().from(ledgerBranch)).parentHash).toBe('C'.repeat(64));
-            const events = await h.db.select().from(collectorEvent);
-            expect(events).toHaveLength(1);
-            expect(firstRow(events)).toMatchObject({
-                kind: 'ledger_parent_conflict',
-                subject: `10#${'A'.repeat(64)}`,
-                ledgerIndex: 10,
-                reason: 'different_parent_hash',
-            });
-        });
-
-        it('fillLedgerBranchParentHash treats a since-removed row as an absent no-op', async () => {
-            const outcome = await ledgers.fillLedgerBranchParentHash(h.db, {
-                key: { ledgerIndex: ledgerIndex(999), ledgerHash: ledgerHash('A'.repeat(64)) },
-                parentHash: ledgerHash('C'.repeat(64)),
-                observedAt: new Date('2026-01-01T01:00:00.000Z'),
-            });
-            expect(outcome).toBe('absent');
-            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
-        });
-
-        it('loadBranchesMissingParentHash excludes filled rows, sorts by (index, hash), and bounds the page', async () => {
-            await ledgers.recordCorroboratedLedgerBranches(h.db, [
-                missingParentBranch(11, 'B'.repeat(64)),
-                missingParentBranch(11, 'A'.repeat(64)),
-                missingParentBranch(10, 'F'.repeat(64)),
-                { ...missingParentBranch(12, 'A'.repeat(64)), parentHash: ledgerHash('C'.repeat(64)) },
-            ]);
-
-            const page = await ledgers.loadBranchesMissingParentHash(h.db, { after: null, through: null, limit: 2 });
-
-            expect(page.keys.map((key) => [key.ledgerIndex, key.ledgerHash] as const)).toEqual([
-                [10, 'F'.repeat(64)],
-                [11, 'A'.repeat(64)],
-            ]);
-            expect(page.moreInCycle).toBe(true);
-            expect(page.highWater).toEqual({ ledgerIndex: 11, ledgerHash: 'B'.repeat(64) });
-        });
-
-        it('loadBranchesMissingParentHash resolves forks by the full key and holds the cycle high-water fixed', async () => {
-            await ledgers.recordCorroboratedLedgerBranches(h.db, [
-                missingParentBranch(11, 'A'.repeat(64)),
-                missingParentBranch(11, 'B'.repeat(64)),
-            ]);
-
-            const first = await ledgers.loadBranchesMissingParentHash(h.db, { after: null, through: null, limit: 1 });
-            expect(first.keys).toEqual([{ ledgerIndex: 11, ledgerHash: 'A'.repeat(64) }]);
-            expect(first.moreInCycle).toBe(true);
-
-            // A cursor between two hashes at the same index returns the later hash: forks page by full key.
-            const second = await ledgers.loadBranchesMissingParentHash(h.db, {
-                after: first.keys[0] ?? null,
-                through: first.highWater,
-                limit: 1,
-            });
-            expect(second.keys).toEqual([{ ledgerIndex: 11, ledgerHash: 'B'.repeat(64) }]);
-            expect(second.moreInCycle).toBe(false);
-
-            // A branch inserted above the fixed high-water waits for the next cycle.
-            await ledgers.recordCorroboratedLedgerBranches(h.db, [missingParentBranch(12, 'A'.repeat(64))]);
-            const stillInCycle = await ledgers.loadBranchesMissingParentHash(h.db, {
-                after: second.keys[0] ?? null,
-                through: second.highWater,
-                limit: 5,
-            });
-            expect(stillInCycle.keys).toEqual([]);
-
-            const nextCycle = await ledgers.loadBranchesMissingParentHash(h.db, {
-                after: null,
-                through: null,
-                limit: 5,
-            });
-            expect(nextCycle.keys).toEqual([
-                { ledgerIndex: 11, ledgerHash: 'A'.repeat(64) },
-                { ledgerIndex: 11, ledgerHash: 'B'.repeat(64) },
-                { ledgerIndex: 12, ledgerHash: 'A'.repeat(64) },
-            ]);
         });
     });
 
@@ -2178,7 +1897,12 @@ describeDb('repositories', () => {
             expect(await h.db.select().from(node)).toHaveLength(1);
             const rows = await currentCoverage();
             expect(rows).toHaveLength(1);
-            expect(firstRow(rows)).toMatchObject({ oldestLedger: 100, newestLedger: 200, ledgerRanges: 1, ledgerCount: 101 });
+            expect(firstRow(rows)).toMatchObject({
+                oldestLedger: 100,
+                newestLedger: 200,
+                ledgerRanges: 1,
+                ledgerCount: 101,
+            });
             expect(await pruneEvents()).toHaveLength(0);
         });
 
@@ -3063,9 +2787,7 @@ describeDb('repositories', () => {
 
         it('closeNegativeUnl closes the validator open interval', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            await unl.openNegativeUnl(h.db, [
-                { validatorMasterKey: 'V1', disabledFromIndex: 100 },
-            ]);
+            await unl.openNegativeUnl(h.db, [{ validatorMasterKey: 'V1', disabledFromIndex: 100 }]);
             await unl.closeNegativeUnl(h.db, {
                 validatorMasterKey: 'V1',
                 disabledToIndex: 200,

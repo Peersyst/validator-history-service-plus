@@ -1,11 +1,4 @@
-import {
-    ledgerHashToString,
-    ledgerIndexToNumber,
-    type CrawlIncompleteReason,
-    type LedgerHash,
-    type LedgerIndex,
-    type NodePublicKey,
-} from '@vhs-plus/domain';
+import { type CrawlIncompleteReason, type LedgerIndex, type NodePublicKey } from '@vhs-plus/domain';
 import type { FactForTable, FactTable } from './envelope.ts';
 
 /** Diagnostic event a collector (or the writer itself) records so ingestion health is queryable. */
@@ -46,6 +39,7 @@ export const NegativeUnlReadRejectedReason = {
     staleRead: 'stale_read',
     responseInvalid: 'response_invalid',
     storeFailed: 'store_failed',
+    targetUnavailableAfterRetry: 'target_unavailable_after_retry',
 } as const;
 export type NegativeUnlReadRejectedReason =
     (typeof NegativeUnlReadRejectedReason)[keyof typeof NegativeUnlReadRejectedReason];
@@ -88,34 +82,6 @@ export const ValidationRejectedReason = {
     belowRawFloor: 'below_raw_floor',
 } as const;
 export type ValidationRejectedReason = (typeof ValidationRejectedReason)[keyof typeof ValidationRejectedReason];
-
-/** Stable reason recorded when exact-hash enrichment observes a second, different parent for one branch. */
-export const LedgerParentConflictReason = {
-    differentParentHash: 'different_parent_hash',
-} as const;
-export type LedgerParentConflictReason =
-    (typeof LedgerParentConflictReason)[keyof typeof LedgerParentConflictReason];
-
-/**
- * Build the conflict event persisted when exact-hash `ledger` enrichment reports a non-null parent that
- * differs from the parent already stored for one `(ledger_index, ledger_hash)` branch. The first stored
- * parent is preserved, never overwritten, so this event is the only record of the divergence.
- * `subject` is `<ledger_index>#<ledger_hash>`, keeping the branch identity queryable without merging it
- * into node or validator subject vocabularies.
- */
-export function ledgerParentConflict(args: {
-    readonly observedAt: Date;
-    readonly ledgerIndex: LedgerIndex;
-    readonly ledgerHash: LedgerHash;
-}): CollectorEvent {
-    return {
-        observedAt: args.observedAt,
-        kind: 'ledger_parent_conflict',
-        subject: `${ledgerIndexToNumber(args.ledgerIndex)}#${ledgerHashToString(args.ledgerHash)}`,
-        ledgerIndex: args.ledgerIndex,
-        reason: LedgerParentConflictReason.differentParentHash,
-    };
-}
 
 /**
  * Build the aggregate diagnostic payload for one validation batch rejected by the raw-retention fence.

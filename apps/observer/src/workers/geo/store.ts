@@ -8,17 +8,24 @@ import type { ObserverStoreError } from '@vhs-plus/postgres';
  */
 export type GeoStoreError = Error & { readonly _tag: ObserverStoreError['_tag'] };
 
+/** Result of applying a lookup result to the endpoint that was actually looked up. */
+export type ApplyGeoLookupResult = { readonly kind: 'applied' } | { readonly kind: 'stale-target' };
+
 /**
  * The store surface the geo worker uses. Cutoffs are computed in the worker from injected `now`,
- * `stalenessDays`, and `recencyMs`, matching the resolved facade signature: `node_geo` writes are the
- * changelog path (transactional, not queued), while `markGeoChecked` is the separate backoff stamp so a
- * no-change reading still records its check.
+ * `stalenessDays`, and `recencyMs`, matching the resolved facade signature. Applying a lookup result is
+ * atomic: a successful reading and its backoff stamp commit together only while the current endpoint
+ * still matches the IP that was looked up.
  */
 export interface GeoStore {
     loadGeoTargets(args: {
         readonly stalenessCutoff: Date;
         readonly recencyCutoff: Date;
     }): Promise<Result<readonly { readonly nodePublicKey: NodePublicKey; readonly ip: string }[], GeoStoreError>>;
-    recordNodeGeo(observation: NodeGeoObservation): Promise<Result<void, GeoStoreError>>;
-    markGeoChecked(args: { readonly nodePublicKey: NodePublicKey; readonly checkedAt: Date }): Promise<Result<void, GeoStoreError>>;
+    applyGeoLookupResult(args: {
+        readonly nodePublicKey: NodePublicKey;
+        readonly expectedIp: string;
+        readonly checkedAt: Date;
+        readonly reading: Omit<NodeGeoObservation, 'nodePublicKey' | 'observedAt' | 'ip'> | null;
+    }): Promise<Result<ApplyGeoLookupResult, GeoStoreError>>;
 }

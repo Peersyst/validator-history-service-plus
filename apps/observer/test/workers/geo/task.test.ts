@@ -1,11 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import {
-    Result,
-    nodePublicKeyToString,
-    parseNodePublicKey,
-    type NodeGeoObservation,
-    type NodePublicKey,
-} from '@vhs-plus/domain';
+import { Result, nodePublicKeyToString, parseNodePublicKey, type NodePublicKey } from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
 import type { FactWriter } from '../../../src/writer/writer.ts';
 import type { GeoLookup, GeoLookupResult } from '../../../src/geo/geo-lookup.ts';
@@ -31,29 +25,25 @@ function storeError(): GeoStoreError {
 
 interface StoreCalls {
     readonly loadArgs: { stalenessCutoff: Date; recencyCutoff: Date }[];
-    readonly recorded: NodeGeoObservation[];
-    readonly checked: { nodePublicKey: NodePublicKey; checkedAt: Date }[];
+    readonly applied: Parameters<GeoStore['applyGeoLookupResult']>[0][];
 }
 
 function makeStore(opts: {
     targets?: readonly { nodePublicKey: NodePublicKey; ip: string }[];
     loadFails?: boolean;
-    recordFails?: boolean;
-    markFails?: boolean;
+    applyFails?: boolean;
+    staleTarget?: boolean;
 }): { store: GeoStore; calls: StoreCalls } {
-    const calls: StoreCalls = { loadArgs: [], recorded: [], checked: [] };
+    const calls: StoreCalls = { loadArgs: [], applied: [] };
     const store: GeoStore = {
         async loadGeoTargets(args) {
             calls.loadArgs.push(args);
             return opts.loadFails ? Result.err(storeError()) : Result.ok(opts.targets ?? []);
         },
-        async recordNodeGeo(observation) {
-            calls.recorded.push(observation);
-            return opts.recordFails ? Result.err(storeError()) : Result.ok(undefined);
-        },
-        async markGeoChecked(args) {
-            calls.checked.push(args);
-            return opts.markFails ? Result.err(storeError()) : Result.ok(undefined);
+        async applyGeoLookupResult(args) {
+            calls.applied.push(args);
+            if (opts.applyFails) return Result.err(storeError());
+            return Result.ok({ kind: opts.staleTarget ? 'stale-target' : 'applied' });
         },
     };
     return { store, calls };
@@ -210,8 +200,7 @@ describe('createGeoTask', () => {
                 new Promise((resolve) => {
                     resolveLoad = resolve;
                 }),
-            recordNodeGeo: async () => Result.ok(undefined),
-            markGeoChecked: async () => Result.ok(undefined),
+            applyGeoLookupResult: async () => Result.ok({ kind: 'applied' }),
         };
         const task = createGeoTask(
             baseDeps({
@@ -230,7 +219,7 @@ describe('createGeoTask', () => {
         expect(errors).toBe(0);
     });
 
-    it('records geo and then marks checked on a found reading', async () => {
+    it('atomically applies a found reading to the IP that was looked up', async () => {
         const key = nodeKey(2);
         const { store, calls } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }] });
         const { lookup } = scriptedLookup(() => ({
@@ -241,9 +230,33 @@ describe('createGeoTask', () => {
         const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
 
         await task.run(ctx());
-        expect(calls.recorded).toHaveLength(1);
-        expect(calls.recorded[0]).toMatchObject({ nodePublicKey: key, ip: '9.9.9.9', lat: 1, lon: 2, observedAt: now() });
-        expect(calls.checked).toEqual([{ nodePublicKey: key, checkedAt: now() }]);
+        expect(calls.applied).toEqual([
+            {
+                nodePublicKey: key,
+                expectedIp: '9.9.9.9',
+                checkedAt: now(),
+                reading: { lat: 1, lon: 2, country: 'US', countryCode: 'US', region: 'OR', regionCode: 'OR' },
+            },
+        ]);
+        expect(events).toHaveLength(0);
+    });
+
+    it('treats a stale endpoint target as an expected no-op', async () => {
+        const key = nodeKey(2);
+        const { store, calls } = makeStore({
+            targets: [{ nodePublicKey: key, ip: '9.9.9.9' }],
+            staleTarget: true,
+        });
+        const { lookup } = scriptedLookup(() => ({
+            kind: 'found',
+            reading: { lat: 1, lon: 2, country: 'US', countryCode: 'US', region: 'OR', regionCode: 'OR' },
+        }));
+        const { writer, events } = makeWriter();
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
+
+        await task.run(ctx());
+
+        expect(calls.applied).toHaveLength(1);
         expect(events).toHaveLength(0);
     });
 
@@ -264,13 +277,12 @@ describe('createGeoTask', () => {
 
         await task.run(ctx());
         expect(ips).toEqual(['9.9.9.9']);
-        expect(calls.recorded.map((o) => o.nodePublicKey)).toEqual([first, second]);
-        expect(calls.checked).toHaveLength(2);
+        expect(calls.applied.map((call) => call.nodePublicKey)).toEqual([first, second]);
     });
 
-    it('emits store_failed on recordNodeGeo failure and still marks checked', async () => {
+    it('emits store_failed when applying a found result fails', async () => {
         const key = nodeKey(3);
-        const { store, calls } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }], recordFails: true });
+        const { store, calls } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }], applyFails: true });
         const { lookup } = scriptedLookup(() => ({
             kind: 'found',
             reading: { lat: 1, lon: 2, country: null, countryCode: null, region: null, regionCode: null },
@@ -279,31 +291,27 @@ describe('createGeoTask', () => {
         const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
 
         await task.run(ctx());
-        expect(calls.checked).toHaveLength(1); // markGeoChecked still attempted after record failure
+        expect(calls.applied).toHaveLength(1);
         expect(reasonsOf(events)).toEqual(['store_failed']);
     });
 
-    it('emits no store diagnostic or checked write when cancellation wins a record race', async () => {
+    it('emits no store diagnostic when cancellation wins an apply race', async () => {
         const controller = new AbortController();
         const key = nodeKey(3);
-        const calls: StoreCalls = { loadArgs: [], recorded: [], checked: [] };
-        let resolveRecord: (result: Awaited<ReturnType<GeoStore['recordNodeGeo']>>) => void = () => undefined;
-        let recordStarted: () => void = () => undefined;
+        const calls: StoreCalls = { loadArgs: [], applied: [] };
+        let resolveApply: (result: Awaited<ReturnType<GeoStore['applyGeoLookupResult']>>) => void = () => undefined;
+        let applyStarted: () => void = () => undefined;
         const started = new Promise<void>((resolve) => {
-            recordStarted = resolve;
+            applyStarted = resolve;
         });
         const store: GeoStore = {
             loadGeoTargets: async () => Result.ok([{ nodePublicKey: key, ip: '9.9.9.9' }]),
-            recordNodeGeo: async (observation) => {
-                calls.recorded.push(observation);
-                recordStarted();
+            applyGeoLookupResult: async (args) => {
+                calls.applied.push(args);
+                applyStarted();
                 return new Promise((resolve) => {
-                    resolveRecord = resolve;
+                    resolveApply = resolve;
                 });
-            },
-            markGeoChecked: async (args) => {
-                calls.checked.push(args);
-                return Result.ok(undefined);
             },
         };
         const { writer, events } = makeWriter();
@@ -321,18 +329,17 @@ describe('createGeoTask', () => {
         const run = task.run(ctx(controller.signal));
         await started;
         controller.abort();
-        resolveRecord(Result.err(storeError()));
+        resolveApply(Result.err(storeError()));
         await run;
 
-        expect(calls.recorded).toHaveLength(1);
-        expect(calls.checked).toHaveLength(0);
+        expect(calls.applied).toHaveLength(1);
         expect(events).toHaveLength(0);
         expect(errors).toBe(0);
     });
 
-    it('emits store_failed when markGeoChecked fails', async () => {
+    it('emits store_failed when applying a not-found result fails', async () => {
         const key = nodeKey(4);
-        const { store } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }], markFails: true });
+        const { store } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }], applyFails: true });
         const { lookup } = scriptedLookup(() => ({ kind: 'not-found' }));
         const { writer, events } = makeWriter();
         const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
@@ -341,7 +348,7 @@ describe('createGeoTask', () => {
         expect(reasonsOf(events)).toEqual(['store_failed']);
     });
 
-    it('only marks checked and emits no diagnostic on not-found', async () => {
+    it('applies a check without a reading and emits no diagnostic on not-found', async () => {
         const key = nodeKey(5);
         const { store, calls } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }] });
         const { lookup } = scriptedLookup(() => ({ kind: 'not-found' }));
@@ -349,12 +356,11 @@ describe('createGeoTask', () => {
         const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
 
         await task.run(ctx());
-        expect(calls.recorded).toHaveLength(0);
-        expect(calls.checked).toEqual([{ nodePublicKey: key, checkedAt: now() }]);
+        expect(calls.applied).toEqual([{ nodePublicKey: key, expectedIp: '9.9.9.9', checkedAt: now(), reading: null }]);
         expect(events).toHaveLength(0);
     });
 
-    it('marks checked and emits lookup_failed on a lookup error', async () => {
+    it('applies a check and emits lookup_failed on a lookup error', async () => {
         const key = nodeKey(6);
         const { store, calls } = makeStore({ targets: [{ nodePublicKey: key, ip: '9.9.9.9' }] });
         const { lookup } = scriptedLookup(() => ({ kind: 'error', message: 'geo down' }));
@@ -362,13 +368,28 @@ describe('createGeoTask', () => {
         const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
 
         await task.run(ctx());
-        expect(calls.checked).toHaveLength(1);
+        expect(calls.applied).toEqual([{ nodePublicKey: key, expectedIp: '9.9.9.9', checkedAt: now(), reading: null }]);
         expect(reasonsOf(events)).toEqual(['lookup_failed']);
         const [event] = events;
         if (event === undefined || event.table !== 'collector_event') {
             throw new Error('expected a collector_event');
         }
         expect(event.payload.subject).toBe(nodePublicKeyToString(key));
+    });
+
+    it('preserves both diagnostics when applying a lookup error result also fails', async () => {
+        const key = nodeKey(6);
+        const { store } = makeStore({
+            targets: [{ nodePublicKey: key, ip: '9.9.9.9' }],
+            applyFails: true,
+        });
+        const { lookup } = scriptedLookup(() => ({ kind: 'error', message: 'geo down' }));
+        const { writer, events } = makeWriter();
+        const task = createGeoTask(baseDeps({ geoLookup: lookup, store, writer }));
+
+        await task.run(ctx());
+
+        expect(reasonsOf(events)).toEqual(['store_failed', 'lookup_failed']);
     });
 
     it('propagates abort into a lookup and performs no writes after observing cancellation', async () => {
@@ -392,8 +413,7 @@ describe('createGeoTask', () => {
         await task.run(ctx(controller.signal));
         expect(ips).toHaveLength(1);
         expect(seenSignal).toBe(controller.signal);
-        expect(calls.recorded).toHaveLength(0);
-        expect(calls.checked).toHaveLength(0);
+        expect(calls.applied).toHaveLength(0);
     });
 
     it('waits for every launched target when one branch throws unexpectedly', async () => {
@@ -461,6 +481,6 @@ describe('createGeoTask', () => {
 
         await task.run(ctx());
         expect(maxActive).toBeLessThanOrEqual(2);
-        expect(calls.checked).toHaveLength(6); // every target still processed
+        expect(calls.applied).toHaveLength(6); // every target still processed
     });
 });

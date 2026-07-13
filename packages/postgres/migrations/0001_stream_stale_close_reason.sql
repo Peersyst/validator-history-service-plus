@@ -1,2 +1,0 @@
-ALTER TABLE "node_connection_session" DROP CONSTRAINT "node_connection_session_close_reason_check";--> statement-breakpoint
-ALTER TABLE "node_connection_session" ADD CONSTRAINT "node_connection_session_close_reason_check" CHECK ("node_connection_session"."close_reason" is null or "node_connection_session"."close_reason" in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded', 'stale'));

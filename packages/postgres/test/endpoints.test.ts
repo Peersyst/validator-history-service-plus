@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from '@jest/globals';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from '@jest/globals';
 import {
     nodePublicKeyToString,
     parseNodePublicKey,
@@ -77,6 +77,26 @@ function geoObs(over: Partial<NodeGeoObservation> = {}): NodeGeoObservation {
     };
 }
 
+async function applyGeoReading(db: TestDb['db'], observation: NodeGeoObservation) {
+    return nodes.applyNodeGeoLookupResult(db, {
+        nodePublicKey: observation.nodePublicKey,
+        expectedIp: observation.ip,
+        checkedAt: observation.observedAt,
+        reading: {
+            lat: observation.lat,
+            lon: observation.lon,
+            country: observation.country,
+            countryCode: observation.countryCode,
+            region: observation.region,
+            regionCode: observation.regionCode,
+        },
+    });
+}
+
+async function applyGeoCheck(db: TestDb['db'], nodePublicKey: NodePublicKey, expectedIp: string, checkedAt: Date) {
+    return nodes.applyNodeGeoLookupResult(db, { nodePublicKey, expectedIp, checkedAt, reading: null });
+}
+
 function probeObs(
     over: Partial<Extract<NodeProbeObservation, { readonly result: 'success' }>> = {},
 ): NodeProbeObservation {
@@ -135,7 +155,7 @@ describeDb('node endpoints', () => {
             await endpoints.applyNodeEndpoints(h.db, [
                 { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: new Date('2026-06-01T00:00:00.000Z') },
             ]);
-            await endpoints.markGeoChecked(h.db, { nodePublicKey: KEY_A, checkedAt });
+            await applyGeoCheck(h.db, KEY_A, '1.1.1.1', checkedAt);
 
             // Re-crawl at the same IP, later last_seen.
             await endpoints.applyNodeEndpoints(h.db, [
@@ -151,10 +171,7 @@ describeDb('node endpoints', () => {
             await endpoints.applyNodeEndpoints(h.db, [
                 { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: new Date('2026-06-01T00:00:00.000Z') },
             ]);
-            await endpoints.markGeoChecked(h.db, {
-                nodePublicKey: KEY_A,
-                checkedAt: new Date('2026-06-01T00:30:00.000Z'),
-            });
+            await applyGeoCheck(h.db, KEY_A, '1.1.1.1', new Date('2026-06-01T00:30:00.000Z'));
 
             await endpoints.applyNodeEndpoints(h.db, [
                 { nodePublicKey: STR_A, ip: '2.2.2.2', port: 2459, lastSeen: new Date('2026-06-01T02:00:00.000Z') },
@@ -176,9 +193,7 @@ describeDb('node endpoints', () => {
 
             for (const port of [0, -1, 65_536]) {
                 await expectRejectsWithCode(
-                    endpoints.applyNodeEndpoints(h.db, [
-                        { nodePublicKey: STR_A, ip: '1.1.1.1', port, lastSeen },
-                    ]),
+                    endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '1.1.1.1', port, lastSeen }]),
                     '23514',
                 );
             }
@@ -199,15 +214,21 @@ describeDb('node endpoints', () => {
 
         it('creates no change row on initial discovery', async () => {
             await seedNode(h.db, KEY_A, t('00'));
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') }]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') },
+            ]);
             expect(await h.db.select().from(nodeEndpoint)).toHaveLength(1);
             expect(await h.db.select().from(nodeEndpointChange)).toHaveLength(0);
         });
 
         it('appends exactly one change row with old and new values when the ip moves', async () => {
             await seedNode(h.db, KEY_A, t('00'));
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') }]);
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '2.2.2.2', port: 51235, lastSeen: t('01') }]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') },
+            ]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '2.2.2.2', port: 51235, lastSeen: t('01') },
+            ]);
 
             const changes = await h.db.select().from(nodeEndpointChange);
             expect(changes).toHaveLength(1);
@@ -224,10 +245,14 @@ describeDb('node endpoints', () => {
 
         it('appends a change row on a port-only move and keeps the geo-check stamp', async () => {
             await seedNode(h.db, KEY_A, t('00'));
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') }]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') },
+            ]);
             const checkedAt = new Date('2026-06-01T00:30:00.000Z');
-            await endpoints.markGeoChecked(h.db, { nodePublicKey: KEY_A, checkedAt });
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '1.1.1.1', port: 51235, lastSeen: t('01') }]);
+            await applyGeoCheck(h.db, KEY_A, '1.1.1.1', checkedAt);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '1.1.1.1', port: 51235, lastSeen: t('01') },
+            ]);
 
             const changes = await h.db.select().from(nodeEndpointChange);
             expect(changes).toHaveLength(1);
@@ -243,31 +268,47 @@ describeDb('node endpoints', () => {
 
         it('appends no change row on an unchanged refresh but advances last_seen', async () => {
             await seedNode(h.db, KEY_A, t('00'));
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') }]);
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('02') }]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') },
+            ]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('02') },
+            ]);
             expect(await h.db.select().from(nodeEndpointChange)).toHaveLength(0);
             expect(firstRow(await h.db.select().from(nodeEndpoint)).lastSeen).toEqual(t('02'));
         });
 
         it('is idempotent on an exact change replay at the same (node, changed_at)', async () => {
             await seedNode(h.db, KEY_A, t('00'));
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') }]);
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '2.2.2.2', port: 2459, lastSeen: t('01') }]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') },
+            ]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '2.2.2.2', port: 2459, lastSeen: t('01') },
+            ]);
             // Rewind the current row to the pre-move endpoint to simulate a retried transaction that
             // re-attempts the exact same (node, changed_at) move; identical values stay idempotent.
             await h.db.update(nodeEndpoint).set({ ip: '1.1.1.1' }).where(eq(nodeEndpoint.nodePublicKey, STR_A));
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '2.2.2.2', port: 2459, lastSeen: t('01') }]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '2.2.2.2', port: 2459, lastSeen: t('01') },
+            ]);
             expect(await h.db.select().from(nodeEndpointChange)).toHaveLength(1);
         });
 
         it('raises a typed conflict and rolls back on a different move at the same (node, changed_at)', async () => {
             await seedNode(h.db, KEY_A, t('00'));
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') }]);
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '2.2.2.2', port: 2459, lastSeen: t('01') }]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') },
+            ]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '2.2.2.2', port: 2459, lastSeen: t('01') },
+            ]);
             // Rewind current and re-apply a DIFFERENT new value at the same changed_at: a real conflict.
             await h.db.update(nodeEndpoint).set({ ip: '1.1.1.1' }).where(eq(nodeEndpoint.nodePublicKey, STR_A));
             await expect(
-                endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '9.9.9.9', port: 2459, lastSeen: t('01') }]),
+                endpoints.applyNodeEndpoints(h.db, [
+                    { nodePublicKey: STR_A, ip: '9.9.9.9', port: 2459, lastSeen: t('01') },
+                ]),
             ).rejects.toBeInstanceOf(endpoints.NodeEndpointChangeConflictError);
             // The original change row is intact.
             const changes = await h.db.select().from(nodeEndpointChange);
@@ -277,7 +318,9 @@ describeDb('node endpoints', () => {
 
         it('raises a typed conflict and rolls back differing same-key moves within one batch', async () => {
             await seedNode(h.db, KEY_A, t('00'));
-            await endpoints.applyNodeEndpoints(h.db, [{ nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') }]);
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: t('00') },
+            ]);
 
             await expect(
                 endpoints.applyNodeEndpoints(h.db, [
@@ -315,25 +358,66 @@ describeDb('node endpoints', () => {
                 '23514',
             );
 
-            expect(firstRow(await h.db.select().from(nodeEndpoint).where(eq(nodeEndpoint.nodePublicKey, STR_A)))).toMatchObject({
+            expect(
+                firstRow(await h.db.select().from(nodeEndpoint).where(eq(nodeEndpoint.nodePublicKey, STR_A))),
+            ).toMatchObject({
                 ip: '1.1.1.1',
             });
             expect(await h.db.select().from(nodeEndpointChange)).toHaveLength(0);
         });
     });
 
-    describe('markGeoChecked', () => {
-        it('stamps last_geo_check_at independently of any geo change', async () => {
+    describe('applyNodeGeoLookupResult', () => {
+        it('stamps last_geo_check_at without appending geo for a result without a reading', async () => {
             await seedNode(h.db, KEY_A, new Date('2026-06-01T00:00:00.000Z'));
             await endpoints.applyNodeEndpoints(h.db, [
                 { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: new Date('2026-06-01T00:00:00.000Z') },
             ]);
             const checkedAt = new Date('2026-06-01T03:00:00.000Z');
-            await endpoints.markGeoChecked(h.db, { nodePublicKey: KEY_A, checkedAt });
+            const result = await applyGeoCheck(h.db, KEY_A, '1.1.1.1', checkedAt);
 
+            expect(result).toEqual({ kind: 'applied' });
             const row = firstRow(await h.db.select().from(nodeEndpoint));
             expect(row.lastGeoCheckAt).toEqual(checkedAt);
-            // No node_geo row was written: markGeoChecked is only the backoff stamp.
+            expect(await h.db.select().from(nodeGeo)).toHaveLength(0);
+        });
+
+        it('does not stamp or append when the endpoint IP changed after target selection', async () => {
+            await seedNode(h.db, KEY_A, new Date('2026-06-01T00:00:00.000Z'));
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '2.2.2.2', port: 2459, lastSeen: new Date('2026-06-01T01:00:00.000Z') },
+            ]);
+
+            const result = await applyGeoReading(
+                h.db,
+                geoObs({ ip: '1.1.1.1', observedAt: new Date('2026-06-01T02:00:00.000Z') }),
+            );
+
+            expect(result).toEqual({ kind: 'stale-target' });
+            expect(firstRow(await h.db.select().from(nodeEndpoint))).toMatchObject({
+                ip: '2.2.2.2',
+                lastGeoCheckAt: null,
+            });
+            expect(await h.db.select().from(nodeGeo)).toHaveLength(0);
+        });
+
+        it('rolls the check stamp back when appending the geo changelog fails', async () => {
+            await seedNode(h.db, KEY_A, new Date('2026-06-01T00:00:00.000Z'));
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '10.0.0.1', port: 2459, lastSeen: new Date('2026-06-01T01:00:00.000Z') },
+            ]);
+            await h.db.execute(
+                sql`alter table node_geo add constraint node_geo_test_reject check (country <> 'reject')`,
+            );
+            try {
+                await expect(applyGeoReading(h.db, geoObs({ country: 'reject' }))).rejects.toMatchObject({
+                    code: '23514',
+                });
+            } finally {
+                await h.db.execute(sql`alter table node_geo drop constraint node_geo_test_reject`);
+            }
+
+            expect(firstRow(await h.db.select().from(nodeEndpoint)).lastGeoCheckAt).toBeNull();
             expect(await h.db.select().from(nodeGeo)).toHaveLength(0);
         });
     });
@@ -367,10 +451,7 @@ describeDb('node endpoints', () => {
             await endpoints.applyNodeEndpoints(h.db, [
                 { nodePublicKey: STR_B, ip: '2.2.2.2', port: 2459, lastSeen: new Date('2026-06-01T10:00:00.000Z') },
             ]);
-            await endpoints.markGeoChecked(h.db, {
-                nodePublicKey: KEY_B,
-                checkedAt: new Date('2026-06-01T09:30:00.000Z'),
-            });
+            await applyGeoCheck(h.db, KEY_B, '2.2.2.2', new Date('2026-06-01T09:30:00.000Z'));
 
             const targets = await endpoints.loadGeoTargets(h.db, {
                 stalenessCutoff: new Date('2026-06-01T05:00:00.000Z'),
@@ -521,32 +602,40 @@ describeDb('node endpoints', () => {
         });
     });
 
-    describe('recordNodeGeo', () => {
-        it('appends on first reading and anchors the node identity', async () => {
-            // No seedNode: recordNodeGeo must create the anchor itself (a probe/stream can see a node
-            // before a crawl retry persists it).
-            await nodes.recordNodeGeo(h.db, geoObs());
-            expect(await h.db.select().from(node)).toHaveLength(1);
+    describe('applyNodeGeoLookupResult geo changelog', () => {
+        beforeEach(async () => {
+            await seedNode(h.db, KEY_A, new Date('2026-06-01T00:00:00.000Z'));
+            await endpoints.applyNodeEndpoints(h.db, [
+                { nodePublicKey: STR_A, ip: '10.0.0.1', port: 2459, lastSeen: new Date('2026-06-01T00:00:00.000Z') },
+            ]);
+        });
+
+        it('appends the first reading and stamps the matching endpoint', async () => {
+            await applyGeoReading(h.db, geoObs());
             expect(await h.db.select().from(nodeGeo)).toHaveLength(1);
+            expect(firstRow(await h.db.select().from(nodeEndpoint)).lastGeoCheckAt).toEqual(
+                new Date('2026-06-01T00:00:00.000Z'),
+            );
         });
 
         it('no-ops when the reading is unchanged', async () => {
-            await nodes.recordNodeGeo(h.db, geoObs({ observedAt: new Date('2026-06-01T00:00:00.000Z') }));
-            await nodes.recordNodeGeo(h.db, geoObs({ observedAt: new Date('2026-06-02T00:00:00.000Z') }));
+            await applyGeoReading(h.db, geoObs({ observedAt: new Date('2026-06-01T00:00:00.000Z') }));
+            await applyGeoReading(h.db, geoObs({ observedAt: new Date('2026-06-02T00:00:00.000Z') }));
             expect(await h.db.select().from(nodeGeo)).toHaveLength(1);
-        });
-
-        it('appends a new row when the source ip changes even if the location is identical', async () => {
-            await nodes.recordNodeGeo(h.db, geoObs({ ip: '10.0.0.1', observedAt: new Date('2026-06-01T00:00:00.000Z') }));
-            await nodes.recordNodeGeo(h.db, geoObs({ ip: '10.0.0.2', observedAt: new Date('2026-06-02T00:00:00.000Z') }));
-            const rows = await h.db.select().from(nodeGeo).orderBy(nodeGeo.changedAt);
-            expect(rows).toHaveLength(2);
-            expect(rows.map((r) => r.ip)).toEqual(['10.0.0.1', '10.0.0.2']);
+            expect(firstRow(await h.db.select().from(nodeEndpoint)).lastGeoCheckAt).toEqual(
+                new Date('2026-06-02T00:00:00.000Z'),
+            );
         });
 
         it('appends a new row when a geo field changes', async () => {
-            await nodes.recordNodeGeo(h.db, geoObs({ country: 'United States', observedAt: new Date('2026-06-01T00:00:00.000Z') }));
-            await nodes.recordNodeGeo(h.db, geoObs({ country: 'Germany', observedAt: new Date('2026-06-02T00:00:00.000Z') }));
+            await applyGeoReading(
+                h.db,
+                geoObs({ country: 'United States', observedAt: new Date('2026-06-01T00:00:00.000Z') }),
+            );
+            await applyGeoReading(
+                h.db,
+                geoObs({ country: 'Germany', observedAt: new Date('2026-06-02T00:00:00.000Z') }),
+            );
             expect(await h.db.select().from(nodeGeo)).toHaveLength(2);
         });
     });
@@ -608,16 +697,19 @@ describeDb('node endpoints', () => {
 
         it('records a stale_observation collector_event for each dropped row and admits none of them', async () => {
             const bound = retainedRawLowerBound(now, hotWindowMs);
-            await nodes.recordNodeProbes(
-                h.db,
-                [probeObs({ observedAt: new Date(bound.getTime() - 10_000) })],
-                { now, hotWindowMs },
-            );
+            await nodes.recordNodeProbes(h.db, [probeObs({ observedAt: new Date(bound.getTime() - 10_000) })], {
+                now,
+                hotWindowMs,
+            });
 
             expect(await h.db.select().from(nodeProbe)).toHaveLength(0);
             const events = await h.db.select().from(collectorEvent);
             expect(events).toHaveLength(1);
-            expect(firstRow(events)).toMatchObject({ kind: 'probe_rejected', reason: 'stale_observation', subject: STR_A });
+            expect(firstRow(events)).toMatchObject({
+                kind: 'probe_rejected',
+                reason: 'stale_observation',
+                subject: STR_A,
+            });
         });
 
         it('returns early on an empty batch (no partitions, no rows)', async () => {

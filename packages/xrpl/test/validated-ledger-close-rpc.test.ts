@@ -4,10 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from '@jest/globals';
 import { Result, ledgerHashToString, parseLedgerIndex } from '@vhs-plus/domain';
-import {
-    fetchValidatedLedgerCloseRpc,
-    type ValidatedLedgerCloseRpcReason,
-} from '../src/rpc/validated-ledger-close.ts';
+import { fetchValidatedLedgerCloseRpc, type ValidatedLedgerCloseRpcReason } from '../src/rpc/validated-ledger-close.ts';
 import type { BoundedHttpResponse, HttpRequester, HttpResponseBody } from '../src/response-body.ts';
 import { asRecord } from '../src/value-parsers.ts';
 
@@ -105,7 +102,7 @@ async function expectReason(body: unknown, reason: ValidatedLedgerCloseRpcReason
 }
 
 describe('fetchValidatedLedgerCloseRpc', () => {
-    it('maps captured ledger metadata, the parent hash, and the transactions array to a branded close', async () => {
+    it('maps captured ledger metadata and the transactions array to a branded close', async () => {
         const result = await fetchBody(validBody());
 
         expect(Result.isError(result)).toBe(false);
@@ -115,27 +112,6 @@ describe('fetchValidatedLedgerCloseRpc', () => {
             );
             expect(result.value.closeTime.toISOString()).toBe('2026-07-07T11:09:00.000Z');
             expect(result.value.txnCount).toBe(3);
-            expect(result.value.parentHash === null ? null : ledgerHashToString(result.value.parentHash)).toBe(
-                'E72FB8D94F0A6ED6D0E2694899ED32917AEA7D91708911DA50227C5F971942E2',
-            );
-        }
-    });
-
-    it('degrades a missing or malformed parent hash to null without suppressing the branch', async () => {
-        const missing = validBody();
-        delete ledgerOf(missing).parent_hash;
-        const missingResult = await fetchBody(missing);
-        expect(Result.isError(missingResult)).toBe(false);
-        if (!Result.isError(missingResult)) {
-            expect(missingResult.value.parentHash).toBeNull();
-        }
-
-        const malformed = validBody();
-        ledgerOf(malformed).parent_hash = 'not-a-hash';
-        const malformedResult = await fetchBody(malformed);
-        expect(Result.isError(malformedResult)).toBe(false);
-        if (!Result.isError(malformedResult)) {
-            expect(malformedResult.value.parentHash).toBeNull();
         }
     });
 
