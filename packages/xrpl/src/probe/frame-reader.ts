@@ -145,7 +145,6 @@ class StreamingFrameReader implements FrameReader {
     }
 
     private skip(offset: number, end: number): number {
-        // The whole point of streaming: advance past payload bytes without ever reading or copying them.
         const take = Math.min(this.remaining, end - offset);
         this.remaining -= take;
         if (this.remaining === 0) {

@@ -31,8 +31,6 @@ const nodeConnectionCloseReasonCoverage = {
     superseded: true,
     stale: true,
 } as const satisfies Record<NodeConnectionCloseReason, true>;
-// SAFETY: the exact, non-empty literal above is checked exhaustively against NodeConnectionCloseReason,
-// so Object.keys yields only close-reason values and satisfies Drizzle's non-empty enum tuple.
 const nodeConnectionCloseReasons = Object.keys(nodeConnectionCloseReasonCoverage) as [
     NodeConnectionCloseReason,
     ...NodeConnectionCloseReason[],
@@ -46,7 +44,6 @@ const probeResultCoverage = {
     handshake_failed: true,
     identity_mismatch: true,
 } as const satisfies Record<ProbeResult, true>;
-// SAFETY: exhaustively checked against ProbeResult (see above), so the cast to a non-empty tuple holds.
 export const probeResults = Object.keys(probeResultCoverage) as [ProbeResult, ...ProbeResult[]];
 const probeResultSqlList = sql.raw(probeResults.map((result) => `'${result}'`).join(', '));
 

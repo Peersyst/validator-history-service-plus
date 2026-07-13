@@ -11,7 +11,6 @@ export function firstSuccessfulAttempt<T, E extends { readonly reason: string }>
         readonly invalidReason: string;
         readonly logger: Logger;
         readonly failMessage: string;
-        // Extra per-worker warn fields, spread between url and reason so log lines keep their shape.
         readonly extraLogData?: Readonly<Record<string, unknown>>;
     },
 ): { readonly success: { readonly url: string; readonly value: T } | null; readonly lastInvalidUrl: string | null } {

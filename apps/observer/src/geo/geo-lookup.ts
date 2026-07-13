@@ -179,7 +179,6 @@ function parseIpwhoisRoot(value: unknown): Readonly<Record<string, unknown>> | n
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
         return null;
     }
-    // SAFETY: the object/null/array checks establish a plain property bag; every property remains unknown.
     return value as Readonly<Record<string, unknown>>;
 }
 

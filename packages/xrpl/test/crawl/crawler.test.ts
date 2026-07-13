@@ -93,7 +93,7 @@ describe('crawl', () => {
         const data = await crawl([{ host: 'seed', port: 51235 }], deps(graphFetcher));
 
         const nodes = byKey(data);
-        expect([...nodes.keys()].sort()).toEqual(['A', 'B', 'E', 'S']); // C excluded
+        expect([...nodes.keys()].sort()).toEqual(['A', 'B', 'E', 'S']);
         expect(data.nodesDiscovered).toBe(4);
         expect(data.result).toBe('success');
 
@@ -103,7 +103,6 @@ describe('crawl', () => {
         expect(nodes.get('B')).toMatchObject({ serverState: null, version: '1.9.0', direct: false });
         expect(nodes.get('S')).toMatchObject({ direct: true });
         expect(nodes.get('E')).toMatchObject({ direct: true });
-        // observed_at is the per-node fetch time from the injected clock.
         expect(nodes.get('S')?.observedAt.toISOString()).toBe('2026-05-01T00:00:00.000Z');
 
         const listings = new Map(data.peerListings.map((snapshot) => [snapshot.sourceNodePublicKey, snapshot]));

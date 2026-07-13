@@ -99,7 +99,6 @@ export async function applyNodeEndpoints(db: Db, rows: readonly NodeEndpointInse
                 });
                 break;
             case 'refresh':
-                // Only advance last_seen; keep ip/port and the geo-check stamp.
                 foldByKey.set(row.nodePublicKey, { ...current!, lastSeen: laterOf(current!.lastSeen, row.lastSeen) });
                 break;
             case 'changed': {

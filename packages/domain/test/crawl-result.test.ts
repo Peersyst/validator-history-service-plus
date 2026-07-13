@@ -7,7 +7,6 @@ describe('isCrawlIncompleteResult', () => {
     });
 
     it('treats non-success terminal outcomes as incomplete', () => {
-        // Both branches that should emit a crawl_incomplete diagnostic.
         expect(isCrawlIncompleteResult('timeout')).toBe(true);
         expect(isCrawlIncompleteResult('error')).toBe(true);
     });

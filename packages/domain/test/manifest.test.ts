@@ -133,7 +133,6 @@ describe('compareManifestCandidates', () => {
 
         expect(forward).toBeLessThan(0);
         expect(reverse).toBeGreaterThan(0);
-        // The winner is the same regardless of which candidate is presented first.
         expect(Math.sign(forward)).toBe(-Math.sign(reverse));
     });
 

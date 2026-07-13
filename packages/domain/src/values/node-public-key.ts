@@ -54,10 +54,8 @@ export function parseNodePublicKey(input: unknown): Result<NodePublicKey, Invali
     }
     let decoded: Uint8Array | null;
     try {
-        // Already canonical base58: decode validates the checksum/token.
         decoded = decodeNodePublic(input);
     } catch {
-        // Not base58 node public. Fall through to the base64 peer-listing form.
         decoded = decodeStrictBase64PublicKeyBytes(input);
     }
     if (decoded === null) {

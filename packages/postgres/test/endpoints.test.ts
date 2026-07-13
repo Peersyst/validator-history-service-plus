@@ -157,7 +157,6 @@ describeDb('node endpoints', () => {
             ]);
             await applyGeoCheck(h.db, KEY_A, '1.1.1.1', checkedAt);
 
-            // Re-crawl at the same IP, later last_seen.
             await endpoints.applyNodeEndpoints(h.db, [
                 { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: new Date('2026-06-01T02:00:00.000Z') },
             ]);
@@ -464,7 +463,6 @@ describeDb('node endpoints', () => {
             await endpoints.applyNodeEndpoints(h.db, [
                 { nodePublicKey: STR_A, ip: '1.1.1.1', port: 2459, lastSeen: new Date('2026-06-01T01:00:00.000Z') },
             ]);
-            // Never geo-checked (stale) but last seen well before the recency cutoff.
             const targets = await endpoints.loadGeoTargets(h.db, {
                 stalenessCutoff: new Date('2026-06-01T05:00:00.000Z'),
                 recencyCutoff: new Date('2026-06-01T04:00:00.000Z'),

@@ -99,7 +99,7 @@ export class ProbeSupervisor implements Component {
 
     async stop(ctx?: ShutdownContext): Promise<void> {
         if (!this.running) {
-            return; // idempotent
+            return;
         }
         this.running = false;
         if (this.reconcileTimer !== undefined) {

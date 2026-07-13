@@ -58,14 +58,12 @@ export function createListedKeyGate(deps: ListedKeyGateDeps): ListedKeyGate {
         const nowMs = deps.now().getTime();
         evictStale(staged, nowMs - deps.stagingTtlMs);
 
-        // Direct keys are first-hand evidence and admit immediately.
         for (const observation of data.observations) {
             if (observation.direct) {
                 admitted.add(nodePublicKeyToString(observation.publicKey));
             }
         }
 
-        // Count distinct listing sources per unadmitted listed key, dropping own keys as seen.
         const droppedOwn = new Set<string>();
         const sourcesByKey = new Map<string, Set<string>>();
         for (const snapshot of data.peerListings) {

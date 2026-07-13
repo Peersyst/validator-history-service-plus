@@ -103,11 +103,11 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
     // Decide whether to recurse into a peer, returning its endpoint once (deduped) or null to skip it.
     const scheduleVisit = (key: NodePublicKey, peer: CrawlPeer): Endpoint | null => {
         if (seen.has(key)) {
-            return null; // already fetched directly
+            return null;
         }
         const endpoint = reachableEndpoint(peer);
         if (endpoint === null) {
-            return null; // listed-only or non-public: leave unseen for a later reachable sighting
+            return null;
         }
         const endpointKey = `${endpoint.host}:${endpoint.port}`;
         if (scheduledEndpoints.has(endpointKey)) {

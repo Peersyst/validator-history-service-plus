@@ -93,7 +93,6 @@ async function runGeoRefresh(deps: GeoTaskDeps, ctx: TaskContext): Promise<GeoRe
     const results = await Promise.allSettled(
         loaded.value.map((target) =>
             semaphore.run(async () => {
-                // Abort is honored between targets: once the run is cancelled, queued targets skip their lookup.
                 if (ctx.signal.aborted) {
                     return;
                 }

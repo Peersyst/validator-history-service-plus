@@ -30,7 +30,6 @@ export async function fetchManifestRpc(
         readonly url: string;
         readonly publicKey: ValidatorMasterPublicKey | ValidatorSigningPublicKey;
         readonly timeoutMs: number;
-        // Optional caller signal (observer shutdown) composed with the per-fetch timeout by the seam.
         readonly signal?: AbortSignal;
     },
     requester?: HttpRequester,

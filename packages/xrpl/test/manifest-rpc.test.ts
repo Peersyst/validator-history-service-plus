@@ -153,9 +153,7 @@ describe('fetchManifestRpc', () => {
 
         expect(Result.isError(result)).toBe(false);
         if (!Result.isError(result)) {
-            // The decoded manifest keys on the same validator master key that was requested.
             expect(result.value.masterKey).toBe(requestedMasterKey.value);
-            // Fixture entries are live, non-revocation manifests, so signing evidence is present.
             expect(result.value.signingKey).not.toBeNull();
             expect(result.value.revoked).toBe(false);
             // manifestHex is the canonical hex re-encoding used downstream as identity evidence.

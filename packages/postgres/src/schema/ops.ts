@@ -11,8 +11,6 @@ const crawlRunResultCoverage = {
     error: true,
     interrupted: true,
 } as const satisfies Record<CrawlRunResult, true>;
-// SAFETY: the exact, non-empty object literal above is checked exhaustively against CrawlRunResult,
-// so Object.keys returns only CrawlRunResult values and satisfies Drizzle's non-empty enum tuple.
 const crawlRunResults = Object.keys(crawlRunResultCoverage) as [CrawlRunResult, ...CrawlRunResult[]];
 
 // Domain-owned literals, not runtime input. raw keeps the generated CHECK constraint literal.

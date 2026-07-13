@@ -63,7 +63,6 @@ interface ActiveSession {
     readonly stream: ConnectedXrplStream;
     readonly endpointUrl: string;
     readonly preferredIp: string;
-    // Mutable liveness timestamp: bumped by every stream message, read by the stale sweep.
     lastMessageAtMs: number;
 }
 

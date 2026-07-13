@@ -60,7 +60,6 @@ async function runRetention(deps: RetentionTaskDeps, ctx: TaskContext): Promise<
         ctx.logger.error({ module: 'retention', err: result.error }, 'retention prune failed');
         return;
     }
-    // One structured line keyed by table name, so adding a table to the policy list needs no log change.
     const deletedByTable: Record<string, number> = {};
     for (const outcome of result.value) {
         if (!outcome.keptForever) {

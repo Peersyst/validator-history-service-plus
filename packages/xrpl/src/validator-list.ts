@@ -46,7 +46,6 @@ export interface FetchValidatorListOptions extends ValidatorListPublisherConfig 
     readonly timeoutMs: number;
     readonly maxBytes?: number;
     readonly acceptedAt: Date;
-    // Optional caller signal (observer shutdown) composed with the per-fetch timeout.
     readonly signal?: AbortSignal;
 }
 
@@ -230,7 +229,6 @@ function parseSignedBlob(opts: {
         effectiveTime = rippleTimeToDate(decodedBlob.value.effective);
     }
     const expirationTime = rippleTimeToDate(decodedBlob.value.expiration);
-    // Structural check: a list whose window is inverted is malformed and rejected outright.
     if (effectiveTime !== null && expirationTime <= effectiveTime) {
         return Result.err(
             new ValidatorListError('unl_json_invalid', 'validator-list expiration must be after effective'),

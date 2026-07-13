@@ -44,16 +44,11 @@ for (const column of resultCountColumns) {
     }
 }
 
-// Shared insert column list for both the hourly and daily rollups (identical trailing count columns).
 const probeResultCountColumnList = sql.raw(resultCountColumns.join(', '));
-// Hourly select: count raw rows per result.
 const probeResultCountFilters = sql.raw(
     probeResults.map((result) => `count(*) filter (where result = '${result}')::int`).join(',\n                '),
 );
-// Daily select: column-wise sum of the hourly count columns.
 const probeResultCountDailySums = sql.raw(resultCountColumns.map((column) => `sum(h.${column})::int`).join(', '));
-// Conflict-update assignments (same text for the hourly and daily upserts): replace each count column from
-// the excluded (recomputed) row so every replacement upsert overwrites the prior tally.
 const probeResultCountConflictAssignments = sql.raw(
     resultCountColumns.map((column) => `${column} = excluded.${column}`).join(',\n                '),
 );
@@ -74,13 +69,10 @@ const rttHistogramColumns = [
     'sum_rtt_ms',
 ] as const;
 
-// Shared insert column list for both the hourly and daily rollups.
 const rttHistogramColumnList = sql.raw(rttHistogramColumns.join(', '));
-// Daily select: column-wise sum of the hourly histogram columns (sum_rtt_ms sums as bigint, buckets as int).
 const rttHistogramDailySums = sql.raw(
     rttHistogramColumns.map((column) => `sum(h.${column})::${column === 'sum_rtt_ms' ? 'bigint' : 'int'}`).join(', '),
 );
-// Conflict-update assignments (same text for the hourly and daily upserts).
 const rttHistogramConflictAssignments = sql.raw(
     rttHistogramColumns.map((column) => `${column} = excluded.${column}`).join(',\n                '),
 );

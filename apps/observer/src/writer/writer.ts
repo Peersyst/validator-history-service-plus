@@ -291,7 +291,6 @@ export class Writer implements Component, FactWriter {
                 return;
             }
         }
-        // A fully persisted group clears the streak: every chunk landed, so the table is healthy again.
         this.flushFailureStreaks.delete(group.table);
     }
 
