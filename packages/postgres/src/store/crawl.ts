@@ -6,7 +6,7 @@ import {
     type NodePeerListingSnapshot,
 } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
-import { PostgresOperationFailedError, type ObserverStoreError } from '../errors.ts';
+import { CrawlRunNotOpenError, PostgresOperationFailedError } from '../errors.ts';
 import { finishCrawlRun, startCrawlRun } from '../repositories/crawl.ts';
 import { NodeEndpointChangeConflictError, type DirectCrawlEndpoint } from '../repositories/endpoints.ts';
 import {
@@ -17,22 +17,24 @@ import { runOp } from './op.ts';
 
 /** The crawl-facing Postgres write surface. */
 export interface PostgresCrawlStore {
-    startCrawl(args: { readonly startedAt: Date }): Promise<Result<CrawlRunId, ObserverStoreError>>;
+    startCrawl(args: { readonly startedAt: Date }): Promise<Result<CrawlRunId, PostgresOperationFailedError>>;
+    // finishCrawlRun returns a tagged CrawlRunNotOpen when the run is missing or already closed; every
+    // other failure is a thrown exception wrapped as PostgresOperationFailed.
     endCrawl(args: {
         readonly crawlId: CrawlRunId;
         readonly finishedAt: Date;
         readonly nodesDiscovered: number;
         readonly result: CrawlRunResult;
-    }): Promise<Result<void, ObserverStoreError>>;
+    }): Promise<Result<void, CrawlRunNotOpenError | PostgresOperationFailedError>>;
     // A divergent endpoint-change at an existing (node, changed_at) key surfaces as the tagged
     // NodeEndpointChangeConflict (not a generic PostgresOperationFailed) so the caller can recognize it.
     recordNodeObservations(
         observations: readonly NodeObservation[],
         directEndpoints: readonly DirectCrawlEndpoint[],
         peerListings?: readonly NodePeerListingSnapshot[],
-    ): Promise<Result<void, ObserverStoreError | NodeEndpointChangeConflictError>>;
+    ): Promise<Result<void, PostgresOperationFailedError | NodeEndpointChangeConflictError>>;
     /** Boot-time seed for the listed-key admission gate: every anchored node public key. */
-    loadNodePublicKeys(): Promise<Result<readonly string[], ObserverStoreError>>;
+    loadNodePublicKeys(): Promise<Result<readonly string[], PostgresOperationFailedError>>;
 }
 
 /** Build the concrete Postgres adapter for the crawl worker seam. */

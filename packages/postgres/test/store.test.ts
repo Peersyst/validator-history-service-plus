@@ -371,7 +371,14 @@ describeDb('observer store', () => {
             throw snapshot.error;
         }
         const row = snapshot.value.find((r) => r.masterKey === capturedMasterKey);
-        expect(row).toMatchObject({ masterKey: capturedMasterKey, signingKey: null, seq: 0xffffffff });
+        expect(row).toMatchObject({
+            masterKey: capturedMasterKey,
+            signingKey: null,
+            seq: 0xffffffff,
+            domain: null,
+            revoked: true,
+            manifestHex: 'revocation-manifest-hex',
+        });
     });
 
     it('loadSigningKeyResolverSnapshot ignores blobless stream manifest rows', async () => {
@@ -939,6 +946,49 @@ describeDb('observer store', () => {
         const rows = await h.db.select().from(nodeConnectionSession);
         expect(rows).toHaveLength(2);
         expect(rows.every((r) => r.closeReason === 'observer_shutdown')).toBe(true);
+    });
+
+    it('stream store closes the row it opened when the attempt already aborted, in one workflow', async () => {
+        const key = nodeKeyBytes(24);
+        const aborted = new AbortController();
+        aborted.abort();
+
+        const opened = await store.streams.openConnectionSession(
+            {
+                nodePublicKey: key,
+                endpointUrl: 'wss://198.51.100.7:51233',
+                openedAt: new Date('2026-04-01T00:00:00.000Z'),
+            },
+            { signal: aborted.signal },
+        );
+        if (Result.isError(opened)) {
+            throw opened.error;
+        }
+
+        // The store observed the abort and compensated inline: the row exists but is already closed, so
+        // no detached close is left to race pool shutdown.
+        expect(opened.value.closedOnAbort).toBe(true);
+        const row = firstRow(await h.db.select().from(nodeConnectionSession));
+        expect(row.closeReason).toBe('close');
+        expect(row.closeCode).toBeNull();
+        expect(row.closedAt).not.toBeNull();
+    });
+
+    it('stream store refuses a session open once its pool has been closed', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const opened = await broken.streams.openConnectionSession({
+            nodePublicKey: nodeKeyBytes(25),
+            endpointUrl: 'wss://198.51.100.7:51233',
+            openedAt: new Date('2026-04-01T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(opened)).toBe(true);
+        if (!Result.isError(opened)) {
+            throw new Error('expected open to be refused');
+        }
+        expect(opened.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'openConnectionSession' });
     });
 
     it('stream store wraps unexpected bulk-close failures in a tagged error', async () => {

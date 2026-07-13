@@ -1,4 +1,4 @@
-import { amendmentIdToString, type AmendmentId } from './values/amendment-id.ts';
+import { type AmendmentId } from './values/amendment-id.ts';
 
 /** One amendment feature status reported by one answering server. */
 export interface AmendmentFeatureObservation {
@@ -21,7 +21,7 @@ export interface AmendmentStatusCurrent {
 
 /** One changed-only amendment feature status transition to persist. */
 export interface AmendmentStatusTransition {
-    readonly amendmentId: string;
+    readonly amendmentId: AmendmentId;
     /** Same instant as the source snapshot's observedAt. */
     readonly changedAt: Date;
     readonly enabled: boolean;
@@ -37,13 +37,13 @@ export interface AmendmentStatusTransition {
  */
 export function decideAmendmentStatusTransitions(
     snapshot: AmendmentFeatureSnapshotObservation,
-    latestStatus: ReadonlyMap<string, AmendmentStatusCurrent>,
+    latestStatus: ReadonlyMap<AmendmentId, AmendmentStatusCurrent>,
 ): readonly AmendmentStatusTransition[] {
     const transitions: AmendmentStatusTransition[] = [];
-    const seen = new Set<string>();
+    const seen = new Set<AmendmentId>();
 
     for (const amendment of snapshot.amendments) {
-        const amendmentId = amendmentIdToString(amendment.amendmentId);
+        const amendmentId = amendment.amendmentId;
         if (seen.has(amendmentId)) {
             continue;
         }

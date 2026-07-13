@@ -9,6 +9,7 @@ import {
     type XrplPeerProbeClient,
     type XrplPeerProbeConnectArgs,
 } from '@vhs-plus/xrpl';
+import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
 import type { FactWriter } from '../../../src/writer/writer.ts';
 import { ProbeSupervisor, type ProbeSupervisorDeps } from '../../../src/workers/ping/supervisor.ts';
 import type { ProbeStore, ProbeStoreError } from '../../../src/workers/ping/store.ts';
@@ -477,6 +478,80 @@ describe('ProbeSupervisor', () => {
         await flush();
         expect(staleProbe.closed).toBe(true);
         await supervisor.stop();
+    });
+
+    it('stop returns on the shutdown deadline when a connect attempt ignores its abort', async () => {
+        const store = makeStore();
+        store.setTargets([{ nodePublicKey: nodeKey(1), ip: '1.1.1.1', port: 51235 }]);
+        // A client that never settles and never honors abort: the attempt promise hangs forever.
+        const { client } = makeClient(() => new Promise<ConnectedPeerProbe>(() => {}));
+        const supervisor = new ProbeSupervisor(baseDeps({ store: store.store, client }));
+
+        await supervisor.start();
+        await flush();
+
+        const controller = new AbortController();
+        let stopped = false;
+        const stopPromise = supervisor.stop({ signal: controller.signal }).then(() => {
+            stopped = true;
+        });
+        await flush();
+        expect(stopped).toBe(false); // the hung attempt still blocks the drain
+
+        // Deadline fires: stop returns despite the never-settling attempt.
+        controller.abort();
+        await stopPromise;
+        expect(stopped).toBe(true);
+    });
+
+    it('stop returns on the shutdown deadline when a periodic reconcile load never settles, and observes its late rejection', async () => {
+        let loadCalls = 0;
+        let rejectSecondLoad!: (error: unknown) => void;
+        const store: ProbeStore = {
+            loadProbeTargets() {
+                loadCalls += 1;
+                if (loadCalls === 1) {
+                    return Promise.resolve(Result.ok([]));
+                }
+                // The periodic reconcile parks here forever: the DB read never settles and ignores the
+                // shutdown deadline, standing in for a hung loadProbeTargets query at SIGTERM.
+                return new Promise((_resolve, reject) => {
+                    rejectSecondLoad = reject;
+                });
+            },
+        };
+        const errors: ErrorLogFields[] = [];
+        const logger: Logger = { ...silentLogger, error: (fields) => errors.push(fields) };
+        const { client } = makeClient(async () => new FakeProbe());
+        const supervisor = new ProbeSupervisor(baseDeps({ store, client, logger, reconcileIntervalMs: 1_000 }));
+
+        // The first reconcile resolves so start completes and arms the interval.
+        await supervisor.start();
+        await flush();
+
+        jest.advanceTimersByTime(1_000); // fire the periodic reconcile: it parks inside loadProbeTargets
+        await flush();
+        expect(loadCalls).toBe(2);
+
+        const controller = new AbortController();
+        let stopped = false;
+        const stopPromise = supervisor.stop({ signal: controller.signal }).then(() => {
+            stopped = true;
+        });
+        await flush();
+        expect(stopped).toBe(false); // the never-settling reconcile read still blocks the drain
+
+        controller.abort(); // deadline fires
+        await stopPromise;
+        expect(stopped).toBe(true);
+
+        // The read rejecting after the deadline is observed by the tracked rejection observer, not left
+        // to surface as an unhandled rejection mid-shutdown.
+        const errorsBeforeReject = errors.length;
+        rejectSecondLoad(new Error('load blew up after the deadline'));
+        await flush();
+        expect(errors.length).toBeGreaterThan(errorsBeforeReject);
+        expect(errors[errors.length - 1]).toMatchObject({ module: 'probe' });
     });
 
     it('stop clears timers, closes connections, and is safe to call twice', async () => {

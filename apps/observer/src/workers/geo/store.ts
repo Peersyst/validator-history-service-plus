@@ -1,12 +1,10 @@
 import type { NodeGeoObservation, NodePublicKey, Result } from '@vhs-plus/domain';
-import type { ObserverStoreError } from '@vhs-plus/postgres';
 
 /**
- * Tagged geo-store failure surfaced by the geo refresh worker. The tag is narrowed to the store's own
- * error union (type-only, in the allowed dependency direction) so a tag rename in packages/postgres
- * fails compilation at the worker boundary instead of silently misrouting the diagnostic.
+ * Geo-store failure surfaced by the geo refresh worker. The worker only logs and emits a diagnostic
+ * for it, never branching on a specific outcome, so a generic Error is all this seam needs.
  */
-export type GeoStoreError = Error & { readonly _tag: ObserverStoreError['_tag'] };
+export type GeoStoreError = Error;
 
 /** Result of applying a lookup result to the endpoint that was actually looked up. */
 export type ApplyGeoLookupResult = { readonly kind: 'applied' } | { readonly kind: 'stale-target' };

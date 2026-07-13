@@ -234,8 +234,19 @@ class PeerProbeAttempt {
             this.args.signal.removeEventListener('abort', this.handleAbort);
             this.resolve(this.connectedProbe());
             // Frame bytes that trailed the response head are the start of the post-upgrade stream.
+            // Defer the push with queueMicrotask so the awaiting connect() continuation runs first:
+            // resolve() above enqueues that continuation's microtask, and FIFO microtask ordering
+            // guarantees it installs onPong/onClose/onError before this deferred push can reach them.
+            // Guard on `terminated` so a caller that closes (or a socket that fails) before this runs
+            // does not process stale bytes or fire a callback twice.
             if (rest.length > 0) {
-                this.frameReader.push(Buffer.from(rest));
+                const frameReader = this.frameReader;
+                queueMicrotask(() => {
+                    if (this.terminated) {
+                        return;
+                    }
+                    frameReader.push(Buffer.from(rest));
+                });
             }
             return;
         }

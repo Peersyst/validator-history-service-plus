@@ -7,8 +7,9 @@ import {
     type HandshakeKeypair,
     type XrplPeerProbeClient,
 } from '@vhs-plus/xrpl';
-import type { Component } from '../../runtime/lifecycle.ts';
+import type { Component, ShutdownContext } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
+import { awaitOwnedWorkWithinShutdown, PRODUCER_SHUTDOWN_SETTLE_CAP_MS } from '../../runtime/shutdown.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import { buildProbeObservation, enqueueProbe } from './facts.ts';
 import type { ProbeStore } from './store.ts';
@@ -76,6 +77,10 @@ export class ProbeSupervisor implements Component {
     private readonly attempts = new Set<Promise<void>>();
     private reconcileTimer: NodeJS.Timeout | undefined;
     private reconciling = false;
+    // The promise of the reconcile currently reading loadProbeTargets, so stop can await that DB read as
+    // owned work instead of returning while it still runs. The reconciling boolean alone only prevents
+    // overlap, it is not a handle stop can wait on.
+    private reconcileInFlight: Promise<void> | undefined;
     private running = false;
 
     constructor(deps: ProbeSupervisorDeps) {
@@ -91,7 +96,7 @@ export class ProbeSupervisor implements Component {
         }, this.deps.reconcileIntervalMs);
     }
 
-    async stop(): Promise<void> {
+    async stop(ctx?: ShutdownContext): Promise<void> {
         if (!this.running) {
             return; // idempotent
         }
@@ -105,41 +110,65 @@ export class ProbeSupervisor implements Component {
             entry.state = { kind: 'idle' };
         }
         // Aborted connecting attempts settle as ProbeConnectError; their handlers no-op because the
-        // entry is no longer 'connecting'. Await them so the writer can drain a fully quiet supervisor.
-        await Promise.all([...this.attempts]);
+        // entry is no longer 'connecting'. Await them so the writer can drain a fully quiet supervisor,
+        // but bound the wait by a short local settling cap: one attempt that ignores its abort must not
+        // block reverse-order teardown or consume the shared grace the writer drain and datastore close
+        // that follow this component still need. A periodic reconcile parked inside loadProbeTargets is
+        // owned the same way: awaited alongside the attempts so stop cannot return while that DB read
+        // still runs, and observed so a load that rejects after the cap is logged rather than surfacing
+        // as an unhandled rejection mid-shutdown.
+        const reconcile = this.reconcileInFlight;
+        await awaitOwnedWorkWithinShutdown({
+            tasks: reconcile === undefined ? this.attempts : [...this.attempts, reconcile],
+            signal: ctx?.signal,
+            settleCapMs: PRODUCER_SHUTDOWN_SETTLE_CAP_MS,
+            logger: this.deps.logger,
+            module: 'probe',
+            message: 'probe reconcile or attempt rejected after shutdown deadline',
+        });
     }
 
-    /** Refresh the target snapshot, sync entry set, reconnect changed endpoints, then fire due attempts. */
-    private async reconcile(): Promise<void> {
+    /**
+     * Refresh the target snapshot, sync entry set, reconnect changed endpoints, then fire due attempts.
+     * The single in-flight run is tracked in reconcileInFlight so stop can await its DB read as owned work.
+     */
+    private reconcile(): Promise<void> {
         if (!this.running || this.reconciling) {
-            return;
+            return this.reconcileInFlight ?? Promise.resolve();
         }
         this.reconciling = true;
-        try {
-            const recencyCutoff = new Date(this.deps.now().getTime() - this.deps.targetRecencyMs);
-            const loaded = await this.deps.store.loadProbeTargets({ recencyCutoff });
-            if (!this.running) {
-                return; // stop raced the load
-            }
-            if (Result.isError(loaded)) {
-                this.deps.logger.error(
-                    { module: 'probe', err: loaded.error, data: { reason: ProbeRejectedReason.loadFailed } },
-                    'probe target load failed',
-                );
-                this.enqueueDiagnostic(
-                    makeProbeRejectedEvent({
-                        observedAt: this.deps.now(),
-                        subject: null,
-                        reason: ProbeRejectedReason.loadFailed,
-                    }),
-                );
-                return;
-            }
-            this.syncTargets(loaded.value);
-            this.fireDueAttempts();
-        } finally {
+        const inFlight = this.runReconcile().finally(() => {
             this.reconciling = false;
+            if (this.reconcileInFlight === inFlight) {
+                this.reconcileInFlight = undefined;
+            }
+        });
+        this.reconcileInFlight = inFlight;
+        return inFlight;
+    }
+
+    private async runReconcile(): Promise<void> {
+        const recencyCutoff = new Date(this.deps.now().getTime() - this.deps.targetRecencyMs);
+        const loaded = await this.deps.store.loadProbeTargets({ recencyCutoff });
+        if (!this.running) {
+            return; // stop raced the load
         }
+        if (Result.isError(loaded)) {
+            this.deps.logger.error(
+                { module: 'probe', err: loaded.error, data: { reason: ProbeRejectedReason.loadFailed } },
+                'probe target load failed',
+            );
+            this.enqueueDiagnostic(
+                makeProbeRejectedEvent({
+                    observedAt: this.deps.now(),
+                    subject: null,
+                    reason: ProbeRejectedReason.loadFailed,
+                }),
+            );
+            return;
+        }
+        this.syncTargets(loaded.value);
+        this.fireDueAttempts();
     }
 
     /** Add new targets, drop removed ones, and reconnect entries whose ip or port changed. */

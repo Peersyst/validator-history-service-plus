@@ -64,6 +64,10 @@ interface Harness {
     accepted101: Buffer;
     // Bytes after the response head are the start of the post-upgrade frame stream.
     responseWith: (statusLine: string, headers: Record<string, string>, trailer?: Buffer) => Buffer;
+    // An accepted 101 response with post-upgrade frame bytes trailing the header block in the same
+    // synchronous chunk, the way a real peer can pack the frame start behind the TCP segment carrying
+    // the handshake response.
+    acceptedResponseWithTrailer: (trailer: Buffer) => Buffer;
 }
 
 function harness(opts: { connectTimeoutMs?: number; handshakeTimeoutMs?: number } = {}): Harness {
@@ -101,7 +105,24 @@ function harness(opts: { connectTimeoutMs?: number; handshakeTimeoutMs?: number 
         'Session-Signature': peerSignature,
     });
 
-    return { connect: () => client.connect(args), args, socketRef, accepted101, responseWith };
+    const acceptedResponseWithTrailer = (trailer: Buffer): Buffer =>
+        responseWith(
+            'HTTP/1.1 101 Switching Protocols',
+            {
+                'Public-Key': peer.nodePublicKeyBase58,
+                'Session-Signature': peerSignature,
+            },
+            trailer,
+        );
+
+    return {
+        connect: () => client.connect(args),
+        args,
+        socketRef,
+        accepted101,
+        responseWith,
+        acceptedResponseWithTrailer,
+    };
 }
 
 /** Build a 6-byte peer-frame header for a message type and payload length. */
@@ -111,6 +132,11 @@ function frameHeader(messageType: number, payloadLength: number): Buffer {
     header.writeUInt16BE(messageType, 4);
     return header;
 }
+
+// A compressed-frame header (top bit set): a terminal protocol error the frame reader rejects as
+// soon as it is processed. Used to simulate a peer that packs a bad frame directly behind the
+// upgrade response head, in the same TCP segment / synchronous `receive` call.
+const malformedTrailer = Buffer.from([0x80, 0x00, 0x00, 0x04, 0x00, 0x03, 0x08, 0x00, 0x10, 0x00]);
 
 describe('createXrplPeerProbeClient', () => {
     it('resolves ConnectedPeerProbe on a scripted 101 and pings/pongs', async () => {
@@ -260,5 +286,94 @@ describe('createXrplPeerProbeClient', () => {
         });
         socket.closeSocket();
         expect(closed).toBe(true);
+    });
+
+    it('installs the error callback before trailing bytes packed behind the 101 can fire a terminal error', async () => {
+        const h = harness();
+        const promise = h.connect();
+        const socket = h.socketRef.socket!;
+
+        // Mirrors real caller shape: `await client.connect(args)` attaches its continuation to the
+        // promise immediately, before any (real, async) socket data arrives. Using `.then` here lets
+        // the test drive the rest of the handshake synchronously while still registering the
+        // continuation before `resolve()` runs, matching production ordering.
+        const order: string[] = [];
+        let capturedError: Error | undefined;
+        const ready = promise.then((probe) => {
+            order.push('handlers-installed');
+            probe.onError((err) => {
+                order.push('error-fired');
+                capturedError = err;
+            });
+        });
+
+        socket.secureConnect();
+        socket.receive(h.acceptedResponseWithTrailer(malformedTrailer));
+
+        // resolve() ran synchronously inside `receive`, but no microtask has had a chance to run yet,
+        // so neither the continuation nor the deferred trailing-byte push has executed.
+        expect(order).toEqual([]);
+
+        await ready;
+
+        expect(order).toEqual(['handlers-installed', 'error-fired']);
+        expect(capturedError).toBeInstanceOf(Error);
+        expect(socket.destroyed).toBe(true);
+    });
+
+    it('does not process trailing bytes or double-notify when the caller closes before the deferred push runs', async () => {
+        const h = harness();
+        const promise = h.connect();
+        const socket = h.socketRef.socket!;
+
+        let errorCount = 0;
+        let closeCount = 0;
+        const ready = promise.then((probe) => {
+            probe.onError(() => {
+                errorCount += 1;
+            });
+            probe.onClose(() => {
+                closeCount += 1;
+            });
+            // The caller tears the probe down synchronously, in the same continuation that installed
+            // the handlers, before the deferred trailing-byte push (queued behind this continuation)
+            // gets a turn.
+            probe.close();
+        });
+
+        socket.secureConnect();
+        socket.receive(h.acceptedResponseWithTrailer(malformedTrailer));
+
+        await ready;
+        // Flush any further queued microtasks so a missed `terminated` guard would have surfaced by now.
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(errorCount).toBe(0);
+        expect(closeCount).toBe(0);
+        expect(socket.destroyed).toBe(true);
+    });
+
+    it('does not process a stale trailing pong once the caller closes before the deferred push runs', async () => {
+        const h = harness();
+        const promise = h.connect();
+        const socket = h.socketRef.socket!;
+
+        let pongCount = 0;
+        const ready = promise.then((probe) => {
+            probe.onPong(() => {
+                pongCount += 1;
+            });
+            probe.close();
+        });
+
+        socket.secureConnect();
+        socket.receive(h.acceptedResponseWithTrailer(encodePongFrame(7)));
+
+        await ready;
+        await Promise.resolve();
+
+        expect(pongCount).toBe(0);
+        expect(socket.destroyed).toBe(true);
     });
 });

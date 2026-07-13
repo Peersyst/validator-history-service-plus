@@ -1,0 +1,3167 @@
+{
+  "id": "69b931d2-a10f-4cde-9b4d-0f0b2bdfe3d9",
+  "prevId": "60630464-d6ee-4745-99e4-c905c24b7423",
+  "version": "7",
+  "dialect": "postgresql",
+  "tables": {
+    "public.validation": {
+      "name": "validation",
+      "schema": "",
+      "columns": {
+        "validator_master_key": {
+          "name": "validator_master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ledger_index": {
+          "name": "ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ledger_hash": {
+          "name": "ledger_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signing_time": {
+          "name": "signing_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "arrival_time": {
+          "name": "arrival_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "validation_ledger_brin": {
+          "name": "validation_ledger_brin",
+          "columns": [
+            {
+              "expression": "ledger_index",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "validation_validator_master_key_validator_master_key_fk": {
+          "name": "validation_validator_master_key_validator_master_key_fk",
+          "tableFrom": "validation",
+          "tableTo": "validator",
+          "columnsFrom": [
+            "validator_master_key"
+          ],
+          "columnsTo": [
+            "master_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "validation_validator_master_key_ledger_index_ledger_hash_pk": {
+          "name": "validation_validator_master_key_ledger_index_ledger_hash_pk",
+          "columns": [
+            "validator_master_key",
+            "ledger_index",
+            "ledger_hash"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "validation_ledger_index_safe_positive": {
+          "name": "validation_ledger_index_safe_positive",
+          "value": "\"validation\".\"ledger_index\" > 0 and \"validation\".\"ledger_index\" <= 9007199254740991"
+        },
+        "validation_ledger_hash_upper_hex": {
+          "name": "validation_ledger_hash_upper_hex",
+          "value": "\"validation\".\"ledger_hash\" ~ '^[0-9A-F]{64}$'"
+        },
+        "validation_status_check": {
+          "name": "validation_status_check",
+          "value": "\"validation\".\"status\" in ('full', 'partial')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.validator": {
+      "name": "validator",
+      "schema": "",
+      "columns": {
+        "master_key": {
+          "name": "master_key",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "first_seen": {
+          "name": "first_seen",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.validator_status": {
+      "name": "validator_status",
+      "schema": "",
+      "columns": {
+        "master_key": {
+          "name": "master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "changed_at": {
+          "name": "changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "flag_ledger_index": {
+          "name": "flag_ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "validator_status_flag_idx": {
+          "name": "validator_status_flag_idx",
+          "columns": [
+            {
+              "expression": "flag_ledger_index",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "validator_status_master_key_validator_master_key_fk": {
+          "name": "validator_status_master_key_validator_master_key_fk",
+          "tableFrom": "validator_status",
+          "tableTo": "validator",
+          "columnsFrom": [
+            "master_key"
+          ],
+          "columnsTo": [
+            "master_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "validator_status_master_key_flag_ledger_index_pk": {
+          "name": "validator_status_master_key_flag_ledger_index_pk",
+          "columns": [
+            "master_key",
+            "flag_ledger_index"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "validator_status_flag_ledger_index_safe_positive": {
+          "name": "validator_status_flag_ledger_index_safe_positive",
+          "value": "\"validator_status\".\"flag_ledger_index\" > 0 and \"validator_status\".\"flag_ledger_index\" <= 9007199254740991"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node_probe_rollup_daily": {
+      "name": "node_probe_rollup_daily",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "day_start": {
+          "name": "day_start",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_10ms": {
+          "name": "rtt_lt_10ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_25ms": {
+          "name": "rtt_lt_25ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_50ms": {
+          "name": "rtt_lt_50ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_100ms": {
+          "name": "rtt_lt_100ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_250ms": {
+          "name": "rtt_lt_250ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_500ms": {
+          "name": "rtt_lt_500ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_1s": {
+          "name": "rtt_lt_1s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_gte_1s": {
+          "name": "rtt_gte_1s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "sum_rtt_ms": {
+          "name": "sum_rtt_ms",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "success_count": {
+          "name": "success_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "timeout_count": {
+          "name": "timeout_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "connect_failed_count": {
+          "name": "connect_failed_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "handshake_failed_count": {
+          "name": "handshake_failed_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "identity_mismatch_count": {
+          "name": "identity_mismatch_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "node_probe_rollup_daily_day_brin": {
+          "name": "node_probe_rollup_daily_day_brin",
+          "columns": [
+            {
+              "expression": "day_start",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "node_probe_rollup_daily_node_public_key_node_public_key_fk": {
+          "name": "node_probe_rollup_daily_node_public_key_node_public_key_fk",
+          "tableFrom": "node_probe_rollup_daily",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_probe_rollup_daily_node_public_key_day_start_pk": {
+          "name": "node_probe_rollup_daily_node_public_key_day_start_pk",
+          "columns": [
+            "node_public_key",
+            "day_start"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_probe_rollup_daily_counts_nonneg": {
+          "name": "node_probe_rollup_daily_counts_nonneg",
+          "value": "\"node_probe_rollup_daily\".\"rtt_lt_10ms\" >= 0 and \"node_probe_rollup_daily\".\"rtt_lt_25ms\" >= 0 and \"node_probe_rollup_daily\".\"rtt_lt_50ms\" >= 0 and \"node_probe_rollup_daily\".\"rtt_lt_100ms\" >= 0 and \"node_probe_rollup_daily\".\"rtt_lt_250ms\" >= 0 and \"node_probe_rollup_daily\".\"rtt_lt_500ms\" >= 0 and \"node_probe_rollup_daily\".\"rtt_lt_1s\" >= 0 and \"node_probe_rollup_daily\".\"rtt_gte_1s\" >= 0 and \"node_probe_rollup_daily\".\"sum_rtt_ms\" >= 0 and \"node_probe_rollup_daily\".\"success_count\" >= 0 and \"node_probe_rollup_daily\".\"timeout_count\" >= 0 and \"node_probe_rollup_daily\".\"connect_failed_count\" >= 0 and \"node_probe_rollup_daily\".\"handshake_failed_count\" >= 0 and \"node_probe_rollup_daily\".\"identity_mismatch_count\" >= 0"
+        },
+        "node_probe_rollup_daily_buckets_match_successes": {
+          "name": "node_probe_rollup_daily_buckets_match_successes",
+          "value": "\"node_probe_rollup_daily\".\"rtt_lt_10ms\" + \"node_probe_rollup_daily\".\"rtt_lt_25ms\" + \"node_probe_rollup_daily\".\"rtt_lt_50ms\" + \"node_probe_rollup_daily\".\"rtt_lt_100ms\" + \"node_probe_rollup_daily\".\"rtt_lt_250ms\" + \"node_probe_rollup_daily\".\"rtt_lt_500ms\" + \"node_probe_rollup_daily\".\"rtt_lt_1s\" + \"node_probe_rollup_daily\".\"rtt_gte_1s\" = \"node_probe_rollup_daily\".\"success_count\""
+        },
+        "node_probe_rollup_daily_zero_success_rtt_sum": {
+          "name": "node_probe_rollup_daily_zero_success_rtt_sum",
+          "value": "\"node_probe_rollup_daily\".\"success_count\" <> 0 or \"node_probe_rollup_daily\".\"sum_rtt_ms\" = 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node_probe_rollup_hourly": {
+      "name": "node_probe_rollup_hourly",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "hour_start": {
+          "name": "hour_start",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_10ms": {
+          "name": "rtt_lt_10ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_25ms": {
+          "name": "rtt_lt_25ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_50ms": {
+          "name": "rtt_lt_50ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_100ms": {
+          "name": "rtt_lt_100ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_250ms": {
+          "name": "rtt_lt_250ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_500ms": {
+          "name": "rtt_lt_500ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_lt_1s": {
+          "name": "rtt_lt_1s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_gte_1s": {
+          "name": "rtt_gte_1s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "sum_rtt_ms": {
+          "name": "sum_rtt_ms",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "success_count": {
+          "name": "success_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "timeout_count": {
+          "name": "timeout_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "connect_failed_count": {
+          "name": "connect_failed_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "handshake_failed_count": {
+          "name": "handshake_failed_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "identity_mismatch_count": {
+          "name": "identity_mismatch_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "node_probe_rollup_hourly_hour_brin": {
+          "name": "node_probe_rollup_hourly_hour_brin",
+          "columns": [
+            {
+              "expression": "hour_start",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "node_probe_rollup_hourly_node_public_key_node_public_key_fk": {
+          "name": "node_probe_rollup_hourly_node_public_key_node_public_key_fk",
+          "tableFrom": "node_probe_rollup_hourly",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_probe_rollup_hourly_node_public_key_hour_start_pk": {
+          "name": "node_probe_rollup_hourly_node_public_key_hour_start_pk",
+          "columns": [
+            "node_public_key",
+            "hour_start"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_probe_rollup_hourly_counts_nonneg": {
+          "name": "node_probe_rollup_hourly_counts_nonneg",
+          "value": "\"node_probe_rollup_hourly\".\"rtt_lt_10ms\" >= 0 and \"node_probe_rollup_hourly\".\"rtt_lt_25ms\" >= 0 and \"node_probe_rollup_hourly\".\"rtt_lt_50ms\" >= 0 and \"node_probe_rollup_hourly\".\"rtt_lt_100ms\" >= 0 and \"node_probe_rollup_hourly\".\"rtt_lt_250ms\" >= 0 and \"node_probe_rollup_hourly\".\"rtt_lt_500ms\" >= 0 and \"node_probe_rollup_hourly\".\"rtt_lt_1s\" >= 0 and \"node_probe_rollup_hourly\".\"rtt_gte_1s\" >= 0 and \"node_probe_rollup_hourly\".\"sum_rtt_ms\" >= 0 and \"node_probe_rollup_hourly\".\"success_count\" >= 0 and \"node_probe_rollup_hourly\".\"timeout_count\" >= 0 and \"node_probe_rollup_hourly\".\"connect_failed_count\" >= 0 and \"node_probe_rollup_hourly\".\"handshake_failed_count\" >= 0 and \"node_probe_rollup_hourly\".\"identity_mismatch_count\" >= 0"
+        },
+        "node_probe_rollup_hourly_buckets_match_successes": {
+          "name": "node_probe_rollup_hourly_buckets_match_successes",
+          "value": "\"node_probe_rollup_hourly\".\"rtt_lt_10ms\" + \"node_probe_rollup_hourly\".\"rtt_lt_25ms\" + \"node_probe_rollup_hourly\".\"rtt_lt_50ms\" + \"node_probe_rollup_hourly\".\"rtt_lt_100ms\" + \"node_probe_rollup_hourly\".\"rtt_lt_250ms\" + \"node_probe_rollup_hourly\".\"rtt_lt_500ms\" + \"node_probe_rollup_hourly\".\"rtt_lt_1s\" + \"node_probe_rollup_hourly\".\"rtt_gte_1s\" = \"node_probe_rollup_hourly\".\"success_count\""
+        },
+        "node_probe_rollup_hourly_zero_success_rtt_sum": {
+          "name": "node_probe_rollup_hourly_zero_success_rtt_sum",
+          "value": "\"node_probe_rollup_hourly\".\"success_count\" <> 0 or \"node_probe_rollup_hourly\".\"sum_rtt_ms\" = 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.validation_rollup_daily": {
+      "name": "validation_rollup_daily",
+      "schema": "",
+      "columns": {
+        "validator_master_key": {
+          "name": "validator_master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "day_start": {
+          "name": "day_start",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "opportunity_count": {
+          "name": "opportunity_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signed_in_window": {
+          "name": "signed_in_window",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "full_in_window_observed": {
+          "name": "full_in_window_observed",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "late_full_only": {
+          "name": "late_full_only",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "partial_only": {
+          "name": "partial_only",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "confirmed_full_observed": {
+          "name": "confirmed_full_observed",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "unconfirmed_full_observed": {
+          "name": "unconfirmed_full_observed",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "validation_observed": {
+          "name": "validation_observed",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_500ms": {
+          "name": "arr_lt_500ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_1s": {
+          "name": "arr_lt_1s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_2s": {
+          "name": "arr_lt_2s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_4s": {
+          "name": "arr_lt_4s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_8s": {
+          "name": "arr_lt_8s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_30s": {
+          "name": "arr_lt_30s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_gte_30s": {
+          "name": "arr_gte_30s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "validation_rollup_daily_day_brin": {
+          "name": "validation_rollup_daily_day_brin",
+          "columns": [
+            {
+              "expression": "day_start",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "validation_rollup_daily_validator_master_key_validator_master_key_fk": {
+          "name": "validation_rollup_daily_validator_master_key_validator_master_key_fk",
+          "tableFrom": "validation_rollup_daily",
+          "tableTo": "validator",
+          "columnsFrom": [
+            "validator_master_key"
+          ],
+          "columnsTo": [
+            "master_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "validation_rollup_daily_validator_master_key_day_start_pk": {
+          "name": "validation_rollup_daily_validator_master_key_day_start_pk",
+          "columns": [
+            "validator_master_key",
+            "day_start"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "validation_rollup_daily_counts_nonneg": {
+          "name": "validation_rollup_daily_counts_nonneg",
+          "value": "\"validation_rollup_daily\".\"opportunity_count\" >= 0 and \"validation_rollup_daily\".\"signed_in_window\" >= 0 and \"validation_rollup_daily\".\"full_in_window_observed\" >= 0 and \"validation_rollup_daily\".\"late_full_only\" >= 0 and \"validation_rollup_daily\".\"partial_only\" >= 0 and \"validation_rollup_daily\".\"confirmed_full_observed\" >= 0 and \"validation_rollup_daily\".\"unconfirmed_full_observed\" >= 0 and \"validation_rollup_daily\".\"validation_observed\" >= 0 and \"validation_rollup_daily\".\"arr_lt_500ms\" >= 0 and \"validation_rollup_daily\".\"arr_lt_1s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_2s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_4s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_8s\" >= 0 and \"validation_rollup_daily\".\"arr_lt_30s\" >= 0 and \"validation_rollup_daily\".\"arr_gte_30s\" >= 0"
+        },
+        "validation_rollup_daily_classification_consistent": {
+          "name": "validation_rollup_daily_classification_consistent",
+          "value": "\"validation_rollup_daily\".\"signed_in_window\" <= \"validation_rollup_daily\".\"opportunity_count\" and \"validation_rollup_daily\".\"signed_in_window\" <= \"validation_rollup_daily\".\"full_in_window_observed\" and \"validation_rollup_daily\".\"confirmed_full_observed\" = \"validation_rollup_daily\".\"full_in_window_observed\" + \"validation_rollup_daily\".\"late_full_only\" and \"validation_rollup_daily\".\"confirmed_full_observed\" + \"validation_rollup_daily\".\"partial_only\" <= \"validation_rollup_daily\".\"validation_observed\" and \"validation_rollup_daily\".\"unconfirmed_full_observed\" + \"validation_rollup_daily\".\"partial_only\" <= \"validation_rollup_daily\".\"validation_observed\" and \"validation_rollup_daily\".\"validation_observed\" <= \"validation_rollup_daily\".\"confirmed_full_observed\" + \"validation_rollup_daily\".\"unconfirmed_full_observed\" + \"validation_rollup_daily\".\"partial_only\" and \"validation_rollup_daily\".\"arr_lt_500ms\" + \"validation_rollup_daily\".\"arr_lt_1s\" + \"validation_rollup_daily\".\"arr_lt_2s\" + \"validation_rollup_daily\".\"arr_lt_4s\" + \"validation_rollup_daily\".\"arr_lt_8s\" + \"validation_rollup_daily\".\"arr_lt_30s\" + \"validation_rollup_daily\".\"arr_gte_30s\" = \"validation_rollup_daily\".\"confirmed_full_observed\""
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.validation_rollup_hourly": {
+      "name": "validation_rollup_hourly",
+      "schema": "",
+      "columns": {
+        "validator_master_key": {
+          "name": "validator_master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "hour_start": {
+          "name": "hour_start",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "opportunity_count": {
+          "name": "opportunity_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signed_in_window": {
+          "name": "signed_in_window",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "full_in_window_observed": {
+          "name": "full_in_window_observed",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "late_full_only": {
+          "name": "late_full_only",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "partial_only": {
+          "name": "partial_only",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "confirmed_full_observed": {
+          "name": "confirmed_full_observed",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "unconfirmed_full_observed": {
+          "name": "unconfirmed_full_observed",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "validation_observed": {
+          "name": "validation_observed",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_500ms": {
+          "name": "arr_lt_500ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_1s": {
+          "name": "arr_lt_1s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_2s": {
+          "name": "arr_lt_2s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_4s": {
+          "name": "arr_lt_4s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_8s": {
+          "name": "arr_lt_8s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_lt_30s": {
+          "name": "arr_lt_30s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arr_gte_30s": {
+          "name": "arr_gte_30s",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "validation_rollup_hourly_hour_brin": {
+          "name": "validation_rollup_hourly_hour_brin",
+          "columns": [
+            {
+              "expression": "hour_start",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "validation_rollup_hourly_validator_master_key_validator_master_key_fk": {
+          "name": "validation_rollup_hourly_validator_master_key_validator_master_key_fk",
+          "tableFrom": "validation_rollup_hourly",
+          "tableTo": "validator",
+          "columnsFrom": [
+            "validator_master_key"
+          ],
+          "columnsTo": [
+            "master_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "validation_rollup_hourly_validator_master_key_hour_start_pk": {
+          "name": "validation_rollup_hourly_validator_master_key_hour_start_pk",
+          "columns": [
+            "validator_master_key",
+            "hour_start"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "validation_rollup_hourly_counts_nonneg": {
+          "name": "validation_rollup_hourly_counts_nonneg",
+          "value": "\"validation_rollup_hourly\".\"opportunity_count\" >= 0 and \"validation_rollup_hourly\".\"signed_in_window\" >= 0 and \"validation_rollup_hourly\".\"full_in_window_observed\" >= 0 and \"validation_rollup_hourly\".\"late_full_only\" >= 0 and \"validation_rollup_hourly\".\"partial_only\" >= 0 and \"validation_rollup_hourly\".\"confirmed_full_observed\" >= 0 and \"validation_rollup_hourly\".\"unconfirmed_full_observed\" >= 0 and \"validation_rollup_hourly\".\"validation_observed\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_500ms\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_1s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_2s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_4s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_8s\" >= 0 and \"validation_rollup_hourly\".\"arr_lt_30s\" >= 0 and \"validation_rollup_hourly\".\"arr_gte_30s\" >= 0"
+        },
+        "validation_rollup_hourly_classification_consistent": {
+          "name": "validation_rollup_hourly_classification_consistent",
+          "value": "\"validation_rollup_hourly\".\"signed_in_window\" <= \"validation_rollup_hourly\".\"opportunity_count\" and \"validation_rollup_hourly\".\"signed_in_window\" <= \"validation_rollup_hourly\".\"full_in_window_observed\" and \"validation_rollup_hourly\".\"confirmed_full_observed\" = \"validation_rollup_hourly\".\"full_in_window_observed\" + \"validation_rollup_hourly\".\"late_full_only\" and \"validation_rollup_hourly\".\"confirmed_full_observed\" + \"validation_rollup_hourly\".\"partial_only\" <= \"validation_rollup_hourly\".\"validation_observed\" and \"validation_rollup_hourly\".\"unconfirmed_full_observed\" + \"validation_rollup_hourly\".\"partial_only\" <= \"validation_rollup_hourly\".\"validation_observed\" and \"validation_rollup_hourly\".\"validation_observed\" <= \"validation_rollup_hourly\".\"confirmed_full_observed\" + \"validation_rollup_hourly\".\"unconfirmed_full_observed\" + \"validation_rollup_hourly\".\"partial_only\" and \"validation_rollup_hourly\".\"arr_lt_500ms\" + \"validation_rollup_hourly\".\"arr_lt_1s\" + \"validation_rollup_hourly\".\"arr_lt_2s\" + \"validation_rollup_hourly\".\"arr_lt_4s\" + \"validation_rollup_hourly\".\"arr_lt_8s\" + \"validation_rollup_hourly\".\"arr_lt_30s\" + \"validation_rollup_hourly\".\"arr_gte_30s\" = \"validation_rollup_hourly\".\"confirmed_full_observed\""
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.ledger_branch": {
+      "name": "ledger_branch",
+      "schema": "",
+      "columns": {
+        "ledger_index": {
+          "name": "ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ledger_hash": {
+          "name": "ledger_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "close_time": {
+          "name": "close_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "txn_count": {
+          "name": "txn_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "first_corroborated_at": {
+          "name": "first_corroborated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "ledger_branch_close_brin": {
+          "name": "ledger_branch_close_brin",
+          "columns": [
+            {
+              "expression": "close_time",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {
+        "ledger_branch_ledger_index_ledger_hash_pk": {
+          "name": "ledger_branch_ledger_index_ledger_hash_pk",
+          "columns": [
+            "ledger_index",
+            "ledger_hash"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "ledger_branch_ledger_index_safe_positive": {
+          "name": "ledger_branch_ledger_index_safe_positive",
+          "value": "\"ledger_branch\".\"ledger_index\" > 0 and \"ledger_branch\".\"ledger_index\" <= 9007199254740991"
+        },
+        "ledger_branch_hash_upper_hex": {
+          "name": "ledger_branch_hash_upper_hex",
+          "value": "\"ledger_branch\".\"ledger_hash\" ~ '^[0-9A-F]{64}$'"
+        },
+        "ledger_branch_txn_count_nonneg": {
+          "name": "ledger_branch_txn_count_nonneg",
+          "value": "\"ledger_branch\".\"txn_count\" >= 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.ledger_fork_validation": {
+      "name": "ledger_fork_validation",
+      "schema": "",
+      "columns": {
+        "validator_master_key": {
+          "name": "validator_master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ledger_index": {
+          "name": "ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ledger_hash": {
+          "name": "ledger_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signing_time": {
+          "name": "signing_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "arrival_time": {
+          "name": "arrival_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "ledger_fork_validation_ledger_brin": {
+          "name": "ledger_fork_validation_ledger_brin",
+          "columns": [
+            {
+              "expression": "ledger_index",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "ledger_fork_validation_validator_master_key_validator_master_key_fk": {
+          "name": "ledger_fork_validation_validator_master_key_validator_master_key_fk",
+          "tableFrom": "ledger_fork_validation",
+          "tableTo": "validator",
+          "columnsFrom": [
+            "validator_master_key"
+          ],
+          "columnsTo": [
+            "master_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "ledger_fork_validation_validator_master_key_ledger_index_ledger_hash_pk": {
+          "name": "ledger_fork_validation_validator_master_key_ledger_index_ledger_hash_pk",
+          "columns": [
+            "validator_master_key",
+            "ledger_index",
+            "ledger_hash"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "ledger_fork_validation_ledger_index_safe_positive": {
+          "name": "ledger_fork_validation_ledger_index_safe_positive",
+          "value": "\"ledger_fork_validation\".\"ledger_index\" > 0 and \"ledger_fork_validation\".\"ledger_index\" <= 9007199254740991"
+        },
+        "ledger_fork_validation_ledger_hash_upper_hex": {
+          "name": "ledger_fork_validation_ledger_hash_upper_hex",
+          "value": "\"ledger_fork_validation\".\"ledger_hash\" ~ '^[0-9A-F]{64}$'"
+        },
+        "ledger_fork_validation_status_check": {
+          "name": "ledger_fork_validation_status_check",
+          "value": "\"ledger_fork_validation\".\"status\" in ('full', 'partial')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.amendment": {
+      "name": "amendment",
+      "schema": "",
+      "columns": {
+        "amendment_id": {
+          "name": "amendment_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "amendment_id_upper_hex": {
+          "name": "amendment_id_upper_hex",
+          "value": "\"amendment\".\"amendment_id\" ~ '^[0-9A-F]{64}$'"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.amendment_status": {
+      "name": "amendment_status",
+      "schema": "",
+      "columns": {
+        "amendment_id": {
+          "name": "amendment_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "changed_at": {
+          "name": "changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "enabled": {
+          "name": "enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "amendment_status_amendment_id_amendment_amendment_id_fk": {
+          "name": "amendment_status_amendment_id_amendment_amendment_id_fk",
+          "tableFrom": "amendment_status",
+          "tableTo": "amendment",
+          "columnsFrom": [
+            "amendment_id"
+          ],
+          "columnsTo": [
+            "amendment_id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "amendment_status_amendment_id_changed_at_pk": {
+          "name": "amendment_status_amendment_id_changed_at_pk",
+          "columns": [
+            "amendment_id",
+            "changed_at"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.amendment_vote": {
+      "name": "amendment_vote",
+      "schema": "",
+      "columns": {
+        "validator_master_key": {
+          "name": "validator_master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "flag_ledger_index": {
+          "name": "flag_ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "changed_at": {
+          "name": "changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "amendment_vote_flag_idx": {
+          "name": "amendment_vote_flag_idx",
+          "columns": [
+            {
+              "expression": "flag_ledger_index",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "amendment_vote_validator_master_key_validator_master_key_fk": {
+          "name": "amendment_vote_validator_master_key_validator_master_key_fk",
+          "tableFrom": "amendment_vote",
+          "tableTo": "validator",
+          "columnsFrom": [
+            "validator_master_key"
+          ],
+          "columnsTo": [
+            "master_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "amendment_vote_validator_master_key_flag_ledger_index_pk": {
+          "name": "amendment_vote_validator_master_key_flag_ledger_index_pk",
+          "columns": [
+            "validator_master_key",
+            "flag_ledger_index"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "amendment_vote_flag_ledger_index_safe_positive": {
+          "name": "amendment_vote_flag_ledger_index_safe_positive",
+          "value": "\"amendment_vote\".\"flag_ledger_index\" > 0 and \"amendment_vote\".\"flag_ledger_index\" <= 9007199254740991"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.amendment_vote_entry": {
+      "name": "amendment_vote_entry",
+      "schema": "",
+      "columns": {
+        "validator_master_key": {
+          "name": "validator_master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "flag_ledger_index": {
+          "name": "flag_ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "amendment_id": {
+          "name": "amendment_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "amendment_vote_entry_amendment_idx": {
+          "name": "amendment_vote_entry_amendment_idx",
+          "columns": [
+            {
+              "expression": "amendment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "amendment_vote_entry_amendment_id_amendment_amendment_id_fk": {
+          "name": "amendment_vote_entry_amendment_id_amendment_amendment_id_fk",
+          "tableFrom": "amendment_vote_entry",
+          "tableTo": "amendment",
+          "columnsFrom": [
+            "amendment_id"
+          ],
+          "columnsTo": [
+            "amendment_id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "amendment_vote_entry_ballot_fk": {
+          "name": "amendment_vote_entry_ballot_fk",
+          "tableFrom": "amendment_vote_entry",
+          "tableTo": "amendment_vote",
+          "columnsFrom": [
+            "validator_master_key",
+            "flag_ledger_index"
+          ],
+          "columnsTo": [
+            "validator_master_key",
+            "flag_ledger_index"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "amendment_vote_entry_pk": {
+          "name": "amendment_vote_entry_pk",
+          "columns": [
+            "validator_master_key",
+            "flag_ledger_index",
+            "amendment_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.manifest": {
+      "name": "manifest",
+      "schema": "",
+      "columns": {
+        "master_key": {
+          "name": "master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "seq": {
+          "name": "seq",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "observed_at": {
+          "name": "observed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signing_key": {
+          "name": "signing_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "domain": {
+          "name": "domain",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "revoked": {
+          "name": "revoked",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "manifest_hex": {
+          "name": "manifest_hex",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "manifest_signing_key_idx": {
+          "name": "manifest_signing_key_idx",
+          "columns": [
+            {
+              "expression": "signing_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"manifest\".\"signing_key\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "manifest_master_key_validator_master_key_fk": {
+          "name": "manifest_master_key_validator_master_key_fk",
+          "tableFrom": "manifest",
+          "tableTo": "validator",
+          "columnsFrom": [
+            "master_key"
+          ],
+          "columnsTo": [
+            "master_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "manifest_master_key_seq_pk": {
+          "name": "manifest_master_key_seq_pk",
+          "columns": [
+            "master_key",
+            "seq"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "manifest_sequence_shape": {
+          "name": "manifest_sequence_shape",
+          "value": "(\"manifest\".\"seq\" = 4294967295 and \"manifest\".\"revoked\" = true and \"manifest\".\"signing_key\" is null)\n                or (\"manifest\".\"seq\" >= 0 and \"manifest\".\"seq\" < 4294967295 and \"manifest\".\"revoked\" = false)"
+        },
+        "manifest_verified_shape": {
+          "name": "manifest_verified_shape",
+          "value": "\"manifest\".\"manifest_hex\" is null or \"manifest\".\"seq\" = 4294967295 or \"manifest\".\"signing_key\" is not null"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node": {
+      "name": "node",
+      "schema": "",
+      "columns": {
+        "public_key": {
+          "name": "public_key",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "first_seen": {
+          "name": "first_seen",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.node_connection_session": {
+      "name": "node_connection_session",
+      "schema": "",
+      "columns": {
+        "session_id": {
+          "name": "session_id",
+          "type": "bigserial",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "endpoint_url": {
+          "name": "endpoint_url",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "opened_at": {
+          "name": "opened_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "closed_at": {
+          "name": "closed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "close_reason": {
+          "name": "close_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "close_code": {
+          "name": "close_code",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "node_connection_session_opened_brin": {
+          "name": "node_connection_session_opened_brin",
+          "columns": [
+            {
+              "expression": "opened_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        },
+        "node_connection_session_closed": {
+          "name": "node_connection_session_closed",
+          "columns": [
+            {
+              "expression": "closed_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "node_connection_session_one_open": {
+          "name": "node_connection_session_one_open",
+          "columns": [
+            {
+              "expression": "node_public_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"node_connection_session\".\"closed_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "node_connection_session_node_public_key_node_public_key_fk": {
+          "name": "node_connection_session_node_public_key_node_public_key_fk",
+          "tableFrom": "node_connection_session",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_connection_session_interval_order": {
+          "name": "node_connection_session_interval_order",
+          "value": "\"node_connection_session\".\"closed_at\" is null or \"node_connection_session\".\"closed_at\" >= \"node_connection_session\".\"opened_at\""
+        },
+        "node_connection_session_close_lifecycle": {
+          "name": "node_connection_session_close_lifecycle",
+          "value": "(\"node_connection_session\".\"closed_at\" is null and \"node_connection_session\".\"close_reason\" is null and \"node_connection_session\".\"close_code\" is null) or (\"node_connection_session\".\"closed_at\" is not null and \"node_connection_session\".\"close_reason\" is not null)"
+        },
+        "node_connection_session_close_reason_check": {
+          "name": "node_connection_session_close_reason_check",
+          "value": "\"node_connection_session\".\"close_reason\" is null or \"node_connection_session\".\"close_reason\" in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded', 'stale')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node_coverage": {
+      "name": "node_coverage",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "oldest_ledger": {
+          "name": "oldest_ledger",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ledger_ranges": {
+          "name": "ledger_ranges",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "newest_ledger": {
+          "name": "newest_ledger",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ledger_count": {
+          "name": "ledger_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "last_observed_at": {
+          "name": "last_observed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "node_coverage_node_public_key_node_public_key_fk": {
+          "name": "node_coverage_node_public_key_node_public_key_fk",
+          "tableFrom": "node_coverage",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_coverage_oldest_ledger_safe_positive": {
+          "name": "node_coverage_oldest_ledger_safe_positive",
+          "value": "\"node_coverage\".\"oldest_ledger\" > 0 and \"node_coverage\".\"oldest_ledger\" <= 9007199254740991"
+        },
+        "node_coverage_newest_ledger_safe_positive": {
+          "name": "node_coverage_newest_ledger_safe_positive",
+          "value": "\"node_coverage\".\"newest_ledger\" > 0 and \"node_coverage\".\"newest_ledger\" <= 9007199254740991"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node_geo": {
+      "name": "node_geo",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "changed_at": {
+          "name": "changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ip": {
+          "name": "ip",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "lat": {
+          "name": "lat",
+          "type": "double precision",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "lon": {
+          "name": "lon",
+          "type": "double precision",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "country": {
+          "name": "country",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "country_code": {
+          "name": "country_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "region": {
+          "name": "region",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "region_code": {
+          "name": "region_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "node_geo_node_public_key_node_public_key_fk": {
+          "name": "node_geo_node_public_key_node_public_key_fk",
+          "tableFrom": "node_geo",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_geo_node_public_key_changed_at_pk": {
+          "name": "node_geo_node_public_key_changed_at_pk",
+          "columns": [
+            "node_public_key",
+            "changed_at"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.node_peer_listing": {
+      "name": "node_peer_listing",
+      "schema": "",
+      "columns": {
+        "source_node_public_key": {
+          "name": "source_node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "listed_node_public_key": {
+          "name": "listed_node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "epoch_start": {
+          "name": "epoch_start",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "last_seen_at": {
+          "name": "last_seen_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "superseded_at": {
+          "name": "superseded_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "node_peer_listing_one_current": {
+          "name": "node_peer_listing_one_current",
+          "columns": [
+            {
+              "expression": "source_node_public_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "listed_node_public_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"node_peer_listing\".\"superseded_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "node_peer_listing_current_listed": {
+          "name": "node_peer_listing_current_listed",
+          "columns": [
+            {
+              "expression": "listed_node_public_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "source_node_public_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"node_peer_listing\".\"superseded_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "node_peer_listing_superseded": {
+          "name": "node_peer_listing_superseded",
+          "columns": [
+            {
+              "expression": "superseded_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "node_peer_listing_source_node_public_key_node_public_key_fk": {
+          "name": "node_peer_listing_source_node_public_key_node_public_key_fk",
+          "tableFrom": "node_peer_listing",
+          "tableTo": "node",
+          "columnsFrom": [
+            "source_node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "node_peer_listing_listed_node_public_key_node_public_key_fk": {
+          "name": "node_peer_listing_listed_node_public_key_node_public_key_fk",
+          "tableFrom": "node_peer_listing",
+          "tableTo": "node",
+          "columnsFrom": [
+            "listed_node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_peer_listing_source_node_public_key_listed_node_public_key_epoch_start_pk": {
+          "name": "node_peer_listing_source_node_public_key_listed_node_public_key_epoch_start_pk",
+          "columns": [
+            "source_node_public_key",
+            "listed_node_public_key",
+            "epoch_start"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_peer_listing_distinct_nodes": {
+          "name": "node_peer_listing_distinct_nodes",
+          "value": "\"node_peer_listing\".\"source_node_public_key\" <> \"node_peer_listing\".\"listed_node_public_key\""
+        },
+        "node_peer_listing_seen_order": {
+          "name": "node_peer_listing_seen_order",
+          "value": "\"node_peer_listing\".\"last_seen_at\" >= \"node_peer_listing\".\"epoch_start\""
+        },
+        "node_peer_listing_superseded_order": {
+          "name": "node_peer_listing_superseded_order",
+          "value": "\"node_peer_listing\".\"superseded_at\" is null or \"node_peer_listing\".\"superseded_at\" >= \"node_peer_listing\".\"last_seen_at\""
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node_probe": {
+      "name": "node_probe",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "observed_at": {
+          "name": "observed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "rtt_ms": {
+          "name": "rtt_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "result": {
+          "name": "result",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "node_probe_observed_brin": {
+          "name": "node_probe_observed_brin",
+          "columns": [
+            {
+              "expression": "observed_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "node_probe_node_public_key_node_public_key_fk": {
+          "name": "node_probe_node_public_key_node_public_key_fk",
+          "tableFrom": "node_probe",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_probe_node_public_key_observed_at_pk": {
+          "name": "node_probe_node_public_key_observed_at_pk",
+          "columns": [
+            "node_public_key",
+            "observed_at"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_probe_result_check": {
+          "name": "node_probe_result_check",
+          "value": "\"node_probe\".\"result\" in ('success', 'timeout', 'connect_failed', 'handshake_failed', 'identity_mismatch')"
+        },
+        "node_probe_outcome_shape": {
+          "name": "node_probe_outcome_shape",
+          "value": "(\"node_probe\".\"result\" = 'success' and \"node_probe\".\"rtt_ms\" is not null and \"node_probe\".\"rtt_ms\" >= 0) or (\"node_probe\".\"result\" <> 'success' and \"node_probe\".\"rtt_ms\" is null)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node_prune_event": {
+      "name": "node_prune_event",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "observed_at": {
+          "name": "observed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "previous_ledger_count": {
+          "name": "previous_ledger_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "new_ledger_count": {
+          "name": "new_ledger_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "oldest_ledger": {
+          "name": "oldest_ledger",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "node_prune_event_node_public_key_node_public_key_fk": {
+          "name": "node_prune_event_node_public_key_node_public_key_fk",
+          "tableFrom": "node_prune_event",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_prune_event_node_public_key_observed_at_pk": {
+          "name": "node_prune_event_node_public_key_observed_at_pk",
+          "columns": [
+            "node_public_key",
+            "observed_at"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_prune_event_count_decrease": {
+          "name": "node_prune_event_count_decrease",
+          "value": "\"node_prune_event\".\"new_ledger_count\" < \"node_prune_event\".\"previous_ledger_count\""
+        },
+        "node_prune_event_counts_safe_nonneg": {
+          "name": "node_prune_event_counts_safe_nonneg",
+          "value": "\"node_prune_event\".\"previous_ledger_count\" >= 0 and \"node_prune_event\".\"previous_ledger_count\" <= 9007199254740991 and \"node_prune_event\".\"new_ledger_count\" >= 0 and \"node_prune_event\".\"new_ledger_count\" <= 9007199254740991"
+        },
+        "node_prune_event_oldest_ledger_safe_positive": {
+          "name": "node_prune_event_oldest_ledger_safe_positive",
+          "value": "\"node_prune_event\".\"oldest_ledger\" > 0 and \"node_prune_event\".\"oldest_ledger\" <= 9007199254740991"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node_state": {
+      "name": "node_state",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "changed_at": {
+          "name": "changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "server_state": {
+          "name": "server_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "node_state_changed_brin": {
+          "name": "node_state_changed_brin",
+          "columns": [
+            {
+              "expression": "changed_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "node_state_node_public_key_node_public_key_fk": {
+          "name": "node_state_node_public_key_node_public_key_fk",
+          "tableFrom": "node_state",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_state_node_public_key_changed_at_pk": {
+          "name": "node_state_node_public_key_changed_at_pk",
+          "columns": [
+            "node_public_key",
+            "changed_at"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.node_version": {
+      "name": "node_version",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "changed_at": {
+          "name": "changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "direct": {
+          "name": "direct",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "node_version_node_public_key_node_public_key_fk": {
+          "name": "node_version_node_public_key_node_public_key_fk",
+          "tableFrom": "node_version",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_version_node_public_key_changed_at_pk": {
+          "name": "node_version_node_public_key_changed_at_pk",
+          "columns": [
+            "node_public_key",
+            "changed_at"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.node_endpoint": {
+      "name": "node_endpoint",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "ip": {
+          "name": "ip",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "port": {
+          "name": "port",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "last_seen": {
+          "name": "last_seen",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "last_geo_check_at": {
+          "name": "last_geo_check_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "node_endpoint_node_public_key_node_public_key_fk": {
+          "name": "node_endpoint_node_public_key_node_public_key_fk",
+          "tableFrom": "node_endpoint",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_endpoint_port_range": {
+          "name": "node_endpoint_port_range",
+          "value": "\"node_endpoint\".\"port\" between 1 and 65535"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.node_endpoint_change": {
+      "name": "node_endpoint_change",
+      "schema": "",
+      "columns": {
+        "node_public_key": {
+          "name": "node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "changed_at": {
+          "name": "changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "previous_ip": {
+          "name": "previous_ip",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "previous_peer_port": {
+          "name": "previous_peer_port",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "new_ip": {
+          "name": "new_ip",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "new_peer_port": {
+          "name": "new_peer_port",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "node_endpoint_change_node_public_key_node_public_key_fk": {
+          "name": "node_endpoint_change_node_public_key_node_public_key_fk",
+          "tableFrom": "node_endpoint_change",
+          "tableTo": "node",
+          "columnsFrom": [
+            "node_public_key"
+          ],
+          "columnsTo": [
+            "public_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "node_endpoint_change_node_public_key_changed_at_pk": {
+          "name": "node_endpoint_change_node_public_key_changed_at_pk",
+          "columns": [
+            "node_public_key",
+            "changed_at"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "node_endpoint_change_previous_port_range": {
+          "name": "node_endpoint_change_previous_port_range",
+          "value": "\"node_endpoint_change\".\"previous_peer_port\" between 1 and 65535"
+        },
+        "node_endpoint_change_new_port_range": {
+          "name": "node_endpoint_change_new_port_range",
+          "value": "\"node_endpoint_change\".\"new_peer_port\" between 1 and 65535"
+        },
+        "node_endpoint_change_actual_change": {
+          "name": "node_endpoint_change_actual_change",
+          "value": "\"node_endpoint_change\".\"previous_ip\" is distinct from \"node_endpoint_change\".\"new_ip\" or \"node_endpoint_change\".\"previous_peer_port\" is distinct from \"node_endpoint_change\".\"new_peer_port\""
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.negative_unl": {
+      "name": "negative_unl",
+      "schema": "",
+      "columns": {
+        "validator_master_key": {
+          "name": "validator_master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "disabled_from_index": {
+          "name": "disabled_from_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "disabled_to_index": {
+          "name": "disabled_to_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "disabled_to_time": {
+          "name": "disabled_to_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "negative_unl_one_open": {
+          "name": "negative_unl_one_open",
+          "columns": [
+            {
+              "expression": "validator_master_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"negative_unl\".\"disabled_to_index\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "negative_unl_validator_master_key_validator_master_key_fk": {
+          "name": "negative_unl_validator_master_key_validator_master_key_fk",
+          "tableFrom": "negative_unl",
+          "tableTo": "validator",
+          "columnsFrom": [
+            "validator_master_key"
+          ],
+          "columnsTo": [
+            "master_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "negative_unl_validator_master_key_disabled_from_index_pk": {
+          "name": "negative_unl_validator_master_key_disabled_from_index_pk",
+          "columns": [
+            "validator_master_key",
+            "disabled_from_index"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "negative_unl_disabled_from_index_safe_positive": {
+          "name": "negative_unl_disabled_from_index_safe_positive",
+          "value": "\"negative_unl\".\"disabled_from_index\" > 0 and \"negative_unl\".\"disabled_from_index\" <= 9007199254740991"
+        },
+        "negative_unl_disabled_to_index_safe_positive": {
+          "name": "negative_unl_disabled_to_index_safe_positive",
+          "value": "\"negative_unl\".\"disabled_to_index\" is null or (\"negative_unl\".\"disabled_to_index\" > 0 and \"negative_unl\".\"disabled_to_index\" <= 9007199254740991)"
+        },
+        "negative_unl_interval_order": {
+          "name": "negative_unl_interval_order",
+          "value": "\"negative_unl\".\"disabled_to_index\" is null or \"negative_unl\".\"disabled_to_index\" >= \"negative_unl\".\"disabled_from_index\""
+        },
+        "negative_unl_close_time_lifecycle": {
+          "name": "negative_unl_close_time_lifecycle",
+          "value": "\"negative_unl\".\"disabled_to_index\" is not null or \"negative_unl\".\"disabled_to_time\" is null"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.publisher": {
+      "name": "publisher",
+      "schema": "",
+      "columns": {
+        "publisher_id": {
+          "name": "publisher_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "uri": {
+          "name": "uri",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "publisher_id_upper_hex": {
+          "name": "publisher_id_upper_hex",
+          "value": "\"publisher\".\"publisher_id\" ~ '^[0-9A-F]{66}$'"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.publisher_manifest": {
+      "name": "publisher_manifest",
+      "schema": "",
+      "columns": {
+        "publisher_id": {
+          "name": "publisher_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "seq": {
+          "name": "seq",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "observed_at": {
+          "name": "observed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signing_key": {
+          "name": "signing_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "domain": {
+          "name": "domain",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "revoked": {
+          "name": "revoked",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "manifest_hex": {
+          "name": "manifest_hex",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "publisher_manifest_publisher_id_publisher_publisher_id_fk": {
+          "name": "publisher_manifest_publisher_id_publisher_publisher_id_fk",
+          "tableFrom": "publisher_manifest",
+          "tableTo": "publisher",
+          "columnsFrom": [
+            "publisher_id"
+          ],
+          "columnsTo": [
+            "publisher_id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "publisher_manifest_publisher_id_seq_pk": {
+          "name": "publisher_manifest_publisher_id_seq_pk",
+          "columns": [
+            "publisher_id",
+            "seq"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "publisher_manifest_revoked_shape": {
+          "name": "publisher_manifest_revoked_shape",
+          "value": "\"publisher_manifest\".\"revoked\" = false or \"publisher_manifest\".\"signing_key\" is null"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.unl_list": {
+      "name": "unl_list",
+      "schema": "",
+      "columns": {
+        "publisher_id": {
+          "name": "publisher_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "list_sequence": {
+          "name": "list_sequence",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source_uri": {
+          "name": "source_uri",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "effective_time": {
+          "name": "effective_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "expiration_time": {
+          "name": "expiration_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "accepted_at": {
+          "name": "accepted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "blob": {
+          "name": "blob",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "blob_sha256": {
+          "name": "blob_sha256",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signature": {
+          "name": "signature",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "publisher_manifest_seq": {
+          "name": "publisher_manifest_seq",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "unl_list_blob_unique": {
+          "name": "unl_list_blob_unique",
+          "columns": [
+            {
+              "expression": "publisher_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "blob_sha256",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "unl_list_window_idx": {
+          "name": "unl_list_window_idx",
+          "columns": [
+            {
+              "expression": "publisher_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "effective_time",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "expiration_time",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "unl_list_publisher_id_publisher_publisher_id_fk": {
+          "name": "unl_list_publisher_id_publisher_publisher_id_fk",
+          "tableFrom": "unl_list",
+          "tableTo": "publisher",
+          "columnsFrom": [
+            "publisher_id"
+          ],
+          "columnsTo": [
+            "publisher_id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "unl_list_publisher_id_publisher_manifest_seq_publisher_manifest_publisher_id_seq_fk": {
+          "name": "unl_list_publisher_id_publisher_manifest_seq_publisher_manifest_publisher_id_seq_fk",
+          "tableFrom": "unl_list",
+          "tableTo": "publisher_manifest",
+          "columnsFrom": [
+            "publisher_id",
+            "publisher_manifest_seq"
+          ],
+          "columnsTo": [
+            "publisher_id",
+            "seq"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "unl_list_publisher_id_list_sequence_pk": {
+          "name": "unl_list_publisher_id_list_sequence_pk",
+          "columns": [
+            "publisher_id",
+            "list_sequence"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "unl_list_version_check": {
+          "name": "unl_list_version_check",
+          "value": "\"unl_list\".\"version\" in (1, 2)"
+        },
+        "unl_list_expiration_after_effective": {
+          "name": "unl_list_expiration_after_effective",
+          "value": "\"unl_list\".\"effective_time\" is null or \"unl_list\".\"expiration_time\" > \"unl_list\".\"effective_time\""
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.unl_list_entry": {
+      "name": "unl_list_entry",
+      "schema": "",
+      "columns": {
+        "publisher_id": {
+          "name": "publisher_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "list_sequence": {
+          "name": "list_sequence",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "validator_master_key": {
+          "name": "validator_master_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "validator_manifest_seq": {
+          "name": "validator_manifest_seq",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "unl_list_entry_validator_idx": {
+          "name": "unl_list_entry_validator_idx",
+          "columns": [
+            {
+              "expression": "validator_master_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "unl_list_entry_validator_master_key_validator_master_key_fk": {
+          "name": "unl_list_entry_validator_master_key_validator_master_key_fk",
+          "tableFrom": "unl_list_entry",
+          "tableTo": "validator",
+          "columnsFrom": [
+            "validator_master_key"
+          ],
+          "columnsTo": [
+            "master_key"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "unl_list_entry_publisher_id_list_sequence_unl_list_publisher_id_list_sequence_fk": {
+          "name": "unl_list_entry_publisher_id_list_sequence_unl_list_publisher_id_list_sequence_fk",
+          "tableFrom": "unl_list_entry",
+          "tableTo": "unl_list",
+          "columnsFrom": [
+            "publisher_id",
+            "list_sequence"
+          ],
+          "columnsTo": [
+            "publisher_id",
+            "list_sequence"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "unl_list_entry_validator_master_key_validator_manifest_seq_manifest_master_key_seq_fk": {
+          "name": "unl_list_entry_validator_master_key_validator_manifest_seq_manifest_master_key_seq_fk",
+          "tableFrom": "unl_list_entry",
+          "tableTo": "manifest",
+          "columnsFrom": [
+            "validator_master_key",
+            "validator_manifest_seq"
+          ],
+          "columnsTo": [
+            "master_key",
+            "seq"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "unl_list_entry_publisher_id_list_sequence_validator_master_key_pk": {
+          "name": "unl_list_entry_publisher_id_list_sequence_validator_master_key_pk",
+          "columns": [
+            "publisher_id",
+            "list_sequence",
+            "validator_master_key"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.collector_event": {
+      "name": "collector_event",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "bigserial",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "observed_at": {
+          "name": "observed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject": {
+          "name": "subject",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ledger_index": {
+          "name": "ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reason": {
+          "name": "reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "count": {
+          "name": "count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "collector_event_observed_brin": {
+          "name": "collector_event_observed_brin",
+          "columns": [
+            {
+              "expression": "observed_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "brin",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "collector_event_ledger_index_safe_positive": {
+          "name": "collector_event_ledger_index_safe_positive",
+          "value": "\"collector_event\".\"ledger_index\" is null or (\"collector_event\".\"ledger_index\" > 0 and \"collector_event\".\"ledger_index\" <= 9007199254740991)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.crawl_run": {
+      "name": "crawl_run",
+      "schema": "",
+      "columns": {
+        "crawl_id": {
+          "name": "crawl_id",
+          "type": "bigserial",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "started_at": {
+          "name": "started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "finished_at": {
+          "name": "finished_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "nodes_discovered": {
+          "name": "nodes_discovered",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "result": {
+          "name": "result",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "crawl_run_one_open": {
+          "name": "crawl_run_one_open",
+          "columns": [
+            {
+              "expression": "(1)",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"crawl_run\".\"finished_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "crawl_run_result_check": {
+          "name": "crawl_run_result_check",
+          "value": "\"crawl_run\".\"result\" is null or \"crawl_run\".\"result\" in ('success', 'timeout', 'error', 'interrupted')"
+        },
+        "crawl_run_nodes_discovered_nonneg": {
+          "name": "crawl_run_nodes_discovered_nonneg",
+          "value": "\"crawl_run\".\"nodes_discovered\" is null or \"crawl_run\".\"nodes_discovered\" >= 0"
+        },
+        "crawl_run_lifecycle_check": {
+          "name": "crawl_run_lifecycle_check",
+          "value": "(\"crawl_run\".\"finished_at\" is null and \"crawl_run\".\"result\" is null) or (\"crawl_run\".\"finished_at\" is not null and \"crawl_run\".\"result\" is not null)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.observer_status": {
+      "name": "observer_status",
+      "schema": "",
+      "columns": {
+        "observed_at": {
+          "name": "observed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "connected_nodes": {
+          "name": "connected_nodes",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ledger_stream_last_msg": {
+          "name": "ledger_stream_last_msg",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "validations_stream_last_msg": {
+          "name": "validations_stream_last_msg",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "manifests_stream_last_msg": {
+          "name": "manifests_stream_last_msg",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "version": {
+          "name": "version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.validation_retention_state": {
+      "name": "validation_retention_state",
+      "schema": "",
+      "columns": {
+        "singleton": {
+          "name": "singleton",
+          "type": "boolean",
+          "primaryKey": true,
+          "notNull": true,
+          "default": true
+        },
+        "raw_floor_ledger_index": {
+          "name": "raw_floor_ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "validation_retention_state_singleton": {
+          "name": "validation_retention_state_singleton",
+          "value": "\"validation_retention_state\".\"singleton\" = true"
+        },
+        "validation_retention_state_floor_nonneg": {
+          "name": "validation_retention_state_floor_nonneg",
+          "value": "\"validation_retention_state\".\"raw_floor_ledger_index\" >= 0"
+        },
+        "validation_retention_state_floor_safe": {
+          "name": "validation_retention_state_floor_safe",
+          "value": "\"validation_retention_state\".\"raw_floor_ledger_index\" <= 9007199254740991"
+        }
+      },
+      "isRLSEnabled": false
+    }
+  },
+  "enums": {},
+  "schemas": {},
+  "sequences": {},
+  "roles": {},
+  "policies": {},
+  "views": {
+    "public.ledger": {
+      "columns": {
+        "ledger_index": {
+          "name": "ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "close_time": {
+          "name": "close_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ledger_hash": {
+          "name": "ledger_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "txn_count": {
+          "name": "txn_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "first_corroborated_at": {
+          "name": "first_corroborated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "branch_count": {
+          "name": "branch_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "fork_detected": {
+          "name": "fork_detected",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "definition": "\n    select\n        ledger_index,\n        case when count(*) = 1 then min(close_time) end as close_time,\n        case when count(*) = 1 then min(ledger_hash) end as ledger_hash,\n        case when count(*) = 1 then min(txn_count) end as txn_count,\n        case when count(*) = 1 then min(first_corroborated_at) end as first_corroborated_at,\n        count(*)::bigint as branch_count,\n        count(*) > 1 as fork_detected\n    from ledger_branch\n    group by ledger_index\n",
+      "name": "ledger",
+      "schema": "public",
+      "isExisting": false,
+      "materialized": false
+    },
+    "public.ledger_fork": {
+      "columns": {
+        "ledger_index": {
+          "name": "ledger_index",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ledger_hash": {
+          "name": "ledger_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "close_time": {
+          "name": "close_time",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "txn_count": {
+          "name": "txn_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "first_corroborated_at": {
+          "name": "first_corroborated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "branch_count": {
+          "name": "branch_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "definition": "\n    select\n        branch.ledger_index,\n        branch.ledger_hash,\n        branch.close_time,\n        branch.txn_count,\n        branch.first_corroborated_at,\n        fork.branch_count\n    from ledger_branch as branch\n    join (\n        select ledger_index, count(*)::bigint as branch_count\n        from ledger_branch\n        group by ledger_index\n        having count(*) > 1\n    ) as fork on fork.ledger_index = branch.ledger_index\n",
+      "name": "ledger_fork",
+      "schema": "public",
+      "isExisting": false,
+      "materialized": false
+    },
+    "public.node_peer_listing_current": {
+      "columns": {
+        "source_node_public_key": {
+          "name": "source_node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "listed_node_public_key": {
+          "name": "listed_node_public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "epoch_start": {
+          "name": "epoch_start",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "last_seen_at": {
+          "name": "last_seen_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "definition": "select \"source_node_public_key\", \"listed_node_public_key\", \"epoch_start\", \"last_seen_at\" from \"node_peer_listing\" where \"node_peer_listing\".\"superseded_at\" is null",
+      "name": "node_peer_listing_current",
+      "schema": "public",
+      "isExisting": false,
+      "materialized": false
+    }
+  },
+  "_meta": {
+    "columns": {},
+    "schemas": {},
+    "tables": {}
+  }
+}

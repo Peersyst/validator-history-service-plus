@@ -6,8 +6,10 @@ import { createPostgresCrawlStore, type PostgresCrawlStore } from './crawl.ts';
 import { createPostgresGeoStore, type PostgresGeoStore } from './geo.ts';
 import { createPostgresIdentityStore, type PostgresIdentityStore } from './identity.ts';
 import { createPostgresLedgerBackfillStore, type PostgresLedgerBackfillStore } from './ledger-backfill.ts';
+import { closePoolWithinShutdown } from './pool-close.ts';
 import { createPostgresProbeStore, type PostgresProbeStore } from './probe.ts';
 import { createPostgresRetentionStore, type PostgresRetentionStore } from './retention.ts';
+import { SessionOpenBarrier } from './session-barrier.ts';
 import { createPostgresStreamStore, type PostgresStreamStore } from './stream.ts';
 import { createPostgresUnlStore, type PostgresUnlStore } from './unl.ts';
 import { assertSupportedPostgresVersion, createDb, type CreateDbOptions } from '../db.ts';
@@ -41,14 +43,24 @@ export interface ObserverStore {
     readonly probe: PostgresProbeStore;
     readonly compaction: PostgresCompactionStore;
     readonly retention: PostgresRetentionStore;
-    close(): Promise<void>;
+    /**
+     * Close the pool. The optional signal is the shared shutdown deadline: any late stream session-open
+     * workflow is drained (so its row insert or compensating close lands first) before the pool ends,
+     * and a straggler past the deadline is sealed out rather than left to race `pool.end()`. The
+     * `pool.end()` await itself is bounded by the same deadline, so an unresponsive pool cannot overrun
+     * the shutdown watchdog; a failure that lands after the deadline is observed, not left unhandled.
+     */
+    close(opts?: { readonly signal?: AbortSignal }): Promise<void>;
 }
 
 /** Construct an {@link ObserverStore} backed by a lazy Postgres connection pool for the given URL. */
 export function createPostgresStore(connectionString: string, opts: CreatePostgresStoreOptions = {}): ObserverStore {
-    const { db, close } = createDb(connectionString, opts);
+    const { db, close: closePool } = createDb(connectionString, opts);
     const now = opts.now ?? (() => new Date());
     const probeHotWindowMs = opts.probeHotWindowMs ?? DEFAULT_PROBE_HOT_WINDOW_MS;
+    // One barrier shared by the stream store and this close: it counts in-flight session-open workflows
+    // so the pool cannot end while one can still create a row or needs its compensating close.
+    const sessionBarrier = new SessionOpenBarrier();
 
     return {
         // Force the lazy pool to open a connection so startup fails fast on an unreachable DB.
@@ -59,7 +71,7 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
         },
         persistFactBatch: createPersistFactBatch(db, { now, probeHotWindowMs }),
         crawl: createPostgresCrawlStore(db),
-        streams: createPostgresStreamStore(db),
+        streams: createPostgresStreamStore(db, { barrier: sessionBarrier, now }),
         unl: createPostgresUnlStore(db),
         amendments: createPostgresAmendmentStore(db),
         identity: createPostgresIdentityStore(db),
@@ -68,6 +80,12 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
         probe: createPostgresProbeStore(db),
         compaction: createPostgresCompactionStore(db, now),
         retention: createPostgresRetentionStore(db),
-        close,
+        async close(closeOpts) {
+            // Drain late session-open workflows (bounded by the shutdown deadline) before ending the pool.
+            await sessionBarrier.drainAndSeal(closeOpts?.signal);
+            // End the pool, but stop awaiting it at the shared deadline: an unresponsive pool.end() must
+            // not overrun the watchdog. A late failure is observed rather than left unhandled.
+            await closePoolWithinShutdown(closePool(), closeOpts?.signal);
+        },
     };
 }

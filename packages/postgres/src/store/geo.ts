@@ -1,6 +1,6 @@
 import type { Result } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
-import type { ObserverStoreError } from '../errors.ts';
+import type { PostgresOperationFailedError } from '../errors.ts';
 import { loadGeoTargets, type GeoTarget } from '../repositories/endpoints.ts';
 import {
     applyNodeGeoLookupResult,
@@ -14,10 +14,10 @@ export interface PostgresGeoStore {
     loadGeoTargets(args: {
         readonly stalenessCutoff: Date;
         readonly recencyCutoff: Date;
-    }): Promise<Result<readonly GeoTarget[], ObserverStoreError>>;
+    }): Promise<Result<readonly GeoTarget[], PostgresOperationFailedError>>;
     applyGeoLookupResult(
         args: ApplyNodeGeoLookupResultArgs,
-    ): Promise<Result<ApplyNodeGeoLookupResult, ObserverStoreError>>;
+    ): Promise<Result<ApplyNodeGeoLookupResult, PostgresOperationFailedError>>;
 }
 
 /** Build the concrete Postgres adapter for the geo worker seam. */

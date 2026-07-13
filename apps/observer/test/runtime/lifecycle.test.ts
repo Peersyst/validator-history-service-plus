@@ -131,6 +131,43 @@ describe('lifecycle', () => {
         expect(log).toEqual(['start:a', 'start:b', 'start:c', 'stop:c', 'stop:a']);
     });
 
+    it('a component that returns only on the shutdown deadline still lets earlier-registered components stop', async () => {
+        // The end-to-end guarantee behind bounded component stops: a component that parks until the
+        // shared signal aborts must not strand the components that stop after it. 'a' stands in for the
+        // writer, registered first so it drains last in reverse order.
+        const log: string[] = [];
+        const deadlineBound: Component = {
+            name: 'b',
+            start: async () => {
+                log.push('start:b');
+            },
+            stop: async ({ signal }) => {
+                log.push('stop:b:begin');
+                if (!signal.aborted) {
+                    await new Promise<void>((resolve) =>
+                        signal.addEventListener('abort', () => resolve(), { once: true }),
+                    );
+                }
+                log.push('stop:b:end');
+            },
+        };
+        const app = new Application({
+            logger: silentLogger,
+            components: [recordingComponent('a', log), deadlineBound],
+        });
+        await app.start();
+
+        const controller = new AbortController();
+        const stopPromise = app.stop({ signal: controller.signal });
+        await Promise.resolve();
+        // 'b' is parked on the deadline; the earlier-registered writer-like 'a' has not stopped yet.
+        expect(log).toEqual(['start:a', 'start:b', 'stop:b:begin']);
+
+        controller.abort();
+        await stopPromise;
+        expect(log).toEqual(['start:a', 'start:b', 'stop:b:begin', 'stop:b:end', 'stop:a']);
+    });
+
     it('uses the typed aggregate error for failed component shutdowns', () => {
         const error = new ApplicationStopError([{ component: 'writer', errorTag: 'WriterDrainFailed' }]);
 

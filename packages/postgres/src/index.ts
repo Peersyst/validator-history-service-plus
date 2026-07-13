@@ -11,5 +11,4 @@ export {
     PostgresOperationFailedError,
     PublisherManifestConflictError,
     UnlSequenceConflictError,
-    type ObserverStoreError,
 } from './errors.ts';

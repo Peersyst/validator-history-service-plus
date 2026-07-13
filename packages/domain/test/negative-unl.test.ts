@@ -36,7 +36,10 @@ function snapshot(
 }
 
 function open(validatorMasterKey: string, disabledFromIndex: number): NegativeUnlOpenInterval {
-    return { validatorMasterKey, disabledFromIndex };
+    return {
+        validatorMasterKey: validatorMasterKey as ValidatorMasterPublicKey,
+        disabledFromIndex: disabledFromIndex as LedgerIndex,
+    };
 }
 
 function applyDecision(

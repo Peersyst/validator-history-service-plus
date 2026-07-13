@@ -284,6 +284,13 @@ function featureSnapshot(
     return { observedAt, amendments };
 }
 
+// Read a manifest row's system transaction stamp. An UPDATE (even to identical values) rewrites the
+// tuple and advances xmin, so an unchanged xmin proves no tuple update was issued.
+async function manifestRowVersion(db: Db): Promise<string> {
+    const result = await db.execute(sql`select xmin::text as xmin from manifest limit 1`);
+    return (result.rows[0] as { xmin: string }).xmin;
+}
+
 // Read the range bounds of a validation partition from the catalog, or null when it does not exist.
 // pg_get_expr renders a range partition bound as `FOR VALUES FROM ('<start>') TO ('<end>')`.
 async function validationPartitionBound(db: Db, ledgerStart: number): Promise<string | null> {
@@ -1207,6 +1214,12 @@ describeDb('repositories', () => {
             expect(await h.db.select().from(amendmentStatus)).toHaveLength(0);
         });
 
+        // Real canonical validator signing keys for manifest conflict fixtures. A persisted non-null
+        // signing key must parse at the boundary, so these replace placeholder strings; 'n94Dw...' sorts
+        // canonically ahead of 'n9Jqf...', which pins the evidence tie-break winner.
+        const earlierSigningKey = 'n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT';
+        const laterSigningKey = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc';
+
         it('appendManifests stores a revocation manifest with a null signing key', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
             await manifests.appendManifests(h.db, [
@@ -1216,6 +1229,23 @@ describeDb('repositories', () => {
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).signingKey).toBeNull();
             expect(firstRow(rows).revoked).toBe(true);
+        });
+
+        it('appendManifests rejects a corrupt non-null persisted signing key instead of reading it as a revocation', async () => {
+            // Only a persisted SQL null is revocation evidence. A non-null signing key the observer wrote
+            // must be canonical, so a corrupt one is an impossible state: the boundary parser throws rather
+            // than silently degrading it to a null key and mis-arbitrating the conflict.
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            await h.db
+                .insert(manifest)
+                .values({ masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'corrupt-signing-key', revoked: false });
+
+            // A conflicting candidate forces the merge to read the persisted evidence at the boundary.
+            await expect(
+                manifests.appendManifests(h.db, [
+                    { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: earlierSigningKey, revoked: false },
+                ]),
+            ).rejects.toThrow('canonical base58 validator public');
         });
 
         it('appendManifests replays an exact row when revoked uses its database default', async () => {
@@ -1233,16 +1263,16 @@ describeDb('repositories', () => {
 
         it('appendManifests replays exact rows and records conflicting sequence evidence', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            const row = { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK', revoked: false };
+            const row = { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: earlierSigningKey, revoked: false };
             await manifests.appendManifests(h.db, [row]);
             await manifests.appendManifests(h.db, [row]);
 
             await manifests.appendManifests(h.db, [
-                { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'SK2', revoked: false },
+                { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: laterSigningKey, revoked: false },
             ]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
-            expect(firstRow(rows).signingKey).toBe('SK');
+            expect(firstRow(rows).signingKey).toBe(earlierSigningKey);
             const events = await h.db.select().from(collectorEvent);
             expect(events).toHaveLength(1);
             expect(firstRow(events).reason).toBe('manifest_conflict');
@@ -1281,7 +1311,7 @@ describeDb('repositories', () => {
                     masterKey: 'V1',
                     seq: 1,
                     observedAt: new Date(),
-                    signingKey: 'FORGED',
+                    signingKey: laterSigningKey,
                     revoked: false,
                     manifestHex: null,
                 },
@@ -1292,7 +1322,7 @@ describeDb('repositories', () => {
                     masterKey: 'V1',
                     seq: 1,
                     observedAt: new Date(),
-                    signingKey: 'SK',
+                    signingKey: earlierSigningKey,
                     domain: 'example.com',
                     revoked: false,
                     manifestHex: 'AB',
@@ -1300,7 +1330,7 @@ describeDb('repositories', () => {
             ]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
-            expect(firstRow(rows).signingKey).toBe('SK');
+            expect(firstRow(rows).signingKey).toBe(earlierSigningKey);
             expect(firstRow(rows).domain).toBe('example.com');
             expect(firstRow(rows).manifestHex).toBe('AB');
             // The superseded FORGED claim is displaced, so its sighting leaves as a conflict event.
@@ -1316,7 +1346,7 @@ describeDb('repositories', () => {
                     masterKey: 'V1',
                     seq: 1,
                     observedAt: new Date(),
-                    signingKey: 'SK',
+                    signingKey: earlierSigningKey,
                     revoked: false,
                     manifestHex: 'AB',
                 },
@@ -1327,14 +1357,14 @@ describeDb('repositories', () => {
                     masterKey: 'V1',
                     seq: 1,
                     observedAt: new Date(),
-                    signingKey: 'FORGED',
+                    signingKey: laterSigningKey,
                     revoked: false,
                     manifestHex: null,
                 },
             ]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
-            expect(firstRow(rows).signingKey).toBe('SK');
+            expect(firstRow(rows).signingKey).toBe(earlierSigningKey);
             expect(firstRow(rows).manifestHex).toBe('AB');
             const events = await h.db.select().from(collectorEvent);
             expect(events).toHaveLength(1);
@@ -1343,13 +1373,13 @@ describeDb('repositories', () => {
 
         it('appendManifests records conflicts for superseded in-batch unverified claims', async () => {
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
-            const claim = { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: 'FORGED', revoked: false };
+            const claim = { masterKey: 'V1', seq: 1, observedAt: new Date(), signingKey: laterSigningKey, revoked: false };
             const claimReplay = { ...claim };
             const verified = {
                 masterKey: 'V1',
                 seq: 1,
                 observedAt: new Date(),
-                signingKey: 'SK',
+                signingKey: earlierSigningKey,
                 revoked: false,
                 manifestHex: 'AB',
             };
@@ -1357,13 +1387,114 @@ describeDb('repositories', () => {
             const result = await manifests.appendManifests(h.db, [claim, claimReplay, verified]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
-            expect(firstRow(rows).signingKey).toBe('SK');
+            expect(firstRow(rows).signingKey).toBe(earlierSigningKey);
             expect(firstRow(rows).manifestHex).toBe('AB');
             expect(result.accepted).toEqual([verified]);
+            // Both losing inputs stay in the returned split, but claim and its exact replay are the same
+            // sighting, so they collapse to one recorded conflict event.
             expect(result.conflicted).toEqual([claim, claimReplay]);
             const events = await h.db.select().from(collectorEvent);
-            expect(events).toHaveLength(2);
+            expect(events).toHaveLength(1);
             expect(events.every((event) => event.reason === 'manifest_conflict')).toBe(true);
+        });
+
+        it('appendManifests records one conflict when a replayed persisted row is displaced by an earlier candidate', async () => {
+            // 'n94a...' sorts canonically ahead of 'n9Jq...', so the earlier candidate wins the fold and
+            // displaces the persisted row whether or not a replay of that row rides along.
+            const winningKey = 'n94a894ARPe5RdcaRgdMBB9gG9ukS5mqsd7q2oNmC1NKqtZqEJnb';
+            const persistedKey = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc';
+            const observedAt = new Date('2026-01-01T00:00:00.000Z');
+            const persisted = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt,
+                signingKey: persistedKey,
+                revoked: false,
+                manifestHex: null,
+            };
+            const earlier = { ...persisted, signingKey: winningKey };
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: observedAt }]);
+            await manifests.appendManifests(h.db, [persisted]);
+
+            // The exact replay lands in conflicted and the persisted row it mirrors is displaced by the
+            // earlier candidate. Both point at the same sighting, so exactly one conflict event is written.
+            const replay = { ...persisted };
+            const result = await manifests.appendManifests(h.db, [replay, earlier]);
+
+            expect(result.accepted).toEqual([earlier]);
+            expect(result.conflicted).toEqual([replay]);
+            expect(firstRow(await h.db.select().from(manifest)).signingKey).toBe(winningKey);
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('manifest_conflict');
+            expect(firstRow(events).observedAt).toEqual(observedAt);
+        });
+
+        it('appendManifests keeps distinct conflict sightings as separate events', async () => {
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            const verified = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt: new Date('2026-01-03T00:00:00.000Z'),
+                signingKey: earlierSigningKey,
+                revoked: false,
+                manifestHex: 'AB',
+            };
+            // Same evidence, distinct observation times: the sighting key includes observedAt, so neither
+            // collapses into the other.
+            const claimEarly = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt: new Date('2026-01-01T00:00:00.000Z'),
+                signingKey: laterSigningKey,
+                revoked: false,
+                manifestHex: null,
+            };
+            const claimLate = { ...claimEarly, observedAt: new Date('2026-01-02T00:00:00.000Z') };
+
+            const result = await manifests.appendManifests(h.db, [claimEarly, claimLate, verified]);
+
+            expect(result.accepted).toEqual([verified]);
+            expect(result.conflicted).toEqual([claimEarly, claimLate]);
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(2);
+            expect(new Set(events.map((event) => event.observedAt.getTime()))).toEqual(
+                new Set([claimEarly.observedAt.getTime(), claimLate.observedAt.getTime()]),
+            );
+        });
+
+        it('appendManifests keeps a null-domain and an empty-domain conflict sighting as separate events', async () => {
+            // Two losing claims that agree on every field except domain (SQL null versus empty string) are
+            // distinct sightings. The conflict-sighting key serializes domain unambiguously, so null never
+            // collides with '' and each claim records its own conflict event instead of collapsing to one.
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+            const observedAt = new Date('2026-01-01T00:00:00.000Z');
+            const nullDomainClaim = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt,
+                signingKey: earlierSigningKey,
+                domain: null,
+                revoked: false,
+                manifestHex: null,
+            };
+            const emptyDomainClaim = { ...nullDomainClaim, domain: '' };
+            const verified = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt,
+                signingKey: earlierSigningKey,
+                domain: 'example.com',
+                revoked: false,
+                manifestHex: 'AB',
+            };
+
+            const result = await manifests.appendManifests(h.db, [nullDomainClaim, emptyDomainClaim, verified]);
+
+            expect(result.accepted).toEqual([verified]);
+            expect(result.conflicted).toEqual([nullDomainClaim, emptyDomainClaim]);
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(2);
         });
 
         it('appendManifests resolves divergent in-batch evidence independently of input order', async () => {
@@ -1371,14 +1502,14 @@ describeDb('repositories', () => {
                 masterKey: 'V1',
                 seq: 1,
                 observedAt: new Date('2026-01-01T00:00:00.000Z'),
-                signingKey: 'SK',
+                signingKey: earlierSigningKey,
                 revoked: false,
                 manifestHex: 'AA',
             };
             const divergent = {
                 ...exact,
                 observedAt: new Date('2026-01-02T00:00:00.000Z'),
-                signingKey: 'SK2',
+                signingKey: laterSigningKey,
                 manifestHex: 'BB',
             };
 
@@ -1393,7 +1524,7 @@ describeDb('repositories', () => {
 
                 expect(result.accepted).toEqual([exact]);
                 expect(result.conflicted).toEqual([divergent]);
-                expect(firstRow(await h.db.select().from(manifest)).signingKey).toBe('SK');
+                expect(firstRow(await h.db.select().from(manifest)).signingKey).toBe(earlierSigningKey);
                 const events = await h.db.select().from(collectorEvent);
                 expect(events).toHaveLength(1);
                 expect(firstRow(events).reason).toBe('manifest_conflict');
@@ -1403,17 +1534,21 @@ describeDb('repositories', () => {
         });
 
         it('appendManifests chooses the same in-batch winner without a persisted row in both input orders', async () => {
+            // The comparator parses persisted signing keys at the boundary, so the tie-break runs over
+            // canonical keys: 'n94a...' sorts ahead of 'n9Jq...' and wins whichever order it arrives in.
+            const preferredKey = 'n94a894ARPe5RdcaRgdMBB9gG9ukS5mqsd7q2oNmC1NKqtZqEJnb';
+            const divergentKey = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc';
             const preferred = {
                 masterKey: 'V1',
                 seq: 1,
                 observedAt: new Date('2026-01-01T00:00:00.000Z'),
-                signingKey: 'SK',
+                signingKey: preferredKey,
                 revoked: false,
             };
             const divergent = {
                 ...preferred,
                 observedAt: new Date('2026-01-02T00:00:00.000Z'),
-                signingKey: 'SK2',
+                signingKey: divergentKey,
             };
 
             for (const candidates of [
@@ -1428,7 +1563,7 @@ describeDb('repositories', () => {
 
                 expect(result.accepted).toEqual([preferred]);
                 expect(result.conflicted).toEqual([divergent]);
-                expect(firstRow(await h.db.select().from(manifest)).signingKey).toBe('SK');
+                expect(firstRow(await h.db.select().from(manifest)).signingKey).toBe(preferredKey);
                 expect(await h.db.select().from(collectorEvent)).toHaveLength(1);
                 await truncateAll(h.db);
             }
@@ -1439,14 +1574,14 @@ describeDb('repositories', () => {
                 masterKey: 'V1',
                 seq: 1,
                 observedAt: new Date('2026-01-01T00:00:00.000Z'),
-                signingKey: 'FORGED',
+                signingKey: laterSigningKey,
                 revoked: false,
                 manifestHex: null,
             };
             const verified = {
                 ...claim,
                 observedAt: new Date('2026-01-02T00:00:00.000Z'),
-                signingKey: 'SK',
+                signingKey: earlierSigningKey,
                 manifestHex: 'AA',
             };
 
@@ -1460,7 +1595,7 @@ describeDb('repositories', () => {
 
                 expect(result.accepted).toEqual([verified]);
                 expect(result.conflicted).toEqual([claim]);
-                expect(firstRow(await h.db.select().from(manifest)).signingKey).toBe('SK');
+                expect(firstRow(await h.db.select().from(manifest)).signingKey).toBe(earlierSigningKey);
                 expect(await h.db.select().from(collectorEvent)).toHaveLength(1);
                 await truncateAll(h.db);
             }
@@ -1521,14 +1656,14 @@ describeDb('repositories', () => {
             const t2 = new Date('2026-01-02T00:00:00.000Z');
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
             await manifests.appendManifests(h.db, [
-                { masterKey: 'V1', seq: 1, observedAt: t1, signingKey: 'FORGED', revoked: false, manifestHex: null },
+                { masterKey: 'V1', seq: 1, observedAt: t1, signingKey: laterSigningKey, revoked: false, manifestHex: null },
             ]);
             await manifests.appendManifests(h.db, [
                 {
                     masterKey: 'V1',
                     seq: 1,
                     observedAt: t2,
-                    signingKey: 'SK',
+                    signingKey: earlierSigningKey,
                     domain: 'example.com',
                     revoked: false,
                     manifestHex: 'AB',
@@ -1536,7 +1671,7 @@ describeDb('repositories', () => {
             ]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
-            expect(firstRow(rows).signingKey).toBe('SK');
+            expect(firstRow(rows).signingKey).toBe(earlierSigningKey);
             expect(firstRow(rows).manifestHex).toBe('AB');
             // The displaced claim's earlier timestamp leaves with the claim; the verified sighting stays.
             expect(firstRow(rows).observedAt).toEqual(t2);
@@ -1593,7 +1728,7 @@ describeDb('repositories', () => {
                 masterKey: 'V1',
                 seq: 1,
                 observedAt: t1,
-                signingKey: 'FORGED',
+                signingKey: laterSigningKey,
                 domain: 'forged.example',
                 revoked: false,
                 manifestHex: null,
@@ -1602,7 +1737,7 @@ describeDb('repositories', () => {
                 masterKey: 'V1',
                 seq: 1,
                 observedAt: t2,
-                signingKey: 'SK',
+                signingKey: earlierSigningKey,
                 domain: 'example.com',
                 revoked: false,
                 manifestHex: 'AB',
@@ -1636,14 +1771,14 @@ describeDb('repositories', () => {
                 masterKey: 'V1',
                 seq: 1,
                 observedAt: new Date('2026-01-01T00:00:00.000Z'),
-                signingKey: 'SK-CLAIM',
+                signingKey: laterSigningKey,
                 revoked: false,
                 manifestHex: null,
             };
             const verified = {
                 ...claim,
                 observedAt: new Date('2026-01-02T00:00:00.000Z'),
-                signingKey: 'SK-REAL',
+                signingKey: earlierSigningKey,
                 manifestHex: 'AA',
             };
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: claim.observedAt }]);
@@ -1662,7 +1797,7 @@ describeDb('repositories', () => {
             await Promise.all([claimTransaction, verifiedWrite]);
 
             const row = firstRow(await h.db.select().from(manifest));
-            expect(row.signingKey).toBe('SK-REAL');
+            expect(row.signingKey).toBe(earlierSigningKey);
             expect(row.manifestHex).toBe('AA');
             const events = await h.db.select().from(collectorEvent);
             expect(events).toHaveLength(1);
@@ -1675,14 +1810,14 @@ describeDb('repositories', () => {
             const t2 = new Date('2026-01-02T00:00:00.000Z');
             await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
             await manifests.appendManifests(h.db, [
-                { masterKey: 'V1', seq: 1, observedAt: t1, signingKey: 'SK-CLAIM', revoked: false, manifestHex: null },
+                { masterKey: 'V1', seq: 1, observedAt: t1, signingKey: laterSigningKey, revoked: false, manifestHex: null },
             ]);
             await manifests.appendManifests(h.db, [
-                { masterKey: 'V1', seq: 1, observedAt: t2, signingKey: 'SK-REAL', revoked: false, manifestHex: 'AA' },
+                { masterKey: 'V1', seq: 1, observedAt: t2, signingKey: earlierSigningKey, revoked: false, manifestHex: 'AA' },
             ]);
             const rows = await h.db.select().from(manifest);
             expect(rows).toHaveLength(1);
-            expect(firstRow(rows).signingKey).toBe('SK-REAL');
+            expect(firstRow(rows).signingKey).toBe(earlierSigningKey);
             expect(firstRow(rows).manifestHex).toBe('AA');
             // The displaced claim's sighting leaves with the claim, symmetric with foldManifestRows.
             const events = await h.db.select().from(collectorEvent);
@@ -1705,6 +1840,147 @@ describeDb('repositories', () => {
             expect(rows).toHaveLength(1);
             expect(firstRow(rows).manifestHex).toBe('AA');
             expect(firstRow(rows).observedAt).toEqual(t1);
+            expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
+        });
+
+        it('appendManifests replaces a persisted verified row with a canonically earlier one across batches, both orders', async () => {
+            // Two signature-verified manifests for the same (master, seq): validator equivocation. The
+            // in-memory signing-key cache arbitrates this live with compareManifestCandidates, so
+            // persistence must reach the same canonical winner across flushes or a restart would flip
+            // attribution back. B sorts canonically ahead of A ('n94a...' < 'n9Jqf...'), so B is the
+            // durable winner whichever flush it lands in.
+            const masterKey = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
+            const a = {
+                masterKey,
+                seq: 7,
+                observedAt: new Date('2026-01-02T00:00:00.000Z'),
+                signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
+                domain: null,
+                revoked: false,
+                manifestHex: 'BB',
+            };
+            const b = {
+                masterKey,
+                seq: 7,
+                observedAt: new Date('2026-01-01T00:00:00.000Z'),
+                signingKey: 'n94a894ARPe5RdcaRgdMBB9gG9ukS5mqsd7q2oNmC1NKqtZqEJnb',
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            };
+
+            for (const [firstFlush, secondFlush] of [
+                [a, b],
+                [b, a],
+            ] as const) {
+                await validators.insertValidatorIdentities(h.db, [{ masterKey, firstSeen: b.observedAt }]);
+                await manifests.appendManifests(h.db, [firstFlush]);
+                const result = await manifests.appendManifests(h.db, [secondFlush]);
+
+                // B wins either way: replacing A when it is the later flush, surviving A when it is the earlier.
+                const bIsSecond = secondFlush === b;
+                expect(result.accepted).toEqual(bIsSecond ? [b] : []);
+                expect(result.conflicted).toEqual(bIsSecond ? [] : [a]);
+
+                const rows = await h.db.select().from(manifest);
+                expect(rows).toHaveLength(1);
+                expect(firstRow(rows).signingKey).toBe(b.signingKey);
+                expect(firstRow(rows).manifestHex).toBe('AA');
+
+                // The boot snapshot that reseeds the signing-key cache carries B, so a restart agrees
+                // with the live cache and never flips attribution back to A.
+                const snapshot = await manifests.loadSigningKeyResolverSnapshot(h.db);
+                expect(snapshot).toHaveLength(1);
+                expect(firstRow(snapshot).signingKey).toBe(b.signingKey);
+                expect(firstRow(snapshot).seq).toBe(7);
+
+                // A's sighting always leaves as the conflict, whether A was displaced or arrived and lost.
+                const events = await h.db.select().from(collectorEvent);
+                expect(events).toHaveLength(1);
+                expect(firstRow(events).reason).toBe('manifest_conflict');
+                expect(firstRow(events).observedAt).toEqual(a.observedAt);
+
+                await truncateAll(h.db);
+            }
+        });
+
+        it('appendManifests records a conflict when a canonically earlier verified blob displaces a same-evidence persisted one', async () => {
+            // Two signature-verified manifests for one (master, seq) that agree on signing key, domain,
+            // and revocation but carry different manifest blobs: blob-only validator equivocation. 'AA'
+            // sorts canonically ahead of 'BB', so the earlier blob replaces the persisted one. The
+            // displaced verified sighting must still leave as a conflict, never silently erased.
+            const t1 = new Date('2026-01-01T00:00:00.000Z');
+            const t2 = new Date('2026-01-02T00:00:00.000Z');
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+            await manifests.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: t1, signingKey: earlierSigningKey, domain: 'example.com', revoked: false, manifestHex: 'BB' },
+            ]);
+            const result = await manifests.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: t2, signingKey: earlierSigningKey, domain: 'example.com', revoked: false, manifestHex: 'AA' },
+            ]);
+
+            expect(result.accepted.map((row) => row.manifestHex)).toEqual(['AA']);
+            expect(result.conflicted).toHaveLength(0);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).manifestHex).toBe('AA');
+            expect(firstRow(rows).observedAt).toEqual(t2);
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('manifest_conflict');
+            expect(firstRow(events).observedAt).toEqual(t1);
+        });
+
+        it('appendManifests conflicts a losing verified blob and issues no tuple update for the kept winner', async () => {
+            const t1 = new Date('2026-01-01T00:00:00.000Z');
+            const t2 = new Date('2026-01-02T00:00:00.000Z');
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+            await manifests.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: t1, signingKey: earlierSigningKey, domain: 'example.com', revoked: false, manifestHex: 'AA' },
+            ]);
+            const before = await manifestRowVersion(h.db);
+
+            // 'BB' loses to the persisted 'AA', so the persisted row stays and no update is written.
+            const result = await manifests.appendManifests(h.db, [
+                { masterKey: 'V1', seq: 1, observedAt: t2, signingKey: earlierSigningKey, domain: 'example.com', revoked: false, manifestHex: 'BB' },
+            ]);
+
+            expect(result.accepted).toHaveLength(0);
+            expect(result.conflicted.map((row) => row.manifestHex)).toEqual(['BB']);
+            const rows = await h.db.select().from(manifest);
+            expect(rows).toHaveLength(1);
+            expect(firstRow(rows).manifestHex).toBe('AA');
+            expect(firstRow(rows).observedAt).toEqual(t1);
+            // The losing input's sighting still surfaces as a conflict.
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('manifest_conflict');
+            expect(firstRow(events).observedAt).toEqual(t2);
+            // No tuple update for the losing conflict: the row's system version is unchanged.
+            expect(await manifestRowVersion(h.db)).toBe(before);
+        });
+
+        it('appendManifests accepts an exact replay without rewriting the persisted row', async () => {
+            const t1 = new Date('2026-01-01T00:00:00.000Z');
+            await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: t1 }]);
+            const row = {
+                masterKey: 'V1',
+                seq: 1,
+                observedAt: t1,
+                signingKey: 'SK',
+                domain: 'example.com',
+                revoked: false,
+                manifestHex: 'AA',
+            };
+            await manifests.appendManifests(h.db, [row]);
+            const before = await manifestRowVersion(h.db);
+
+            const result = await manifests.appendManifests(h.db, [{ ...row }]);
+
+            // Replay is accepted for classification but writes nothing: identical evidence and observedAt.
+            expect(result.accepted).toHaveLength(1);
+            expect(result.conflicted).toHaveLength(0);
+            expect(await manifestRowVersion(h.db)).toBe(before);
             expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
         });
 
@@ -2496,8 +2772,10 @@ describeDb('repositories', () => {
             const masterValue = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
             const masterKey = validatorKey(masterValue);
             const seq = activeManifestSeq(7);
-            const acceptedSigningKey = signingKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
-            const conflictingSigningKey = signingKey('n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT');
+            // exact must sort canonically ahead of divergent so the replay stays the accepted winner
+            // across batches; 'n94Dw...' sorts before 'n9Jqf...'.
+            const acceptedSigningKey = signingKey('n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT');
+            const conflictingSigningKey = signingKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
             const exact = {
                 evidence: 'verified' as const,
                 masterKey,
@@ -2539,8 +2817,11 @@ describeDb('repositories', () => {
             const masterValue = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
             const masterKey = validatorKey(masterValue);
             const seq = activeManifestSeq(8);
-            const existingSigningKey = signingKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
-            const conflictingSigningKey = signingKey('n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT');
+            // The persisted evidence must sort canonically ahead of the embedded conflict so it stays
+            // the winner and the embedded manifest is the rejected candidate whose link is nulled;
+            // 'n94Dw...' sorts before 'n9Jqf...'.
+            const existingSigningKey = signingKey('n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT');
+            const conflictingSigningKey = signingKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
             await manifests.recordManifestObservations(h.db, [
                 {
                     evidence: 'verified',
@@ -2578,13 +2859,72 @@ describeDb('repositories', () => {
             expect(entry.validatorManifestSeq).toBeNull();
             expect(accepted).toEqual([]);
             const manifestRow = firstRow(await h.db.select().from(manifest));
-            expect(manifestRow.signingKey).toBe('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
+            expect(manifestRow.signingKey).toBe('n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT');
             expect(manifestRow.manifestHex).toBe('EXISTING');
             const events = await h.db.select().from(collectorEvent);
             expect(events).toHaveLength(1);
             expect(firstRow(events).kind).toBe('identity_ingestion_rejected');
             expect(firstRow(events).subject).toBe(`${masterValue}#8`);
             expect(firstRow(events).reason).toBe('manifest_conflict');
+        });
+
+        it('recordPublisherUnlSnapshot links a canonically earlier embedded manifest that replaces a persisted one', async () => {
+            // The embedded manifest equivocates with a persisted one for the same (master, seq) but sorts
+            // canonically ahead ('n94Dw...' < 'n9Jqf...'), so persistence accepts it, the displaced
+            // persisted evidence leaves as a conflict, and the link attaches to the accepted winner,
+            // never to rejected evidence.
+            const masterValue = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf';
+            const masterKey = validatorKey(masterValue);
+            const seq = activeManifestSeq(8);
+            const persistedSigningKey = signingKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
+            const winningSigningKey = signingKey('n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT');
+            await manifests.recordManifestObservations(h.db, [
+                {
+                    evidence: 'verified',
+                    masterKey,
+                    seq,
+                    observedAt: new Date('2026-01-01T00:00:00.000Z'),
+                    signingKey: persistedSigningKey,
+                    domain: 'example.com',
+                    revoked: false,
+                    manifestHex: 'PERSISTED',
+                },
+            ]);
+
+            const accepted = await unl.recordPublisherUnlSnapshot(h.db, {
+                ...unlSnapshot('https://example.test/unl'),
+                entries: [
+                    {
+                        validatorMasterKey: masterKey,
+                        manifest: {
+                            evidence: 'verified',
+                            masterKey,
+                            seq,
+                            signingKey: winningSigningKey,
+                            domain: 'example.com',
+                            revoked: false,
+                            manifestHex: 'WINNER',
+                        },
+                    },
+                ],
+            });
+
+            // The embedded winner is accepted and returned for cache warming.
+            expect(accepted.map((m) => [m.masterKey, m.seq])).toEqual([[masterKey, seq]]);
+            // The link attaches to the accepted (winning) evidence, not the displaced persisted one.
+            const entry = firstRow(await h.db.select().from(unlListEntry));
+            expect(entry.validatorMasterKey).toBe(masterValue);
+            expect(entry.validatorManifestSeq).toBe(8);
+            // The manifest row is now the canonical winner.
+            const manifestRow = firstRow(await h.db.select().from(manifest));
+            expect(manifestRow.signingKey).toBe('n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT');
+            expect(manifestRow.manifestHex).toBe('WINNER');
+            // The displaced persisted evidence leaves a conflict event carrying its own sighting.
+            const events = await h.db.select().from(collectorEvent);
+            expect(events).toHaveLength(1);
+            expect(firstRow(events).reason).toBe('manifest_conflict');
+            expect(firstRow(events).subject).toBe(`${masterValue}#8`);
+            expect(firstRow(events).observedAt).toEqual(new Date('2026-01-01T00:00:00.000Z'));
         });
 
         it('recordNegativeUnlSnapshot first sight opens intervals and anchors unseen validators', async () => {

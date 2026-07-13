@@ -39,12 +39,9 @@ type FeatureFetchStep =
       };
 
 class StoreError extends Error {
-    readonly _tag: AmendmentStoreError['_tag'];
-
-    constructor(tag: AmendmentStoreError['_tag'] = 'PostgresOperationFailed') {
-        super(tag);
+    constructor(message = 'store failed') {
+        super(message);
         this.name = 'StoreError';
-        this._tag = tag;
     }
 }
 

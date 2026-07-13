@@ -49,9 +49,14 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
 
     // Build the fact list from validation or manifest messages. Ledger closes stay normalized XRPL data
     // until dispatch observes their branch cross the independent-source threshold.
-    function toFacts(message: Exclude<XrplStreamMessage, { readonly type: 'ledger' }>, arrivalTime: Date) {
+    function toFacts(
+        node: NodePublicKey,
+        message: Exclude<XrplStreamMessage, { readonly type: 'ledger' }>,
+        arrivalTime: Date,
+    ) {
         return streamMessageToFacts({
             message,
+            node,
             arrivalTime,
             deduper: deps.deduper,
             logger: deps.logger,
@@ -76,7 +81,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                         dispatchLedgerMessage(node, result.message, arrivalTime);
                         return;
                     }
-                    const facts = toFacts(result.message, arrivalTime);
+                    const facts = toFacts(node, result.message, arrivalTime);
                     // Validation facts are the only family gated here: they land in the ledger-range
                     // partitioned table, where an index far outside the agreed ledger index would target a
                     // partition the observer must not create. Manifest, validator_status, and

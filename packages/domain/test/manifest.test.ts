@@ -1,6 +1,8 @@
 import { describe, expect, it } from '@jest/globals';
 import {
     classifyManifestSequence,
+    compareManifestCandidates,
+    type ManifestCandidateEvidence,
     type ManifestClaimObservation,
     type ManifestSequence,
     type ValidatorMasterPublicKey,
@@ -101,5 +103,47 @@ describe('manifest evidence', () => {
         // @ts-expect-error Revoked verified evidence must carry the revocation sequence.
         const revokedActiveObservation: VerifiedManifestObservation = revokedActiveSequence;
         expect([missingSigningKeyObservation, activeRevocationObservation, revokedActiveObservation]).toHaveLength(3);
+    });
+});
+
+describe('compareManifestCandidates', () => {
+    const verified = (signingKey: string): ManifestCandidateEvidence => ({
+        signingKey: signingKey as ValidatorSigningPublicKey,
+        domain: null,
+        revoked: false,
+        manifestHex: 'AA',
+    });
+    const claim = (signingKey: string): ManifestCandidateEvidence => ({
+        signingKey: signingKey as ValidatorSigningPublicKey,
+        domain: null,
+        revoked: false,
+        manifestHex: null,
+    });
+
+    it('ranks signature-verified evidence ahead of a blobless claim in either order', () => {
+        expect(compareManifestCandidates(verified('SK'), claim('SK'))).toBeLessThan(0);
+        expect(compareManifestCandidates(claim('SK'), verified('SK'))).toBeGreaterThan(0);
+    });
+
+    it('breaks a same-verification tie by a stable order, picking the same winner in both orders', () => {
+        const left = verified('SK');
+        const right = verified('SK2');
+        const forward = compareManifestCandidates(left, right);
+        const reverse = compareManifestCandidates(right, left);
+
+        expect(forward).toBeLessThan(0);
+        expect(reverse).toBeGreaterThan(0);
+        // The winner is the same regardless of which candidate is presented first.
+        expect(Math.sign(forward)).toBe(-Math.sign(reverse));
+    });
+
+    it('compares identical evidence equal so a pure replay is a no-op, not a conflict', () => {
+        expect(compareManifestCandidates(verified('SK'), verified('SK'))).toBe(0);
+    });
+
+    it('distinguishes candidates that differ only in domain or revoked flag', () => {
+        const base = verified('SK');
+        expect(compareManifestCandidates(base, { ...base, domain: 'example.com' })).not.toBe(0);
+        expect(compareManifestCandidates(base, { ...base, revoked: true })).not.toBe(0);
     });
 });

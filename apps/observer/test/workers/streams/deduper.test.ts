@@ -67,6 +67,37 @@ describe('validation deduper', () => {
         expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(100) }), 400)).toBe(true);
     });
 
+    it('suppresses pre-quorum relays while startup, then releases the claim on the first agreed index', () => {
+        const deduper = createValidationDeduper();
+
+        // The first pre-quorum copy claims the key; relayed copies stay suppressed so they never re-pay the
+        // downstream signature verify or re-emit a diagnostic.
+        expect(deduper.firstSeen(key(), null)).toBe(true);
+        expect(deduper.firstSeen(key(), null)).toBe(false);
+        expect(deduper.firstSeen(key(), null)).toBe(false);
+
+        // The first quorum-agreed index clears the startup-phase claims before checking the incoming key,
+        // so the identical validation is admitted again once a quorum exists.
+        expect(deduper.firstSeen(key(), 100)).toBe(true);
+        // Normal post-quorum dedup resumes immediately: a further copy is suppressed again.
+        expect(deduper.firstSeen(key(), 100)).toBe(false);
+    });
+
+    it('clears the startup set only once, leaving later post-quorum entries intact', () => {
+        const deduper = createValidationDeduper();
+
+        // A startup claim on ledger 100.
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(100) }), null)).toBe(true);
+
+        // First agreed index clears the startup set, then admits a post-quorum entry on ledger 200.
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(200) }), 200)).toBe(true);
+
+        // A second non-null call must NOT clear again: the post-quorum entry on 200 is still remembered.
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(200) }), 200)).toBe(false);
+        // And the startup entry on 100 was released, so it is admitted fresh after quorum.
+        expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(100) }), 200)).toBe(true);
+    });
+
     it('a null agreed ledger index never prunes', () => {
         const deduper = createValidationDeduper();
         expect(deduper.firstSeen(key({ ledgerIndex: ledgerIndex(100) }), null)).toBe(true);

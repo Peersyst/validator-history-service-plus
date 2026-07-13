@@ -13,12 +13,14 @@ import {
     type AmendmentId,
     type LedgerClose,
     type ManifestObservation,
+    type NodePublicKey,
     type ValidatorMasterPublicKey,
 } from '@vhs-plus/domain';
 import {
     IdentityIngestionEventReason,
     makeIdentityIngestionRejectedEvent,
     makeStreamMessageRejectedEvent,
+    makeStreamValidationRejectedEvent,
     type Fact,
     type FactForTable,
 } from '@vhs-plus/facts';
@@ -58,6 +60,9 @@ export type LedgerMessageToCloseResult =
 /** Convert one parsed stream message into writer facts. Rejections produce collector diagnostics. */
 export function streamMessageToFacts(args: {
     readonly message: FactStreamMessage;
+    // The reporting connection. Only validation conversion uses it, to attribute the pre-quorum drop
+    // diagnostic that replaces the gated validation fact to its source.
+    readonly node: NodePublicKey;
     readonly arrivalTime: Date;
     readonly deduper: ValidationDeduper;
     readonly logger: Logger;
@@ -111,6 +116,7 @@ export function streamLedgerMessageToClose(args: {
 }
 
 interface ConvertContext {
+    readonly node: NodePublicKey;
     readonly arrivalTime: Date;
     readonly deduper: ValidationDeduper;
     readonly logger: Logger;
@@ -153,8 +159,9 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     // fact). The gate is a partition-protection backstop, not the admission owner (see admitValidation).
     // This far-future twin also keeps the deduper honest: it stops an index far above the agreed ledger
     // index from claiming a dedup slot the quorum-anchored prune could never reclaim, so a hostile node
-    // cannot poison dedup memory with far-future indexes. A null agreed index keeps current behavior (no
-    // upper bound), mirroring the stale check.
+    // cannot poison dedup memory with far-future indexes. A null agreed index has no bound here, mirroring
+    // the stale check, but is not admitted either: the pre-quorum drop below rejects every validation until
+    // a quorum agrees an index, so this branch only shapes admission once one exists.
     if (isFarFutureValidationLedger(ledgerIndex.value, ctx.agreedLedgerIndex)) {
         ctx.logger.debug(
             {
@@ -250,8 +257,40 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     // Consume the authenticated signing time from the verified blob, not the untrusted JSON echo.
     const signingTime = verified.value.signingTime === null ? null : rippleTimeToDate(verified.value.signingTime);
     const changedAt = signingTime ?? ctx.arrivalTime;
-    const facts: Fact[] = [
-        {
+    // Pre-quorum admission drop. Conversion runs to here on purpose (verify + attribution), so any
+    // independently valid manifest, validator_status, and amendment_vote facts this message carries are
+    // preserved: only the validation row is gated, matching the pre-existing dispatch gate that rejected
+    // just the validation and left its attached facts intact. Until a ledger quorum agrees an index there
+    // is no hot window to place the validation row in, so the validation fact is replaced by the same
+    // node-specific stream_validation_rejected diagnostic the gate used to emit. The dedup key firstSeen
+    // claimed above is intentionally kept: it collapses relayed pre-quorum copies onto one signature verify
+    // and one diagnostic instead of re-verifying and re-diagnosing every relay. The deduper releases all
+    // startup-phase claims on the first quorum-agreed index (see createValidationDeduper), so an honest
+    // relay arriving after quorum forms is still admitted rather than suppressed as a duplicate.
+    // admitValidation stays as a partition-safety backstop for the same verdict.
+    const facts: Fact[] = [];
+    if (ctx.agreedLedgerIndex === null) {
+        ctx.logger.debug(
+            {
+                module: 'streams',
+                data: {
+                    streamType: VALIDATION_RECEIVED_STREAM_TYPE,
+                    reason: 'no_agreed_ledger_index',
+                    ledgerIndex: ledgerIndex.value,
+                },
+            },
+            'stream validation dropped before agreed ledger index',
+        );
+        facts.push(
+            makeStreamValidationRejectedEvent({
+                observedAt: ctx.arrivalTime,
+                nodePublicKey: ctx.node,
+                reason: 'no_agreed_ledger_index',
+                ledgerIndex: ledgerIndex.value,
+            }),
+        );
+    } else {
+        facts.push({
             table: 'validation',
             payload: {
                 validatorMasterKey: attribution.masterKey,
@@ -262,8 +301,8 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
                 // First observer receive time for the accepted dedup key, not writer flush time.
                 arrivalTime: ctx.arrivalTime,
             },
-        },
-    ];
+        });
+    }
     if (validationManifest.kind === 'verified') {
         facts.push({ table: 'manifest', payload: validationManifest.manifest });
     } else if (validationManifest.kind === 'rejected') {

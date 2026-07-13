@@ -115,6 +115,9 @@ function capturedSigningKeys(): SigningKeyResolverCache {
             signingKey: capturedValidation.validation_public_key,
             masterKey: capturedValidation.master_key,
             seq: 2,
+            domain: null,
+            revoked: false,
+            manifestHex: 'AA',
         },
     ]);
     return cache;

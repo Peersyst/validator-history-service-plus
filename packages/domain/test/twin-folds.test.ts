@@ -77,11 +77,11 @@ function versionToMarker(version: string): Marker {
 const statusFold: TwinFold = {
     name: 'decideValidatorStatusTransitions',
     decide(prior, signals) {
-        const latest = new Map<string, ValidatorStatusCurrent>();
+        const latest = new Map<ValidatorMasterPublicKey, ValidatorStatusCurrent>();
         for (const state of prior) {
-            latest.set(validatorKey, {
-                version: markerToVersion[state.marker],
-                flagLedgerIndex: state.flagLedgerIndex,
+            latest.set(validatorA, {
+                version: markerToVersion[state.marker] as XrplServerVersion,
+                flagLedgerIndex: state.flagLedgerIndex as LedgerIndex,
             });
         }
         const observations: ValidatorStatusObservation[] = signals.map((signal) => ({
@@ -108,10 +108,10 @@ const statusFold: TwinFold = {
 const ballotFold: TwinFold = {
     name: 'decideAmendmentBallots',
     decide(prior, signals) {
-        const latest = new Map<string, AmendmentBallotCurrent>();
+        const latest = new Map<ValidatorMasterPublicKey, AmendmentBallotCurrent>();
         for (const state of prior) {
-            latest.set(validatorKey, {
-                flagLedgerIndex: state.flagLedgerIndex,
+            latest.set(validatorA, {
+                flagLedgerIndex: state.flagLedgerIndex as LedgerIndex,
                 amendmentIds: state.marker === 'X' ? [amendmentA] : [],
             });
         }

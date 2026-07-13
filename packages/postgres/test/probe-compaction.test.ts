@@ -59,7 +59,27 @@ async function probePartitionNames(db: Db): Promise<string[]> {
     return (res.rows as unknown as ReadonlyArray<{ name: string }>).map((r) => r.name);
 }
 
+// Names of the node_probe child partitions owned by a specific schema. The shadow-schema regression test
+// needs to distinguish public partitions from same-named partitions living under another schema.
+async function schemaProbePartitionNames(db: Db, schema: string): Promise<string[]> {
+    const res = await db.execute(
+        sql`select c.relname as name
+            from pg_inherits i join pg_class c on c.oid = i.inhrelid
+            join pg_class p on p.oid = i.inhparent
+            join pg_namespace n on n.oid = p.relnamespace
+            where n.nspname = ${schema} and p.relname = 'node_probe' order by c.relname`,
+    );
+    return (res.rows as unknown as ReadonlyArray<{ name: string }>).map((r) => r.name);
+}
+
 const HOUR_MS = 3_600_000;
+
+type HourlyRollupRow = typeof nodeProbeRollupHourly.$inferSelect;
+type DailyRollupRow = typeof nodeProbeRollupDaily.$inferSelect;
+// The count columns shared by both rollup grains. Intersecting the two inferred row types keeps this to
+// the summable per-result/histogram counts (never hour_start/day_start), so a mapping keyed by ProbeResult
+// can index either row.
+type ProbeRollupCountField = keyof HourlyRollupRow & keyof DailyRollupRow;
 
 describeDb('probe compaction', () => {
     let h: TestDb;
@@ -126,6 +146,75 @@ describeDb('probe compaction', () => {
         });
     });
 
+    it('recomputes hourly and daily rollups with one count column for every ProbeResult', async () => {
+        await seedNode(h.db);
+
+        // Exhaustive over ProbeResult: adding a domain result without a rollup column fails to compile here,
+        // the test twin of probeResultRollupColumnByResult in schema/nodes.ts. Each result is seeded into a
+        // surviving buffer-partition hour (23:00), then a second time, so the run exercises the INSERT and
+        // the ON CONFLICT DO UPDATE recompute for every result at both the hourly and the daily grain. If any
+        // result were dropped from the insert columns, the count filters, the daily sums, or either conflict
+        // update, its column would not reach 1 then 2.
+        const rollupCountFieldByResult = {
+            success: 'successCount',
+            timeout: 'timeoutCount',
+            connect_failed: 'connectFailedCount',
+            handshake_failed: 'handshakeFailedCount',
+            identity_mismatch: 'identityMismatchCount',
+        } as const satisfies Record<ProbeResult, ProbeRollupCountField>;
+        const results = Object.keys(rollupCountFieldByResult) as ProbeResult[];
+
+        // now=06-02T02:00, hotWindow=1h: day 06-01 is complete and beyond the cutoff (daily rolls), while the
+        // 23:00 raw partition sits exactly on the retained-raw boundary and survives (so the second pass's raw
+        // rows join the first pass's for the hourly recompute).
+        const now = new Date('2026-06-02T02:00:00.000Z');
+        const hourStart = new Date('2026-06-01T23:00:00.000Z');
+        const dayStart = new Date('2026-06-01T00:00:00.000Z');
+
+        let minute = 1;
+        const seedOnePerResult = async (): Promise<void> => {
+            for (const result of results) {
+                const observedAt = `2026-06-01T23:${String(minute).padStart(2, '0')}:00.000Z`;
+                await seedProbe(h.db, { observedAt, result, rttMs: result === 'success' ? 5 : null });
+                minute += 1;
+            }
+        };
+        const readRollups = async (): Promise<{ hourly: HourlyRollupRow; daily: DailyRollupRow }> => ({
+            hourly: firstRow(
+                await h.db.select().from(nodeProbeRollupHourly).where(eq(nodeProbeRollupHourly.hourStart, hourStart)),
+            ),
+            daily: firstRow(
+                await h.db.select().from(nodeProbeRollupDaily).where(eq(nodeProbeRollupDaily.dayStart, dayStart)),
+            ),
+        });
+
+        // First pass: INSERT one probe per result.
+        await seedOnePerResult();
+        const first = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now });
+        expect(first.hoursRolled).toBe(1);
+        expect(first.daysRolled).toBe(1);
+        expect(first.partitionsDropped).toBe(0); // 23:00 is a retained buffer partition, not dropped
+        const afterFirst = await readRollups();
+        for (const result of results) {
+            const field = rollupCountFieldByResult[result];
+            expect(afterFirst.hourly[field]).toBe(1);
+            expect(afterFirst.daily[field]).toBe(1);
+        }
+
+        // Second pass: a late probe per result lands in the still-present 23:00 partition, forcing the
+        // conflict-update recompute of both rollups to 2.
+        await seedOnePerResult();
+        const second = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now });
+        expect(second.hoursRolled).toBe(1);
+        expect(second.daysRolled).toBe(1);
+        const afterSecond = await readRollups();
+        for (const result of results) {
+            const field = rollupCountFieldByResult[result];
+            expect(afterSecond.hourly[field]).toBe(2);
+            expect(afterSecond.daily[field]).toBe(2);
+        }
+    });
+
     it('replace-upserts a late raw row into a still-present buffer partition before it drops', async () => {
         await seedNode(h.db);
         // Hour 07:00 is a buffer partition for now=10:00, hotWindow=1h (dropBound = 07:00), so it survives.
@@ -178,6 +267,66 @@ describeDb('probe compaction', () => {
             'node_probe_p2026060109',
             'node_probe_p2026060110',
         ]);
+    });
+
+    it('ignores a same-named node_probe in another schema and never drops its partitions', async () => {
+        await seedNode(h.db);
+        // Public layout: 05 and 06 drop, 07 and 08 are retained buffers, 09 (hot) and 10 (now) stay.
+        for (const hour of ['05', '06', '07', '08', '09', '10']) {
+            await seedProbe(h.db, { observedAt: `2026-06-01T${hour}:15:00.000Z`, result: 'success', rttMs: 15 });
+        }
+
+        // A shadow schema owns its own node_probe partitioned the same way, with child partitions whose
+        // relnames collide with public ones (a droppable 05:00, a retained 07:00) plus one for a far older
+        // hour that, if it leaked into discovery, would move the oldest bound and enlarge the drop set.
+        await h.db.execute(sql`create schema shadow`);
+        try {
+            await h.db.execute(
+                sql`create table shadow.node_probe (
+                        node_public_key text not null,
+                        observed_at timestamptz not null,
+                        rtt_ms integer,
+                        result text not null
+                    ) partition by range (observed_at)`,
+            );
+            for (const bound of [
+                { name: 'node_probe_p2026060105', from: '2026-06-01T05:00:00.000Z', to: '2026-06-01T06:00:00.000Z' },
+                { name: 'node_probe_p2026060107', from: '2026-06-01T07:00:00.000Z', to: '2026-06-01T08:00:00.000Z' },
+                { name: 'node_probe_p2020010100', from: '2020-01-01T00:00:00.000Z', to: '2020-01-01T01:00:00.000Z' },
+            ]) {
+                await h.db.execute(
+                    sql.raw(
+                        `create table shadow."${bound.name}" partition of shadow.node_probe for values from ('${bound.from}') to ('${bound.to}')`,
+                    ),
+                );
+            }
+
+            const summary = await runProbeCompaction(h.db, {
+                hotWindowMs: HOUR_MS,
+                now: new Date('2026-06-01T10:00:00.000Z'),
+            });
+
+            // The far-older shadow partition did not move the bound: only the two public partitions drop.
+            expect(summary.partitionsDropped).toBe(2);
+            expect(summary.partitionsSkippedOnLock).toBe(0);
+
+            // The retained public 07:00 survived despite the shadow schema owning a same-named partition.
+            expect(await schemaProbePartitionNames(h.db, 'public')).toEqual([
+                'node_probe_p2026060107',
+                'node_probe_p2026060108',
+                'node_probe_p2026060109',
+                'node_probe_p2026060110',
+            ]);
+
+            // Every shadow partition is untouched: the schema-qualified public drop can never reach them.
+            expect(await schemaProbePartitionNames(h.db, 'shadow')).toEqual([
+                'node_probe_p2020010100',
+                'node_probe_p2026060105',
+                'node_probe_p2026060107',
+            ]);
+        } finally {
+            await h.db.execute(sql`drop schema if exists shadow cascade`);
+        }
     });
 
     it('sums a day from hourly rollups and tolerates missing hours (observer downtime)', async () => {

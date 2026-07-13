@@ -76,7 +76,9 @@ async function main(): Promise<void> {
     const storeComponent: Component = {
         name: 'postgres',
         start: () => store.ping(),
-        stop: () => store.close(),
+        // Pass the shutdown deadline so the pool close drains any late stream session-open workflow
+        // (its row insert or compensating close) before ending the pool, without waiting unbounded.
+        stop: (ctx) => store.close({ signal: ctx.signal }),
     };
     const ledgerBackfill = createLedgerBackfillService({
         rpcUrls: config.ledgerBackfillRpcUrls,

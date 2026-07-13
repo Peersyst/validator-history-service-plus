@@ -1,14 +1,22 @@
 import {
+    Result,
     amendmentIdToString,
     decideAmendmentBallots,
     decideAmendmentStatusTransitions,
+    ledgerIndexToNumber,
+    parseAmendmentId,
+    parseLedgerIndex,
+    parseValidatorMasterPublicKey,
     type AmendmentBallotConflict,
     type AmendmentBallotCurrent,
     type AmendmentBallotWrite,
     type AmendmentFeatureSnapshotObservation,
+    type AmendmentId,
     type AmendmentStatusCurrent,
     type AmendmentStatusTransition,
     type AmendmentVoteSetObservation,
+    type LedgerIndex,
+    type ValidatorMasterPublicKey,
     validatorMasterPublicKeyToString,
 } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, identityIngestionRejection, type CollectorEvent } from '@vhs-plus/facts';
@@ -132,7 +140,7 @@ export async function recordAmendmentVoteObservations(
 async function loadLatestAmendmentStatus(
     db: Db,
     amendmentIds: readonly string[],
-): Promise<ReadonlyMap<string, AmendmentStatusCurrent>> {
+): Promise<ReadonlyMap<AmendmentId, AmendmentStatusCurrent>> {
     const ids = [...new Set(amendmentIds)];
     if (ids.length === 0) {
         return new Map();
@@ -145,7 +153,7 @@ async function loadLatestAmendmentStatus(
         .from(amendmentStatus)
         .where(inArray(amendmentStatus.amendmentId, ids))
         .orderBy(amendmentStatus.amendmentId, desc(amendmentStatus.changedAt));
-    return new Map(rows.map((row) => [row.amendmentId, { enabled: row.enabled }]));
+    return new Map(rows.map((row) => [parseAmendmentIdOrThrow(row.amendmentId), { enabled: row.enabled }]));
 }
 
 /**
@@ -157,7 +165,7 @@ async function loadLatestAmendmentStatus(
 async function loadLatestAmendmentBallots(
     db: Db,
     observations: readonly AmendmentVoteSetObservation[],
-): Promise<ReadonlyMap<string, AmendmentBallotCurrent>> {
+): Promise<ReadonlyMap<ValidatorMasterPublicKey, AmendmentBallotCurrent>> {
     const validatorKeys = [...new Set(observations.map((o) => validatorMasterPublicKeyToString(o.validatorMasterKey)))];
     if (validatorKeys.length === 0) {
         return new Map();
@@ -200,9 +208,12 @@ async function loadLatestAmendmentBallots(
         }
         amendmentIdsByValidator.get(row.validatorMasterKey)?.push(row.amendmentId);
     }
-    const latest = new Map<string, AmendmentBallotCurrent>();
+    const latest = new Map<ValidatorMasterPublicKey, AmendmentBallotCurrent>();
     for (const [validatorKey, flagLedgerIndex] of latestFlagByValidator) {
-        latest.set(validatorKey, { flagLedgerIndex, amendmentIds: amendmentIdsByValidator.get(validatorKey) ?? [] });
+        latest.set(parseValidatorMasterKeyOrThrow(validatorKey), {
+            flagLedgerIndex: parseLedgerIndexOrThrow(flagLedgerIndex),
+            amendmentIds: (amendmentIdsByValidator.get(validatorKey) ?? []).map(parseAmendmentIdOrThrow),
+        });
     }
     return latest;
 }
@@ -211,7 +222,7 @@ async function loadLatestAmendmentBallots(
 //
 function toAmendmentStatusRow(transition: AmendmentStatusTransition): AmendmentStatusInsert {
     return {
-        amendmentId: transition.amendmentId,
+        amendmentId: amendmentIdToString(transition.amendmentId),
         changedAt: transition.changedAt,
         enabled: transition.enabled,
     };
@@ -220,8 +231,8 @@ function toAmendmentStatusRow(transition: AmendmentStatusTransition): AmendmentS
 /** Persistence projection: a complete ballot to its `amendment_vote` header row. */
 function toAmendmentVoteHeaderRow(ballot: AmendmentBallotWrite): AmendmentVoteInsert {
     return {
-        validatorMasterKey: ballot.validatorMasterKey,
-        flagLedgerIndex: ballot.flagLedgerIndex,
+        validatorMasterKey: validatorMasterPublicKeyToString(ballot.validatorMasterKey),
+        flagLedgerIndex: ledgerIndexToNumber(ballot.flagLedgerIndex),
         changedAt: ballot.changedAt,
     };
 }
@@ -229,10 +240,37 @@ function toAmendmentVoteHeaderRow(ballot: AmendmentBallotWrite): AmendmentVoteIn
 /** Persistence projection: a complete ballot's yes votes to its `amendment_vote_entry` rows. */
 function toAmendmentVoteEntryRows(ballot: AmendmentBallotWrite): AmendmentVoteEntryInsert[] {
     return ballot.amendmentIds.map((amendmentId) => ({
-        validatorMasterKey: ballot.validatorMasterKey,
-        flagLedgerIndex: ballot.flagLedgerIndex,
-        amendmentId,
+        validatorMasterKey: validatorMasterPublicKeyToString(ballot.validatorMasterKey),
+        flagLedgerIndex: ledgerIndexToNumber(ballot.flagLedgerIndex),
+        amendmentId: amendmentIdToString(amendmentId),
     }));
+}
+
+// Boundary parsers: persisted current-state strings and numbers become branded domain values before
+// the fold sees them. An invalid persisted value is an impossible state the observer itself wrote, so
+// it throws rather than silently degrading.
+function parseAmendmentIdOrThrow(value: string): AmendmentId {
+    const parsed = parseAmendmentId(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
+
+function parseValidatorMasterKeyOrThrow(value: string): ValidatorMasterPublicKey {
+    const parsed = parseValidatorMasterPublicKey(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
+
+function parseLedgerIndexOrThrow(value: number): LedgerIndex {
+    const parsed = parseLedgerIndex(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
 }
 
 function ballotConflictEvent(conflict: AmendmentBallotConflict): CollectorEvent {

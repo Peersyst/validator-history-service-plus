@@ -23,9 +23,10 @@ import {
     type StreamEndpointDefaults,
     type XrplStreamClient,
 } from '@vhs-plus/xrpl';
-import type { Component } from '../../runtime/lifecycle.ts';
+import type { Component, ShutdownContext } from '../../runtime/lifecycle.ts';
 import type { AgreedLedgerReporter, AgreedLedgerState } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
+import { awaitOwnedWorkWithinShutdown, PRODUCER_SHUTDOWN_SETTLE_CAP_MS, settleOrAbort } from '../../runtime/shutdown.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import type { StreamCandidateRegistry } from './registry.ts';
 import type { MessageDispatch } from './dispatch.ts';
@@ -142,6 +143,14 @@ export class StreamSupervisor implements Component {
     private readonly entries = new Map<NodePublicKey, CandidateEntry>();
     private readonly removedCandidateRetries = new Map<NodePublicKey, RemovedCandidateRetryHistory>();
     private readonly attempts = new Set<Promise<void>>();
+    // The two detached session-close paths (activation-cancelled and disconnect) are supervisor-owned
+    // work, tracked separately from connect attempts so stop can await already-issued closes before the
+    // bulk observer_shutdown write, without conflating them with the connect-attempt drain.
+    private readonly sessionCloses = new Set<Promise<void>>();
+    // Aborted the instant stop begins, so a session close waiting out its inter-retry delay wakes and
+    // bails to the bulk write instead of holding the shutdown open. Distinct from the deadline signal:
+    // this fires on every stop, the deadline only bounds writes already in flight.
+    private readonly stopping = new AbortController();
     private timer?: NodeJS.Timeout | undefined;
     private staleTimer?: NodeJS.Timeout | undefined;
     private running = false;
@@ -166,11 +175,15 @@ export class StreamSupervisor implements Component {
         this.staleTimer = setInterval(() => this.sweepStaleSessions(), STALE_SWEEP_INTERVAL_MS);
     }
 
-    async stop(): Promise<void> {
+    async stop(ctx?: ShutdownContext): Promise<void> {
         if (!this.running) {
             return;
         }
         this.running = false;
+        // Wake any session close waiting out its inter-retry delay so it bails to the bulk write below
+        // instead of holding stop open. New closes no longer launch once running is false.
+        this.stopping.abort();
+        const signal = ctx?.signal;
         if (this.timer) {
             clearInterval(this.timer);
             this.timer = undefined;
@@ -192,22 +205,72 @@ export class StreamSupervisor implements Component {
         this.deps.ledgerQuorum.clear();
         this.deps.agreedLedger.clearAgreedLedger();
         this.deps.health.setConnectedNodes(0);
-        await Promise.all([...this.attempts]);
+
+        // Await in-flight connect attempts, bounded by a short local settling cap. A hung attempt must
+        // not block the session-close drain, the bulk close, or the writer drain that follow in teardown
+        // order, and must not consume the shared grace those later stages still need. An attempt settling
+        // here never launches a new close: running is already false.
+        await awaitOwnedWorkWithinShutdown({
+            tasks: this.attempts,
+            signal,
+            settleCapMs: PRODUCER_SHUTDOWN_SETTLE_CAP_MS,
+            logger: this.deps.logger,
+            module: 'streams',
+            message: 'stream attempt rejected after shutdown deadline',
+        });
         this.removedCandidateRetries.clear();
 
-        // One bulk write fits the signal-handler budget regardless of session count. A dead DB at
-        // SIGTERM must not block shutdown: log and continue, the reap-on-start pass closes the
-        // still-open rows as observer_restart on the next boot.
-        const closed = await this.deps.store.closeOpenConnectionSessions({
-            closedAt: this.deps.now(),
-            reason: 'observer_shutdown',
+        // Await session closes already issued before shutdown, within the same short cap. Their retry
+        // delays were just cancelled, so this only drains a close that was already mid-write; the rest
+        // bail and defer to the bulk write.
+        await awaitOwnedWorkWithinShutdown({
+            tasks: this.sessionCloses,
+            signal,
+            settleCapMs: PRODUCER_SHUTDOWN_SETTLE_CAP_MS,
+            logger: this.deps.logger,
+            module: 'streams',
+            message: 'stream session close rejected after shutdown deadline',
         });
-        if (Result.isError(closed)) {
-            this.deps.logger.error(
-                { module: 'streams', err: closed.error },
-                'failed to bulk-close open sessions at shutdown',
+
+        // One bulk write fits the signal-handler budget regardless of session count and closes any row
+        // a lost or bailed close left open. A dead DB at SIGTERM must not block shutdown: bound the wait
+        // by the same deadline and log, the reap-on-start pass closes still-open rows as observer_restart
+        // on the next boot.
+        await this.bulkCloseOpenSessionsWithinShutdown(signal);
+    }
+
+    /** Issue the bulk observer_shutdown close, observe its result whenever it settles, and never wait
+     * for it past the shutdown deadline. */
+    private async bulkCloseOpenSessionsWithinShutdown(signal: AbortSignal | undefined): Promise<void> {
+        if (signal?.aborted) {
+            // The shutdown deadline already elapsed. Starting the bulk close now would launch a query
+            // that can outlive the budget and race pool.end(); skip it and let the next boot's
+            // reap-on-start pass close still-open rows as observer_restart.
+            this.deps.logger.warn(
+                { module: 'streams' },
+                'skipping bulk-close of open sessions: shutdown deadline already elapsed',
             );
+            return;
         }
+        const closed = this.deps.store
+            .closeOpenConnectionSessions({ closedAt: this.deps.now(), reason: 'observer_shutdown' })
+            .then(
+                (result) => {
+                    if (Result.isError(result)) {
+                        this.deps.logger.error(
+                            { module: 'streams', err: result.error },
+                            'failed to bulk-close open sessions at shutdown',
+                        );
+                    }
+                },
+                (cause: unknown) => {
+                    this.deps.logger.error(
+                        { module: 'streams', err: cause },
+                        'bulk-close open sessions rejected at shutdown',
+                    );
+                },
+            );
+        await settleOrAbort(closed, signal);
     }
 
     /** Pure scan: sync state with the registry snapshot, then fire only due attempts. */
@@ -595,11 +658,10 @@ export class StreamSupervisor implements Component {
             stream.close();
             return 'cancelled';
         }
-        const opened = await this.deps.store.openConnectionSession({
-            nodePublicKey: node,
-            endpointUrl: url,
-            openedAt: this.deps.now(),
-        });
+        const opened = await this.deps.store.openConnectionSession(
+            { nodePublicKey: node, endpointUrl: url, openedAt: this.deps.now() },
+            { signal: abort.signal },
+        );
         if (Result.isError(opened)) {
             this.deps.logger.error(
                 { module: 'streams', err: opened.error, data: { node, url } },
@@ -608,9 +670,19 @@ export class StreamSupervisor implements Component {
             stream.close();
             return 'session-open-failed';
         }
-        if (abort.signal.aborted || this.entries.get(node) !== entry) {
+        if (opened.value.closedOnAbort) {
+            // The store observed the abort while opening and closed the row it inserted as one workflow
+            // pool shutdown drains, or left it to the next reap-on-start once the pool was closing. No
+            // detached close is left to race pool shutdown, so just drop the socket.
             stream.close();
-            void this.closeSessionWithRetries(node, opened.value.sessionId, 'close', null);
+            return 'cancelled';
+        }
+        if (abort.signal.aborted || this.entries.get(node) !== entry) {
+            // Aborted or replaced after the store's own post-insert check. This attempt is still tracked,
+            // so stop drains it before the bulk close: the tracked close covers the row while running, and
+            // the bulk observer_shutdown close covers it during shutdown.
+            stream.close();
+            this.trackSessionClose(node, opened.value.sessionId, 'close', null);
             return 'cancelled';
         }
         if (opened.value.supersededSessionId !== null) {
@@ -733,15 +805,44 @@ export class StreamSupervisor implements Component {
                 }),
             );
 
-            // Callbacks never await Postgres. The close write runs detached with bounded retries.
-            // The node's next successful connection closes any stale open row left by a lost close.
-            void this.closeSessionWithRetries(node, session.sessionId, reason, closeCode);
+            // Callbacks never await Postgres. The close write runs detached with bounded retries,
+            // tracked so shutdown can await it. The node's next successful connection closes any stale
+            // open row left by a lost close.
+            this.trackSessionClose(node, session.sessionId, reason, closeCode);
         } catch (error: unknown) {
             this.deps.logger.error(
                 { module: 'streams', err: error, data: { node } },
                 'stream disconnect handling failed',
             );
         }
+    }
+
+    /**
+     * Own a detached session close so shutdown can await it. Once shutdown has begun no new close
+     * launches: the bulk observer_shutdown write owns every still-open row, and a fresh retry loop would
+     * only race it. A late open that aborts is instead compensated inside the store's own open workflow,
+     * which pool shutdown drains, so no close needs to run past the running guard. A close issued before
+     * shutdown is tracked here and drained by stop; one that lands after the drain still runs observed.
+     */
+    private trackSessionClose(
+        node: NodePublicKey,
+        sessionId: NodeConnectionSessionId,
+        reason: NodeConnectionCloseReason,
+        closeCode: number | null,
+    ): void {
+        if (!this.running) {
+            return; // shutdown owns every open row via the bulk observer_shutdown close
+        }
+        const close = this.closeSessionWithRetries(node, sessionId, reason, closeCode).catch((cause: unknown) => {
+            // closeSessionWithRetries handles its own store failures; this backstops a supervisor bug
+            // and observes a rejection that could land after stop stops awaiting it.
+            this.deps.logger.error(
+                { module: 'streams', err: cause, data: { node } },
+                'stream session close escaped its error handling',
+            );
+        });
+        this.sessionCloses.add(close);
+        void close.finally(() => this.sessionCloses.delete(close));
     }
 
     private async closeSessionWithRetries(
@@ -768,7 +869,9 @@ export class StreamSupervisor implements Component {
                 'failed to close connection session',
             );
             if (attempt < SESSION_CLOSE_ATTEMPTS) {
-                await sleep(SESSION_CLOSE_RETRY_DELAY_MS);
+                // Interruptible: stop aborts `stopping`, waking the delay so the next loop iteration
+                // sees running is false and bails to the bulk write instead of holding shutdown open.
+                await sleepOrAbort(SESSION_CLOSE_RETRY_DELAY_MS, this.stopping.signal);
             }
         }
     }
@@ -898,7 +1001,24 @@ function prioritizeLastGoodUrl(urls: readonly string[], lastGoodUrl: string): re
     return urls.includes(lastGoodUrl) ? [lastGoodUrl, ...urls.filter((url) => url !== lastGoodUrl)] : urls;
 }
 
-// Unref'd so a detached close retry never holds the process open past shutdown.
-function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms).unref());
+// Unref'd so a detached close retry never holds the process open past shutdown. Resolves early if the
+// signal aborts, so a retry waiting out its delay wakes the instant shutdown begins.
+function sleepOrAbort(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
+        return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+            cleanup();
+            resolve();
+        }, ms);
+        timer.unref();
+        const onAbort = (): void => {
+            clearTimeout(timer);
+            cleanup();
+            resolve();
+        };
+        const cleanup = (): void => signal.removeEventListener('abort', onAbort);
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
 }

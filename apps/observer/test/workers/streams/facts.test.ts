@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { Result } from '@vhs-plus/domain';
+import { Result, type NodePublicKey } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, identityIngestionRejection } from '@vhs-plus/facts';
 import { parseStreamMessage, XrplValidationVerifyError, type XrplStreamMessage } from '@vhs-plus/xrpl';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
@@ -92,6 +92,9 @@ const signedManifestFixture = {
 
 const arrivalTime = new Date('2026-07-01T21:00:00.000Z');
 
+// The reporting connection every conversion runs as. Only the pre-quorum drop diagnostic attributes to it.
+const sourceNode = 'N1' as NodePublicKey;
+
 function parsed(json: unknown): XrplStreamMessage {
     const result = parseStreamMessage(json);
     if (result.kind !== 'message') {
@@ -164,6 +167,9 @@ capturedSigningKeys.seed([
         signingKey: capturedValidation.validation_public_key,
         masterKey: capturedValidation.master_key,
         seq: 2,
+        domain: null,
+        revoked: false,
+        manifestHex: 'AA',
     },
 ]);
 const decliningManifestBackfill: ManifestBackfill = { enqueue: () => false };
@@ -177,13 +183,21 @@ type ConvertOverrides = {
     readonly verifyValidation?: ValidationVerifier;
 };
 
+// A default admission context that admits every fixture index in this suite (the captured index and the
+// low pre-flag indexes), so conversion tests need not restate admission: the lag floors the lower bound at
+// 0 and the upper bound is the captured index + slack. A quorum is presumed to have agreed an index, since
+// the pre-quorum drop otherwise rejects every validation. Admission-boundary and pre-quorum-drop tests
+// override agreedLedgerIndex (and validationMaxLedgerLag) explicitly; an explicit null is preserved.
+const ADMITTING_AGREED_INDEX = 105308231;
+const ADMITTING_MAX_LAG = 105308231;
+
 // Production-like defaults so unrelated conversion tests exercise a validation whose signing mapping was
 // already learned from a verified manifest. Identity cold-cache tests opt into nullSigningKeys explicitly.
 function makeConvertContext(overrides: ConvertOverrides = {}) {
     return {
         expectedNetworkId: overrides.expectedNetworkId ?? null,
-        agreedLedgerIndex: overrides.agreedLedgerIndex ?? null,
-        validationMaxLedgerLag: overrides.validationMaxLedgerLag ?? 256,
+        agreedLedgerIndex: 'agreedLedgerIndex' in overrides ? overrides.agreedLedgerIndex : ADMITTING_AGREED_INDEX,
+        validationMaxLedgerLag: overrides.validationMaxLedgerLag ?? ADMITTING_MAX_LAG,
         signingKeys: overrides.signingKeys ?? capturedSigningKeys,
         manifestBackfill: overrides.manifestBackfill ?? decliningManifestBackfill,
         verifyValidation: overrides.verifyValidation ?? acceptingVerifier,
@@ -194,6 +208,7 @@ function convert(json: unknown, deduper = createValidationDeduper(), overrides: 
     const logs = recordingLogger();
     const facts = streamMessageToFacts({
         message: parsedFactMessage(json),
+        node: sourceNode,
         arrivalTime,
         deduper,
         logger: logs.logger,
@@ -364,15 +379,153 @@ describe('streamMessageToFacts', () => {
         expect(atSlack.facts[0]).toMatchObject({ table: 'validation' });
     });
 
-    it('keeps a far-future validation when no agreed index is known yet (null passthrough)', () => {
-        const farFuture = convert(
-            { ...capturedValidation, ledger_index: String(105308231 + 1_000_000) },
-            createValidationDeduper(),
-            { agreedLedgerIndex: null, validationMaxLedgerLag: 256 },
-        );
-        // With a null agreed index the pre-filter has no upper bound, matching the stale check: the fact
-        // still lands.
-        expect(farFuture.facts[0]).toMatchObject({ table: 'validation' });
+    it('drops a pre-quorum validation and releases its dedup key, then admits an identical copy after quorum forms', () => {
+        const deduper = createValidationDeduper();
+        let verifies = 0;
+        const countingVerifier: ValidationVerifier = (raw) => {
+            verifies++;
+            return acceptingVerifier(raw);
+        };
+
+        // No agreed index yet: the validation cannot be placed in a hot window, so only the validation row
+        // is gated. Conversion still runs through signature verification, so the trust boundary is
+        // preserved, and the dedup key firstSeen claimed is kept (released later when quorum forms). The
+        // node-specific stream_validation_rejected diagnostic replaces the validation fact and is attributed
+        // to the node.
+        const preQuorum = convert(capturedValidation, deduper, {
+            agreedLedgerIndex: null,
+            verifyValidation: countingVerifier,
+        });
+        expect(preQuorum.facts).toEqual([
+            expect.objectContaining({
+                table: 'collector_event',
+                payload: expect.objectContaining({
+                    kind: 'stream_validation_rejected',
+                    reason: 'no_agreed_ledger_index',
+                    subject: sourceNode,
+                    ledgerIndex: 105308231,
+                }),
+            }),
+        ]);
+        expect(preQuorum.facts.some((f) => f.table === 'validation')).toBe(false);
+        expect(verifies).toBe(1);
+
+        // Once a quorum agrees an index, the identical copy is still first-seen: the deduper releases the
+        // startup-phase claims on the first quorum-agreed index, so the honest relay lands as a validation
+        // fact rather than being suppressed as a duplicate.
+        const postQuorum = convert(capturedValidation, deduper, {
+            agreedLedgerIndex: 105308231,
+            verifyValidation: countingVerifier,
+        });
+        expect(postQuorum.facts.map((f) => f.table)).toEqual(['validation']);
+        expect(verifies).toBe(2);
+    });
+
+    it('collapses many pre-quorum relays onto one verify and diagnostic, then admits after quorum and dedups', () => {
+        const deduper = createValidationDeduper();
+        let verifies = 0;
+        const countingVerifier: ValidationVerifier = (raw) => {
+            verifies++;
+            return acceptingVerifier(raw);
+        };
+        const preQuorumCtx = { agreedLedgerIndex: null, verifyValidation: countingVerifier };
+
+        // The first pre-quorum copy claims the dedup key, pays the single signature verify, and emits the
+        // node-specific stream_validation_rejected diagnostic in place of the gated validation row.
+        const firstPreQuorum = convert(capturedValidation, deduper, preQuorumCtx);
+        expect(firstPreQuorum.facts).toEqual([
+            expect.objectContaining({
+                table: 'collector_event',
+                payload: expect.objectContaining({
+                    kind: 'stream_validation_rejected',
+                    reason: 'no_agreed_ledger_index',
+                    subject: sourceNode,
+                    ledgerIndex: 105308231,
+                }),
+            }),
+        ]);
+
+        // Every relayed pre-quorum copy from other connections collapses on the retained dedup key: no
+        // second verify, no repeated diagnostic, no facts. This is the amplification the fix removes.
+        for (let i = 0; i < 20; i++) {
+            expect(convert(capturedValidation, deduper, preQuorumCtx).facts).toHaveLength(0);
+        }
+        expect(verifies).toBe(1);
+
+        // The first quorum-agreed index releases the startup-phase claims before checking the incoming key,
+        // so the identical copy is admitted as a validation fact and pays its own verify.
+        const postQuorumCtx = { agreedLedgerIndex: 105308231, verifyValidation: countingVerifier };
+        const postQuorum = convert(capturedValidation, deduper, postQuorumCtx);
+        expect(postQuorum.facts.map((f) => f.table)).toEqual(['validation']);
+        expect(verifies).toBe(2);
+
+        // Normal post-quorum dedup is unchanged: later duplicates of the admitted validation stay
+        // suppressed without a further verify.
+        for (let i = 0; i < 3; i++) {
+            expect(convert(capturedValidation, deduper, postQuorumCtx).facts).toHaveLength(0);
+        }
+        expect(verifies).toBe(2);
+    });
+
+    it('preserves attached manifest, status, and ballot facts while gating only the validation row pre-quorum', () => {
+        const deduper = createValidationDeduper();
+        // A full pre-flag validation carrying a manifest whose signing key misses the cold cache, so the
+        // attached manifest decodes, plus a signed vote set and server version.
+        const fullPreFlag = {
+            ...capturedValidation,
+            master_key: signedManifestFixture.masterKey,
+            validation_public_key: signedManifestFixture.signingKey,
+            manifest: signedManifestFixture.manifest,
+            full: true,
+            ledger_index: '255',
+            amendments: ['0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF'],
+            server_version: '1745990418282389504',
+        };
+        const signedBlob = { amendments: fullPreFlag.amendments, serverVersion: fullPreFlag.server_version };
+
+        const preQuorum = convert(fullPreFlag, deduper, {
+            agreedLedgerIndex: null,
+            signingKeys: nullSigningKeys,
+            verifyValidation: acceptingVerifierWith(signedBlob),
+        });
+
+        // Only the validation row is gated: the independently valid manifest, validator_status, and
+        // amendment_vote facts all survive alongside exactly one rejection diagnostic, and no validation
+        // fact is emitted.
+        expect(preQuorum.facts.map((f) => f.table)).toEqual([
+            'collector_event',
+            'manifest',
+            'validator_status',
+            'amendment_vote',
+        ]);
+        expect(preQuorum.facts.some((f) => f.table === 'validation')).toBe(false);
+        expect(preQuorum.facts[0]).toMatchObject({
+            table: 'collector_event',
+            payload: expect.objectContaining({
+                kind: 'stream_validation_rejected',
+                reason: 'no_agreed_ledger_index',
+                subject: sourceNode,
+                ledgerIndex: 255,
+            }),
+        });
+        expect(preQuorum.facts[1]).toMatchObject({
+            table: 'manifest',
+            payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
+        });
+        expect(preQuorum.facts[2]).toMatchObject({ table: 'validator_status', payload: { flagLedgerIndex: 256 } });
+        expect(preQuorum.facts[3]).toMatchObject({ table: 'amendment_vote', payload: { flagLedgerIndex: 256 } });
+
+        // The gated validation left no dedup memory, so the identical copy persists once quorum forms.
+        const postQuorum = convert(fullPreFlag, deduper, {
+            agreedLedgerIndex: 105308231,
+            signingKeys: nullSigningKeys,
+            verifyValidation: acceptingVerifierWith(signedBlob),
+        });
+        expect(postQuorum.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+        expect(postQuorum.facts[0]).toMatchObject({
+            table: 'validation',
+            payload: { validatorMasterKey: signedManifestFixture.masterKey, ledgerIndex: 255, status: 'full' },
+        });
     });
 
     it('emits a verified validation-carried manifest from a duplicate without a second validation fact', () => {
@@ -420,6 +573,9 @@ describe('streamMessageToFacts', () => {
                 signingKey: signedManifestFixture.signingKey,
                 masterKey: signedManifestFixture.masterKey,
                 seq: 1,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
             },
         ]);
 
@@ -451,6 +607,9 @@ describe('streamMessageToFacts', () => {
                 signingKey: capturedValidation.validation_public_key,
                 masterKey: capturedValidation.master_key,
                 seq: 2,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
             },
         ]);
 
@@ -561,6 +720,9 @@ describe('streamMessageToFacts', () => {
                 signingKey: capturedValidation.validation_public_key,
                 masterKey: capturedValidation.master_key,
                 seq: 2,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
             },
         ]);
         const second = convert(withDerivedFacts, deduper, { signingKeys, manifestBackfill, verifyValidation });
@@ -749,6 +911,9 @@ describe('streamMessageToFacts', () => {
                 signingKey: capturedValidation.validation_public_key,
                 masterKey: capturedValidation.master_key,
                 seq: 2,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
             },
         ]);
 
@@ -773,6 +938,9 @@ describe('streamMessageToFacts', () => {
                 signingKey: capturedValidation.validation_public_key,
                 masterKey: capturedValidation.master_key,
                 seq: 2,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
             },
         ]);
 
@@ -797,6 +965,9 @@ describe('streamMessageToFacts', () => {
                 signingKey: capturedValidation.validation_public_key,
                 masterKey: capturedValidation.master_key,
                 seq: 2,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
             },
         ]);
 
@@ -840,6 +1011,9 @@ describe('streamMessageToFacts', () => {
                 signingKey: capturedValidation.validation_public_key,
                 masterKey: capturedValidation.master_key,
                 seq: 2,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
             },
         ]);
         const { facts: manifestFacts } = convert(

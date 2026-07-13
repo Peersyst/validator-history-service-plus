@@ -43,6 +43,13 @@ const MAX_TRACKED_LEDGERS = 1024;
 export function createValidationDeduper(): ValidationDeduper {
     const byLedger = new Map<number, Set<string>>();
     let prunedBefore = 0;
+    // True until the first `firstSeen` call carrying a non-null agreed index. Every claim made while this
+    // holds happened before any quorum agreed an index, so the converter dropped the validation and could
+    // never place its row in a hot window. Those startup claims must be released the instant a quorum forms,
+    // or an honest relay of the same validation arriving after quorum would be suppressed as a duplicate for
+    // the full prune horizon. The claims are kept during startup so relayed pre-quorum copies still collapse
+    // on the dedup key (one signature verify, one diagnostic), instead of each re-verifying and re-emitting.
+    let preQuorumStartup = true;
 
     function pruneBelow(beforeLedgerIndex: number): void {
         if (beforeLedgerIndex <= prunedBefore) {
@@ -59,6 +66,14 @@ export function createValidationDeduper(): ValidationDeduper {
     return {
         firstSeen(key, agreedLedgerIndex) {
             if (agreedLedgerIndex !== null) {
+                if (preQuorumStartup) {
+                    // First quorum-agreed index: release every startup-phase claim exactly once, before this
+                    // incoming key is checked, so a validation claimed pre-quorum can now be admitted. During
+                    // startup only null indexes arrive, so every tracked entry is a startup claim and clearing
+                    // the whole map is precisely clearing the startup set.
+                    preQuorumStartup = false;
+                    byLedger.clear();
+                }
                 pruneBelow(agreedLedgerIndex - PRUNE_WINDOW_LEDGERS);
             }
             const id = dedupId(key);

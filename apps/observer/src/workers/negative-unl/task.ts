@@ -140,7 +140,10 @@ async function runNegativeUnlRefresh(
         return;
     }
 
-    markNegativeUnlTargetHandled(state, target.targetLedgerIndex);
+    // Both best-effort passes failed on transient RPC-pool conditions. Emit the diagnostic but leave the
+    // pending target in place so the next scheduled run retries it. Marking it handled here would drop the
+    // interval transition permanently if endpoints recover before the next 256-ledger target. The target is
+    // only marked handled once a snapshot is durably recorded, or once a newer agreed ledger makes it obsolete.
     const lastInvalidUrl = second.failure.lastInvalidUrl ?? first.failure.lastInvalidUrl;
     const attemptCount = first.failure.attemptCount + second.failure.attemptCount;
     deps.logger.warn(
@@ -148,7 +151,7 @@ async function runNegativeUnlRefresh(
             module: 'negative-unl',
             data: { targetLedgerIndex: target.targetLedgerIndex, retryDelayMs: RETRY_DELAY_MS, attemptCount },
         },
-        'negative unl target skipped after retry',
+        'negative unl target unavailable after retry, keeping pending for next run',
     );
     deps.writer.enqueue(
         makeNegativeUnlReadRejectedEvent({

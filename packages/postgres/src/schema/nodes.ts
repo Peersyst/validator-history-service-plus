@@ -14,8 +14,53 @@ import {
     pgView,
 } from 'drizzle-orm/pg-core';
 import { isNull, sql } from 'drizzle-orm';
+import type { NodeConnectionCloseReason, ProbeResult } from '@vhs-plus/domain';
 
 const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
+
+// Schema-local exhaustive mappings pin the persisted vocabulary to the domain unions. A new close
+// reason or probe result must be added to the domain type AND to the coverage object below, or this
+// file stops compiling. The Drizzle column type and the generated CHECK list are both derived from the
+// same mapping, so the persisted column and the constraint can never drift apart. This mirrors the
+// crawl-run pattern in schema/ops.ts. The literal values are unchanged, so no migration is required.
+const nodeConnectionCloseReasonCoverage = {
+    close: true,
+    error: true,
+    observer_shutdown: true,
+    observer_restart: true,
+    superseded: true,
+    stale: true,
+} as const satisfies Record<NodeConnectionCloseReason, true>;
+// SAFETY: the exact, non-empty literal above is checked exhaustively against NodeConnectionCloseReason,
+// so Object.keys yields only close-reason values and satisfies Drizzle's non-empty enum tuple.
+const nodeConnectionCloseReasons = Object.keys(nodeConnectionCloseReasonCoverage) as [
+    NodeConnectionCloseReason,
+    ...NodeConnectionCloseReason[],
+];
+const nodeConnectionCloseReasonSqlList = sql.raw(nodeConnectionCloseReasons.map((reason) => `'${reason}'`).join(', '));
+
+const probeResultCoverage = {
+    success: true,
+    timeout: true,
+    connect_failed: true,
+    handshake_failed: true,
+    identity_mismatch: true,
+} as const satisfies Record<ProbeResult, true>;
+// SAFETY: exhaustively checked against ProbeResult (see above), so the cast to a non-empty tuple holds.
+export const probeResults = Object.keys(probeResultCoverage) as [ProbeResult, ...ProbeResult[]];
+const probeResultSqlList = sql.raw(probeResults.map((result) => `'${result}'`).join(', '));
+
+// Each probe result maps 1:1 to its rollup count column (probe rollups, DOCS section 8.2). Exhaustive
+// over ProbeResult so a new result cannot be stored in raw node_probe rows yet silently omitted from the
+// durable rollups: probe-rollups.ts derives the rollup classification from this map. The keys drive the
+// order the rollup SQL emits, and it matches `probeResults` above.
+export const probeResultRollupColumnByResult = {
+    success: 'success_count',
+    timeout: 'timeout_count',
+    connect_failed: 'connect_failed_count',
+    handshake_failed: 'handshake_failed_count',
+    identity_mismatch: 'identity_mismatch_count',
+} as const satisfies Record<ProbeResult, string>;
 
 export const node = pgTable('node', {
     publicKey: text('public_key').primaryKey(),
@@ -197,7 +242,7 @@ export const nodeConnectionSession = pgTable(
         endpointUrl: text('endpoint_url').notNull(),
         openedAt: timestamp('opened_at', { withTimezone: true }).notNull(),
         closedAt: timestamp('closed_at', { withTimezone: true }),
-        closeReason: text('close_reason'),
+        closeReason: text('close_reason', { enum: nodeConnectionCloseReasons }),
         closeCode: integer('close_code'),
     },
     (t) => [
@@ -213,7 +258,7 @@ export const nodeConnectionSession = pgTable(
         ),
         check(
             'node_connection_session_close_reason_check',
-            sql`${t.closeReason} is null or ${t.closeReason} in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded', 'stale')`,
+            sql`${t.closeReason} is null or ${t.closeReason} in (${nodeConnectionCloseReasonSqlList})`,
         ),
     ],
 );
@@ -231,15 +276,12 @@ export const nodeProbe = pgTable(
             .references(() => node.publicKey),
         observedAt: timestamp('observed_at', { withTimezone: true }).notNull(),
         rttMs: integer('rtt_ms'),
-        result: text('result').notNull(),
+        result: text('result', { enum: probeResults }).notNull(),
     },
     (t) => [
         primaryKey({ columns: [t.nodePublicKey, t.observedAt] }),
         index('node_probe_observed_brin').using('brin', t.observedAt),
-        check(
-            'node_probe_result_check',
-            sql`${t.result} in ('success', 'timeout', 'connect_failed', 'handshake_failed', 'identity_mismatch')`,
-        ),
+        check('node_probe_result_check', sql`${t.result} in (${probeResultSqlList})`),
         check(
             'node_probe_outcome_shape',
             sql`(${t.result} = 'success' and ${t.rttMs} is not null and ${t.rttMs} >= 0) or (${t.result} <> 'success' and ${t.rttMs} is null)`,

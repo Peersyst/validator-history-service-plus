@@ -1,6 +1,6 @@
 import { Result, type PublisherMasterPublicKey } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
-import type { ObserverStoreError } from '../errors.ts';
+import type { PostgresOperationFailedError } from '../errors.ts';
 import { runValidationCompaction, type ValidationCompactionSummary } from '../repositories/compaction.ts';
 import { runProbeCompaction, type ProbeCompactionSummary } from '../repositories/probe-rollups.ts';
 import { runOp } from './op.ts';
@@ -10,10 +10,10 @@ export interface PostgresCompactionStore {
     runValidationCompaction(opts: {
         readonly hotWindowLedgers: number;
         readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
-    }): Promise<Result<ValidationCompactionSummary, ObserverStoreError>>;
+    }): Promise<Result<ValidationCompactionSummary, PostgresOperationFailedError>>;
     runProbeCompaction(opts: {
         readonly hotWindowMs: number;
-    }): Promise<Result<ProbeCompactionSummary, ObserverStoreError>>;
+    }): Promise<Result<ProbeCompactionSummary, PostgresOperationFailedError>>;
 }
 
 /**

@@ -108,6 +108,9 @@ function capturedSigningKeys(): SigningKeyResolverCache {
             signingKey: capturedValidation.validation_public_key,
             masterKey: capturedValidation.master_key,
             seq: 2,
+            domain: null,
+            revoked: false,
+            manifestHex: 'AA',
         },
     ]);
     return cache;
@@ -232,9 +235,13 @@ function makeFakeStore() {
     let failOpens = 0;
     let failCloses = 0;
     let failBulkCloses = 0;
+    let failAbortCloses = 0;
     let supersedeNext = false;
     let holdOpens = false;
+    let holdCloses = false;
+    let rejectClosesAfterHold = false;
     const pendingOpens: Array<() => void> = [];
+    const pendingCloses: Array<() => void> = [];
     const opens: Array<{ endpointUrl: string }> = [];
     const closes: Array<{ sessionId: number; reason: string; closeCode: number | null | undefined }> = [];
     const bulkCloses: Array<{ closedAt: Date; reason: string }> = [];
@@ -248,7 +255,7 @@ function makeFakeStore() {
             bulkCloses.push(args);
             return Result.ok();
         },
-        async openConnectionSession(start) {
+        async openConnectionSession(start, opts) {
             opens.push({ endpointUrl: start.endpointUrl });
             if (holdOpens) {
                 await new Promise<void>((resolve) => pendingOpens.push(resolve));
@@ -257,11 +264,29 @@ function makeFakeStore() {
                 failOpens--;
                 return Result.err(new FakeStoreError('open failed'));
             }
+            const sessionId = sid(nextId++);
             const superseded = supersedeNext ? sid(999) : null;
             supersedeNext = false;
-            return Result.ok({ sessionId: sid(nextId++), supersededSessionId: superseded });
+            // Model the store's close-on-abort workflow: an attempt aborted by the time the row is
+            // inserted has that row closed here, as one operation, so a late abort never leaks an open
+            // row for the supervisor to chase down with a detached close.
+            if (opts?.signal?.aborted) {
+                if (failAbortCloses > 0) {
+                    failAbortCloses--;
+                    return Result.err(new FakeStoreError('abort-compensating close failed'));
+                }
+                closes.push({ sessionId, reason: 'close', closeCode: null });
+                return Result.ok({ sessionId, supersededSessionId: superseded, closedOnAbort: true });
+            }
+            return Result.ok({ sessionId, supersededSessionId: superseded, closedOnAbort: false });
         },
         async closeConnectionSession(close) {
+            if (holdCloses) {
+                await new Promise<void>((resolve) => pendingCloses.push(resolve));
+                if (rejectClosesAfterHold) {
+                    throw new FakeStoreError('close threw after release');
+                }
+            }
             if (failCloses > 0) {
                 failCloses--;
                 return Result.err(new FakeStoreError('close failed'));
@@ -285,6 +310,9 @@ function makeFakeStore() {
         failNextBulkClose: () => {
             failBulkCloses++;
         },
+        failNextAbortClose: () => {
+            failAbortCloses++;
+        },
         supersedeOnNextOpen: () => {
             supersedeNext = true;
         },
@@ -294,6 +322,16 @@ function makeFakeStore() {
         releaseOpens: () => {
             holdOpens = false;
             for (const release of pendingOpens.splice(0)) {
+                release();
+            }
+        },
+        holdCloses: (opts: { readonly thenReject?: boolean } = {}) => {
+            holdCloses = true;
+            rejectClosesAfterHold = opts.thenReject ?? false;
+        },
+        releaseCloses: () => {
+            holdCloses = false;
+            for (const release of pendingCloses.splice(0)) {
                 release();
             }
         },
@@ -1548,6 +1586,150 @@ describe('stream supervisor', () => {
         }
     });
 
+    it('skips the shutdown bulk close when stop is invoked with an already-aborted signal', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.store.bulkCloses).toHaveLength(1); // only the restart reap so far
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            // The shared shutdown deadline had already elapsed before stop began. Starting a bulk close
+            // now could outlive the budget and race pool.end(), so stop skips it and leaves the open row
+            // to the next boot's reap-on-start.
+            const controller = new AbortController();
+            controller.abort();
+            await expect(h.supervisor.stop({ signal: controller.signal })).resolves.toBeUndefined();
+
+            expect(h.store.bulkCloses).toHaveLength(1);
+            expect(h.warns.some((w) => w.module === 'streams')).toBe(true);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('stop returns on the shutdown deadline when a connect attempt hangs, and skips the bulk close it cannot afford', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            // The subscribe succeeds, but the session-open DB write never resolves: the connect attempt
+            // is parked inside openConnectionSession and never settles, ignoring the abort signal.
+            h.store.holdOpens();
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.store.opens).toHaveLength(1);
+
+            const controller = new AbortController();
+            let stopped = false;
+            const stopPromise = h.supervisor.stop({ signal: controller.signal }).then(() => {
+                stopped = true;
+            });
+            await h.settle();
+            expect(stopped).toBe(false); // the hung attempt still blocks the attempt drain
+
+            // Deadline fires: stop returns despite the never-settling attempt.
+            controller.abort();
+            await stopPromise;
+            expect(stopped).toBe(true);
+            // The deadline already elapsed, so stop does not launch a bulk close that could outlive the
+            // budget: only the restart reap ran, and the still-open row is left to the next reap-on-start.
+            expect(h.store.bulkCloses).toHaveLength(1);
+            expect(h.warns.some((w) => w.module === 'streams')).toBe(true);
+
+            // Releasing the abandoned open afterward must not throw or leak.
+            h.store.releaseOpens();
+            await h.settle();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('stop awaits a session close already mid-write, then runs the bulk close in order', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            // A disconnect issues the detached close; the store holds it mid-write.
+            h.store.holdCloses();
+            h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.settle();
+            expect(h.store.closes).toEqual([]); // parked inside closeConnectionSession
+
+            const controller = new AbortController();
+            let stopped = false;
+            const stopPromise = h.supervisor.stop({ signal: controller.signal }).then(() => {
+                stopped = true;
+            });
+            await h.settle();
+            // stop is blocked awaiting the owned in-flight close; the bulk write has not run yet.
+            expect(stopped).toBe(false);
+            expect(h.store.bulkCloses).toHaveLength(1);
+
+            // Release the close: it lands first, then stop proceeds to the bulk write.
+            h.store.releaseCloses();
+            await stopPromise;
+            expect(stopped).toBe(true);
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: 1006 }]);
+            expect(h.store.bulkCloses[1]).toMatchObject({ reason: 'observer_shutdown' });
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('stop returns on the deadline when a session close hangs mid-write and observes its late rejection', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            // The detached close is held mid-write and configured to reject once released.
+            h.store.holdCloses({ thenReject: true });
+            h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.settle();
+            const errorsBeforeStop = h.errors.length;
+
+            const controller = new AbortController();
+            let stopped = false;
+            const stopPromise = h.supervisor.stop({ signal: controller.signal }).then(() => {
+                stopped = true;
+            });
+            await h.settle();
+            expect(stopped).toBe(false);
+
+            // Deadline fires: stop returns despite the never-settling close. The deadline already
+            // elapsed, so the bulk close is skipped rather than launched past the budget.
+            controller.abort();
+            await stopPromise;
+            expect(stopped).toBe(true);
+            expect(h.store.bulkCloses).toHaveLength(1);
+
+            // Release the held close so it rejects after the deadline. The tracked rejection observer
+            // logs it rather than letting it surface as an unhandled rejection.
+            h.store.releaseCloses();
+            await h.settle();
+            expect(h.errors.length).toBeGreaterThan(errorsBeforeStop);
+            expect(h.errors[h.errors.length - 1]).toMatchObject({ module: 'streams' });
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
     it('a flapping node escalates its backoff; a stable session resets it to base', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
@@ -1893,6 +2075,108 @@ describe('stream supervisor', () => {
             expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
 
             await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('the store closes the row of a late open resolving after stop skipped its deadline-exceeded bulk close', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.store.holdOpens();
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.store.opens).toHaveLength(1); // subscribe ok, but the session open is parked
+
+            // Shutdown runs to its deadline while the open is still parked. Because the deadline elapsed,
+            // stop skips the bulk observer_shutdown close, so the eventual row relies on the store's own
+            // abort compensation and the next reap-on-start.
+            const controller = new AbortController();
+            let stopped = false;
+            const stopPromise = h.supervisor.stop({ signal: controller.signal }).then(() => {
+                stopped = true;
+            });
+            await h.settle();
+            expect(stopped).toBe(false); // the parked open attempt still blocks the drain
+
+            controller.abort();
+            await stopPromise;
+            expect(stopped).toBe(true);
+            expect(h.store.bulkCloses).toHaveLength(1); // deadline elapsed, so no shutdown bulk close ran
+            expect(h.store.closes).toEqual([]); // the open is still parked
+
+            // The open finally resolves after shutdown. The supervisor passed the aborted attempt signal,
+            // so the store closed the just-inserted row inside its own open workflow (a workflow pool
+            // shutdown drains) rather than leaving it open. The supervisor issues no detached close.
+            h.store.releaseOpens();
+            await h.settle();
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: null }]);
+            expect(h.errors).toHaveLength(0); // the store owned the close cleanly, no rejection observed
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('does not issue a second close when the store already compensated a late aborted open', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.store.holdOpens();
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            const controller = new AbortController();
+            const stopPromise = h.supervisor.stop({ signal: controller.signal });
+            await h.settle();
+            controller.abort();
+            await stopPromise;
+
+            h.store.releaseOpens();
+            await h.settle();
+
+            // Exactly one close, the store's own abort compensation. The supervisor recognized the
+            // closedOnAbort outcome and did not layer a second detached close on top of it.
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: null }]);
+            expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
+            expect(h.errors).toHaveLength(0);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('observes a failure when the store cannot compensate a late aborted open', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.store.holdOpens();
+            h.store.failNextAbortClose(); // the store's own compensating close fails
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            const controller = new AbortController();
+            const stopPromise = h.supervisor.stop({ signal: controller.signal });
+            await h.settle();
+            controller.abort();
+            await stopPromise;
+
+            h.store.releaseOpens();
+            await h.settle();
+
+            // The store surfaced the compensation failure as an open error: the row is left for the next
+            // reap-on-start, the socket is closed, and the failure is logged rather than swallowed.
+            expect(h.store.closes).toEqual([]);
+            expect(h.client.connections[0]?.closeCount).toBe(1);
+            expect(h.errors.some((e) => e.data?.node === 'N1')).toBe(true);
         } finally {
             jest.useRealTimers();
         }

@@ -410,9 +410,7 @@ describeDb('node endpoints', () => {
                 sql`alter table node_geo add constraint node_geo_test_reject check (country <> 'reject')`,
             );
             try {
-                await expect(applyGeoReading(h.db, geoObs({ country: 'reject' }))).rejects.toMatchObject({
-                    code: '23514',
-                });
+                await expectRejectsWithCode(applyGeoReading(h.db, geoObs({ country: 'reject' })), '23514');
             } finally {
                 await h.db.execute(sql`alter table node_geo drop constraint node_geo_test_reject`);
             }

@@ -28,8 +28,15 @@ function set(over: Partial<AmendmentVoteSetObservation> = {}): AmendmentVoteSetO
     };
 }
 
-function latest(entries: readonly [string, AmendmentBallotCurrent][]): ReadonlyMap<string, AmendmentBallotCurrent> {
-    return new Map(entries);
+function latest(
+    entries: readonly [string, { flagLedgerIndex: number; amendmentIds: readonly AmendmentId[] }][],
+): ReadonlyMap<ValidatorMasterPublicKey, AmendmentBallotCurrent> {
+    return new Map(
+        entries.map(([key, value]) => [
+            key as ValidatorMasterPublicKey,
+            { flagLedgerIndex: value.flagLedgerIndex as LedgerIndex, amendmentIds: value.amendmentIds },
+        ]),
+    );
 }
 
 describe('decideAmendmentBallots', () => {

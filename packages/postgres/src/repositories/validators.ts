@@ -5,12 +5,17 @@ import {
     ledgerHashToString,
     ledgerIndexToNumber,
     parseLedgerIndex,
+    parseValidatorMasterPublicKey,
+    parseXrplServerVersion,
     validatorMasterPublicKeyToString,
+    xrplServerVersionToString,
+    type LedgerIndex,
     type ValidationObservation,
     type ValidatorMasterPublicKey,
     type ValidatorStatusCurrent,
     type ValidatorStatusObservation,
     type ValidatorStatusTransition,
+    type XrplServerVersion,
 } from '@vhs-plus/domain';
 import {
     IdentityIngestionEventReason,
@@ -215,7 +220,7 @@ async function ensureValidationPartitions(db: Db, ledgerIndexes: readonly number
 async function loadLatestValidatorStatuses(
     db: Db,
     keys: readonly string[],
-): Promise<ReadonlyMap<string, ValidatorStatusCurrent>> {
+): Promise<ReadonlyMap<ValidatorMasterPublicKey, ValidatorStatusCurrent>> {
     if (keys.length === 0) {
         return new Map();
     }
@@ -228,7 +233,15 @@ async function loadLatestValidatorStatuses(
         .from(validatorStatus)
         .where(inArray(validatorStatus.masterKey, keys))
         .orderBy(validatorStatus.masterKey, desc(validatorStatus.flagLedgerIndex));
-    return new Map(rows.map((row) => [row.key, { version: row.version, flagLedgerIndex: row.flagLedgerIndex }]));
+    return new Map(
+        rows.map((row) => [
+            parseValidatorMasterKeyOrThrow(row.key),
+            {
+                version: parseXrplServerVersionOrThrow(row.version),
+                flagLedgerIndex: parseLedgerIndexOrThrow(row.flagLedgerIndex),
+            },
+        ]),
+    );
 }
 
 /**
@@ -274,11 +287,38 @@ async function rejectConflictingValidatorStatusRows(
 /** Persistence projection: a domain status transition to its `validator_status` changelog row. */
 function toValidatorStatusRow(transition: ValidatorStatusTransition): ValidatorStatusInsert {
     return {
-        masterKey: transition.validatorMasterKey,
+        masterKey: validatorMasterPublicKeyToString(transition.validatorMasterKey),
         changedAt: transition.changedAt,
-        version: transition.version,
-        flagLedgerIndex: transition.flagLedgerIndex,
+        version: xrplServerVersionToString(transition.version),
+        flagLedgerIndex: ledgerIndexToNumber(transition.flagLedgerIndex),
     };
+}
+
+// Boundary parsers: persisted current-state strings and numbers become branded domain values before
+// the fold sees them. An invalid persisted value is an impossible state the observer itself wrote, so
+// it throws rather than silently degrading.
+function parseValidatorMasterKeyOrThrow(value: string): ValidatorMasterPublicKey {
+    const parsed = parseValidatorMasterPublicKey(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
+
+function parseXrplServerVersionOrThrow(value: string): XrplServerVersion {
+    const parsed = parseXrplServerVersion(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
+
+function parseLedgerIndexOrThrow(value: number): LedgerIndex {
+    const parsed = parseLedgerIndex(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
 }
 
 function validatorStatusConflictEvent(row: ValidatorStatusInsert): CollectorEvent {

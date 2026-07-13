@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { distinctCount, isLockTimeoutError } from './compaction-helpers.ts';
 import { probePartitionStart, retainedRawLowerBound } from '../probe-partitioning.ts';
+import { probeResultRollupColumnByResult, probeResults } from '../schema/nodes.ts';
 
 // Row and operation types
 //
@@ -25,6 +26,39 @@ interface ProbePartition {
 const MILLIS_PER_HOUR = 3_600_000;
 const HOUR_BUCKET_SECONDS = 3600;
 const DAY_BUCKET_SECONDS = 86400;
+
+// Result-count classification, derived once from the exhaustive ProbeResult -> rollup-column mapping so a
+// new probe result cannot be stored in raw node_probe rows yet omitted from any stage of the
+// raw -> hourly -> daily rollup path: adding a result to the domain union forces a mapping entry
+// (satisfies Record<ProbeResult, string>), which then flows into the inserted column lists, the hourly
+// counting filters, the daily sum expressions, and every conflict-update assignment below. These are
+// always the trailing columns of each rollup, after the success-only RTT histogram and sum_rtt_ms, which
+// are not one-per-result and stay explicit. The mapping order fixes the emitted column order and matches
+// `probeResults`, so the insert column list, the select expressions, and the update assignments align.
+const resultCountColumns = probeResults.map((result) => probeResultRollupColumnByResult[result]);
+
+// The count columns are interpolated as raw SQL identifiers below. They come from a trusted in-repo mapping,
+// but validate the identifier shape at module load so a malformed mapping entry fails loudly here instead of
+// emitting broken or unsafe SQL.
+for (const column of resultCountColumns) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(column)) {
+        throw new Error(`unsafe probe rollup count column identifier: ${column}`);
+    }
+}
+
+// Shared insert column list for both the hourly and daily rollups (identical trailing count columns).
+const probeResultCountColumnList = sql.raw(resultCountColumns.join(', '));
+// Hourly select: count raw rows per result.
+const probeResultCountFilters = sql.raw(
+    probeResults.map((result) => `count(*) filter (where result = '${result}')::int`).join(',\n                '),
+);
+// Daily select: column-wise sum of the hourly count columns.
+const probeResultCountDailySums = sql.raw(resultCountColumns.map((column) => `sum(h.${column})::int`).join(', '));
+// Conflict-update assignments (same text for the hourly and daily upserts): replace each count column from
+// the excluded (recomputed) row so every replacement upsert overwrites the prior tally.
+const probeResultCountConflictAssignments = sql.raw(
+    resultCountColumns.map((column) => `${column} = excluded.${column}`).join(',\n                '),
+);
 
 // Write workflows and state transitions
 //
@@ -85,12 +119,16 @@ export async function runProbeCompaction(
 async function loadProbePartitionLayout(db: Db): Promise<readonly ProbePartition[]> {
     return db.transaction(async (tx) => {
         await tx.execute(sql`set local time zone 'UTC'`);
+        // Restrict discovery to the public parent: an RDS database may hold a same-named node_probe in
+        // another schema whose child partitions follow the same naming pattern. Joining pg_namespace on the
+        // parent keeps this cleanup scoped to the one node_probe we own and partition.
         const res = await tx.execute(
             sql`select c.relname as name, pg_get_expr(c.relpartbound, c.oid) as bound
                 from pg_inherits i
                 join pg_class c on c.oid = i.inhrelid
                 join pg_class p on p.oid = i.inhparent
-                where p.relname = 'node_probe'`,
+                join pg_namespace n on n.oid = p.relnamespace
+                where n.nspname = 'public' and p.relname = 'node_probe'`,
         );
         const rows = res.rows as unknown as ReadonlyArray<{ name: string; bound: string }>;
         return rows
@@ -108,7 +146,7 @@ async function upsertProbeHourlyRollups(
         sql`insert into node_probe_rollup_hourly (
                 node_public_key, hour_start,
                 rtt_lt_10ms, rtt_lt_25ms, rtt_lt_50ms, rtt_lt_100ms, rtt_lt_250ms, rtt_lt_500ms, rtt_lt_1s, rtt_gte_1s,
-                sum_rtt_ms, success_count, timeout_count, connect_failed_count, handshake_failed_count, identity_mismatch_count
+                sum_rtt_ms, ${probeResultCountColumnList}
             )
             select
                 node_public_key,
@@ -122,11 +160,7 @@ async function upsertProbeHourlyRollups(
                 count(*) filter (where result = 'success' and rtt_ms >= 500 and rtt_ms < 1000)::int,
                 count(*) filter (where result = 'success' and rtt_ms >= 1000)::int,
                 coalesce(sum(rtt_ms) filter (where result = 'success'), 0)::bigint,
-                count(*) filter (where result = 'success')::int,
-                count(*) filter (where result = 'timeout')::int,
-                count(*) filter (where result = 'connect_failed')::int,
-                count(*) filter (where result = 'handshake_failed')::int,
-                count(*) filter (where result = 'identity_mismatch')::int
+                ${probeResultCountFilters}
             from node_probe
             where observed_at >= ${args.lowerBound} and observed_at < ${args.upperBound}
             group by node_public_key, 2
@@ -140,11 +174,7 @@ async function upsertProbeHourlyRollups(
                 rtt_lt_1s = excluded.rtt_lt_1s,
                 rtt_gte_1s = excluded.rtt_gte_1s,
                 sum_rtt_ms = excluded.sum_rtt_ms,
-                success_count = excluded.success_count,
-                timeout_count = excluded.timeout_count,
-                connect_failed_count = excluded.connect_failed_count,
-                handshake_failed_count = excluded.handshake_failed_count,
-                identity_mismatch_count = excluded.identity_mismatch_count
+                ${probeResultCountConflictAssignments}
             returning hour_start`,
     );
     return distinctCount(res.rows, 'hour_start');
@@ -170,15 +200,14 @@ async function upsertProbeDailyRollups(
             insert into node_probe_rollup_daily (
                 node_public_key, day_start,
                 rtt_lt_10ms, rtt_lt_25ms, rtt_lt_50ms, rtt_lt_100ms, rtt_lt_250ms, rtt_lt_500ms, rtt_lt_1s, rtt_gte_1s,
-                sum_rtt_ms, success_count, timeout_count, connect_failed_count, handshake_failed_count, identity_mismatch_count
+                sum_rtt_ms, ${probeResultCountColumnList}
             )
             select
                 h.node_public_key,
                 to_timestamp(floor(extract(epoch from h.hour_start) / ${DAY_BUCKET_SECONDS}) * ${DAY_BUCKET_SECONDS}) as day_start,
                 sum(h.rtt_lt_10ms)::int, sum(h.rtt_lt_25ms)::int, sum(h.rtt_lt_50ms)::int, sum(h.rtt_lt_100ms)::int,
                 sum(h.rtt_lt_250ms)::int, sum(h.rtt_lt_500ms)::int, sum(h.rtt_lt_1s)::int, sum(h.rtt_gte_1s)::int,
-                sum(h.sum_rtt_ms)::bigint, sum(h.success_count)::int, sum(h.timeout_count)::int,
-                sum(h.connect_failed_count)::int, sum(h.handshake_failed_count)::int, sum(h.identity_mismatch_count)::int
+                sum(h.sum_rtt_ms)::bigint, ${probeResultCountDailySums}
             from node_probe_rollup_hourly h
             join target_days td
                 on to_timestamp(floor(extract(epoch from h.hour_start) / ${DAY_BUCKET_SECONDS}) * ${DAY_BUCKET_SECONDS}) = td.day_start
@@ -194,11 +223,7 @@ async function upsertProbeDailyRollups(
                 rtt_lt_1s = excluded.rtt_lt_1s,
                 rtt_gte_1s = excluded.rtt_gte_1s,
                 sum_rtt_ms = excluded.sum_rtt_ms,
-                success_count = excluded.success_count,
-                timeout_count = excluded.timeout_count,
-                connect_failed_count = excluded.connect_failed_count,
-                handshake_failed_count = excluded.handshake_failed_count,
-                identity_mismatch_count = excluded.identity_mismatch_count
+                ${probeResultCountConflictAssignments}
             returning day_start`,
     );
     return distinctCount(res.rows, 'day_start');
@@ -222,7 +247,10 @@ async function dropExpiredProbePartitions(
         try {
             await db.transaction(async (tx) => {
                 await tx.execute(sql`set local lock_timeout = '2s'`);
-                await tx.execute(sql.raw(`drop table if exists "${partition.name}"`));
+                // Always schema-qualify to public: the discovery query only returns public children, so an
+                // unqualified drop that resolved against a same-named relation in another schema (via
+                // search_path) would delete the wrong table. Matches probePartitionDdl's public creation.
+                await tx.execute(sql.raw(`drop table if exists public."${partition.name}"`));
             });
             partitionsDropped += 1;
         } catch (err: unknown) {

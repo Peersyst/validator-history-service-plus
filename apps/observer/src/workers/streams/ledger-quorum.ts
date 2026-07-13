@@ -69,13 +69,14 @@ export interface LedgerQuorum {
     clockSafeAgreedLedgerIndex(): number | null;
     /**
      * Partition-protection backstop for validation admission, not the admission owner. The converter's
-     * stale and far-future pre-filters (see facts.ts) already decide admission in production, off the same
-     * agreed index this gate reads, so the gate exists as defense in depth: it guarantees no validation
-     * outside the hot window can ever reach the ledger-range partitioned table and target a partition the
-     * observer must not create. `'no_agreed_ledger_index'` before any quorum forms (reachable, brief at
-     * startup), `'outside_hot_window'` outside `[agreed - hotWindowLedgers, agreed + slack]` (reachable
-     * only if the converter pre-filter regresses or the config rule lag <= hotWindow changes),
-     * `'admitted'` otherwise.
+     * pre-quorum, stale, and far-future pre-filters (see facts.ts) already decide admission in production,
+     * off the same agreed index this gate reads, so the gate exists as defense in depth: it guarantees no
+     * validation outside the hot window can ever reach the ledger-range partitioned table and target a
+     * partition the observer must not create. `'no_agreed_ledger_index'` before any quorum forms (now also
+     * dropped in the converter, which replaces the validation fact and releases its dedup key, so
+     * unreachable here in production),
+     * `'outside_hot_window'` outside `[agreed - hotWindowLedgers, agreed + slack]` (reachable only if the
+     * converter pre-filter regresses or the config rule lag <= hotWindow changes), `'admitted'` otherwise.
      */
     admitValidation(ledgerIndex: number): 'admitted' | 'no_agreed_ledger_index' | 'outside_hot_window';
     /**

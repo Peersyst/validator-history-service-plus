@@ -25,8 +25,15 @@ function obs(over: Partial<ValidatorStatusObservation> = {}): ValidatorStatusObs
     };
 }
 
-function latest(entries: readonly [string, ValidatorStatusCurrent][]): ReadonlyMap<string, ValidatorStatusCurrent> {
-    return new Map(entries);
+function latest(
+    entries: readonly [string, { version: string; flagLedgerIndex: number }][],
+): ReadonlyMap<ValidatorMasterPublicKey, ValidatorStatusCurrent> {
+    return new Map(
+        entries.map(([key, value]) => [
+            key as ValidatorMasterPublicKey,
+            { version: value.version as XrplServerVersion, flagLedgerIndex: value.flagLedgerIndex as LedgerIndex },
+        ]),
+    );
 }
 
 describe('decideValidatorStatusTransitions', () => {

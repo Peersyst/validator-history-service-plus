@@ -13,9 +13,9 @@
 // a different payload: a scalar server version there, a canonical amendment set here. The duplication
 // is chosen over a generic helper for readability, so any structural change here must be mirrored
 // there. The two already diverged once, do not let it happen silently again.
-import { amendmentIdToString, type AmendmentId } from './values/amendment-id.ts';
+import { type AmendmentId } from './values/amendment-id.ts';
 import { ledgerIndexToNumber, type LedgerIndex } from './values/ledger-index.ts';
-import { validatorMasterPublicKeyToString, type ValidatorMasterPublicKey } from './values/validator-public-key.ts';
+import { type ValidatorMasterPublicKey } from './values/validator-public-key.ts';
 
 /**
  * The complete amendment vote set one validator published in one observed pre-flag full validation.
@@ -32,27 +32,26 @@ export interface AmendmentVoteSetObservation {
 
 /** The latest known complete ballot for one validator, as previously recorded evidence. */
 export interface AmendmentBallotCurrent {
-    readonly flagLedgerIndex: number;
-    readonly amendmentIds: readonly string[];
+    readonly flagLedgerIndex: LedgerIndex;
+    readonly amendmentIds: readonly AmendmentId[];
 }
 
 /**
  * One complete ballot to write: a header keyed by validator and flag ledger, plus its canonical yes
- * amendment ids. The set may be empty, which is a durable header with zero entries. Keys are the
- * canonical string forms because prior state comes back from persistence in string form; the key is
- * validator identity, never node.
+ * amendment ids, all in branded domain values. The set may be empty, which is a durable header with
+ * zero entries. The map is keyed by validator master key: the key is validator identity, never node.
  */
 export interface AmendmentBallotWrite {
-    readonly validatorMasterKey: string;
-    readonly flagLedgerIndex: number;
+    readonly validatorMasterKey: ValidatorMasterPublicKey;
+    readonly flagLedgerIndex: LedgerIndex;
     readonly changedAt: Date;
-    readonly amendmentIds: readonly string[];
+    readonly amendmentIds: readonly AmendmentId[];
 }
 
 /** One same-flag ballot contradiction the caller should record as a conflict, first evidence winning. */
 export interface AmendmentBallotConflict {
-    readonly validatorMasterKey: string;
-    readonly flagLedgerIndex: number;
+    readonly validatorMasterKey: ValidatorMasterPublicKey;
+    readonly flagLedgerIndex: LedgerIndex;
     readonly changedAt: Date;
 }
 
@@ -74,9 +73,9 @@ export interface AmendmentBallotDecision {
  */
 export function decideAmendmentBallots(
     observations: readonly AmendmentVoteSetObservation[],
-    latestBallots: ReadonlyMap<string, AmendmentBallotCurrent>,
+    latestBallots: ReadonlyMap<ValidatorMasterPublicKey, AmendmentBallotCurrent>,
 ): AmendmentBallotDecision {
-    const memory = new Map<string, { canonical: string; flagLedgerIndex: number }>();
+    const memory = new Map<ValidatorMasterPublicKey, { canonical: string; flagLedgerIndex: LedgerIndex }>();
     for (const [validatorKey, ballot] of latestBallots) {
         memory.set(validatorKey, {
             canonical: canonicalizeAmendmentSet(ballot.amendmentIds).canonical,
@@ -111,11 +110,9 @@ export function decideAmendmentBallots(
         (a, b) => ledgerIndexToNumber(a.flagLedgerIndex) - ledgerIndexToNumber(b.flagLedgerIndex),
     );
     for (const obs of ordered) {
-        const validatorKey = validatorMasterPublicKeyToString(obs.validatorMasterKey);
-        const flagLedgerIndex = ledgerIndexToNumber(obs.flagLedgerIndex);
-        const { canonical, amendmentIds } = canonicalizeAmendmentSet(
-            obs.amendmentIds.map((id) => amendmentIdToString(id)),
-        );
+        const validatorKey = obs.validatorMasterKey;
+        const flagLedgerIndex = obs.flagLedgerIndex;
+        const { canonical, amendmentIds } = canonicalizeAmendmentSet(obs.amendmentIds);
         const previous = memory.get(validatorKey);
         if (previous !== undefined && flagLedgerIndex < previous.flagLedgerIndex) {
             continue;
@@ -156,11 +153,11 @@ export function decideAmendmentBallots(
  * of the same yes votes compare equal. The `canonical` string joins the sorted ids on a NUL, which is
  * unambiguous because amendment ids are fixed-length hex.
  */
-function canonicalizeAmendmentSet(amendmentIds: readonly string[]): { canonical: string; amendmentIds: string[] } {
+function canonicalizeAmendmentSet(amendmentIds: readonly AmendmentId[]): { canonical: string; amendmentIds: AmendmentId[] } {
     const sorted = [...new Set(amendmentIds)].sort();
     return { canonical: sorted.join('\0'), amendmentIds: sorted };
 }
 
-function ballotFlagKey(validatorMasterKey: string, flagLedgerIndex: number): string {
+function ballotFlagKey(validatorMasterKey: ValidatorMasterPublicKey, flagLedgerIndex: LedgerIndex): string {
     return `${validatorMasterKey}\0${flagLedgerIndex}`;
 }

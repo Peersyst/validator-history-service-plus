@@ -52,6 +52,9 @@ signingKeys.seed([
         signingKey: capturedValidation.validation_public_key,
         masterKey: capturedValidation.master_key,
         seq: 2,
+        domain: null,
+        revoked: false,
+        manifestHex: 'AA',
     },
 ]);
 const acceptingBackfill: ManifestBackfill = { enqueue: () => true };
@@ -65,6 +68,7 @@ function converterAdmits(ledgerIndex: number, agreedLedgerIndex: number, validat
     }
     const facts = streamMessageToFacts({
         message: result.message,
+        node: 'N1' as NodePublicKey,
         arrivalTime,
         deduper: createValidationDeduper(),
         logger: silentLogger,

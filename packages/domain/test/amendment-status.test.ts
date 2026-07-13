@@ -29,7 +29,9 @@ function snapshot(amendments: readonly AmendmentFeatureObservation[] = []): Amen
     return { observedAt, amendments };
 }
 
-function latest(entries: readonly [string, AmendmentStatusCurrent][]): ReadonlyMap<string, AmendmentStatusCurrent> {
+function latest(
+    entries: readonly [AmendmentId, AmendmentStatusCurrent][],
+): ReadonlyMap<AmendmentId, AmendmentStatusCurrent> {
     return new Map(entries);
 }
 

@@ -630,7 +630,9 @@ describeDb('schema constraints', () => {
                 endpointUrl: 'wss://example.test',
                 openedAt,
                 closedAt,
-                closeReason: 'done',
+                // Off-vocabulary literal: the column is now typed to NodeConnectionCloseReason, so a raw
+                // sql value reaches the CHECK constraint rather than being rejected at compile time.
+                closeReason: sql`'done'`,
             }),
             '23514',
         );
@@ -841,7 +843,9 @@ describeDb('schema constraints', () => {
             h.db.insert(nodeProbe).values({
                 nodePublicKey: 'PROBE_NODE_1',
                 observedAt,
-                result: 'unknown',
+                // Off-vocabulary literal: the column is now typed to ProbeResult, so a raw sql value
+                // reaches the CHECK constraint rather than being rejected at compile time.
+                result: sql`'unknown'`,
                 rttMs: null,
             }),
             '23514',

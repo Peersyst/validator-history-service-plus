@@ -10,8 +10,8 @@ const migrationsDirectory = join(packageDirectory, 'migrations');
 
 // The complete physical catalog after the fact-model-hardening merge: 34 tables plus 3 views. The
 // baseline is a single regenerated fresh-only migration, so every table must appear as a CREATE TABLE
-// and every view as a CREATE VIEW. This preproduction baseline is intentionally squashed before a
-// clean database start, so its SQL and metadata must remain the only migration artifacts.
+// and every view as a CREATE VIEW. Later schema changes land as additive migrations on top of the
+// frozen baseline, because an applied migration's hash must never change under a live database.
 const expectedTables = [
     'validation',
     'validator',
@@ -85,13 +85,17 @@ const nodePeerListingCurrentViewDefinition =
     'CREATE VIEW "public"."node_peer_listing_current" AS (select "source_node_public_key", "listed_node_public_key", "epoch_start", "last_seen_at" from "node_peer_listing" where "node_peer_listing"."superseded_at" is null);';
 
 describe('Drizzle schema loader', () => {
-    it('keeps one squashed fresh-only baseline and its metadata', () => {
+    it('keeps the frozen baseline plus additive migrations and their metadata', () => {
         expect(
             readdirSync(migrationsDirectory)
                 .filter((entry) => entry.endsWith('.sql'))
                 .sort(),
-        ).toEqual(['0000_init.sql']);
-        expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual(['0000_snapshot.json', '_journal.json']);
+        ).toEqual(['0000_init.sql', '0001_stream_stale_close_reason.sql']);
+        expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual([
+            '0000_snapshot.json',
+            '0001_snapshot.json',
+            '_journal.json',
+        ]);
 
         const baseline = readFileSync(join(migrationsDirectory, '0000_init.sql'), 'utf8');
 
@@ -167,8 +171,17 @@ describe('Drizzle schema loader', () => {
         expect(baseline).toContain('"enabled" boolean NOT NULL');
         expect(baseline).not.toContain('"supported" boolean');
 
-        // The stale close reason is part of the single fresh-only baseline after the preproduction squash.
+        // The stale close reason is folded into the baseline for fresh installs, and 0001 re-applies the
+        // widened check as an additive migration so databases created before it never miss the vocabulary.
         expect(baseline).toContain(
+            "in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded', 'stale')",
+        );
+        const staleMigration = readFileSync(
+            join(migrationsDirectory, '0001_stream_stale_close_reason.sql'),
+            'utf8',
+        );
+        expect(staleMigration).toContain('DROP CONSTRAINT "node_connection_session_close_reason_check"');
+        expect(staleMigration).toContain(
             "in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded', 'stale')",
         );
 
@@ -176,7 +189,10 @@ describe('Drizzle schema loader', () => {
         expect(journal).toMatchObject({
             version: '7',
             dialect: 'postgresql',
-            entries: [{ idx: 0, version: '7', tag: '0000_init', breakpoints: true }],
+            entries: [
+                { idx: 0, version: '7', tag: '0000_init', breakpoints: true },
+                { idx: 1, version: '7', tag: '0001_stream_stale_close_reason', breakpoints: true },
+            ],
         });
         const baselineSnapshot: unknown = JSON.parse(
             readFileSync(join(migrationsDirectory, 'meta/0000_snapshot.json'), 'utf8'),
@@ -227,6 +243,26 @@ describe('Drizzle schema loader', () => {
         expect(negativeUnlColumns).not.toContain('disabled_from_time');
         expect(negativeUnlColumns).toContain('disabled_to_time');
         expect(Object.keys(snapshotTables)).toHaveLength(expectedTables.length);
+
+        // The additive snapshot chains onto the baseline (prevId -> baseline id) so drizzle-kit can keep
+        // generating forward, carries the widened close-reason vocabulary, and must not resurrect the
+        // parent_hash column the baseline squash removed.
+        const additiveSnapshot: unknown = JSON.parse(
+            readFileSync(join(migrationsDirectory, 'meta/0001_snapshot.json'), 'utf8'),
+        );
+        const baselineId = (baselineSnapshot as { id: string }).id;
+        const additive = additiveSnapshot as {
+            id: string;
+            prevId: string;
+            tables: Record<string, { columns: Record<string, unknown>; checkConstraints?: Record<string, unknown> }>;
+        };
+        expect(additive.prevId).toBe(baselineId);
+        expect(additive.id).not.toBe(baselineId);
+        expect(Object.keys(additive.tables)).toHaveLength(expectedTables.length);
+        expect(Object.keys(additive.tables['public.ledger_branch']?.columns ?? {})).not.toContain('parent_hash');
+        expect(
+            JSON.stringify(additive.tables['public.node_connection_session']?.checkConstraints ?? {}),
+        ).toContain("'superseded', 'stale'");
     });
 
     it('generates a migration from the TypeScript schema in a temporary directory', () => {
