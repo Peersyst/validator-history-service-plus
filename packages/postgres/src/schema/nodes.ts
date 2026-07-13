@@ -186,7 +186,7 @@ export const nodePeerListingCurrent = pgView('node_peer_listing_current').as((qb
 // by canonical node public key. `endpoint_url` is connection context only, never identity. Open
 // rows have `closed_at`, `close_reason`, and `close_code` all null. Closed rows always carry a
 // reason from the fixed vocabulary: 'close', 'error', 'observer_shutdown', 'observer_restart',
-// 'superseded'. The raw WebSocket close code stays a nullable diagnostic.
+// 'superseded', 'stale'. The raw WebSocket close code stays a nullable diagnostic.
 export const nodeConnectionSession = pgTable(
     'node_connection_session',
     {
@@ -213,7 +213,7 @@ export const nodeConnectionSession = pgTable(
         ),
         check(
             'node_connection_session_close_reason_check',
-            sql`${t.closeReason} is null or ${t.closeReason} in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded')`,
+            sql`${t.closeReason} is null or ${t.closeReason} in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded', 'stale')`,
         ),
     ],
 );

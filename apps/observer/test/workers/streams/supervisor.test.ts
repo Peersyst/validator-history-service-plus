@@ -415,6 +415,19 @@ function harness(
         }
     };
 
+    // Advance time while pumping a periodic stream message into the given connection, so a
+    // session the test needs to stay healthy is not torn down by the stale-liveness sweep.
+    const tickAlive = async (ms: number, connection: FakeConnection | undefined): Promise<void> => {
+        let remaining = ms;
+        while (remaining > 0) {
+            const step = Math.min(remaining, 20_000);
+            await tick(step);
+            connection?.callbacks.onMessage(capturedLedgerClosed);
+            await settle();
+            remaining -= step;
+        }
+    };
+
     const eventsOf = (kind: string) => facts.filter((f) => f.table === 'collector_event' && f.payload.kind === kind);
 
     return {
@@ -430,6 +443,7 @@ function harness(
         errors,
         settle,
         tick,
+        tickAlive,
         eventsOf,
         throwOnNextEnqueue: (error: Error) => {
             enqueueError = error;
@@ -1315,7 +1329,7 @@ describe('stream supervisor', () => {
 
             await h.supervisor.start();
             await h.settle();
-            await h.tick(60000);
+            await h.tickAlive(60000, h.client.connections[0]);
 
             const active = h.client.connections[0];
             h.registry.applyCrawlSnapshot([changed]);
@@ -1559,7 +1573,7 @@ describe('stream supervisor', () => {
             expect(h.eventsOf('stream_reconnect_scheduled')[1]).toMatchObject({ payload: { count: 2 } });
 
             // A session that outlives the stable threshold resets the schedule to base.
-            await h.tick(61000);
+            await h.tickAlive(61000, h.client.connections[2]);
             h.client.connections[2]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
             await h.tick(1100);
             expect(h.client.connectCalls).toHaveLength(4);
@@ -1604,7 +1618,7 @@ describe('stream supervisor', () => {
             expect(h.eventsOf('stream_subscribed')).toHaveLength(1);
 
             // A stable session resets the failure streak, so the next failure starts a fresh ramp.
-            await h.tick(61000);
+            await h.tickAlive(61000, h.client.connections[0]);
             h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
             await h.tick(1100);
             expect(h.client.connectCalls).toHaveLength(6);
@@ -1707,6 +1721,69 @@ describe('stream supervisor', () => {
             await h.tick(1100);
             expect(h.store.opens).toHaveLength(2);
             expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('tears down a silent active session as stale after the liveness window and reconnects', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            // No message ever arrives: the TCP flow died without a close frame, so no close or
+            // error event will ever fire. The sweep must close the zombie socket itself.
+            await h.tick(30_000);
+
+            expect(connectedNodesOf(h.health)).toBe(0);
+            expect(h.client.connections[0]?.closeCount).toBe(1);
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'stale', closeCode: null }]);
+            expect(h.eventsOf('stream_disconnected')[0]).toMatchObject({
+                payload: { subject: 'N1', reason: 'stale' },
+            });
+            // The freed slot reconnects after cooldown instead of staying occupied forever.
+            expect(h.eventsOf('stream_reconnect_scheduled')).toHaveLength(1);
+            await h.tick(1100);
+            expect(h.store.opens).toHaveLength(2);
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('keeps an active session open while messages keep arriving inside the liveness window', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            // A message every 20s restarts the 30s window, so 80s of runtime never goes stale.
+            for (let i = 0; i < 4; i++) {
+                await h.tick(20_000);
+                h.client.connections[0]?.callbacks.onMessage(capturedLedgerClosed);
+                await h.settle();
+            }
+            expect(connectedNodesOf(h.health)).toBe(1);
+            expect(h.client.connections[0]?.closeCount).toBe(0);
+            expect(h.store.closes).toEqual([]);
+
+            // Silence after the last message trips the teardown from that message's timestamp.
+            await h.tick(30_000);
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'stale', closeCode: null }]);
 
             await h.supervisor.stop();
         } finally {
@@ -1975,7 +2052,7 @@ describe('stream supervisor', () => {
             expect(h.client.connectCalls).toHaveLength(9);
             expect(h.client.connectCalls[8]).toBe('wss://45.55.10.10:443');
 
-            await h.tick(61000);
+            await h.tickAlive(61000, connectionFor(h.client, '45.55.10.10'));
             h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.11')]);
             await h.tick(100);
             connectionFor(h.client, '45.55.10.10').callbacks.onClose({ code: 1006, reason: 'abnormal' });

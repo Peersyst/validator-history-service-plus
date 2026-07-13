@@ -56,6 +56,8 @@ interface ActiveSession {
     readonly stream: ConnectedXrplStream;
     readonly endpointUrl: string;
     readonly preferredIp: string;
+    // Mutable liveness timestamp: bumped by every stream message, read by the stale sweep.
+    lastMessageAtMs: number;
 }
 
 type CandidateState =
@@ -114,6 +116,13 @@ const SESSION_CLOSE_RETRY_DELAY_MS = 1_000;
 // base so a brief drop recovers fast. A shorter-lived session counts as another consecutive
 // failure, so a node that accepts the subscribe and then drops keeps backing off.
 const STABLE_SESSION_MS = 60_000;
+// Every session subscribes to the ledger stream, which ticks about every 4 seconds on mainnet, so
+// 30 seconds of total silence means the TCP flow died without a close frame (NAT reset, network
+// blip). Without this teardown the session stays a zombie forever: no close or error event ever
+// fires and the active slot never reconnects. Swept on its own timer so detection latency does not
+// depend on the much slower reconcile cadence.
+const STALE_SESSION_TIMEOUT_MS = 30_000;
+const STALE_SWEEP_INTERVAL_MS = 10_000;
 // Bound endpoint churn per present node and recently removed node history independently. Exhausting
 // the per-failure-streak IP budget is one-way until a stable session resets it.
 const ATTEMPTED_PREFERRED_IP_CAPACITY = 8;
@@ -134,6 +143,7 @@ export class StreamSupervisor implements Component {
     private readonly removedCandidateRetries = new Map<NodePublicKey, RemovedCandidateRetryHistory>();
     private readonly attempts = new Set<Promise<void>>();
     private timer?: NodeJS.Timeout | undefined;
+    private staleTimer?: NodeJS.Timeout | undefined;
     private running = false;
 
     constructor(deps: StreamSupervisorDeps) {
@@ -153,6 +163,7 @@ export class StreamSupervisor implements Component {
         this.running = true;
         this.reconcile();
         this.timer = setInterval(() => this.reconcile(), this.deps.reconcileIntervalMs);
+        this.staleTimer = setInterval(() => this.sweepStaleSessions(), STALE_SWEEP_INTERVAL_MS);
     }
 
     async stop(): Promise<void> {
@@ -163,6 +174,10 @@ export class StreamSupervisor implements Component {
         if (this.timer) {
             clearInterval(this.timer);
             this.timer = undefined;
+        }
+        if (this.staleTimer) {
+            clearInterval(this.staleTimer);
+            this.staleTimer = undefined;
         }
 
         for (const entry of this.entries.values()) {
@@ -514,6 +529,7 @@ export class StreamSupervisor implements Component {
                         );
                         return;
                     }
+                    session.lastMessageAtMs = this.deps.now().getTime();
                     this.messageDispatch.dispatch(node, json, this.deps.now());
                 },
                 onClose: (event) => {
@@ -612,6 +628,8 @@ export class StreamSupervisor implements Component {
             stream,
             endpointUrl: url,
             preferredIp: entry.candidate.ip,
+            // A subscribed node that never sends a single message goes stale from activation time.
+            lastMessageAtMs: this.deps.now().getTime(),
         };
         endpoint.activate(session);
         entry.state = { kind: 'active', session, connectedAtMs: this.deps.now().getTime(), previousFailures };
@@ -627,6 +645,32 @@ export class StreamSupervisor implements Component {
             );
         }
         return 'active';
+    }
+
+    /**
+     * Tear down active sessions whose flow went silent past the liveness window. Reuses the
+     * disconnect path, so the zombie socket is closed, the session row records `stale`, and the
+     * node cools down from base (a zombie almost always outlived STABLE_SESSION_MS) and reconnects.
+     */
+    private sweepStaleSessions(): void {
+        if (!this.running) {
+            return;
+        }
+        const nowMs = this.deps.now().getTime();
+        for (const [node, entry] of this.entries) {
+            if (entry.state.kind !== 'active') {
+                continue;
+            }
+            const idleMs = nowMs - entry.state.session.lastMessageAtMs;
+            if (idleMs < STALE_SESSION_TIMEOUT_MS) {
+                continue;
+            }
+            this.deps.logger.warn(
+                { module: 'streams', data: { node, idleMs } },
+                'stream session stale, tearing down',
+            );
+            this.handleDisconnect(node, entry.state.session, 'stale', null);
+        }
     }
 
     /**

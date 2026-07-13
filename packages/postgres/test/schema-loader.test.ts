@@ -10,7 +10,8 @@ const migrationsDirectory = join(packageDirectory, 'migrations');
 
 // The complete physical catalog after the fact-model-hardening merge: 34 tables plus 3 views. The
 // baseline is a single regenerated fresh-only migration, so every table must appear as a CREATE TABLE
-// and every view as a CREATE VIEW.
+// and every view as a CREATE VIEW. Later schema changes land as additive migrations on top of the
+// frozen baseline, because an applied migration's hash must never change under a live database.
 const expectedTables = [
     'validation',
     'validator',
@@ -84,13 +85,17 @@ const nodePeerListingCurrentViewDefinition =
     'CREATE VIEW "public"."node_peer_listing_current" AS (select "source_node_public_key", "listed_node_public_key", "epoch_start", "last_seen_at" from "node_peer_listing" where "node_peer_listing"."superseded_at" is null);';
 
 describe('Drizzle schema loader', () => {
-    it('keeps one generated fresh-only baseline and its metadata', () => {
+    it('keeps the frozen baseline plus additive migrations and their metadata', () => {
         expect(
             readdirSync(migrationsDirectory)
                 .filter((entry) => entry.endsWith('.sql'))
                 .sort(),
-        ).toEqual(['0000_init.sql']);
-        expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual(['0000_snapshot.json', '_journal.json']);
+        ).toEqual(['0000_init.sql', '0001_stream_stale_close_reason.sql']);
+        expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual([
+            '0000_snapshot.json',
+            '0001_snapshot.json',
+            '_journal.json',
+        ]);
 
         const baseline = readFileSync(join(migrationsDirectory, '0000_init.sql'), 'utf8');
 
@@ -169,11 +174,25 @@ describe('Drizzle schema loader', () => {
         expect(baseline).toContain('"enabled" boolean NOT NULL');
         expect(baseline).not.toContain('"supported" boolean');
 
+        // The stale close reason arrived as an additive migration: the frozen baseline keeps the old
+        // vocabulary and 0001 widens the check constraint in place.
+        const staleMigration = readFileSync(
+            join(migrationsDirectory, '0001_stream_stale_close_reason.sql'),
+            'utf8',
+        );
+        expect(staleMigration).toContain('DROP CONSTRAINT "node_connection_session_close_reason_check"');
+        expect(staleMigration).toContain(
+            "in ('close', 'error', 'observer_shutdown', 'observer_restart', 'superseded', 'stale')",
+        );
+
         const journal: unknown = JSON.parse(readFileSync(join(migrationsDirectory, 'meta/_journal.json'), 'utf8'));
         expect(journal).toMatchObject({
             version: '7',
             dialect: 'postgresql',
-            entries: [{ idx: 0, version: '7', tag: '0000_init', breakpoints: true }],
+            entries: [
+                { idx: 0, version: '7', tag: '0000_init', breakpoints: true },
+                { idx: 1, version: '7', tag: '0001_stream_stale_close_reason', breakpoints: true },
+            ],
         });
         const baselineSnapshot: unknown = JSON.parse(
             readFileSync(join(migrationsDirectory, 'meta/0000_snapshot.json'), 'utf8'),
