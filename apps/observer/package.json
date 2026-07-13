@@ -2,6 +2,9 @@
     "name": "@vhs-plus/observer",
     "private": true,
     "type": "module",
+    "files": [
+        "dist"
+    ],
     "scripts": {
         "build": "tsc --project tsconfig.build.json",
         "start": "node dist/main.js",

@@ -2,6 +2,9 @@
     "name": "@vhs-plus/postgres",
     "private": true,
     "type": "module",
+    "files": [
+        "dist"
+    ],
     "exports": {
         ".": {
             "types": "./src/index.ts",
