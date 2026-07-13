@@ -5,6 +5,7 @@ import {
     type LedgerIndex,
     type NodePublicKey,
 } from '@vhs-plus/domain';
+import { ledgerBranchKey } from '../ledger-branch-key.ts';
 
 // The index and hash have deliberately different trust rules. The index keeps the existing progress
 // order statistic, including one-source startup progress. A complete retained ledger tuple always
@@ -155,7 +156,7 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
         report(node, report) {
             const ledgerIndex = ledgerIndexToNumber(report.ledgerIndex);
             const ledgerHash = ledgerHashToString(report.ledgerHash);
-            const branchKey = ledgerReportKey(report);
+            const branchKey = ledgerBranchKey(report);
             latestReportsByNode.set(node, { ledgerIndex, branchKey });
             recompute();
             pruneHashVotes();
@@ -202,7 +203,7 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
             const ledgerIndex = ledgerIndexToNumber(report.ledgerIndex);
             const observedAt = branchVotesByLedgerIndex
                 .get(ledgerIndex)
-                ?.firstCorroboratedAtByBranch.get(ledgerReportKey(report));
+                ?.firstCorroboratedAtByBranch.get(ledgerBranchKey(report));
             if (observedAt === undefined) {
                 throw new Error('ledger branch has no corroboration timestamp');
             }
@@ -273,8 +274,4 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
             return true;
         },
     };
-}
-
-function ledgerReportKey(report: LedgerReport): string {
-    return `${ledgerHashToString(report.ledgerHash)}\0${report.closeTime.getTime()}\0${report.txnCount}`;
 }

@@ -13,6 +13,7 @@ import {
     type ValidatedLedgerCloseRpcReason,
 } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
+import { ledgerBranchKey } from '../ledger-branch-key.ts';
 
 const MAX_REPORTED_MISSING_LEDGER_INDEXES = 100;
 
@@ -211,7 +212,7 @@ function uniqueTargets(indexes: readonly LedgerIndex[]): LedgerTargetState[] {
 }
 
 function recordVote(target: LedgerTargetState, close: LedgerClose, threshold: number, now: () => Date): void {
-    const key = ledgerCloseKey(close);
+    const key = ledgerBranchKey(close);
     const vote = target.votesByBranch.get(key) ?? { close, count: 0 };
     vote.count += 1;
     target.votesByBranch.set(key, vote);
@@ -222,7 +223,7 @@ function recordVote(target: LedgerTargetState, close: LedgerClose, threshold: nu
             target.corroboratedBranchByHash.set(hash, { ...vote.close, firstCorroboratedAt: now() });
             return;
         }
-        if (existing !== null && existing !== undefined && ledgerCloseKey(existing) !== key) {
+        if (existing !== null && existing !== undefined && ledgerBranchKey(existing) !== key) {
             target.corroboratedBranchByHash.set(hash, null);
         }
     }
@@ -230,10 +231,6 @@ function recordVote(target: LedgerTargetState, close: LedgerClose, threshold: nu
 
 function corroboratedBranches(target: LedgerTargetState): CorroboratedLedgerBranch[] {
     return [...target.corroboratedBranchByHash.values()].flatMap((branch) => (branch === null ? [] : [branch]));
-}
-
-function ledgerCloseKey(close: LedgerClose): string {
-    return `${ledgerHashToString(close.ledgerHash)}\0${close.closeTime.getTime()}\0${close.txnCount}`;
 }
 
 function logFetchFailures(deps: LedgerBackfillServiceDeps, target: LedgerTargetState, sourceCount: number): void {

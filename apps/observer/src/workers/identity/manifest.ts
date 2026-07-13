@@ -5,6 +5,7 @@ import {
     type ValidatorSigningPublicKey,
 } from '@vhs-plus/domain';
 import { fetchManifestRpc, type ManifestRpcError } from '@vhs-plus/xrpl';
+import { safeErrorTag } from '../../runtime/error-tag.ts';
 import type { Component, ShutdownContext } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/writer.ts';
@@ -327,17 +328,4 @@ export class ManifestBackfillQueue implements Component {
             );
         }
     }
-}
-
-function safeErrorTag(error: unknown): string {
-    if (typeof error === 'object' && error !== null && '_tag' in error) {
-        const tag = error._tag;
-        if (typeof tag === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(tag)) {
-            return tag;
-        }
-    }
-    if (error instanceof Error && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(error.name)) {
-        return error.name;
-    }
-    return 'UnknownError';
 }

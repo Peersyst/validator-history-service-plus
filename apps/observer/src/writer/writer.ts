@@ -7,8 +7,10 @@ import {
     type FactShape,
     type PersistFactBatch,
 } from '@vhs-plus/facts';
+import { safeErrorTag } from '../runtime/error-tag.ts';
 import type { Component, ShutdownContext } from '../runtime/lifecycle.ts';
 import type { Logger } from '../runtime/logger.ts';
+import { sleepOrAbort } from '../runtime/sleep.ts';
 
 export interface FactWriter {
     enqueue(fact: Fact): void;
@@ -228,7 +230,7 @@ export class Writer implements Component, FactWriter {
             if (this.flushing === undefined && this.queue.length === 0 && this.droppedSinceFlush === 0) {
                 return;
             }
-            await waitForDelayOrAbort(this.drainRetryDelayMs, signal);
+            await sleepOrAbort(this.drainRetryDelayMs, signal, { onAbort: 'reject' });
         }
     }
 
@@ -384,38 +386,6 @@ function waitForPromiseOrAbort(promise: Promise<void>, signal: AbortSignal): Pro
             },
         );
     });
-}
-
-function waitForDelayOrAbort(delayMs: number, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) {
-        return Promise.reject(signal.reason);
-    }
-    return new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-            cleanup();
-            resolve();
-        }, delayMs);
-        const onAbort = (): void => {
-            clearTimeout(timer);
-            cleanup();
-            reject(signal.reason);
-        };
-        const cleanup = (): void => signal.removeEventListener('abort', onAbort);
-        signal.addEventListener('abort', onAbort, { once: true });
-    });
-}
-
-function safeErrorTag(error: unknown): string {
-    if (typeof error === 'object' && error !== null && '_tag' in error) {
-        const tag = error._tag;
-        if (typeof tag === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(tag)) {
-            return tag;
-        }
-    }
-    if (error instanceof Error && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(error.name)) {
-        return error.name;
-    }
-    return 'UnknownError';
 }
 
 function appendGroupedFact(groups: FactGroup[], fact: Fact): void {

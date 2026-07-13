@@ -15,6 +15,26 @@ export function toStringOrNull(value: unknown): string | null {
     return typeof value === 'string' ? value : null;
 }
 
+/**
+ * Parse a JSON string into a plain object root. The discriminated rejection keeps the parse cause so
+ * each caller maps it onto its own error family instead of re-rolling the JSON.parse boilerplate.
+ */
+export type JsonRecordParse =
+    | { readonly kind: 'ok'; readonly record: Record<string, unknown> }
+    | { readonly kind: 'invalid_json'; readonly cause: unknown }
+    | { readonly kind: 'non_object' };
+
+export function parseJsonRecord(json: string): JsonRecordParse {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(json);
+    } catch (cause: unknown) {
+        return { kind: 'invalid_json', cause };
+    }
+    const record = asRecord(parsed);
+    return record === null ? { kind: 'non_object' } : { kind: 'ok', record };
+}
+
 /** Narrow to a non-empty string, rejecting empty strings and non-strings alike. */
 export function toNonEmptyStringOrNull(value: unknown): string | null {
     return typeof value === 'string' && value.length > 0 ? value : null;

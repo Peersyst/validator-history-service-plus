@@ -6,11 +6,12 @@ import {
     type PublisherMasterPublicKey,
     type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
-import { asRecord, toNonEmptyStringOrNull } from './value-parsers.ts';
+import { asRecord, parseJsonRecord, toNonEmptyStringOrNull } from './value-parsers.ts';
 import { composeAbortSignal, defaultRequester, fetchBoundedBody, type HttpRequester } from './response-body.ts';
 import { rippleTimeToDate } from './time.ts';
 import { validatorMasterKeyFromHex, verifySafely } from './keys.ts';
 import { decodeValidatorManifest, decodeVerifiedPublisherManifest, type ManifestDecodeReason } from './manifest.ts';
+import { XrplReasonError } from './reason-error.ts';
 
 export type ValidatorListParseReason =
     | 'unl_fetch_failed'
@@ -22,15 +23,7 @@ export type ValidatorListParseReason =
     | 'manifest_master_mismatch'
     | ManifestDecodeReason;
 
-export class ValidatorListError extends Error {
-    readonly reason: ValidatorListParseReason;
-
-    constructor(reason: ValidatorListParseReason, message: string) {
-        super(message);
-        this.name = 'ValidatorListError';
-        this.reason = reason;
-    }
-}
+export class ValidatorListError extends XrplReasonError<ValidatorListParseReason> {}
 
 export interface ValidatorListPublisherConfig {
     readonly name: string | null;
@@ -307,14 +300,13 @@ function parseSignedBlob(opts: {
 }
 
 function parseJsonObject(json: string): Result<Record<string, unknown>, ValidatorListError> {
-    try {
-        const parsed: unknown = JSON.parse(json);
-        const record = asRecord(parsed);
-        if (record === null) {
+    const parsed = parseJsonRecord(json);
+    switch (parsed.kind) {
+        case 'ok':
+            return Result.ok(parsed.record);
+        case 'invalid_json':
+            return Result.err(new ValidatorListError('unl_json_invalid', String(parsed.cause)));
+        case 'non_object':
             return Result.err(new ValidatorListError('unl_json_invalid', 'JSON value must be an object'));
-        }
-        return Result.ok(record);
-    } catch (cause: unknown) {
-        return Result.err(new ValidatorListError('unl_json_invalid', String(cause)));
     }
 }

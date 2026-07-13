@@ -26,8 +26,14 @@ import {
 import type { Component, ShutdownContext } from '../../runtime/lifecycle.ts';
 import type { AgreedLedgerReporter, AgreedLedgerState } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
-import { awaitOwnedWorkWithinShutdown, PRODUCER_SHUTDOWN_SETTLE_CAP_MS, settleOrAbort } from '../../runtime/shutdown.ts';
+import {
+    awaitOwnedWorkWithinShutdown,
+    PRODUCER_SHUTDOWN_SETTLE_CAP_MS,
+    settleOrAbort,
+} from '../../runtime/shutdown.ts';
+import { sleepOrAbort } from '../../runtime/sleep.ts';
 import type { FactWriter } from '../../writer/writer.ts';
+import { countByStateKind } from '../state-count.ts';
 import type { StreamCandidateRegistry } from './registry.ts';
 import type { MessageDispatch } from './dispatch.ts';
 import type { StreamHealth } from './health.ts';
@@ -346,7 +352,7 @@ export class StreamSupervisor implements Component {
             entry.candidate = candidate;
         }
 
-        let connecting = this.countByStateKind('connecting');
+        let connecting = countByStateKind(this.entries.values(), 'connecting');
         let started = 0;
         // Restore previously proven sessions before surveying new nodes. Unproven retries stay behind
         // the idle survey so failing early entries cannot starve later nodes in a large fleet.
@@ -372,25 +378,15 @@ export class StreamSupervisor implements Component {
                     module: 'streams',
                     data: {
                         candidates: this.entries.size,
-                        active: this.countByStateKind('active'),
+                        active: countByStateKind(this.entries.values(), 'active'),
                         connecting,
-                        cooldown: this.countByStateKind('cooldown'),
+                        cooldown: countByStateKind(this.entries.values(), 'cooldown'),
                         started,
                     },
                 },
                 'stream reconcile admitted candidates',
             );
         }
-    }
-
-    private countByStateKind(kind: CandidateState['kind']): number {
-        let count = 0;
-        for (const entry of this.entries.values()) {
-            if (entry.state.kind === kind) {
-                count++;
-            }
-        }
-        return count;
     }
 
     private isCurrentCandidateUrl(candidate: StreamEndpointCandidate, url: string): boolean {
@@ -706,7 +702,7 @@ export class StreamSupervisor implements Component {
         endpoint.activate(session);
         entry.state = { kind: 'active', session, connectedAtMs: this.deps.now().getTime(), previousFailures };
         entry.lastGoodUrl = url;
-        this.deps.health.setConnectedNodes(this.countByStateKind('active'));
+        this.deps.health.setConnectedNodes(countByStateKind(this.entries.values(), 'active'));
         this.enqueueDiagnostic(makeStreamSubscribedEvent({ observedAt: this.deps.now(), nodePublicKey: node }));
         if (endpoint.pendingDisconnect !== null) {
             this.handleDisconnect(
@@ -737,10 +733,7 @@ export class StreamSupervisor implements Component {
             if (idleMs < STALE_SESSION_TIMEOUT_MS) {
                 continue;
             }
-            this.deps.logger.warn(
-                { module: 'streams', data: { node, idleMs } },
-                'stream session stale, tearing down',
-            );
+            this.deps.logger.warn({ module: 'streams', data: { node, idleMs } }, 'stream session stale, tearing down');
             this.handleDisconnect(node, entry.state.session, 'stale', null);
         }
     }
@@ -796,7 +789,7 @@ export class StreamSupervisor implements Component {
                 this.rememberRemovedCandidateRetry(node, entry, nowMs);
                 this.entries.delete(node);
             }
-            this.deps.health.setConnectedNodes(this.countByStateKind('active'));
+            this.deps.health.setConnectedNodes(countByStateKind(this.entries.values(), 'active'));
             this.enqueueDiagnostic(
                 makeStreamDisconnectedEvent({
                     observedAt: this.deps.now(),
@@ -871,7 +864,13 @@ export class StreamSupervisor implements Component {
             if (attempt < SESSION_CLOSE_ATTEMPTS) {
                 // Interruptible: stop aborts `stopping`, waking the delay so the next loop iteration
                 // sees running is false and bails to the bulk write instead of holding shutdown open.
-                await sleepOrAbort(SESSION_CLOSE_RETRY_DELAY_MS, this.stopping.signal);
+                // Unref'd so a detached close retry never holds the process open past shutdown. Resolves
+                // early if the signal aborts, so a retry waiting out its delay wakes the instant shutdown
+                // begins.
+                await sleepOrAbort(SESSION_CLOSE_RETRY_DELAY_MS, this.stopping.signal, {
+                    unref: true,
+                    onAbort: 'resolve',
+                });
             }
         }
     }
@@ -999,26 +998,4 @@ function prioritizeFallbackStreamUrls(urls: readonly string[]): readonly string[
 
 function prioritizeLastGoodUrl(urls: readonly string[], lastGoodUrl: string): readonly string[] {
     return urls.includes(lastGoodUrl) ? [lastGoodUrl, ...urls.filter((url) => url !== lastGoodUrl)] : urls;
-}
-
-// Unref'd so a detached close retry never holds the process open past shutdown. Resolves early if the
-// signal aborts, so a retry waiting out its delay wakes the instant shutdown begins.
-function sleepOrAbort(ms: number, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) {
-        return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-            cleanup();
-            resolve();
-        }, ms);
-        timer.unref();
-        const onAbort = (): void => {
-            clearTimeout(timer);
-            cleanup();
-            resolve();
-        };
-        const cleanup = (): void => signal.removeEventListener('abort', onAbort);
-        signal.addEventListener('abort', onAbort, { once: true });
-    });
 }

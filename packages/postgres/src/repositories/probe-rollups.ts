@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { distinctCount, isLockTimeoutError } from './compaction-helpers.ts';
+import { DAY_BUCKET_SECONDS, HOUR_BUCKET_SECONDS, MILLIS_PER_HOUR, loadPartitionLayout } from './partitions.ts';
 import { probePartitionStart, retainedRawLowerBound } from '../probe-partitioning.ts';
 import { probeResultRollupColumnByResult, probeResults } from '../schema/nodes.ts';
 
@@ -23,18 +24,15 @@ interface ProbePartition {
     readonly start: Date;
 }
 
-const MILLIS_PER_HOUR = 3_600_000;
-const HOUR_BUCKET_SECONDS = 3600;
-const DAY_BUCKET_SECONDS = 86400;
-
 // Result-count classification, derived once from the exhaustive ProbeResult -> rollup-column mapping so a
 // new probe result cannot be stored in raw node_probe rows yet omitted from any stage of the
 // raw -> hourly -> daily rollup path: adding a result to the domain union forces a mapping entry
 // (satisfies Record<ProbeResult, string>), which then flows into the inserted column lists, the hourly
 // counting filters, the daily sum expressions, and every conflict-update assignment below. These are
 // always the trailing columns of each rollup, after the success-only RTT histogram and sum_rtt_ms, which
-// are not one-per-result and stay explicit. The mapping order fixes the emitted column order and matches
-// `probeResults`, so the insert column list, the select expressions, and the update assignments align.
+// are not one-per-result and are derived from their own source array below. The mapping order fixes the
+// emitted column order and matches `probeResults`, so the insert column list, the select expressions, and
+// the update assignments align.
 const resultCountColumns = probeResults.map((result) => probeResultRollupColumnByResult[result]);
 
 // The count columns are interpolated as raw SQL identifiers below. They come from a trusted in-repo mapping,
@@ -58,6 +56,33 @@ const probeResultCountDailySums = sql.raw(resultCountColumns.map((column) => `su
 // the excluded (recomputed) row so every replacement upsert overwrites the prior tally.
 const probeResultCountConflictAssignments = sql.raw(
     resultCountColumns.map((column) => `${column} = excluded.${column}`).join(',\n                '),
+);
+
+// Success-only RTT histogram buckets plus sum_rtt_ms, in persisted column order. One source array derives
+// the insert column lists, the daily sums, and the conflict assignments, so a bucket add or rename cannot
+// silently write counts into the wrong column. The hourly `count(*) filter (... rtt_ms ...)` selects stay
+// hand-written below because the bucket bounds are real logic worth keeping visible.
+const rttHistogramColumns = [
+    'rtt_lt_10ms',
+    'rtt_lt_25ms',
+    'rtt_lt_50ms',
+    'rtt_lt_100ms',
+    'rtt_lt_250ms',
+    'rtt_lt_500ms',
+    'rtt_lt_1s',
+    'rtt_gte_1s',
+    'sum_rtt_ms',
+] as const;
+
+// Shared insert column list for both the hourly and daily rollups.
+const rttHistogramColumnList = sql.raw(rttHistogramColumns.join(', '));
+// Daily select: column-wise sum of the hourly histogram columns (sum_rtt_ms sums as bigint, buckets as int).
+const rttHistogramDailySums = sql.raw(
+    rttHistogramColumns.map((column) => `sum(h.${column})::${column === 'sum_rtt_ms' ? 'bigint' : 'int'}`).join(', '),
+);
+// Conflict-update assignments (same text for the hourly and daily upserts).
+const rttHistogramConflictAssignments = sql.raw(
+    rttHistogramColumns.map((column) => `${column} = excluded.${column}`).join(',\n                '),
 );
 
 // Write workflows and state transitions
@@ -112,29 +137,12 @@ export async function runProbeCompaction(
 // Private DB helpers
 //
 /**
- * Read the live partition layout from the catalog. The aligned start is parsed from the partition bound
- * expression (its own timestamp parser, not the integer ledger-bound parser), and the read forces UTC so
- * `pg_get_expr` renders a deterministic `+00` offset regardless of the session timezone.
+ * Read the live node_probe partition layout from the catalog, oldest start first. The bound is parsed
+ * by its own timestamp parser, not the integer ledger-bound parser compaction.ts uses.
  */
 async function loadProbePartitionLayout(db: Db): Promise<readonly ProbePartition[]> {
-    return db.transaction(async (tx) => {
-        await tx.execute(sql`set local time zone 'UTC'`);
-        // Restrict discovery to the public parent: an RDS database may hold a same-named node_probe in
-        // another schema whose child partitions follow the same naming pattern. Joining pg_namespace on the
-        // parent keeps this cleanup scoped to the one node_probe we own and partition.
-        const res = await tx.execute(
-            sql`select c.relname as name, pg_get_expr(c.relpartbound, c.oid) as bound
-                from pg_inherits i
-                join pg_class c on c.oid = i.inhrelid
-                join pg_class p on p.oid = i.inhparent
-                join pg_namespace n on n.oid = p.relnamespace
-                where n.nspname = 'public' and p.relname = 'node_probe'`,
-        );
-        const rows = res.rows as unknown as ReadonlyArray<{ name: string; bound: string }>;
-        return rows
-            .map((row) => ({ name: row.name, start: probePartitionStartFromBound(row.bound) }))
-            .sort((a, b) => a.start.getTime() - b.start.getTime());
-    });
+    const partitions = await loadPartitionLayout(db, 'node_probe', probePartitionStartFromBound);
+    return [...partitions].sort((a, b) => a.start.getTime() - b.start.getTime());
 }
 
 /** Replacement upsert of the per-node hourly rollup from raw rows in `[lowerBound, upperBound)`. */
@@ -145,8 +153,7 @@ async function upsertProbeHourlyRollups(
     const res = await db.execute(
         sql`insert into node_probe_rollup_hourly (
                 node_public_key, hour_start,
-                rtt_lt_10ms, rtt_lt_25ms, rtt_lt_50ms, rtt_lt_100ms, rtt_lt_250ms, rtt_lt_500ms, rtt_lt_1s, rtt_gte_1s,
-                sum_rtt_ms, ${probeResultCountColumnList}
+                ${rttHistogramColumnList}, ${probeResultCountColumnList}
             )
             select
                 node_public_key,
@@ -165,15 +172,7 @@ async function upsertProbeHourlyRollups(
             where observed_at >= ${args.lowerBound} and observed_at < ${args.upperBound}
             group by node_public_key, 2
             on conflict (node_public_key, hour_start) do update set
-                rtt_lt_10ms = excluded.rtt_lt_10ms,
-                rtt_lt_25ms = excluded.rtt_lt_25ms,
-                rtt_lt_50ms = excluded.rtt_lt_50ms,
-                rtt_lt_100ms = excluded.rtt_lt_100ms,
-                rtt_lt_250ms = excluded.rtt_lt_250ms,
-                rtt_lt_500ms = excluded.rtt_lt_500ms,
-                rtt_lt_1s = excluded.rtt_lt_1s,
-                rtt_gte_1s = excluded.rtt_gte_1s,
-                sum_rtt_ms = excluded.sum_rtt_ms,
+                ${rttHistogramConflictAssignments},
                 ${probeResultCountConflictAssignments}
             returning hour_start`,
     );
@@ -199,30 +198,19 @@ async function upsertProbeDailyRollups(
             )
             insert into node_probe_rollup_daily (
                 node_public_key, day_start,
-                rtt_lt_10ms, rtt_lt_25ms, rtt_lt_50ms, rtt_lt_100ms, rtt_lt_250ms, rtt_lt_500ms, rtt_lt_1s, rtt_gte_1s,
-                sum_rtt_ms, ${probeResultCountColumnList}
+                ${rttHistogramColumnList}, ${probeResultCountColumnList}
             )
             select
                 h.node_public_key,
                 to_timestamp(floor(extract(epoch from h.hour_start) / ${DAY_BUCKET_SECONDS}) * ${DAY_BUCKET_SECONDS}) as day_start,
-                sum(h.rtt_lt_10ms)::int, sum(h.rtt_lt_25ms)::int, sum(h.rtt_lt_50ms)::int, sum(h.rtt_lt_100ms)::int,
-                sum(h.rtt_lt_250ms)::int, sum(h.rtt_lt_500ms)::int, sum(h.rtt_lt_1s)::int, sum(h.rtt_gte_1s)::int,
-                sum(h.sum_rtt_ms)::bigint, ${probeResultCountDailySums}
+                ${rttHistogramDailySums}, ${probeResultCountDailySums}
             from node_probe_rollup_hourly h
             join target_days td
                 on to_timestamp(floor(extract(epoch from h.hour_start) / ${DAY_BUCKET_SECONDS}) * ${DAY_BUCKET_SECONDS}) = td.day_start
             where td.day_start + make_interval(secs => ${DAY_BUCKET_SECONDS}) <= ${args.aggregateCutoff}
             group by h.node_public_key, 2
             on conflict (node_public_key, day_start) do update set
-                rtt_lt_10ms = excluded.rtt_lt_10ms,
-                rtt_lt_25ms = excluded.rtt_lt_25ms,
-                rtt_lt_50ms = excluded.rtt_lt_50ms,
-                rtt_lt_100ms = excluded.rtt_lt_100ms,
-                rtt_lt_250ms = excluded.rtt_lt_250ms,
-                rtt_lt_500ms = excluded.rtt_lt_500ms,
-                rtt_lt_1s = excluded.rtt_lt_1s,
-                rtt_gte_1s = excluded.rtt_gte_1s,
-                sum_rtt_ms = excluded.sum_rtt_ms,
+                ${rttHistogramConflictAssignments},
                 ${probeResultCountConflictAssignments}
             returning day_start`,
     );

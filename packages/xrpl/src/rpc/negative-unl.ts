@@ -6,6 +6,7 @@ import {
     type NegativeUnlEntryObservation,
 } from '@vhs-plus/domain';
 import { validatorMasterKeyFromHex } from '../keys.ts';
+import { XrplReasonError } from '../reason-error.ts';
 import { rippleTimeToDate } from '../time.ts';
 import {
     asRecord,
@@ -15,28 +16,21 @@ import {
     toUintOrNull,
 } from '../value-parsers.ts';
 import {
-    classifyJsonRpcRootError,
+    mapRpcTransportError,
     postJsonRpcRoot,
     type HttpRequester,
     type JsonRpcPostArgs,
     type JsonRpcRequestBody,
     type JsonRpcRootError,
 } from './rpc.ts';
+import { unwrapRpcResult } from './unwrap-result.ts';
 
 /** Fixed keylet of the on-ledger NegativeUNL singleton. */
 export const NEGATIVE_UNL_KEYLET_INDEX = '2E8A59AA9D3B5B186B0B9E0F62E6C02587CA74A4D778938E957B6357D364B244';
 
 export type NegativeUnlRpcReason = 'negative_unl_rpc_failed' | 'negative_unl_rpc_invalid';
 
-export class NegativeUnlRpcError extends Error {
-    readonly reason: NegativeUnlRpcReason;
-
-    constructor(reason: NegativeUnlRpcReason, message: string) {
-        super(message);
-        this.name = 'NegativeUnlRpcError';
-        this.reason = reason;
-    }
-}
+export class NegativeUnlRpcError extends XrplReasonError<NegativeUnlRpcReason> {}
 
 /** Domain snapshot minus observedAt, the worker stamps the clock. */
 export interface NegativeUnlRpcSnapshot {
@@ -120,16 +114,15 @@ function parseValidatedLedger(
     { readonly ledgerIndex: LedgerIndex; readonly ledgerIndexNumber: number; readonly ledgerCloseTime: Date },
     NegativeUnlRpcError
 > {
-    const result = asRecord(root.result);
-    if (result === null) {
-        return invalid('ledger RPC result must be an object');
+    const unwrapped = unwrapRpcResult(root, {
+        label: 'ledger',
+        invalid: (message) => new NegativeUnlRpcError('negative_unl_rpc_invalid', message),
+        failed: (message) => new NegativeUnlRpcError('negative_unl_rpc_failed', message),
+    });
+    if (Result.isError(unwrapped)) {
+        return Result.err(unwrapped.error);
     }
-
-    if (result.error !== undefined) {
-        return Result.err(
-            new NegativeUnlRpcError('negative_unl_rpc_failed', `ledger RPC returned ${String(result.error)}`),
-        );
-    }
+    const result = unwrapped.value;
 
     const validated = validateOptionalValidated(
         result,
@@ -183,23 +176,26 @@ function parseNegativeUnlEntries(
     root: Record<string, unknown>,
     pinnedLedgerIndex: number,
 ): Result<readonly NegativeUnlEntryObservation[], NegativeUnlRpcError> {
-    const result = asRecord(root.result);
-    if (result === null) {
-        return invalid('ledger_entry RPC result must be an object');
-    }
-
-    if (result.error === 'entryNotFound') {
-        const metadata = validatePinnedLedgerEntryMetadata(result, pinnedLedgerIndex);
+    // entryNotFound is a valid empty answer for the NegativeUNL singleton, not an RPC failure, so it
+    // is recognized before the shared envelope helper would reject the present result.error.
+    const rawResult = asRecord(root.result);
+    if (rawResult !== null && rawResult.error === 'entryNotFound') {
+        const metadata = validatePinnedLedgerEntryMetadata(rawResult, pinnedLedgerIndex);
         if (Result.isError(metadata)) {
             return Result.err(metadata.error);
         }
         return Result.ok([]);
     }
-    if (result.error !== undefined) {
-        return Result.err(
-            new NegativeUnlRpcError('negative_unl_rpc_failed', `ledger_entry RPC returned ${String(result.error)}`),
-        );
+
+    const unwrapped = unwrapRpcResult(root, {
+        label: 'ledger_entry',
+        invalid: (message) => new NegativeUnlRpcError('negative_unl_rpc_invalid', message),
+        failed: (message) => new NegativeUnlRpcError('negative_unl_rpc_failed', message),
+    });
+    if (Result.isError(unwrapped)) {
+        return Result.err(unwrapped.error);
     }
+    const result = unwrapped.value;
 
     // The request pins the exact validated index from step 1 and the snapshot is stamped with that
     // index and close time. A successful reply that echoes a different ledger, or explicitly marks
@@ -319,10 +315,11 @@ function parseDisabledValidator(
 }
 
 function mapNegativeUnlTransportError(error: JsonRpcRootError): NegativeUnlRpcError {
-    const { severity, message } = classifyJsonRpcRootError(error, 'negative UNL RPC response is too large');
-    return new NegativeUnlRpcError(
-        severity === 'failed' ? 'negative_unl_rpc_failed' : 'negative_unl_rpc_invalid',
-        message,
+    return mapRpcTransportError(
+        error,
+        'negative UNL RPC response is too large',
+        { failed: 'negative_unl_rpc_failed', invalid: 'negative_unl_rpc_invalid' },
+        NegativeUnlRpcError,
     );
 }
 

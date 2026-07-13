@@ -1,3 +1,4 @@
+import { safeErrorTag } from './error-tag.ts';
 import type { Logger } from './logger.ts';
 
 /** Caller-owned cancellation budget shared by every component during shutdown. */
@@ -192,23 +193,6 @@ class StartupCleanupDeadlineError extends Error {
         super('Startup cleanup cooperative deadline exceeded');
         this.name = 'StartupCleanupDeadlineError';
     }
-}
-
-function safeErrorTag(error: unknown): string {
-    if (typeof error === 'object' && error !== null && '_tag' in error) {
-        const tag = error._tag;
-        if (typeof tag === 'string' && isSafeErrorTag(tag)) {
-            return tag;
-        }
-    }
-    if (error instanceof Error && isSafeErrorTag(error.name)) {
-        return error.name;
-    }
-    return 'UnknownError';
-}
-
-function isSafeErrorTag(value: string): boolean {
-    return /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(value);
 }
 
 /** Timing policy for process signal shutdown. */

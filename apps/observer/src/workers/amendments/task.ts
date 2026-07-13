@@ -8,6 +8,7 @@ import { collectPublicRpcResponses, fetchFeatureRpc, type FeatureRpcError } from
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
+import { firstSuccessfulAttempt } from '../rpc-pool.ts';
 import type { AmendmentStore } from './store.ts';
 
 export interface FetchFeaturesArgs {
@@ -56,27 +57,17 @@ async function runAmendmentRefresh(deps: AmendmentRefreshTaskDeps, ctx: TaskCont
         return;
     }
 
-    let lastInvalidUrl: string | null = null;
-    for (const attempt of attempts.attempts) {
-        if (Result.isError(attempt.result)) {
-            if (attempt.result.error.reason === 'feature_rpc_invalid') {
-                lastInvalidUrl = attempt.url;
-            }
-            deps.logger.warn(
-                {
-                    module: 'amendments',
-                    err: attempt.result.error,
-                    data: { url: attempt.url, reason: attempt.result.error.reason },
-                },
-                'amendment feature fetch failed',
-            );
-            continue;
-        }
-
+    const outcome = firstSuccessfulAttempt(attempts.attempts, {
+        module: 'amendments',
+        invalidReason: 'feature_rpc_invalid',
+        logger: deps.logger,
+        failMessage: 'amendment feature fetch failed',
+    });
+    if (outcome.success !== null) {
         await recordSnapshot(
             deps,
-            attempt.url,
-            { observedAt: deps.now(), amendments: attempt.result.value },
+            outcome.success.url,
+            { observedAt: deps.now(), amendments: outcome.success.value },
             ctx.signal,
         );
         return;
@@ -85,9 +76,9 @@ async function runAmendmentRefresh(deps: AmendmentRefreshTaskDeps, ctx: TaskCont
     deps.writer.enqueue(
         makeAmendmentRefreshRejectedEvent({
             observedAt: deps.now(),
-            subject: lastInvalidUrl,
+            subject: outcome.lastInvalidUrl,
             reason:
-                lastInvalidUrl === null
+                outcome.lastInvalidUrl === null
                     ? AmendmentRefreshRejectedReason.fetchFailed
                     : AmendmentRefreshRejectedReason.responseInvalid,
             count: attempts.attempts.length,

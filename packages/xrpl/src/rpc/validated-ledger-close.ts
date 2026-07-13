@@ -6,6 +6,7 @@ import {
     type LedgerClose,
     type LedgerIndex,
 } from '@vhs-plus/domain';
+import { XrplReasonError } from '../reason-error.ts';
 import { rippleTimeToDate } from '../time.ts';
 import { asRecord, toUintOrNull } from '../value-parsers.ts';
 import {
@@ -15,6 +16,7 @@ import {
     type JsonRpcRequestBody,
     type JsonRpcRootError,
 } from './rpc.ts';
+import { unwrapRpcResult } from './unwrap-result.ts';
 
 export type ValidatedLedgerCloseRpcReason =
     | 'aborted'
@@ -30,15 +32,7 @@ export type ValidatedLedgerCloseRpcReason =
     | 'invalid_close_time'
     | 'invalid_transactions';
 
-export class ValidatedLedgerCloseRpcError extends Error {
-    readonly reason: ValidatedLedgerCloseRpcReason;
-
-    constructor(reason: ValidatedLedgerCloseRpcReason, message: string) {
-        super(message);
-        this.name = 'ValidatedLedgerCloseRpcError';
-        this.reason = reason;
-    }
-}
+export class ValidatedLedgerCloseRpcError extends XrplReasonError<ValidatedLedgerCloseRpcReason> {}
 
 export interface ValidatedLedgerCloseRpcArgs extends JsonRpcPostArgs {
     readonly ledgerIndex: LedgerIndex;
@@ -71,13 +65,15 @@ function parseValidatedLedgerClose(
     root: Record<string, unknown>,
     requestedLedgerIndex: LedgerIndex,
 ): Result<LedgerClose, ValidatedLedgerCloseRpcError> {
-    const result = asRecord(root.result);
-    if (result === null) {
-        return invalid('response_invalid', 'ledger RPC result must be an object');
+    const unwrapped = unwrapRpcResult(root, {
+        label: 'ledger',
+        invalid: (message) => new ValidatedLedgerCloseRpcError('response_invalid', message),
+        failed: (message) => new ValidatedLedgerCloseRpcError('rpc_error', message),
+    });
+    if (Result.isError(unwrapped)) {
+        return Result.err(unwrapped.error);
     }
-    if (result.error !== undefined) {
-        return invalid('rpc_error', 'ledger RPC returned an error');
-    }
+    const result = unwrapped.value;
     if (result.validated !== true) {
         return invalid('unvalidated', 'ledger RPC result must be explicitly validated');
     }

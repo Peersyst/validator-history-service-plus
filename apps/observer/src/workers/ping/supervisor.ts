@@ -11,6 +11,7 @@ import type { Component, ShutdownContext } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import { awaitOwnedWorkWithinShutdown, PRODUCER_SHUTDOWN_SETTLE_CAP_MS } from '../../runtime/shutdown.ts';
 import type { FactWriter } from '../../writer/writer.ts';
+import { countByStateKind } from '../state-count.ts';
 import { buildProbeObservation, enqueueProbe } from './facts.ts';
 import type { ProbeStore } from './store.ts';
 
@@ -203,14 +204,14 @@ export class ProbeSupervisor implements Component {
     /** Fire due idle/cooldown attempts, bounded by maxConnections over active + connecting. */
     private fireDueAttempts(): void {
         const nowMs = this.deps.now().getTime();
-        let openOrOpening = this.countByKind('active') + this.countByKind('connecting');
+        let openOrOpening =
+            countByStateKind(this.entries.values(), 'active') + countByStateKind(this.entries.values(), 'connecting');
         for (const entry of this.entries.values()) {
             if (openOrOpening >= this.deps.maxConnections) {
                 break;
             }
             const due =
-                entry.state.kind === 'idle' ||
-                (entry.state.kind === 'cooldown' && entry.state.nextAttemptAt <= nowMs);
+                entry.state.kind === 'idle' || (entry.state.kind === 'cooldown' && entry.state.nextAttemptAt <= nowMs);
             if (!due) {
                 continue;
             }
@@ -252,7 +253,11 @@ export class ProbeSupervisor implements Component {
 
         // Reconcile or stop may have dropped, replaced, or aborted this entry while connecting. Only
         // adopt the socket if this attempt still owns the entry; otherwise close it and walk away.
-        if (this.entries.get(target.nodePublicKey) !== entry || entry.state.kind !== 'connecting' || entry.state.abort !== abort) {
+        if (
+            this.entries.get(target.nodePublicKey) !== entry ||
+            entry.state.kind !== 'connecting' ||
+            entry.state.abort !== abort
+        ) {
             probe.close();
             return;
         }
@@ -412,16 +417,6 @@ export class ProbeSupervisor implements Component {
     private jitteredPingDelayMs(): number {
         // pingIntervalMs +/- 20%: random() in [0,1) maps to a factor in [0.8, 1.2).
         return Math.round(this.deps.pingIntervalMs * (0.8 + this.random() * 0.4));
-    }
-
-    private countByKind(kind: ProbeState['kind']): number {
-        let count = 0;
-        for (const entry of this.entries.values()) {
-            if (entry.state.kind === kind) {
-                count += 1;
-            }
-        }
-        return count;
     }
 
     // Diagnostics are sample-shaped collector events: drop-oldest under writer backpressure, never throw.

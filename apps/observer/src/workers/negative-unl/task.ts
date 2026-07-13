@@ -20,7 +20,9 @@ import {
 import type { AgreedLedgerReader, AgreedLedgerSnapshot } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
+import { sleepOrAbort } from '../../runtime/sleep.ts';
 import type { FactWriter } from '../../writer/writer.ts';
+import { firstSuccessfulAttempt } from '../rpc-pool.ts';
 import type { NegativeUnlStore } from './store.ts';
 
 export interface FetchNegativeUnlArgs {
@@ -196,28 +198,20 @@ async function fetchExactTargetFromPool(
         return { kind: 'aborted' };
     }
 
-    let lastInvalidUrl: string | null = null;
-    for (const attempt of attempts.attempts) {
-        if (!Result.isError(attempt.result)) {
-            return { kind: 'success', url: attempt.url, snapshot: attempt.result.value };
-        }
-        if (attempt.result.error.reason === 'negative_unl_rpc_invalid') {
-            lastInvalidUrl = attempt.url;
-        }
-        deps.logger.warn(
-            {
-                module: 'negative-unl',
-                err: attempt.result.error,
-                data: {
-                    url: attempt.url,
-                    targetLedgerIndex: target.targetLedgerIndex,
-                    reason: attempt.result.error.reason,
-                },
-            },
-            'negative unl fetch failed',
-        );
+    const outcome = firstSuccessfulAttempt(attempts.attempts, {
+        module: 'negative-unl',
+        invalidReason: 'negative_unl_rpc_invalid',
+        logger: deps.logger,
+        failMessage: 'negative unl fetch failed',
+        extraLogData: { targetLedgerIndex: target.targetLedgerIndex },
+    });
+    if (outcome.success !== null) {
+        return { kind: 'success', url: outcome.success.url, snapshot: outcome.success.value };
     }
-    return { kind: 'failed', failure: { lastInvalidUrl, attemptCount: attempts.attempts.length } };
+    return {
+        kind: 'failed',
+        failure: { lastInvalidUrl: outcome.lastInvalidUrl, attemptCount: attempts.attempts.length },
+    };
 }
 
 function dueNegativeUnlTarget(
@@ -354,23 +348,12 @@ function cloneDate(value: Date): Date {
     return new Date(value.getTime());
 }
 
-function waitForNegativeUnlRetry(
+async function waitForNegativeUnlRetry(
     delayMs: number,
     opts: { readonly signal: AbortSignal },
 ): Promise<'elapsed' | 'aborted'> {
-    const { signal } = opts;
-    if (signal.aborted) {
-        return Promise.resolve('aborted');
-    }
-    return new Promise((resolve) => {
-        const onAbort = (): void => {
-            clearTimeout(timeout);
-            resolve('aborted');
-        };
-        const timeout = setTimeout(() => {
-            signal.removeEventListener('abort', onAbort);
-            resolve('elapsed');
-        }, delayMs);
-        signal.addEventListener('abort', onAbort, { once: true });
-    });
+    // sleepOrAbort resolves on both outcomes; the signal read afterwards keeps the seam's
+    // 'elapsed' | 'aborted' discriminator, since an abort is the only way the delay ends early.
+    await sleepOrAbort(delayMs, opts.signal, { onAbort: 'resolve' });
+    return opts.signal.aborted ? 'aborted' : 'elapsed';
 }

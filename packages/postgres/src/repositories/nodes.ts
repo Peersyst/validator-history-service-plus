@@ -7,7 +7,6 @@ import {
     nodePublicKeyToString,
     observationProvenanceReplaces,
     parseNodeConnectionSessionId,
-    Result,
     type NodeConnectionCloseReason,
     type NodeConnectionSessionClose,
     type NodeConnectionSessionId,
@@ -43,6 +42,8 @@ import {
 import { applyNodeEndpoints, type DirectCrawlEndpoint, type NodeEndpointInsert } from './endpoints.ts';
 import { applyNodePeerListingSnapshots } from './node-peer-listings.ts';
 import { recordCollectorEvents } from './ops.ts';
+import { ensurePartitions } from './partitions.ts';
+import { unwrapOrThrow } from './unwrap.ts';
 
 // Row and operation types
 //
@@ -145,7 +146,7 @@ export async function insertNodeConnectionSession(
         throw new Error('insertNodeConnectionSession did not return a session id');
     }
 
-    return toNodeConnectionSessionId(inserted.sessionId);
+    return unwrapOrThrow(parseNodeConnectionSessionId(inserted.sessionId));
 }
 
 /** Close one session by id, only if it is still open, so a repeated close stays a no-op. */
@@ -345,7 +346,9 @@ export async function openNodeConnectionSession(
         return {
             sessionId,
             supersededSessionId:
-                supersededRow === undefined ? null : toNodeConnectionSessionId(supersededRow.sessionId),
+                supersededRow === undefined
+                    ? null
+                    : unwrapOrThrow(parseNodeConnectionSessionId(supersededRow.sessionId)),
         };
     });
 }
@@ -491,23 +494,18 @@ async function loadLatestNodeGeo(db: Db, key: string): Promise<NodeGeoLatest> {
 
 /**
  * Create every hourly partition covering a probe batch before insert, deduped by hour. A batch can
- * straddle an hour boundary at the flush cadence, so more than one may be needed. The `to_regclass`
- * catalog probe is the only cache: nothing is held across calls, so a restart stays correct, and a warm
- * hour is one probe and zero DDL.
+ * straddle an hour boundary at the flush cadence, so more than one may be needed. A warm hour is one
+ * probe and zero DDL.
  */
 async function ensureProbePartitions(db: Db, observedAts: readonly Date[]): Promise<void> {
-    const starts = new Map<number, Date>();
+    const starts = new Set<number>();
     for (const observedAt of observedAts) {
-        const start = probePartitionStart(observedAt);
-        starts.set(start.getTime(), start);
+        starts.add(probePartitionStart(observedAt).getTime());
     }
-    for (const start of starts.values()) {
-        const name = probePartitionName(start);
-        const probe = await db.execute(sql`select to_regclass(${`public.${name}`}) as reg`);
-        const reg = (probe.rows[0] as { reg: string | null } | undefined)?.reg;
-        if (reg != null) continue;
-        await db.execute(sql.raw(probePartitionDdl(start)));
-    }
+    await ensurePartitions(db, starts, {
+        name: (start) => probePartitionName(new Date(start)),
+        ddl: (start) => probePartitionDdl(new Date(start)),
+    });
 }
 
 // Private row builders and merge rules
@@ -626,12 +624,4 @@ function toCoverageObservation(o: NodeObservation): NodeCoverageObservation {
         ledgerRanges: o.ledgerRanges ?? null,
         ledgerCount: o.ledgerCount ?? null,
     };
-}
-
-function toNodeConnectionSessionId(raw: number): NodeConnectionSessionId {
-    const parsed = parseNodeConnectionSessionId(raw);
-    if (Result.isError(parsed)) {
-        throw parsed.error;
-    }
-    return parsed.value;
 }

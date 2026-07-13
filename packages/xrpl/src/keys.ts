@@ -1,6 +1,7 @@
 import { parseValidatorMasterPublicKey, parseValidatorSigningPublicKey, Result } from '@vhs-plus/domain';
 import { encodeNodePublic } from 'ripple-address-codec';
 import { verify } from 'ripple-keypairs';
+import { XrplReasonError } from './reason-error.ts';
 
 const VALIDATOR_PUBLIC_KEY_HEX_BYTES = 33;
 const VALIDATOR_PUBLIC_KEY_HEX_LENGTH = VALIDATOR_PUBLIC_KEY_HEX_BYTES * 2;
@@ -12,15 +13,7 @@ export type KeyDecodeReason = 'invalid_public_key';
  * validation framing so that both the manifest decoder and the STValidation verifier can wrap it into
  * their own error contracts without one leaking the other's reasons.
  */
-export class XrplKeyDecodeError extends Error {
-    readonly reason: KeyDecodeReason;
-
-    constructor(reason: KeyDecodeReason, message: string) {
-        super(message);
-        this.name = 'XrplKeyDecodeError';
-        this.reason = reason;
-    }
-}
+export class XrplKeyDecodeError extends XrplReasonError<KeyDecodeReason> {}
 
 /** Convert validator-list hex public key bytes to a canonical validator master key. */
 export function validatorMasterKeyFromHex(hexPublicKey: string) {

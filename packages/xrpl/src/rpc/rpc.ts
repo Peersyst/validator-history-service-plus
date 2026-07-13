@@ -1,6 +1,6 @@
 import { Result } from '@vhs-plus/domain';
 import { composeAbortSignal, defaultRequester, fetchBoundedBody, type HttpRequester } from '../response-body.ts';
-import { asRecord } from '../value-parsers.ts';
+import { parseJsonRecord } from '../value-parsers.ts';
 
 export type { HttpRequester } from '../response-body.ts';
 
@@ -99,18 +99,8 @@ export async function collectPublicRpcResponses<T, E>(args: {
 }
 
 function parseJsonRoot(json: string): Result<Record<string, unknown>, JsonRpcRootError> {
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(json);
-    } catch (cause: unknown) {
-        return Result.err({ kind: 'invalid_json', cause });
-    }
-
-    const root = asRecord(parsed);
-    if (root === null) {
-        return Result.err({ kind: 'non_object' });
-    }
-    return Result.ok(root);
+    const parsed = parseJsonRecord(json);
+    return parsed.kind === 'ok' ? Result.ok(parsed.record) : Result.err(parsed);
 }
 
 /**
@@ -137,4 +127,18 @@ export function classifyJsonRpcRootError(
         case 'non_object':
             return { severity: 'invalid', message: 'RPC response must be an object' };
     }
+}
+
+/**
+ * Map a transport-layer JSON-RPC failure onto a caller's two-reason error family. Owns the shared
+ * severity-to-reason step so each RPC module keeps only its reason names and error class.
+ */
+export function mapRpcTransportError<R extends string, E>(
+    error: JsonRpcRootError,
+    tooLargeMessage: string,
+    reasons: { readonly failed: R; readonly invalid: R },
+    makeError: new (reason: R, message: string) => E,
+): E {
+    const { severity, message } = classifyJsonRpcRootError(error, tooLargeMessage);
+    return new makeError(reasons[severity], message);
 }

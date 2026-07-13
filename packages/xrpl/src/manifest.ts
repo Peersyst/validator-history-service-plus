@@ -9,8 +9,10 @@ import {
     type PublisherManifestObservation,
     type PublisherMasterPublicKey,
 } from '@vhs-plus/domain';
-import { decode, encode } from 'ripple-binary-codec';
+import { decode } from 'ripple-binary-codec';
 import { validatorMasterKeyFromHex, validatorSigningKeyFromHex, verifySafely } from './keys.ts';
+import { XrplReasonError } from './reason-error.ts';
+import { signingDataHex } from './signing-data.ts';
 import { readHexField } from './value-parsers.ts';
 
 const MANIFEST_SIGNING_PREFIX_HEX = '4D414E00';
@@ -27,15 +29,7 @@ export type ManifestDecodeReason =
     | 'invalid_signature'
     | 'signature_verification_failed';
 
-export class XrplManifestDecodeError extends Error {
-    readonly reason: ManifestDecodeReason;
-
-    constructor(reason: ManifestDecodeReason, message: string) {
-        super(message);
-        this.name = 'XrplManifestDecodeError';
-        this.reason = reason;
-    }
-}
+export class XrplManifestDecodeError extends XrplReasonError<ManifestDecodeReason> {}
 
 interface DecodedManifestFields {
     readonly manifestHex: string;
@@ -241,12 +235,5 @@ function decodeDomain(value: unknown): string | null | undefined {
 }
 
 function manifestSigningDataHex(decoded: Record<string, unknown>): string | null {
-    const unsigned = { ...decoded };
-    delete unsigned.Signature;
-    delete unsigned.MasterSignature;
-    try {
-        return `${MANIFEST_SIGNING_PREFIX_HEX}${encode(unsigned)}`;
-    } catch {
-        return null;
-    }
+    return signingDataHex(decoded, MANIFEST_SIGNING_PREFIX_HEX, ['Signature', 'MasterSignature']);
 }

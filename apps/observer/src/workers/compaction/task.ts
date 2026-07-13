@@ -1,6 +1,7 @@
 import { Result, type LedgerIndex, type PublisherMasterPublicKey } from '@vhs-plus/domain';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import type { LedgerBackfillService } from '../ledger-backfill/service.ts';
+import { logMaintenanceOutcome } from '../maintenance-log.ts';
 
 /** Tagged compaction-store failure surfaced by the compaction worker. */
 export type CompactionStoreError = Error & { readonly _tag: string };
@@ -169,12 +170,7 @@ function logValidationCompactionSummary(summary: CompactionSummary, ctx: TaskCon
             partitionsDropped: summary.partitionsDropped,
         },
     };
-    // Steady-state ticks do no work, so keep them at debug and reserve info for real activity.
-    if (active) {
-        ctx.logger.info(fields, 'validation compaction complete');
-    } else {
-        ctx.logger.debug(fields, 'validation compaction complete');
-    }
+    logMaintenanceOutcome(ctx.logger, active, fields, 'validation compaction complete');
     if (summary.partitionsSkippedOnLock > 0) {
         // Expected while a long-running reader holds the partition; surfaced so it stays visible.
         ctx.logger.warn(
@@ -215,11 +211,7 @@ async function runProbeCompaction(deps: CompactionTaskDeps, ctx: TaskContext): P
             partitionsDropped: summary.partitionsDropped,
         },
     };
-    if (active) {
-        ctx.logger.info(fields, 'probe compaction complete');
-    } else {
-        ctx.logger.debug(fields, 'probe compaction complete');
-    }
+    logMaintenanceOutcome(ctx.logger, active, fields, 'probe compaction complete');
     if (summary.partitionsSkippedOnLock > 0) {
         ctx.logger.warn(
             { module: 'compaction', data: { partitionsSkippedOnLock: summary.partitionsSkippedOnLock } },

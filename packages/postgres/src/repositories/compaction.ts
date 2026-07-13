@@ -8,6 +8,7 @@ import {
 import { and, gte, lt, min, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { distinctCount, isLockTimeoutError } from './compaction-helpers.ts';
+import { DAY_BUCKET_SECONDS, HOUR_BUCKET_SECONDS, MILLIS_PER_HOUR, loadPartitionLayout } from './partitions.ts';
 import { VALIDATION_PARTITION_LEDGERS, validationPartitionEnd } from '../partitioning.ts';
 import {
     ledgerBranch,
@@ -69,14 +70,6 @@ interface CoveredHourRange {
     readonly end: Date;
 }
 
-// Rollup grain. Fixed product decisions, never config: mixed-grain rows in one table would make
-// history incomparable across time and deployments. Buckets are epoch-floored, which is identical to
-// date_trunc over UTC hours and days while staying independent of the session timezone, and it lets a
-// smoke test scale the whole clock down by editing these two values. Production values: 3600 and 86400.
-const HOUR_BUCKET_SECONDS = 3600;
-const DAY_BUCKET_SECONDS = 86400;
-
-const MILLIS_PER_HOUR = HOUR_BUCKET_SECONDS * 1000;
 const MILLIS_PER_DAY = DAY_BUCKET_SECONDS * 1000;
 const MAX_REPORTED_MISSING_LEDGER_INDEXES = 100;
 
@@ -120,7 +113,7 @@ export async function runValidationCompaction(
             public.negative_unl
             in share mode`);
         const rawFloorLedgerIndex = await loadValidationRawFloor(tx);
-        const partitions = await loadPartitionLayout(tx);
+        const partitions = await loadValidationPartitionLayout(tx);
 
         // Fewer than two partitions means nothing is complete yet: the sole partition is still active.
         if (partitions.length < 2) {
@@ -339,23 +332,10 @@ async function findMissingLedgerIndexes(
     return { kind: 'missing', total, indexes };
 }
 
-/**
- * Read the live partition layout from the catalog. The aligned start is parsed from the partition
- * bound expression rather than the name, so the layout stays correct even if a name were ever renamed.
- */
-async function loadPartitionLayout(db: Db): Promise<readonly PartitionLayout[]> {
-    const res = await db.execute(
-        sql`select c.relname as name, pg_get_expr(c.relpartbound, c.oid) as bound
-            from pg_inherits i
-            join pg_class c on c.oid = i.inhrelid
-            join pg_class p on p.oid = i.inhparent
-            join pg_namespace n on n.oid = p.relnamespace
-            where n.nspname = 'public' and p.relname = 'validation'`,
-    );
-    const rows = res.rows as unknown as ReadonlyArray<{ name: string; bound: string }>;
-    return rows
-        .map((row) => ({ name: row.name, start: partitionStartFromBound(row.bound) }))
-        .sort((a, b) => a.start - b.start);
+/** Read the live validation partition layout from the catalog, oldest start first. */
+async function loadValidationPartitionLayout(db: Db): Promise<readonly PartitionLayout[]> {
+    const partitions = await loadPartitionLayout(db, 'validation', partitionStartFromBound);
+    return [...partitions].sort((a, b) => a.start - b.start);
 }
 
 /**

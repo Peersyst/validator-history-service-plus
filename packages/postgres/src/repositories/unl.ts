@@ -1,5 +1,4 @@
 import {
-    Result,
     decideNegativeUnlTransitions,
     ledgerIndexToNumber,
     manifestSequenceToNumber,
@@ -9,14 +8,12 @@ import {
     publisherSigningPublicKeyToString,
     unlListSequenceToNumber,
     validatorMasterPublicKeyToString,
-    type LedgerIndex,
     type VerifiedManifestObservation,
     type NegativeUnlConflict,
     type NegativeUnlOpen,
     type NegativeUnlOpenInterval,
     type NegativeUnlSnapshotObservation,
     type UnlSnapshotObservation,
-    type ValidatorMasterPublicKey,
 } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, identityIngestionRejection, type CollectorEvent } from '@vhs-plus/facts';
 import { and, eq, isNull, sql } from 'drizzle-orm';
@@ -25,6 +22,7 @@ import { PublisherManifestConflictError, UnlSequenceConflictError } from '../err
 import { negativeUnl, publisher, publisherManifest, unlList, unlListEntry } from '../schema/index.ts';
 import { appendManifests, toManifestRow, type ManifestInsert } from './manifests.ts';
 import { recordCollectorEvents } from './ops.ts';
+import { unwrapOrThrow } from './unwrap.ts';
 import { insertValidatorIdentities, toValidatorAnchors } from './validators.ts';
 
 // Row and operation types
@@ -198,8 +196,8 @@ async function loadOpenNegativeUnl(db: Db): Promise<readonly NegativeUnlOpenInte
         .from(negativeUnl)
         .where(isNull(negativeUnl.disabledToIndex));
     return rows.map((row) => ({
-        validatorMasterKey: parseValidatorMasterKeyOrThrow(row.validatorMasterKey),
-        disabledFromIndex: parseLedgerIndexOrThrow(row.disabledFromIndex),
+        validatorMasterKey: unwrapOrThrow(parseValidatorMasterPublicKey(row.validatorMasterKey)),
+        disabledFromIndex: unwrapOrThrow(parseLedgerIndex(row.disabledFromIndex)),
     }));
 }
 
@@ -324,25 +322,6 @@ function toNegativeUnlOpenRow(open: NegativeUnlOpen): NegativeUnlInsert {
         validatorMasterKey: validatorMasterPublicKeyToString(open.validatorMasterKey),
         disabledFromIndex: ledgerIndexToNumber(open.disabledFromIndex),
     };
-}
-
-// Boundary parsers: persisted open-interval strings and numbers become branded domain values before
-// the fold sees them. An invalid persisted value is an impossible state the observer itself wrote, so
-// it throws rather than silently degrading.
-function parseValidatorMasterKeyOrThrow(value: string): ValidatorMasterPublicKey {
-    const parsed = parseValidatorMasterPublicKey(value);
-    if (Result.isError(parsed)) {
-        throw parsed.error;
-    }
-    return parsed.value;
-}
-
-function parseLedgerIndexOrThrow(value: number): LedgerIndex {
-    const parsed = parseLedgerIndex(value);
-    if (Result.isError(parsed)) {
-        throw parsed.error;
-    }
-    return parsed.value;
 }
 
 function negativeUnlConflictEvent(conflict: NegativeUnlConflict, observedAt: Date): CollectorEvent {

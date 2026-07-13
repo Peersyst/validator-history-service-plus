@@ -1,5 +1,5 @@
 import { Result, TaggedError } from 'better-result';
-import { invalidPositiveSafeInteger, type Parsed } from './parse.ts';
+import { invalidPositiveSafeInteger, parseValidated, type Parsed } from './parse.ts';
 
 /** A positive safe-integer XRPL ledger index that has passed {@link parseLedgerIndex}. */
 export type LedgerIndex = Parsed<number, 'LedgerIndex'>;
@@ -25,11 +25,7 @@ export class InvalidLedgerIndexError extends InvalidLedgerIndexErrorBase {
  * Returns an `err` carrying an {@link InvalidLedgerIndexError} when the value is not a valid ledger index.
  */
 export function parseLedgerIndex(input: unknown): Result<LedgerIndex, InvalidLedgerIndexError> {
-    const error = invalidPositiveSafeInteger(input, (args) => new InvalidLedgerIndexError(args));
-    if (error !== null) {
-        return Result.err(error);
-    }
-    return Result.ok(input as LedgerIndex);
+    return parseValidated(input, (v) => invalidPositiveSafeInteger(v, (args) => new InvalidLedgerIndexError(args)));
 }
 
 /** Project a ledger index to its primitive persistence representation. */

@@ -29,22 +29,14 @@ export class InvalidValidatorPublicKeyError extends InvalidValidatorPublicKeyErr
 export function parseValidatorMasterPublicKey(
     input: unknown,
 ): Result<ValidatorMasterPublicKey, InvalidValidatorPublicKeyError> {
-    const canonical = parseCanonicalNodePublic(input);
-    if (Result.isError(canonical)) {
-        return Result.err(canonical.error);
-    }
-    return Result.ok(canonical.value as ValidatorMasterPublicKey);
+    return Result.map(parseCanonicalNodePublic(input), (key) => key as ValidatorMasterPublicKey);
 }
 
 /** Parse a validator signing key. Signing keys must be resolved through manifests before persistence. */
 export function parseValidatorSigningPublicKey(
     input: unknown,
 ): Result<ValidatorSigningPublicKey, InvalidValidatorPublicKeyError> {
-    const canonical = parseCanonicalNodePublic(input);
-    if (Result.isError(canonical)) {
-        return Result.err(canonical.error);
-    }
-    return Result.ok(canonical.value as ValidatorSigningPublicKey);
+    return Result.map(parseCanonicalNodePublic(input), (key) => key as ValidatorSigningPublicKey);
 }
 
 /** Project a validator master key to its primitive persistence representation. */

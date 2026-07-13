@@ -1,6 +1,8 @@
 import { Result, type ValidatorSigningPublicKey } from '@vhs-plus/domain';
-import { decode, encode } from 'ripple-binary-codec';
+import { decode } from 'ripple-binary-codec';
 import { validatorSigningKeyFromHex, verifySafely } from '../keys.ts';
+import { XrplReasonError } from '../reason-error.ts';
+import { signingDataHex } from '../signing-data.ts';
 import { readHexField, toStringArrayOrNull } from '../value-parsers.ts';
 import type { RawValidationMessage } from './types.ts';
 
@@ -14,15 +16,7 @@ const FULL_VALIDATION_FLAG = 0x00000001;
 
 export type ValidationVerifyReason = 'missing_signed_data' | 'undecodable' | 'signature_invalid' | 'field_mismatch';
 
-export class XrplValidationVerifyError extends Error {
-    readonly reason: ValidationVerifyReason;
-
-    constructor(reason: ValidationVerifyReason, message: string) {
-        super(message);
-        this.name = 'XrplValidationVerifyError';
-        this.reason = reason;
-    }
-}
+export class XrplValidationVerifyError extends XrplReasonError<ValidationVerifyReason> {}
 
 /**
  * The authenticated fields recovered from a signature-verified STValidation blob. The pipeline
@@ -86,7 +80,7 @@ export function verifyValidationSignature(
         return Result.err(new XrplValidationVerifyError('undecodable', 'validation blob is missing required fields'));
     }
 
-    const signingPayloadHex = validationSigningDataHex(decoded);
+    const signingPayloadHex = signingDataHex(decoded, VALIDATION_SIGNING_PREFIX_HEX, ['Signature']);
     if (signingPayloadHex === null) {
         return Result.err(new XrplValidationVerifyError('undecodable', 'failed to re-encode validation signing data'));
     }
@@ -124,16 +118,6 @@ export function verifyValidationSignature(
         amendments: toStringArrayOrNull(decoded.Amendments),
         serverVersion: readUInt64HexField(decoded, 'ServerVersion'),
     });
-}
-
-function validationSigningDataHex(decoded: Record<string, unknown>): string | null {
-    const unsigned = { ...decoded };
-    delete unsigned.Signature;
-    try {
-        return `${VALIDATION_SIGNING_PREFIX_HEX}${encode(unsigned)}`;
-    } catch {
-        return null;
-    }
 }
 
 // STValidation carries ServerVersion as an optional UInt64; the codec renders it as a 1..16 char

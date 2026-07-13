@@ -9,13 +9,11 @@ import {
     parseXrplServerVersion,
     validatorMasterPublicKeyToString,
     xrplServerVersionToString,
-    type LedgerIndex,
     type ValidationObservation,
     type ValidatorMasterPublicKey,
     type ValidatorStatusCurrent,
     type ValidatorStatusObservation,
     type ValidatorStatusTransition,
-    type XrplServerVersion,
 } from '@vhs-plus/domain';
 import {
     IdentityIngestionEventReason,
@@ -29,6 +27,8 @@ import { validationPartitionDdl, validationPartitionName, validationPartitionSta
 import { validation, validator, validatorStatus } from '../schema/index.ts';
 import { partitionByPersistedConflict } from './conflict-partition.ts';
 import { recordCollectorEvents } from './ops.ts';
+import { ensurePartitions } from './partitions.ts';
+import { unwrapOrThrow } from './unwrap.ts';
 import { acquireValidationRetentionSharedLock, loadValidationRawFloor } from './validation-retention.ts';
 
 // Row and operation types
@@ -199,22 +199,14 @@ export async function recordValidatorStatusObservations(
 //
 /**
  * Create every partition covering a batch's ledger indexes, aligned to {@link VALIDATION_PARTITION_LEDGERS}.
- * The catalog probe is the only cache: nothing is held across calls, so a process restart stays correct
- * because {@link https://www.postgresql.org/docs/current/functions-info.html to_regclass} reads the live
- * catalog. A typical batch spans one partition, so this is one probe and, after warm-up, zero DDL.
+ * A typical batch spans one partition, so this is one probe and, after warm-up, zero DDL.
  */
 async function ensureValidationPartitions(db: Db, ledgerIndexes: readonly number[]): Promise<void> {
     const starts = new Set<number>();
     for (const ledgerIndex of ledgerIndexes) {
         starts.add(validationPartitionStart(ledgerIndex));
     }
-    for (const start of starts) {
-        const name = validationPartitionName(start);
-        const probe = await db.execute(sql`select to_regclass(${`public.${name}`}) as reg`);
-        const reg = (probe.rows[0] as { reg: string | null } | undefined)?.reg;
-        if (reg != null) continue;
-        await db.execute(sql.raw(validationPartitionDdl(start)));
-    }
+    await ensurePartitions(db, starts, { name: validationPartitionName, ddl: validationPartitionDdl });
 }
 
 async function loadLatestValidatorStatuses(
@@ -235,10 +227,10 @@ async function loadLatestValidatorStatuses(
         .orderBy(validatorStatus.masterKey, desc(validatorStatus.flagLedgerIndex));
     return new Map(
         rows.map((row) => [
-            parseValidatorMasterKeyOrThrow(row.key),
+            unwrapOrThrow(parseValidatorMasterPublicKey(row.key)),
             {
-                version: parseXrplServerVersionOrThrow(row.version),
-                flagLedgerIndex: parseLedgerIndexOrThrow(row.flagLedgerIndex),
+                version: unwrapOrThrow(parseXrplServerVersion(row.version)),
+                flagLedgerIndex: unwrapOrThrow(parseLedgerIndex(row.flagLedgerIndex)),
             },
         ]),
     );
@@ -292,33 +284,6 @@ function toValidatorStatusRow(transition: ValidatorStatusTransition): ValidatorS
         version: xrplServerVersionToString(transition.version),
         flagLedgerIndex: ledgerIndexToNumber(transition.flagLedgerIndex),
     };
-}
-
-// Boundary parsers: persisted current-state strings and numbers become branded domain values before
-// the fold sees them. An invalid persisted value is an impossible state the observer itself wrote, so
-// it throws rather than silently degrading.
-function parseValidatorMasterKeyOrThrow(value: string): ValidatorMasterPublicKey {
-    const parsed = parseValidatorMasterPublicKey(value);
-    if (Result.isError(parsed)) {
-        throw parsed.error;
-    }
-    return parsed.value;
-}
-
-function parseXrplServerVersionOrThrow(value: string): XrplServerVersion {
-    const parsed = parseXrplServerVersion(value);
-    if (Result.isError(parsed)) {
-        throw parsed.error;
-    }
-    return parsed.value;
-}
-
-function parseLedgerIndexOrThrow(value: number): LedgerIndex {
-    const parsed = parseLedgerIndex(value);
-    if (Result.isError(parsed)) {
-        throw parsed.error;
-    }
-    return parsed.value;
 }
 
 function validatorStatusConflictEvent(row: ValidatorStatusInsert): CollectorEvent {

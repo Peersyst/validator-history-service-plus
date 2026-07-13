@@ -1,5 +1,6 @@
 import { Result } from '@vhs-plus/domain';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
+import { logMaintenanceOutcome } from '../maintenance-log.ts';
 
 /** Tagged retention-store failure surfaced by the retention worker. */
 export type RetentionStoreError = Error & { readonly _tag: string };
@@ -67,10 +68,6 @@ async function runRetention(deps: RetentionTaskDeps, ctx: TaskContext): Promise<
         }
     }
     const fields = { module: 'retention', data: deletedByTable };
-    // Steady-state ticks delete little or nothing, so keep them at debug and reserve info for real work.
-    if (Object.values(deletedByTable).some((deleted) => deleted > 0)) {
-        ctx.logger.info(fields, 'retention prune complete');
-    } else {
-        ctx.logger.debug(fields, 'retention prune complete');
-    }
+    const didWork = Object.values(deletedByTable).some((deleted) => deleted > 0);
+    logMaintenanceOutcome(ctx.logger, didWork, fields, 'retention prune complete');
 }

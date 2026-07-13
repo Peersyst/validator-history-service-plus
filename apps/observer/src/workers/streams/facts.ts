@@ -309,16 +309,12 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, validationManifest.reason));
     }
     if (attribution.mismatch !== null) {
-        const reason = IdentityIngestionEventReason.signingKeyMasterMismatch;
-        ctx.logger.warn(
-            { module: 'streams', data: { streamType: VALIDATION_RECEIVED_STREAM_TYPE, reason } },
-            'stream validation attribution mismatch',
-        );
         facts.push(
-            makeIdentityIngestionRejectedEvent({
-                observedAt: ctx.arrivalTime,
-                subject: validatorMasterPublicKeyToString(attribution.mismatch.claimedMasterKey),
-                reason,
+            identityIngestionDiscarded(ctx, {
+                streamType: VALIDATION_RECEIVED_STREAM_TYPE,
+                masterKey: attribution.mismatch.claimedMasterKey,
+                reason: IdentityIngestionEventReason.signingKeyMasterMismatch,
+                message: 'stream validation attribution mismatch',
             }),
         );
     }
@@ -334,7 +330,14 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
     const serverVersion = verified.value.serverVersion;
     const preFlag = isPreFlagLedgerValidation(ledgerIndex.value);
     if (!preFlag && (serverVersion !== null || voteSet !== null)) {
-        facts.push(flagSignalDiscarded(ctx, attribution.masterKey, IdentityIngestionEventReason.offCadenceFlagSignal));
+        facts.push(
+            identityIngestionDiscarded(ctx, {
+                streamType: VALIDATION_RECEIVED_STREAM_TYPE,
+                masterKey: attribution.masterKey,
+                reason: IdentityIngestionEventReason.offCadenceFlagSignal,
+                message: 'flag signal discarded from stored validation',
+            }),
+        );
         return facts;
     }
     if (!preFlag) {
@@ -346,7 +349,12 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         const version = parseXrplServerVersion(serverVersion);
         if (Result.isError(version)) {
             facts.push(
-                flagSignalDiscarded(ctx, attribution.masterKey, IdentityIngestionEventReason.invalidServerVersion),
+                identityIngestionDiscarded(ctx, {
+                    streamType: VALIDATION_RECEIVED_STREAM_TYPE,
+                    masterKey: attribution.masterKey,
+                    reason: IdentityIngestionEventReason.invalidServerVersion,
+                    message: 'flag signal discarded from stored validation',
+                }),
             );
         } else {
             facts.push({
@@ -371,7 +379,12 @@ function validationToFacts(raw: RawValidationMessage, ctx: ConvertContext): read
         const amendmentId = parseAmendmentId(rawAmendment);
         if (Result.isError(amendmentId)) {
             facts.push(
-                flagSignalDiscarded(ctx, attribution.masterKey, IdentityIngestionEventReason.invalidAmendmentId),
+                identityIngestionDiscarded(ctx, {
+                    streamType: VALIDATION_RECEIVED_STREAM_TYPE,
+                    masterKey: attribution.masterKey,
+                    reason: IdentityIngestionEventReason.invalidAmendmentId,
+                    message: 'flag signal discarded from stored validation',
+                }),
             );
             return facts;
         }
@@ -417,16 +430,12 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
             !Result.isError(claimedMaster) &&
             claimedMaster.value !== decoded.value.masterKey
         ) {
-            const reason = IdentityIngestionEventReason.manifestMasterMismatch;
-            ctx.logger.warn(
-                { module: 'streams', data: { streamType: MANIFEST_RECEIVED_STREAM_TYPE, reason } },
-                'stream manifest wire master_key mismatch',
-            );
             facts.push(
-                makeIdentityIngestionRejectedEvent({
-                    observedAt: ctx.arrivalTime,
-                    subject: validatorMasterPublicKeyToString(claimedMaster.value),
-                    reason,
+                identityIngestionDiscarded(ctx, {
+                    streamType: MANIFEST_RECEIVED_STREAM_TYPE,
+                    masterKey: claimedMaster.value,
+                    reason: IdentityIngestionEventReason.manifestMasterMismatch,
+                    message: 'stream manifest wire master_key mismatch',
                 }),
             );
         }
@@ -438,16 +447,12 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
                 claimedSigningKey.value !== decoded.value.signingKey) ||
             (raw.domain !== null && raw.domain !== decoded.value.domain);
         if (claimMismatch) {
-            const reason = IdentityIngestionEventReason.manifestClaimMismatch;
-            ctx.logger.warn(
-                { module: 'streams', data: { streamType: MANIFEST_RECEIVED_STREAM_TYPE, reason } },
-                'stream manifest outer claim mismatch',
-            );
             facts.push(
-                makeIdentityIngestionRejectedEvent({
-                    observedAt: ctx.arrivalTime,
-                    subject: validatorMasterPublicKeyToString(decoded.value.masterKey),
-                    reason,
+                identityIngestionDiscarded(ctx, {
+                    streamType: MANIFEST_RECEIVED_STREAM_TYPE,
+                    masterKey: decoded.value.masterKey,
+                    reason: IdentityIngestionEventReason.manifestClaimMismatch,
+                    message: 'stream manifest outer claim mismatch',
                 }),
             );
         }
@@ -539,16 +544,22 @@ function reject(
     return makeStreamMessageRejectedEvent({ observedAt: ctx.arrivalTime, streamType, reason });
 }
 
-// A flag signal is discarded while the base validation fact is still stored, so this is not a
-// rejection: it emits an identity diagnostic keyed on the attributed master, not stream_message_rejected.
-function flagSignalDiscarded(ctx: ConvertContext, masterKey: ValidatorMasterPublicKey, reason: string): Fact {
-    ctx.logger.warn(
-        { module: 'streams', data: { streamType: VALIDATION_RECEIVED_STREAM_TYPE, reason } },
-        'flag signal discarded from stored validation',
-    );
+// A discarded flag signal or a mismatched identity claim leaves the base fact of the message stored,
+// so this is not a message rejection: it warns and emits an identity diagnostic keyed on the
+// implicated master, not stream_message_rejected.
+function identityIngestionDiscarded(
+    ctx: { readonly arrivalTime: Date; readonly logger: Logger },
+    args: {
+        readonly streamType: string;
+        readonly masterKey: ValidatorMasterPublicKey;
+        readonly reason: string;
+        readonly message: string;
+    },
+): Fact {
+    ctx.logger.warn({ module: 'streams', data: { streamType: args.streamType, reason: args.reason } }, args.message);
     return makeIdentityIngestionRejectedEvent({
         observedAt: ctx.arrivalTime,
-        subject: validatorMasterPublicKeyToString(masterKey),
-        reason,
+        subject: validatorMasterPublicKeyToString(args.masterKey),
+        reason: args.reason,
     });
 }

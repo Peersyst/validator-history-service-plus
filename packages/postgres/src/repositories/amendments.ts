@@ -1,5 +1,4 @@
 import {
-    Result,
     amendmentIdToString,
     decideAmendmentBallots,
     decideAmendmentStatusTransitions,
@@ -15,7 +14,6 @@ import {
     type AmendmentStatusCurrent,
     type AmendmentStatusTransition,
     type AmendmentVoteSetObservation,
-    type LedgerIndex,
     type ValidatorMasterPublicKey,
     validatorMasterPublicKeyToString,
 } from '@vhs-plus/domain';
@@ -24,6 +22,7 @@ import { and, desc, getTableColumns, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { amendment, amendmentStatus, amendmentVote, amendmentVoteEntry, collectorEvent } from '../schema/index.ts';
 import { recordCollectorEvents } from './ops.ts';
+import { unwrapOrThrow } from './unwrap.ts';
 import { insertValidatorIdentities, toValidatorAnchors } from './validators.ts';
 
 // Row and operation types
@@ -153,7 +152,7 @@ async function loadLatestAmendmentStatus(
         .from(amendmentStatus)
         .where(inArray(amendmentStatus.amendmentId, ids))
         .orderBy(amendmentStatus.amendmentId, desc(amendmentStatus.changedAt));
-    return new Map(rows.map((row) => [parseAmendmentIdOrThrow(row.amendmentId), { enabled: row.enabled }]));
+    return new Map(rows.map((row) => [unwrapOrThrow(parseAmendmentId(row.amendmentId)), { enabled: row.enabled }]));
 }
 
 /**
@@ -210,9 +209,11 @@ async function loadLatestAmendmentBallots(
     }
     const latest = new Map<ValidatorMasterPublicKey, AmendmentBallotCurrent>();
     for (const [validatorKey, flagLedgerIndex] of latestFlagByValidator) {
-        latest.set(parseValidatorMasterKeyOrThrow(validatorKey), {
-            flagLedgerIndex: parseLedgerIndexOrThrow(flagLedgerIndex),
-            amendmentIds: (amendmentIdsByValidator.get(validatorKey) ?? []).map(parseAmendmentIdOrThrow),
+        latest.set(unwrapOrThrow(parseValidatorMasterPublicKey(validatorKey)), {
+            flagLedgerIndex: unwrapOrThrow(parseLedgerIndex(flagLedgerIndex)),
+            amendmentIds: (amendmentIdsByValidator.get(validatorKey) ?? []).map((amendmentId) =>
+                unwrapOrThrow(parseAmendmentId(amendmentId)),
+            ),
         });
     }
     return latest;
@@ -244,33 +245,6 @@ function toAmendmentVoteEntryRows(ballot: AmendmentBallotWrite): AmendmentVoteEn
         flagLedgerIndex: ledgerIndexToNumber(ballot.flagLedgerIndex),
         amendmentId: amendmentIdToString(amendmentId),
     }));
-}
-
-// Boundary parsers: persisted current-state strings and numbers become branded domain values before
-// the fold sees them. An invalid persisted value is an impossible state the observer itself wrote, so
-// it throws rather than silently degrading.
-function parseAmendmentIdOrThrow(value: string): AmendmentId {
-    const parsed = parseAmendmentId(value);
-    if (Result.isError(parsed)) {
-        throw parsed.error;
-    }
-    return parsed.value;
-}
-
-function parseValidatorMasterKeyOrThrow(value: string): ValidatorMasterPublicKey {
-    const parsed = parseValidatorMasterPublicKey(value);
-    if (Result.isError(parsed)) {
-        throw parsed.error;
-    }
-    return parsed.value;
-}
-
-function parseLedgerIndexOrThrow(value: number): LedgerIndex {
-    const parsed = parseLedgerIndex(value);
-    if (Result.isError(parsed)) {
-        throw parsed.error;
-    }
-    return parsed.value;
 }
 
 function ballotConflictEvent(conflict: AmendmentBallotConflict): CollectorEvent {

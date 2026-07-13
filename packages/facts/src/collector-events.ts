@@ -108,16 +108,13 @@ export function validationRetentionRejection(args: {
  * the dropped fact total for SQL aggregation.
  */
 export function makeBackpressureEvent(args: { observedAt: Date; dropped: number }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'writer_backpressure',
-            subject: 'sample',
-            reason: 'buffer_over_capacity',
-            count: args.dropped,
-        },
-    };
+    return collectorEventFact({
+        observedAt: args.observedAt,
+        kind: 'writer_backpressure',
+        subject: 'sample',
+        reason: 'buffer_over_capacity',
+        count: args.dropped,
+    });
 }
 
 /**
@@ -131,15 +128,12 @@ export function makeWriterFlushStalledEvent(args: {
     table: FactTable;
     consecutiveFailures: number;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'writer_flush_stalled',
-            subject: args.table,
-            count: args.consecutiveFailures,
-        },
-    };
+    return collectorEventFact({
+        observedAt: args.observedAt,
+        kind: 'writer_flush_stalled',
+        subject: args.table,
+        count: args.consecutiveFailures,
+    });
 }
 
 /** Build the sample diagnostic fact for one successfully processed UNL publisher response. */
@@ -148,17 +142,7 @@ export function makeUnlRefreshSucceededEvent(args: {
     readonly subject: string;
     readonly count: number;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'unl_refresh_succeeded',
-            subject: args.subject,
-            ledgerIndex: null,
-            reason: null,
-            count: args.count,
-        },
-    };
+    return refreshSucceededEvent('unl_refresh_succeeded', args);
 }
 
 /** Build the sample diagnostic fact for one successfully processed NegativeUNL response. */
@@ -168,17 +152,14 @@ export function makeNegativeUnlRefreshSucceededEvent(args: {
     readonly ledgerIndex: LedgerIndex;
     readonly count: number;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'negative_unl_refresh_succeeded',
-            subject: args.subject,
-            ledgerIndex: args.ledgerIndex,
-            reason: null,
-            count: args.count,
-        },
-    };
+    return collectorEventFact({
+        observedAt: args.observedAt,
+        kind: 'negative_unl_refresh_succeeded',
+        subject: args.subject,
+        ledgerIndex: args.ledgerIndex,
+        reason: null,
+        count: args.count,
+    });
 }
 
 /** Build the sample diagnostic fact for one successfully processed amendment feature response. */
@@ -187,17 +168,7 @@ export function makeAmendmentRefreshSucceededEvent(args: {
     readonly subject: string;
     readonly count: number;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'amendment_refresh_succeeded',
-            subject: args.subject,
-            ledgerIndex: null,
-            reason: null,
-            count: args.count,
-        },
-    };
+    return refreshSucceededEvent('amendment_refresh_succeeded', args);
 }
 
 /**
@@ -215,17 +186,14 @@ export function makeNegativeUnlReadRejectedEvent(args: {
     readonly ledgerIndex?: LedgerIndex | null;
     readonly count?: number | null;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'negative_unl_read_rejected',
-            subject: args.subject,
-            reason: args.reason,
-            ledgerIndex: args.ledgerIndex ?? null,
-            count: args.count ?? null,
-        },
-    };
+    return collectorEventFact({
+        observedAt: args.observedAt,
+        kind: 'negative_unl_read_rejected',
+        subject: args.subject,
+        reason: args.reason,
+        ledgerIndex: args.ledgerIndex ?? null,
+        count: args.count ?? null,
+    });
 }
 
 /**
@@ -239,16 +207,7 @@ export function makeAmendmentRefreshRejectedEvent(args: {
     readonly reason: AmendmentRefreshRejectedReason;
     readonly count?: number | null;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'amendment_refresh_rejected',
-            subject: args.subject,
-            reason: args.reason,
-            count: args.count ?? null,
-        },
-    };
+    return refreshRejectedEvent('amendment_refresh_rejected', args);
 }
 
 /**
@@ -263,16 +222,7 @@ export function makeGeoRefreshRejectedEvent(args: {
     readonly reason: GeoRefreshRejectedReason;
     readonly count?: number | null;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'geo_refresh_rejected',
-            subject: args.subject,
-            reason: args.reason,
-            count: args.count ?? null,
-        },
-    };
+    return refreshRejectedEvent('geo_refresh_rejected', args);
 }
 
 /**
@@ -287,15 +237,12 @@ export function makeProbeRejectedEvent(args: {
     readonly subject: string | null;
     readonly reason: ProbeRejectedReason;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'probe_rejected',
-            subject: args.subject,
-            reason: args.reason,
-        },
-    };
+    return collectorEventFact({
+        observedAt: args.observedAt,
+        kind: 'probe_rejected',
+        subject: args.subject,
+        reason: args.reason,
+    });
 }
 
 /**
@@ -326,10 +273,7 @@ export function makeIdentityIngestionRejectedEvent(args: {
     readonly subject: string;
     readonly reason: string;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: identityIngestionRejection(args),
-    };
+    return collectorEventFact(identityIngestionRejection(args));
 }
 
 /** Build the diagnostic fact emitted when a completed crawl did not reach a success result. */
@@ -338,16 +282,13 @@ export function makeCrawlIncompleteEvent(args: {
     readonly reason: CrawlIncompleteReason;
     readonly failedFetches: number;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'crawl_incomplete',
-            subject: 'crawl',
-            reason: args.reason,
-            count: args.failedFetches,
-        },
-    };
+    return collectorEventFact({
+        observedAt: args.observedAt,
+        kind: 'crawl_incomplete',
+        subject: 'crawl',
+        reason: args.reason,
+        count: args.failedFetches,
+    });
 }
 
 /**
@@ -449,16 +390,13 @@ export function makeStreamLedgerRejectedEvent(args: {
     readonly reason: string;
     readonly ledgerIndex: LedgerIndex | null;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'stream_ledger_rejected',
-            subject: args.nodePublicKey,
-            reason: args.reason,
-            ledgerIndex: args.ledgerIndex,
-        },
-    };
+    return collectorEventFact({
+        observedAt: args.observedAt,
+        kind: 'stream_ledger_rejected',
+        subject: args.nodePublicKey,
+        reason: args.reason,
+        ledgerIndex: args.ledgerIndex,
+    });
 }
 
 /**
@@ -475,17 +413,14 @@ export function makeStreamValidationRejectedEvent(args: {
     readonly reason: string;
     readonly ledgerIndex: LedgerIndex | null;
 }): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: {
-            observedAt: args.observedAt,
-            kind: 'stream_validation_rejected',
-            subject: args.nodePublicKey,
-            reason: args.reason,
-            ledgerIndex: args.ledgerIndex,
-            count: 1,
-        },
-    };
+    return collectorEventFact({
+        observedAt: args.observedAt,
+        kind: 'stream_validation_rejected',
+        subject: args.nodePublicKey,
+        reason: args.reason,
+        ledgerIndex: args.ledgerIndex,
+        count: 1,
+    });
 }
 
 function streamEvent(
@@ -493,8 +428,41 @@ function streamEvent(
     observedAt: Date,
     fields: Pick<CollectorEvent, 'subject' | 'reason' | 'count'>,
 ): FactForTable<'collector_event'> {
-    return {
-        table: 'collector_event',
-        payload: { observedAt, kind, ...fields },
-    };
+    return collectorEventFact({ observedAt, kind, ...fields });
+}
+
+function collectorEventFact(payload: CollectorEvent): FactForTable<'collector_event'> {
+    return { table: 'collector_event', payload };
+}
+
+function refreshSucceededEvent(
+    kind: string,
+    args: { readonly observedAt: Date; readonly subject: string; readonly count: number },
+): FactForTable<'collector_event'> {
+    return collectorEventFact({
+        observedAt: args.observedAt,
+        kind,
+        subject: args.subject,
+        ledgerIndex: null,
+        reason: null,
+        count: args.count,
+    });
+}
+
+function refreshRejectedEvent(
+    kind: string,
+    args: {
+        readonly observedAt: Date;
+        readonly subject: string | null;
+        readonly reason: string;
+        readonly count?: number | null;
+    },
+): FactForTable<'collector_event'> {
+    return collectorEventFact({
+        observedAt: args.observedAt,
+        kind,
+        subject: args.subject,
+        reason: args.reason,
+        count: args.count ?? null,
+    });
 }

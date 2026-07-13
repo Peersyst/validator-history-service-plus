@@ -314,18 +314,18 @@ function parseCrawlSeed(entry: string): CrawlSeed {
     return { host, port: parseCrawlSeedPort(entry, entry.slice(firstColon + 1)) };
 }
 
+function splitCsv(value: string): string[] {
+    return value
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== '');
+}
+
 // Seeds have no network default: unlike UNL publishers, there is no fallback list, and the crawler
 // is wired unconditionally, so at least one seed is mandatory. An absent, blank, or comma-only value
 // resolves to zero seeds and fails fast like the other knobs.
 function parseCrawlSeeds(value: string | undefined): CrawlSeed[] {
-    const seeds =
-        value === undefined
-            ? []
-            : value
-                  .split(',')
-                  .map((entry) => entry.trim())
-                  .filter((entry) => entry !== '')
-                  .map(parseCrawlSeed);
+    const seeds = value === undefined ? [] : splitCsv(value).map(parseCrawlSeed);
     if (seeds.length === 0) {
         throw new Error(
             `Invalid CRAWL_SEEDS '${value ?? ''}', expected at least one comma-separated host[:port] or [ipv6][:port]`,
@@ -341,16 +341,12 @@ function parseStreamWsPorts(value: string | undefined): readonly number[] {
     if (value === undefined || value.trim() === '') {
         return DEFAULT_STREAM_WS_PORTS;
     }
-    const ports = value
-        .split(',')
-        .map((entry) => entry.trim())
-        .filter((entry) => entry !== '')
-        .map((entry) => {
-            if (!isPortInRange(entry)) {
-                throw new Error(`Invalid STREAM_WS_PORTS entry '${entry}', expected an integer between 1 and 65535`);
-            }
-            return Number(entry);
-        });
+    const ports = splitCsv(value).map((entry) => {
+        if (!isPortInRange(entry)) {
+            throw new Error(`Invalid STREAM_WS_PORTS entry '${entry}', expected an integer between 1 and 65535`);
+        }
+        return Number(entry);
+    });
     if (ports.length === 0) {
         throw new Error(`Invalid STREAM_WS_PORTS '${value}', expected at least one port`);
     }
@@ -361,16 +357,12 @@ function parseStreamWsProtocols(value: string | undefined): readonly ('wss' | 'w
     if (value === undefined || value.trim() === '') {
         return DEFAULT_STREAM_WS_PROTOCOLS;
     }
-    const protocols = value
-        .split(',')
-        .map((entry) => entry.trim())
-        .filter((entry) => entry !== '')
-        .map((entry) => {
-            if (entry !== 'wss' && entry !== 'ws') {
-                throw new Error(`Invalid STREAM_WS_PROTOCOLS entry '${entry}', expected 'wss' or 'ws'`);
-            }
-            return entry;
-        });
+    const protocols = splitCsv(value).map((entry) => {
+        if (entry !== 'wss' && entry !== 'ws') {
+            throw new Error(`Invalid STREAM_WS_PROTOCOLS entry '${entry}', expected 'wss' or 'ws'`);
+        }
+        return entry;
+    });
     if (protocols.length === 0) {
         throw new Error(`Invalid STREAM_WS_PROTOCOLS '${value}', expected at least one protocol`);
     }
@@ -438,13 +430,7 @@ function parseUnlPublisherConfig(value: unknown): ValidatorListPublisherConfig {
 }
 
 function parseManifestRpcUrls(value: string | undefined): readonly string[] {
-    const urls =
-        value === undefined
-            ? []
-            : value
-                  .split(',')
-                  .map((entry) => entry.trim())
-                  .filter((entry) => entry !== '');
+    const urls = value === undefined ? [] : splitCsv(value);
     if (urls.length === 0) {
         throw new Error(`Invalid MANIFEST_RPC_URLS '${value ?? ''}', expected at least one comma-separated URL`);
     }
@@ -452,13 +438,7 @@ function parseManifestRpcUrls(value: string | undefined): readonly string[] {
 }
 
 function parseLedgerBackfillRpcUrls(value: string | undefined): readonly string[] {
-    const urls =
-        value === undefined
-            ? []
-            : value
-                  .split(',')
-                  .map((entry) => entry.trim())
-                  .filter((entry) => entry !== '');
+    const urls = value === undefined ? [] : splitCsv(value);
     if (urls.length < 2) {
         throw new Error('Invalid LEDGER_BACKFILL_RPC_URLS, expected at least two comma-separated URLs');
     }

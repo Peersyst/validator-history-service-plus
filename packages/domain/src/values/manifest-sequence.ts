@@ -1,5 +1,5 @@
 import { Result, TaggedError } from 'better-result';
-import { describeType, type Parsed } from './parse.ts';
+import { describeType, parseValidated, type Parsed } from './parse.ts';
 
 /** XRPL manifest revocation sequence value. */
 export const MANIFEST_REVOCATION_SEQUENCE = 0xffffffff;
@@ -58,19 +58,11 @@ export class InvalidUnlListSequenceError extends InvalidUnlListSequenceErrorBase
 }
 
 export function parseManifestSequence(input: unknown): Result<ManifestSequence, InvalidManifestSequenceError> {
-    const error = invalidSequence(input, (args) => new InvalidManifestSequenceError(args));
-    if (error !== null) {
-        return Result.err(error);
-    }
-    return Result.ok(input as ManifestSequence);
+    return parseValidated(input, (v) => invalidSequence(v, (args) => new InvalidManifestSequenceError(args)));
 }
 
 export function parseUnlListSequence(input: unknown): Result<UnlListSequence, InvalidUnlListSequenceError> {
-    const error = invalidSequence(input, (args) => new InvalidUnlListSequenceError(args));
-    if (error !== null) {
-        return Result.err(error);
-    }
-    return Result.ok(input as UnlListSequence);
+    return parseValidated(input, (v) => invalidSequence(v, (args) => new InvalidUnlListSequenceError(args)));
 }
 
 export function manifestSequenceToNumber(sequence: ManifestSequence): number {

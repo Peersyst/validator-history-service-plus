@@ -2,7 +2,6 @@ import {
     compareManifestCandidates,
     manifestSequenceToNumber,
     parseValidatorSigningPublicKey,
-    Result,
     validatorMasterPublicKeyToString,
     validatorSigningPublicKeyToString,
     type ManifestCandidateEvidence,
@@ -14,6 +13,7 @@ import { and, desc, inArray, isNotNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { manifest } from '../schema/index.ts';
 import { recordCollectorEvents } from './ops.ts';
+import { unwrapOrThrow } from './unwrap.ts';
 import { insertValidatorIdentities, toValidatorAnchors, type ValidatorInsert } from './validators.ts';
 
 // Row and operation types
@@ -313,11 +313,7 @@ function toManifestCandidateEvidence(row: ManifestInsert): ManifestCandidateEvid
  */
 function parsePersistedSigningKey(signingKey: string | null): ValidatorSigningPublicKey | null {
     if (signingKey === null) return null;
-    const parsed = parseValidatorSigningPublicKey(signingKey);
-    if (Result.isError(parsed)) {
-        throw parsed.error;
-    }
-    return parsed.value;
+    return unwrapOrThrow(parseValidatorSigningPublicKey(signingKey));
 }
 
 function manifestRowKey(masterKey: string, seq: number): string {

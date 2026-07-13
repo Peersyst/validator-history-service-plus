@@ -5,6 +5,7 @@
 import * as tls from 'node:tls';
 import { encodeNodePublic } from 'ripple-address-codec';
 import type { NodePublicKey } from '@vhs-plus/domain';
+import { XrplReasonError } from '../reason-error.ts';
 import { buildUpgradeRequest, computeSessionSignature, parseHandshakeResponse, type HandshakeKeypair } from './handshake.ts';
 import { encodePingFrame, encodePongFrame } from './frame.ts';
 import { createFrameReader, type FrameReader } from './frame-reader.ts';
@@ -18,15 +19,7 @@ export class ProbeConnectError extends Error {
 }
 
 /** The handshake completed with a non-accepted outcome. `reason` carries `peer_full`/`identity_mismatch`/... */
-export class ProbeHandshakeError extends Error {
-    readonly reason: string;
-
-    constructor(reason: string, message: string) {
-        super(message);
-        this.name = 'ProbeHandshakeError';
-        this.reason = reason;
-    }
-}
+export class ProbeHandshakeError extends XrplReasonError<string> {}
 
 /**
  * One upgraded probe connection. `ping()` sends a fresh `ptPING` and returns the sequence it used so
