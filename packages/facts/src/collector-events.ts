@@ -107,7 +107,10 @@ export function validationRetentionRejection(args: {
  * eligible for the same memory fuse it reports on. `reason` stays groupable, while `count` carries
  * the dropped fact total for SQL aggregation.
  */
-export function makeBackpressureEvent(args: { observedAt: Date; dropped: number }): FactForType<typeof FactType.collectorEvent> {
+export function makeBackpressureEvent(args: {
+    observedAt: Date;
+    dropped: number;
+}): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind: 'writer_backpressure',
