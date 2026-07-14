@@ -79,7 +79,7 @@ describeDb('amendments', () => {
         expect(firstRow(rows).name).toBe('Feature');
     });
 
-    it('recordAmendmentVoteObservations chunks a large ballot into entry inserts and replays idempotently', async () => {
+    it('recordAmendmentVoteObservations chunks a large vote set into entry inserts and replays idempotently', async () => {
         const amendmentIds = Array.from({ length: 65_536 }, (_, index) => amendmentId(amendmentHex(index + 1)));
         const set = {
             validatorMasterKey: validatorKey(validatorIdA),
@@ -94,7 +94,7 @@ describeDb('amendments', () => {
         const amendmentCount = await h.db.execute(sql`select count(*)::int as count from amendment`);
         const headerCount = await h.db.execute(sql`select count(*)::int as count from amendment_vote`);
         const entryCount = await h.db.execute(sql`select count(*)::int as count from amendment_vote_entry`);
-        // One complete ballot header, one interned amendment and one yes entry per id, unchanged on
+        // One complete vote set header, one interned amendment and one yes entry per id, unchanged on
         // replay: the 65,536 entries exceed the bind-parameter cap and must land across chunks.
         expect(amendmentCount.rows).toEqual([{ count: 65_536 }]);
         expect(headerCount.rows).toEqual([{ count: 1 }]);
@@ -124,7 +124,7 @@ describeDb('amendments', () => {
         expect(await h.db.select().from(amendmentVoteEntry)).toHaveLength(0);
     }, 120_000);
 
-    it('recordAmendmentVoteObservations records one ballot conflict for a later contradictory set', async () => {
+    it('recordAmendmentVoteObservations records one vote set conflict for a later contradictory set', async () => {
         const amendmentIds = Array.from({ length: 11_000 }, (_, index) => amendmentId(amendmentHex(index + 1)));
         const validatorMasterKey = validatorKey(validatorIdA);
         const flagLedgerIndex = ledgerIndex(256);
@@ -153,7 +153,7 @@ describeDb('amendments', () => {
                 from collector_event
                 where reason = 'amendment_vote_conflict'
             `);
-        // The contradictory empty set at the same flag is one ballot-level conflict, not one per
+        // The contradictory empty set at the same flag is one vote-set conflict, not one per
         // amendment. First evidence wins, so the original 11,000 yes entries stay.
         expect(headerCount.rows).toEqual([{ count: 1 }]);
         expect(entryCount.rows).toEqual([{ count: 11_000 }]);
@@ -174,10 +174,10 @@ describeDb('amendments', () => {
         expect(await h.db.select().from(collectorEvent)).toHaveLength(0);
     });
 
-    it('recordAmendmentVoteObservations keeps both ballots when one changedAt spans two flag ledgers', async () => {
+    it('recordAmendmentVoteObservations keeps both vote sets when one changedAt spans two flag ledgers', async () => {
         const key = validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
         const changedAt = new Date('2026-01-01T00:00:00.000Z');
-        // A yes ballot at flag 256 then an empty ballot at flag 512 both carry the same changedAt.
+        // A yes vote set at flag 256 then an empty vote set at flag 512 both carry the same changedAt.
         // The flag ledger is the header identity now, so both headers survive instead of colliding.
         await amendments.recordAmendmentVoteObservations(h.db, [
             {
@@ -223,7 +223,7 @@ describeDb('amendments', () => {
         expect(await h.db.select().from(amendmentVoteEntry)).toHaveLength(0);
     });
 
-    it('recordAmendmentVoteObservations records a same-flag ballot conflict, first evidence wins', async () => {
+    it('recordAmendmentVoteObservations records a same-flag vote set conflict, first evidence wins', async () => {
         await amendments.recordAmendmentVoteObservations(h.db, [
             {
                 validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
@@ -241,7 +241,7 @@ describeDb('amendments', () => {
                 amendmentIds: [],
             },
         ]);
-        // First evidence wins: the original yes ballot stays and the contradictory empty set is only
+        // First evidence wins: the original yes vote set stays and the contradictory empty set is only
         // a conflict event, never a rewrite of the header or its entry.
         expect(await h.db.select().from(amendmentVote)).toHaveLength(1);
         const entries = await h.db.select().from(amendmentVoteEntry);
@@ -251,7 +251,7 @@ describeDb('amendments', () => {
         expect(firstRow(events).reason).toBe('amendment_vote_conflict');
     });
 
-    it('recordAmendmentVoteObservations records an in-batch same-flag ballot conflict', async () => {
+    it('recordAmendmentVoteObservations records an in-batch same-flag vote set conflict', async () => {
         await amendments.recordAmendmentVoteObservations(h.db, [
             {
                 validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
@@ -274,7 +274,7 @@ describeDb('amendments', () => {
         expect(firstRow(events).reason).toBe('amendment_vote_conflict');
     });
 
-    it('recordAmendmentVoteObservations records yes, observed no, yes as three complete ballots', async () => {
+    it('recordAmendmentVoteObservations records yes, observed no, yes as three complete vote sets', async () => {
         const base = {
             validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
             amendmentIds: [amendmentId(amendmentIdA)],
@@ -289,7 +289,7 @@ describeDb('amendments', () => {
             },
             { ...base, flagLedgerIndex: ledgerIndex(768), changedAt: new Date('2026-01-03T00:00:00.000Z') },
         ]);
-        // Three headers: the middle empty ballot is a durable header with zero entries. Yes entries
+        // Three headers: the middle empty vote set is a durable header with zero entries. Yes entries
         // exist only at flags 256 and 768.
         const headers = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
         expect(headers.map((r) => r.flagLedgerIndex)).toEqual([256, 512, 768]);
@@ -302,8 +302,8 @@ describeDb('amendments', () => {
 
     it('recordAmendmentVoteObservations persists a later empty header when a validator stops voting', async () => {
         const key = validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf');
-        // The prior yes lands in its own batch, so the empty ballot must be derived from the
-        // persisted latest ballot, not in-batch memory. This is the "validator stopped voting" path:
+        // The prior yes lands in its own batch, so the empty vote set must be derived from the
+        // persisted latest vote set, not in-batch memory. This is the "validator stopped voting" path:
         // rippled omits Amendments, the converter emits an empty set, and a new empty header lands.
         await amendments.recordAmendmentVoteObservations(h.db, [
             {
@@ -324,11 +324,11 @@ describeDb('amendments', () => {
         const headers = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
         expect(headers.map((r) => r.flagLedgerIndex)).toEqual([256, 512]);
         const entries = await h.db.select().from(amendmentVoteEntry);
-        // The later empty ballot has zero entries. The earlier yes entry is untouched.
+        // The later empty vote set has zero entries. The earlier yes entry is untouched.
         expect(entries.map((r) => [r.flagLedgerIndex, r.amendmentId])).toEqual([[256, amendmentIdA]]);
     });
 
-    it('recordAmendmentVoteObservations suppresses an unchanged ballot across flag ledgers', async () => {
+    it('recordAmendmentVoteObservations suppresses an unchanged vote set across flag ledgers', async () => {
         const base = {
             validatorMasterKey: validatorKey('nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf'),
             amendmentIds: [amendmentId(amendmentIdA)],

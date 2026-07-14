@@ -30,7 +30,7 @@ describe('enqueueProbeObservation', () => {
 
         expect(facts).toEqual([
             {
-                table: 'node_probe',
+                factType: 'node_probe',
                 payload: { nodePublicKey, observedAt, rttMs: 5, result: 'success' },
             },
         ]);

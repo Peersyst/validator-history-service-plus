@@ -92,7 +92,7 @@ function ctx(signal = new AbortController().signal) {
 
 const reasonsOf = (events: readonly Fact[]): string[] =>
     events
-        .filter((e): e is Extract<Fact, { table: 'collector_event' }> => e.table === 'collector_event')
+        .filter((e): e is Extract<Fact, { factType: 'collector_event' }> => e.factType === 'collector_event')
         .map((e) => String(e.payload.reason));
 
 describe('createGeoTask', () => {
@@ -184,7 +184,7 @@ describe('createGeoTask', () => {
         expect(ips).toHaveLength(0);
         expect(reasonsOf(events)).toEqual(['load_failed']);
         const [event] = events;
-        if (event === undefined || event.table !== 'collector_event') {
+        if (event === undefined || event.factType !== 'collector_event') {
             throw new Error('expected a collector_event');
         }
         expect(event.payload.subject).toBeNull();
@@ -371,7 +371,7 @@ describe('createGeoTask', () => {
         expect(calls.applied).toEqual([{ nodePublicKey: key, expectedIp: '9.9.9.9', checkedAt: now(), reading: null }]);
         expect(reasonsOf(events)).toEqual(['lookup_failed']);
         const [event] = events;
-        if (event === undefined || event.table !== 'collector_event') {
+        if (event === undefined || event.factType !== 'collector_event') {
             throw new Error('expected a collector_event');
         }
         expect(event.payload.subject).toBe(nodePublicKeyToString(key));

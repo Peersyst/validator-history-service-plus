@@ -6,7 +6,7 @@ import {
     type ManifestObservation,
     type NodePublicKey,
 } from '@vhs-plus/domain';
-import type { Fact } from '@vhs-plus/facts';
+import { FactType, type Fact } from '@vhs-plus/facts';
 import type {
     StreamEndpointAdvertisement,
     StreamEndpointCandidate,
@@ -385,7 +385,7 @@ function harness(
     const warns: LogFields[] = [];
     const errors: ErrorLogFields[] = [];
     let enqueueError: Error | null = null;
-    let enqueueErrorForTable: { readonly table: Fact['table']; readonly error: Error } | null = null;
+    let enqueueErrorForTable: { readonly factType: Fact['factType']; readonly error: Error } | null = null;
     const logger: Logger = {
         debug() {},
         info() {},
@@ -398,7 +398,7 @@ function harness(
     };
     const writer = {
         enqueue: (fact: Fact) => {
-            if (enqueueErrorForTable !== null && enqueueErrorForTable.table === fact.table) {
+            if (enqueueErrorForTable !== null && enqueueErrorForTable.factType === fact.factType) {
                 const error = enqueueErrorForTable.error;
                 enqueueErrorForTable = null;
                 options.onRejectedFact?.(fact);
@@ -485,7 +485,7 @@ function harness(
         }
     };
 
-    const eventsOf = (kind: string) => facts.filter((f) => f.table === 'collector_event' && f.payload.kind === kind);
+    const eventsOf = (kind: string) => facts.filter((f) => f.factType === 'collector_event' && f.payload.kind === kind);
 
     return {
         supervisor,
@@ -505,14 +505,19 @@ function harness(
         throwOnNextEnqueue: (error: Error) => {
             enqueueError = error;
         },
-        throwOnTableEnqueue: (table: Fact['table'], error: Error) => {
-            enqueueErrorForTable = { table, error };
+        throwOnTableEnqueue: (factType: Fact['factType'], error: Error) => {
+            enqueueErrorForTable = { factType, error };
         },
     };
 }
 
 function manifestQueueFullError(): WriterQueueFullError {
-    return new WriterQueueFullError({ table: 'manifest', shape: 'changelog', queuedFacts: 1, maxBufferedFacts: 1 });
+    return new WriterQueueFullError({
+        factType: FactType.manifest,
+        shape: 'changelog',
+        queuedFacts: 1,
+        maxBufferedFacts: 1,
+    });
 }
 
 describe('stream supervisor', () => {
@@ -723,7 +728,7 @@ describe('stream supervisor', () => {
             await h.settle();
             connection.callbacks.onMessage(signedManifest);
 
-            expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'manifest')).toHaveLength(1);
             expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
             // The health tracker saw the dispatched manifest message.
             expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).manifestsStreamLastMsg).not.toBeNull();
@@ -811,7 +816,7 @@ describe('stream supervisor', () => {
             for (const c of candidates) {
                 connectionFor(h.client, c.ip).callbacks.onMessage(capturedLedgerClosed);
             }
-            const honestLedgerFacts = h.facts.filter((f) => f.table === 'ledger_branch').length;
+            const honestLedgerFacts = h.facts.filter((f) => f.factType === 'ledger_branch').length;
             expect(honestLedgerFacts).toBe(1);
 
             // One node lies ten million ledgers ahead. A single far value is never the second highest, so
@@ -822,14 +827,14 @@ describe('stream supervisor', () => {
                 ledger_index: fakeIndex,
             });
 
-            expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(honestLedgerFacts);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(honestLedgerFacts);
             expect(
-                h.facts.filter((f) => f.table === 'ledger_branch' && f.payload.ledgerIndex === fakeIndex),
+                h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === fakeIndex),
             ).toHaveLength(0);
 
             // The watermark was never poisoned, so a validation at the real index still clears the cutoff.
             connectionFor(h.client, '45.55.10.2').callbacks.onMessage(capturedValidation);
-            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
 
             await h.supervisor.stop();
         } finally {
@@ -853,23 +858,27 @@ describe('stream supervisor', () => {
             // Both nodes report the index: with two reporters k = 2 and the watermark settles at the agreed index.
             first.callbacks.onMessage(capturedLedgerClosed);
             second.callbacks.onMessage(capturedLedgerClosed);
-            expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(1);
 
             // A real stall then jump. The first far-future report is uncorroborated: no ledger fact, and
             // the watermark stays at the agreed index because the far value is only the single highest.
             const gap = capturedLedgerClosed.ledger_index + 5_000;
             first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: gap });
-            expect(h.facts.filter((f) => f.table === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(0);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(
+                0,
+            );
 
             // The second node corroborates the same far index: k = 2 is met, the far index becomes the
             // second highest, so the watermark advances and the ledger fact is written. No gap-specific
             // logic, just the order statistic moving.
             second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: gap });
-            expect(h.facts.filter((f) => f.table === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(
+                1,
+            );
 
             // The watermark advanced past the old index, so a validation back at the old index is now stale.
             first.callbacks.onMessage(capturedValidation);
-            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(0);
+            expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(0);
 
             await h.supervisor.stop();
         } finally {
@@ -894,7 +903,7 @@ describe('stream supervisor', () => {
             const base = capturedLedgerClosed.ledger_index;
             first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: base });
             second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: base });
-            expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(1);
             const freshAtBase = h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg;
             expect(freshAtBase).not.toBeNull();
 
@@ -904,18 +913,18 @@ describe('stream supervisor', () => {
             const next = base + 1;
             // First copy of the new index: k = 2 not yet met, so no ledger fact and freshness does not move.
             first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: next });
-            expect(h.facts.filter((f) => f.table === 'ledger_branch' && f.payload.ledgerIndex === next)).toHaveLength(
-                0,
-            );
+            expect(
+                h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === next),
+            ).toHaveLength(0);
             expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg?.getTime()).toBe(
                 freshAtBase?.getTime(),
             );
 
             // Second copy corroborates: the ledger fact is written and freshness advances to now.
             second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: next });
-            expect(h.facts.filter((f) => f.table === 'ledger_branch' && f.payload.ledgerIndex === next)).toHaveLength(
-                1,
-            );
+            expect(
+                h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === next),
+            ).toHaveLength(1);
             const freshAtNext = h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg;
             expect(freshAtNext?.getTime() ?? 0).toBeGreaterThan(freshAtBase?.getTime() ?? 0);
 
@@ -942,13 +951,13 @@ describe('stream supervisor', () => {
             const fresh = connectionFor(h.client, '45.55.10.3');
 
             honest.callbacks.onMessage(capturedLedgerClosed); // initializes index progress without hash confirmation
-            expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(0);
 
             // The liar reports far future. With two reporters k = 2 keeps the watermark at the agreed index.
             const fakeIndex = capturedLedgerClosed.ledger_index + 10_000_000;
             liar.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: fakeIndex });
             expect(
-                h.facts.filter((f) => f.table === 'ledger_branch' && f.payload.ledgerIndex === fakeIndex),
+                h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === fakeIndex),
             ).toHaveLength(0);
 
             // The liar disconnects: its far report is evicted from the quorum.
@@ -960,12 +969,12 @@ describe('stream supervisor', () => {
             // still resolves to the honest agreed index and the far index is never written.
             fresh.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: fakeIndex });
             expect(
-                h.facts.filter((f) => f.table === 'ledger_branch' && f.payload.ledgerIndex === fakeIndex),
+                h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === fakeIndex),
             ).toHaveLength(0);
 
             // The watermark is still the honest agreed index, so a validation at the agreed index ingests.
             honest.callbacks.onMessage(capturedValidation);
-            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
 
             await h.supervisor.stop();
         } finally {
@@ -1017,7 +1026,7 @@ describe('stream supervisor', () => {
             const h = harness({
                 signingKeys,
                 onRejectedFact: (fact) => {
-                    if (fact.table === 'manifest') {
+                    if (fact.factType === 'manifest') {
                         rejectedManifestEnqueue = true;
                     }
                 },
@@ -1040,7 +1049,7 @@ describe('stream supervisor', () => {
             expect(connectedNodesOf(h.health)).toBe(1);
 
             connection.callbacks.onMessage(capturedLedgerClosed);
-            expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(0);
 
             await h.supervisor.stop();
         } finally {
@@ -1089,9 +1098,9 @@ describe('stream supervisor', () => {
                 server_version: '1745990418282389504',
             };
             h.throwOnTableEnqueue(
-                'validator_status',
+                FactType.validatorStatus,
                 new WriterQueueFullError({
-                    table: 'validator_status',
+                    factType: FactType.validatorStatus,
                     shape: 'changelog',
                     queuedFacts: 1,
                     maxBufferedFacts: 1,
@@ -1100,9 +1109,9 @@ describe('stream supervisor', () => {
             expect(() => connection.callbacks.onMessage(preFlagValidationWithManifest)).not.toThrow();
 
             // The writer accepted the manifest fact before the later throw, so the cache is warmed.
-            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
-            expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
-            expect(h.facts.filter((f) => f.table === 'validator_status')).toHaveLength(0);
+            expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'manifest')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'validator_status')).toHaveLength(0);
             expect(applied).toHaveLength(1);
             expect(applied[0]).toMatchObject({
                 masterKey: signedManifestFixture.masterKey,

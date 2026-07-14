@@ -1,7 +1,7 @@
 import {
     makeBackpressureEvent,
     makeWriterFlushStalledEvent,
-    shapeByTable,
+    shapeByFactType,
     type Fact,
     type FactBatch,
     type FactShape,
@@ -11,6 +11,8 @@ import { safeErrorTag } from '../runtime/error-tag.ts';
 import type { Component, ShutdownContext } from '../runtime/lifecycle.ts';
 import type { Logger } from '../runtime/logger.ts';
 import { sleepOrAbort } from '../runtime/sleep.ts';
+import { FactQueue } from './fact-queue.ts';
+import { FlushFailureMonitor } from './flush-failure-monitor.ts';
 
 export interface FactWriter {
     enqueue(fact: Fact): void;
@@ -19,20 +21,20 @@ export interface FactWriter {
 /** Thrown when a non-droppable fact cannot enter the bounded writer queue. */
 export class WriterQueueFullError extends Error {
     readonly _tag = 'WriterQueueFull' as const;
-    readonly table: Fact['table'];
+    readonly factType: Fact['factType'];
     readonly shape: FactShape;
     readonly queuedFacts: number;
     readonly maxBufferedFacts: number;
 
     constructor(args: {
-        readonly table: Fact['table'];
+        readonly factType: Fact['factType'];
         readonly shape: FactShape;
         readonly queuedFacts: number;
         readonly maxBufferedFacts: number;
     }) {
         super('Writer queue is full');
         this.name = 'WriterQueueFullError';
-        this.table = args.table;
+        this.factType = args.factType;
         this.shape = args.shape;
         this.queuedFacts = args.queuedFacts;
         this.maxBufferedFacts = args.maxBufferedFacts;
@@ -78,169 +80,17 @@ export interface WriterOptions {
     readonly now?: () => Date; // injectable clock for drop-event timestamps
 }
 
-type FactTable = Fact['table'];
+type FactType = Fact['factType'];
 type WriterState = 'idle' | 'running' | 'stopping' | 'stopped';
 
-// Consecutive per-table flush failures before the writer escalates that table as stalled. Small so a real
-// outage surfaces quickly, but above the transient-retry noise floor so one flaky flush stays quiet.
-const STALLED_FLUSH_STREAK = 5;
-const FLUSH_FAILURE_LOG_INTERVAL_MS = 60_000;
-
-interface FlushFailureLogState {
-    readonly firstFailureAtMs: number;
-    lastReportedAtMs: number;
-    failures: number;
-    suppressed: number;
-}
-
 interface FactGroup {
-    readonly table: FactTable;
+    readonly factType: FactType;
     readonly facts: Fact[];
-}
-
-class FactQueueNode {
-    previous: FactQueueNode | undefined = undefined;
-    next: FactQueueNode | undefined = undefined;
-    previousSample: FactQueueNode | undefined = undefined;
-    nextSample: FactQueueNode | undefined = undefined;
-
-    constructor(readonly fact: Fact) {}
-}
-
-class FactQueue {
-    private head: FactQueueNode | undefined;
-    private tail: FactQueueNode | undefined;
-    private oldestSample: FactQueueNode | undefined;
-    private newestSample: FactQueueNode | undefined;
-    private size = 0;
-
-    get length(): number {
-        return this.size;
-    }
-
-    append(fact: Fact): FactQueueNode {
-        const node = new FactQueueNode(fact);
-        node.previous = this.tail;
-        if (this.tail === undefined) {
-            this.head = node;
-        } else {
-            this.tail.next = node;
-        }
-        this.tail = node;
-        this.appendSample(node);
-        this.size++;
-        return node;
-    }
-
-    prependAll(facts: readonly Fact[]): void {
-        for (let index = facts.length - 1; index >= 0; index--) {
-            const fact = facts[index];
-            if (fact !== undefined) {
-                this.prepend(fact);
-            }
-        }
-    }
-
-    takeAll(): Fact[] {
-        const facts: Fact[] = [];
-        let node = this.head;
-        while (node !== undefined) {
-            facts.push(node.fact);
-            node = node.next;
-        }
-        this.head = undefined;
-        this.tail = undefined;
-        this.oldestSample = undefined;
-        this.newestSample = undefined;
-        this.size = 0;
-        return facts;
-    }
-
-    dropOldestSample(): boolean {
-        if (this.oldestSample === undefined) {
-            return false;
-        }
-        this.remove(this.oldestSample);
-        return true;
-    }
-
-    hasSamples(): boolean {
-        return this.oldestSample !== undefined;
-    }
-
-    remove(node: FactQueueNode): void {
-        if (node.previous === undefined) {
-            this.head = node.next;
-        } else {
-            node.previous.next = node.next;
-        }
-        if (node.next === undefined) {
-            this.tail = node.previous;
-        } else {
-            node.next.previous = node.previous;
-        }
-        if (shapeByTable[node.fact.table] === 'sample') {
-            this.removeSample(node);
-        }
-        this.size--;
-    }
-
-    private prepend(fact: Fact): void {
-        const node = new FactQueueNode(fact);
-        node.next = this.head;
-        if (this.head === undefined) {
-            this.tail = node;
-        } else {
-            this.head.previous = node;
-        }
-        this.head = node;
-        this.prependSample(node);
-        this.size++;
-    }
-
-    private appendSample(node: FactQueueNode): void {
-        if (shapeByTable[node.fact.table] !== 'sample') {
-            return;
-        }
-        node.previousSample = this.newestSample;
-        if (this.newestSample === undefined) {
-            this.oldestSample = node;
-        } else {
-            this.newestSample.nextSample = node;
-        }
-        this.newestSample = node;
-    }
-
-    private prependSample(node: FactQueueNode): void {
-        if (shapeByTable[node.fact.table] !== 'sample') {
-            return;
-        }
-        node.nextSample = this.oldestSample;
-        if (this.oldestSample === undefined) {
-            this.newestSample = node;
-        } else {
-            this.oldestSample.previousSample = node;
-        }
-        this.oldestSample = node;
-    }
-
-    private removeSample(node: FactQueueNode): void {
-        if (node.previousSample === undefined) {
-            this.oldestSample = node.nextSample;
-        } else {
-            node.previousSample.nextSample = node.nextSample;
-        }
-        if (node.nextSample === undefined) {
-            this.newestSample = node.previousSample;
-        } else {
-            node.nextSample.previousSample = node.previousSample;
-        }
-    }
 }
 
 /**
  * Bounded in-process queue between collectors and Postgres. Collectors `enqueue` typed facts
- * without awaiting the database. The writer flushes them in batches grouped by table. Under
+ * without awaiting the database. The writer flushes them in batches grouped by fact type. Under
  * overload it drops the oldest `sample` facts (never `changelog`) and records the loss as a
  * `collector_event` so operators can see ingestion gaps.
  */
@@ -255,11 +105,8 @@ export class Writer implements Component, FactWriter {
     private readonly now: () => Date;
 
     private readonly queue = new FactQueue();
+    private readonly flushFailures: FlushFailureMonitor;
     private droppedSinceFlush = 0;
-    // Per-table-string count of consecutive failed flushes. Reset on any success. Generic: the writer
-    // never learns table-specific behavior, it only counts failures by table string.
-    private readonly flushFailureStreaks = new Map<FactTable, number>();
-    private readonly flushFailureLogs = new Map<FactTable, Map<string, FlushFailureLogState>>();
     private timer?: NodeJS.Timeout | undefined;
     private flushing?: Promise<void> | undefined;
     private state: WriterState = 'idle';
@@ -275,6 +122,7 @@ export class Writer implements Component, FactWriter {
         this.flushIntervalMs = opts.flushIntervalMs;
         this.drainRetryDelayMs = opts.drainRetryDelayMs ?? 100;
         this.now = opts.now ?? (() => new Date());
+        this.flushFailures = new FlushFailureMonitor(this.logger, this.now);
     }
 
     enqueue(fact: Fact): void {
@@ -283,13 +131,13 @@ export class Writer implements Component, FactWriter {
         }
         if (
             this.queue.length >= this.maxBufferedFacts &&
-            shapeByTable[fact.table] === 'changelog' &&
-            !this.hasDroppableSamples()
+            shapeByFactType[fact.factType] === 'changelog' &&
+            !this.queue.hasSamples()
         ) {
             this.rejectFullQueue(fact);
         }
 
-        const queuedFact = this.queue.append(fact);
+        this.queue.append(fact);
         if (this.queue.length > this.maxBufferedFacts) {
             this.dropOldestSamples();
         }
@@ -298,8 +146,8 @@ export class Writer implements Component, FactWriter {
             // changelog facts. A changelog fact must never be silently dropped, so reject it. A sample
             // enqueue must never throw -> the incoming sample was already dropped and counted by
             // dropOldestSamples above, so just return.
-            if (shapeByTable[fact.table] === 'changelog') {
-                this.queue.remove(queuedFact);
+            if (shapeByFactType[fact.factType] === 'changelog') {
+                this.queue.removeNewest();
                 this.rejectFullQueue(fact);
             }
             return;
@@ -414,110 +262,50 @@ export class Writer implements Component, FactWriter {
             return;
         }
         // Bounded statements: Postgres caps bind parameters per statement, and a failed batch requeues
-        // whole, so an oversized same-table batch would be retried at the same oversized size forever and
+        // whole, so an oversized same-type batch would be retried at the same oversized size forever and
         // never succeed. Slicing into batchSize chunks keeps every statement inside the cap (runtime
         // config bounds WRITER_BATCH_SIZE to MAX_FACT_ROWS_PER_INSERT, the widest queued fact-row limit),
-        // so a transient stall cannot become a permanent per-table stall. Chunks
+        // so a transient stall cannot become a permanent per-type stall. Chunks
         // persist in order. The first chunk failure requeues that chunk plus the group's unsent remainder
         // (preserving order) and stops this group, so already-committed chunks are never resent. The streak
-        // counts at most one failed flush per table because we return on the first failing chunk.
+        // counts at most one failed flush per fact type because we return on the first failing chunk.
         for (let start = 0; start < group.facts.length; start += this.batchSize) {
             const chunk = group.facts.slice(start, start + this.batchSize);
             try {
-                await this.persistFactBatch(toFactBatch({ table: group.table, facts: chunk }));
+                await this.persistFactBatch(toFactBatch({ factType: group.factType, facts: chunk }));
             } catch (error: unknown) {
                 failed.push(...group.facts.slice(start));
                 const errorTag = safeErrorTag(error);
+                const failedFactType = group.factType;
                 this.lastFlushErrorTag = errorTag;
-                const streak = (this.flushFailureStreaks.get(group.table) ?? 0) + 1;
-                this.flushFailureStreaks.set(group.table, streak);
-                this.logFlushFailure(group.table, group.facts.length - start, errorTag, error);
-                if (streak === STALLED_FLUSH_STREAK) {
-                    this.escalateStalledFlush(group.table, streak);
+                const failure = this.flushFailures.recordFailure({
+                    factType: failedFactType,
+                    count: group.facts.length - start,
+                    errorTag,
+                    error,
+                });
+                if (failure.reachedStallThreshold) {
+                    this.escalateStalledFlush(failedFactType, failure.streak);
                 }
                 return;
             }
         }
-        this.flushFailureStreaks.delete(group.table);
-        this.logFlushRecovery(group.table);
-    }
-
-    private logFlushFailure(table: FactTable, count: number, errorTag: string, error: unknown): void {
-        const nowMs = this.now().getTime();
-        let logsByTag = this.flushFailureLogs.get(table);
-        if (logsByTag === undefined) {
-            logsByTag = new Map<string, FlushFailureLogState>();
-            this.flushFailureLogs.set(table, logsByTag);
-        }
-
-        const state = logsByTag.get(errorTag);
-        if (state === undefined) {
-            logsByTag.set(errorTag, {
-                firstFailureAtMs: nowMs,
-                lastReportedAtMs: nowMs,
-                failures: 1,
-                suppressed: 0,
-            });
-            this.logger.error(
-                { module: 'writer', err: error, data: { table, count, errorTag } },
-                'writer flush failed',
-            );
-            return;
-        }
-
-        state.failures++;
-        if (nowMs - state.lastReportedAtMs < FLUSH_FAILURE_LOG_INTERVAL_MS) {
-            state.suppressed++;
-            return;
-        }
-
-        this.logger.error(
-            {
-                module: 'writer',
-                data: { table, count, errorTag, failures: state.failures, suppressedCount: state.suppressed },
-            },
-            'writer flush still failing',
-        );
-        state.lastReportedAtMs = nowMs;
-        state.suppressed = 0;
-    }
-
-    private logFlushRecovery(table: FactTable): void {
-        const logsByTag = this.flushFailureLogs.get(table);
-        if (logsByTag === undefined) {
-            return;
-        }
-
-        const nowMs = this.now().getTime();
-        for (const [errorTag, state] of logsByTag) {
-            this.logger.info(
-                {
-                    module: 'writer',
-                    data: {
-                        table,
-                        errorTag,
-                        failures: state.failures,
-                        suppressedCount: state.suppressed,
-                        durationMs: Math.max(0, nowMs - state.firstFailureAtMs),
-                    },
-                },
-                'writer flush recovered',
-            );
-        }
-        this.flushFailureLogs.delete(table);
+        this.flushFailures.recordSuccess(group.factType);
     }
 
     // Fire once, at the exact flush that reaches the streak threshold, not on every failure after it, so a
     // persistent outage escalates a single time until a success resets the streak. While running, the diagnostic
     // drains through the normal fact path. During shutdown, logging is sufficient because enqueue is closed and
     // the already-accepted failed facts must be restored for the next drain attempt.
-    private escalateStalledFlush(table: FactTable, streak: number): void {
+    private escalateStalledFlush(factType: FactType, streak: number): void {
         this.logger.error(
-            { module: 'writer', data: { table, count: streak } },
+            { module: 'writer', data: { factType, count: streak } },
             'writer flush stalled: consecutive failures reached escalation threshold',
         );
         if (this.state !== 'stopping' && this.state !== 'stopped') {
-            this.enqueue(makeWriterFlushStalledEvent({ observedAt: this.now(), table, consecutiveFailures: streak }));
+            this.enqueue(
+                makeWriterFlushStalledEvent({ observedAt: this.now(), factType, consecutiveFailures: streak }),
+            );
         }
     }
 
@@ -533,14 +321,10 @@ export class Writer implements Component, FactWriter {
         this.droppedSinceFlush += dropped;
     }
 
-    private hasDroppableSamples(): boolean {
-        return this.queue.hasSamples();
-    }
-
     private rejectFullQueue(fact: Fact): never {
         const error = new WriterQueueFullError({
-            table: fact.table,
-            shape: shapeByTable[fact.table],
+            factType: fact.factType,
+            shape: shapeByFactType[fact.factType],
             queuedFacts: this.queue.length,
             maxBufferedFacts: this.maxBufferedFacts,
         });
@@ -549,7 +333,7 @@ export class Writer implements Component, FactWriter {
                 module: 'writer',
                 err: error,
                 data: {
-                    table: error.table,
+                    factType: error.factType,
                     shape: error.shape,
                     queuedFacts: error.queuedFacts,
                     maxBufferedFacts: error.maxBufferedFacts,
@@ -586,19 +370,19 @@ function waitForPromiseOrAbort(promise: Promise<void>, signal: AbortSignal): Pro
 }
 
 function appendGroupedFact(groups: FactGroup[], fact: Fact): void {
-    const group = groups.find((candidate) => candidate.table === fact.table);
+    const group = groups.find((candidate) => candidate.factType === fact.factType);
     if (group === undefined) {
-        groups.push({ table: fact.table, facts: [fact] });
+        groups.push({ factType: fact.factType, facts: [fact] });
         return;
     }
     group.facts.push(fact);
 }
 
 /**
- * Convert one table group into a batch. Every fact in group.facts must have the same table as
- * group.table. appendGroupedFact is the only builder for FactGroup, and it appends a fact only to an
- * existing group with the same table or to a new group seeded from that fact.
+ * Convert one fact-type group into a batch. Every fact in group.facts must have the same fact type as
+ * group.factType. appendGroupedFact is the only builder for FactGroup, and it appends a fact only to an
+ * existing group with the same type or to a new group seeded from that fact.
  */
 function toFactBatch(group: FactGroup): FactBatch {
-    return { table: group.table, facts: group.facts } as FactBatch;
+    return { factType: group.factType, facts: group.facts } as FactBatch;
 }

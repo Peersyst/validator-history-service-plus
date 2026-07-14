@@ -26,9 +26,9 @@ export const amendmentStatus = pgTable(
     (t) => [primaryKey({ columns: [t.amendmentId, t.changedAt] })],
 );
 
-// One complete amendment ballot header per validator per flag ledger. The header is the evidence that
-// a complete ballot was observed (including an empty one, which has zero entries). The flag ledger is
-// the durable identity, so it keys the row. The `changed_at` column stays non-identity time data.
+// One complete amendment vote-set header per validator per flag ledger. The header is evidence that
+// a complete vote set was observed (including an empty one, which has zero entries). The flag ledger
+// is the durable identity, so it keys the row. The `changed_at` column stays non-identity time data.
 export const amendmentVote = pgTable(
     'amendment_vote',
     {
@@ -48,8 +48,8 @@ export const amendmentVote = pgTable(
     ],
 );
 
-// One row per yes vote in a complete ballot. Presence here is a yes. Absence from the parent ballot is
-// a no. The composite foreign key ties every entry to its header, so entries cannot outlive the ballot,
+// One row per yes vote in a complete vote set. Presence here is a yes. Absence from the parent vote set
+// is a no. The composite foreign key ties every entry to its header, so entries cannot outlive the set,
 // and the amendment foreign key keeps yes votes interned. No row is ever written for a no vote.
 export const amendmentVoteEntry = pgTable(
     'amendment_vote_entry',

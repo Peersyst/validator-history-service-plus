@@ -38,7 +38,7 @@ const manifestClaim = (): ManifestClaimObservation => ({
 });
 
 function manifestFact(payload: VerifiedManifestObservation | ManifestClaimObservation): Fact {
-    return { table: 'manifest', payload };
+    return { factType: 'manifest', payload };
 }
 
 function harness() {

@@ -1,4 +1,5 @@
 import type { ObserverStatusObservation } from '@vhs-plus/domain';
+import { queuedFact } from '@vhs-plus/facts';
 import type { StreamName } from '@vhs-plus/xrpl';
 import type { ScheduledTask } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
@@ -66,10 +67,7 @@ export function createStreamHealthTask(deps: {
         runOnStart: true,
         run: () => {
             const observedAt = now();
-            deps.writer.enqueue({
-                table: 'observer_status',
-                payload: deps.health.snapshot({ observedAt, version: deps.version }),
-            });
+            deps.writer.enqueue(queuedFact.observerStatus(deps.health.snapshot({ observedAt, version: deps.version })));
         },
     };
 }

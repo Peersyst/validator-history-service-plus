@@ -6,7 +6,7 @@ import {
     type LedgerIndex,
     type ValidationStatus,
 } from '@vhs-plus/domain';
-import type { Fact } from '@vhs-plus/facts';
+import { queuedFact, type Fact } from '@vhs-plus/facts';
 import {
     verifyValidationSignature,
     type RawValidationMessage,
@@ -92,10 +92,7 @@ export function admitValidation(raw: RawValidationMessage, ctx: ValidationFactCo
         const validationManifest = decodeValidationManifest(raw, ctx, cachedMasterKey);
         return {
             kind: 'stop',
-            facts:
-                validationManifest.kind === 'verified'
-                    ? [{ table: 'manifest', payload: validationManifest.manifest }]
-                    : [],
+            facts: validationManifest.kind === 'verified' ? [queuedFact.manifest(validationManifest.manifest)] : [],
         };
     }
 

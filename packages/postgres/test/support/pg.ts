@@ -150,7 +150,7 @@ export async function ensureProbePartition(db: Db, observedAt: Date): Promise<vo
 
 // Every physical table in foreign-key-safe order: each referencing table is truncated before the table
 // it references, so the reset holds even without CASCADE. The rare-history tables (node_prune_event,
-// node_endpoint_change) and the ballot entry table (amendment_vote_entry) are included alongside their
+// node_endpoint_change) and the vote set entry table (amendment_vote_entry) are included alongside their
 // parents. TRUNCATE on the partitioned parents (validation, node_probe) empties every child partition.
 export async function truncateAll(db: Db): Promise<void> {
     await db.execute(sql`TRUNCATE TABLE

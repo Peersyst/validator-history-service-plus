@@ -1,14 +1,14 @@
 import {
     amendmentIdToString,
-    decideAmendmentBallots,
     decideAmendmentStatusTransitions,
+    decideAmendmentVoteSets,
     ledgerIndexToNumber,
     parseAmendmentId,
     parseLedgerIndex,
     parseValidatorMasterPublicKey,
-    type AmendmentBallotConflict,
-    type AmendmentBallotCurrent,
-    type AmendmentBallotWrite,
+    type AmendmentVoteSetConflict,
+    type AmendmentVoteSetCurrent,
+    type AmendmentVoteSetWrite,
     type AmendmentFeatureSnapshotObservation,
     type AmendmentId,
     type AmendmentStatusCurrent,
@@ -84,8 +84,8 @@ export async function recordFeatureSnapshot(db: Db, snapshot: AmendmentFeatureSn
 }
 
 /**
- * Apply one batch of observed complete amendment ballots. The domain decides
- * ({@link decideAmendmentBallots}): the first ballot for a validator is stored even when empty, an
+ * Apply one batch of observed complete amendment vote sets. The domain decides
+ * ({@link decideAmendmentVoteSets}): the first vote set for a validator is stored even when empty, an
  * unchanged later set writes nothing, a changed later set writes one new header plus its yes entries,
  * stale sets are fenced, and same-flag contradictions come back as conflicts. This only executes the
  * verdict. The header and its entries commit together, so a failed entry chunk rolls the header back.
@@ -99,9 +99,9 @@ export async function recordAmendmentVoteObservations(
 ): Promise<void> {
     if (observations.length === 0) return;
     await db.transaction(async (tx) => {
-        // Anchor validators and intern every observed yes amendment id before any ballot write, so the
+        // Anchor validators and intern every observed yes amendment id before any vote-set write, so the
         // header and entry foreign keys are satisfied. Interning all observed ids (not only accepted
-        // ballots) is idempotent and keeps the amendment dimension complete.
+        // vote sets) is idempotent and keeps the amendment dimension complete.
         await insertValidatorIdentities(
             tx,
             toValidatorAnchors(
@@ -112,23 +112,23 @@ export async function recordAmendmentVoteObservations(
             tx,
             observations.flatMap((o) => o.amendmentIds.map((id) => amendmentIdToString(id))),
         );
-        const latest = await loadLatestAmendmentBallots(tx, observations);
-        const decision = decideAmendmentBallots(observations, latest);
+        const latest = await loadLatestAmendmentVoteSets(tx, observations);
+        const decision = decideAmendmentVoteSets(observations, latest);
         // Headers first, then entries: the entry composite foreign key requires its header row. The
-        // domain only emits ballots at a new flag ledger, so onConflictDoNothing here just keeps a
+        // domain only emits vote sets at a new flag ledger, so onConflictDoNothing here just keeps a
         // replay idempotent and stops any conflicting insert from throwing and wedging the writer's
         // forever-retrying group. First observation wins, matching this table's first-evidence-wins
         // semantics. The same-flag contradictions the domain already surfaced become collector events.
-        for (const headerChunk of chunks(decision.ballots.map(toAmendmentVoteHeaderRow), amendmentVoteRowsPerInsert)) {
+        for (const headerChunk of chunks(decision.voteSets.map(toAmendmentVoteHeaderRow), amendmentVoteRowsPerInsert)) {
             await tx.insert(amendmentVote).values(headerChunk).onConflictDoNothing();
         }
         for (const entryChunk of chunks(
-            decision.ballots.flatMap(toAmendmentVoteEntryRows),
+            decision.voteSets.flatMap(toAmendmentVoteEntryRows),
             amendmentVoteEntryRowsPerInsert,
         )) {
             await tx.insert(amendmentVoteEntry).values(entryChunk).onConflictDoNothing();
         }
-        for (const conflictChunk of chunks(decision.conflicts.map(ballotConflictEvent), collectorEventRowsPerInsert)) {
+        for (const conflictChunk of chunks(decision.conflicts.map(voteSetConflictEvent), collectorEventRowsPerInsert)) {
             await recordCollectorEvents(tx, conflictChunk);
         }
     });
@@ -156,15 +156,15 @@ async function loadLatestAmendmentStatus(
 }
 
 /**
- * Latest complete ballot per validator in the batch: the header at each validator's highest flag
+ * Latest complete vote set per validator in the batch: the header at each validator's highest flag
  * ledger, plus its yes entries. The pure decision compares whole sets, so both the header flag and its
- * entry ids are needed. A latest empty ballot resolves to an empty amendment set, which is a real
+ * entry ids are needed. A latest empty vote set resolves to an empty amendment set, which is a real
  * observed state, not an absent one.
  */
-async function loadLatestAmendmentBallots(
+async function loadLatestAmendmentVoteSets(
     db: Db,
     observations: readonly AmendmentVoteSetObservation[],
-): Promise<ReadonlyMap<ValidatorMasterPublicKey, AmendmentBallotCurrent>> {
+): Promise<ReadonlyMap<ValidatorMasterPublicKey, AmendmentVoteSetCurrent>> {
     const validatorKeys = [...new Set(observations.map((o) => validatorMasterPublicKeyToString(o.validatorMasterKey)))];
     if (validatorKeys.length === 0) {
         return new Map();
@@ -207,7 +207,7 @@ async function loadLatestAmendmentBallots(
         }
         amendmentIdsByValidator.get(row.validatorMasterKey)?.push(row.amendmentId);
     }
-    const latest = new Map<ValidatorMasterPublicKey, AmendmentBallotCurrent>();
+    const latest = new Map<ValidatorMasterPublicKey, AmendmentVoteSetCurrent>();
     for (const [validatorKey, flagLedgerIndex] of latestFlagByValidator) {
         latest.set(unwrapOrThrow(parseValidatorMasterPublicKey(validatorKey)), {
             flagLedgerIndex: unwrapOrThrow(parseLedgerIndex(flagLedgerIndex)),
@@ -229,25 +229,25 @@ function toAmendmentStatusRow(transition: AmendmentStatusTransition): AmendmentS
     };
 }
 
-/** Persistence projection: a complete ballot to its `amendment_vote` header row. */
-function toAmendmentVoteHeaderRow(ballot: AmendmentBallotWrite): AmendmentVoteInsert {
+/** Persistence projection: a complete vote set to its `amendment_vote` header row. */
+function toAmendmentVoteHeaderRow(voteSet: AmendmentVoteSetWrite): AmendmentVoteInsert {
     return {
-        validatorMasterKey: validatorMasterPublicKeyToString(ballot.validatorMasterKey),
-        flagLedgerIndex: ledgerIndexToNumber(ballot.flagLedgerIndex),
-        changedAt: ballot.changedAt,
+        validatorMasterKey: validatorMasterPublicKeyToString(voteSet.validatorMasterKey),
+        flagLedgerIndex: ledgerIndexToNumber(voteSet.flagLedgerIndex),
+        changedAt: voteSet.changedAt,
     };
 }
 
-/** Persistence projection: a complete ballot's yes votes to its `amendment_vote_entry` rows. */
-function toAmendmentVoteEntryRows(ballot: AmendmentBallotWrite): AmendmentVoteEntryInsert[] {
-    return ballot.amendmentIds.map((amendmentId) => ({
-        validatorMasterKey: validatorMasterPublicKeyToString(ballot.validatorMasterKey),
-        flagLedgerIndex: ledgerIndexToNumber(ballot.flagLedgerIndex),
+/** Persistence projection: a complete vote set's yes votes to its `amendment_vote_entry` rows. */
+function toAmendmentVoteEntryRows(voteSet: AmendmentVoteSetWrite): AmendmentVoteEntryInsert[] {
+    return voteSet.amendmentIds.map((amendmentId) => ({
+        validatorMasterKey: validatorMasterPublicKeyToString(voteSet.validatorMasterKey),
+        flagLedgerIndex: ledgerIndexToNumber(voteSet.flagLedgerIndex),
         amendmentId: amendmentIdToString(amendmentId),
     }));
 }
 
-function ballotConflictEvent(conflict: AmendmentBallotConflict): CollectorEvent {
+function voteSetConflictEvent(conflict: AmendmentVoteSetConflict): CollectorEvent {
     return identityIngestionRejection({
         observedAt: conflict.changedAt,
         subject: `${conflict.validatorMasterKey}#${conflict.flagLedgerIndex}`,

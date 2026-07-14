@@ -1,5 +1,5 @@
 import type { ValidatorMasterPublicKey } from '@vhs-plus/domain';
-import { IdentityIngestionEventReason, makeStreamMessageRejectedEvent, type Fact } from '@vhs-plus/facts';
+import { IdentityIngestionEventReason, makeStreamMessageRejectedEvent, queuedFact, type Fact } from '@vhs-plus/facts';
 import type { RawValidationMessage } from '@vhs-plus/xrpl';
 import { resolveValidatorMasterKey } from '../attribution.ts';
 import type { ValidationDedupKey } from '../deduper.ts';
@@ -27,7 +27,7 @@ export function resolveValidationIdentity(
         ctx.deduper.evict(dedupKey);
         const facts: Fact[] = [];
         if (validationManifest.kind === 'verified') {
-            facts.push({ table: 'manifest', payload: validationManifest.manifest });
+            facts.push(queuedFact.manifest(validationManifest.manifest));
         } else if (validationManifest.kind === 'rejected') {
             facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, validationManifest.reason));
         }
@@ -57,7 +57,7 @@ export function resolveValidationIdentity(
 
     const facts: Fact[] = [];
     if (validationManifest.kind === 'verified') {
-        facts.push({ table: 'manifest', payload: validationManifest.manifest });
+        facts.push(queuedFact.manifest(validationManifest.manifest));
     } else if (validationManifest.kind === 'rejected') {
         facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, validationManifest.reason));
     }

@@ -41,8 +41,9 @@ import {
     makeStreamValidationRejectedEvent,
     makeUnlRefreshSucceededEvent,
     makeWriterFlushStalledEvent,
-    shapeByTable,
-    type FactForTable,
+    FactType,
+    queuedFact,
+    shapeByFactType,
 } from '../src/index.ts';
 
 const canonicalLedgerHash = 'A'.repeat(64);
@@ -121,79 +122,71 @@ const capturedSigningKey = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc
 const capturedNodeKey = Buffer.from(new Uint8Array(33).fill(2)).toString('base64');
 
 describe('fact', () => {
-    it('exposes retention shapes as an immutable fact-table contract', () => {
+    it('exposes retention shapes as an immutable fact-type contract', () => {
         const attemptMutation = () => {
             // @ts-expect-error The closed retention contract must not be mutable by consumers.
-            shapeByTable.ledger_branch = 'sample';
+            shapeByFactType[FactType.ledgerBranch] = 'sample';
         };
 
-        expect(Object.isFrozen(shapeByTable)).toBe(true);
+        expect(Object.isFrozen(shapeByFactType)).toBe(true);
         expect(attemptMutation).toThrow(TypeError);
-        expect(shapeByTable.ledger_branch).toBe('changelog');
+        expect(shapeByFactType[FactType.ledgerBranch]).toBe('changelog');
     });
 
-    it('fact envelope is constructible and carries its fields', () => {
-        const fact: FactForTable<'validation'> = {
-            table: 'validation',
-            payload: {
-                validatorMasterKey: validatorKey(capturedMasterKey),
-                ledgerIndex: ledgerIndex(42),
-                ledgerHash: ledgerHash(canonicalLedgerHash),
-                status: 'full',
-                signingTime: null,
-                arrivalTime: new Date('2026-06-25T00:00:01.000Z'),
-            },
-        };
+    it('constructs a validation fact without a caller-provided routing string', () => {
+        const fact = queuedFact.validation({
+            validatorMasterKey: validatorKey(capturedMasterKey),
+            ledgerIndex: ledgerIndex(42),
+            ledgerHash: ledgerHash(canonicalLedgerHash),
+            status: 'full',
+            signingTime: null,
+            arrivalTime: new Date('2026-06-25T00:00:01.000Z'),
+        });
 
-        expect(fact.table).toBe('validation');
-        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact.factType).toBe(FactType.validation);
+        expect(shapeByFactType[fact.factType]).toBe('sample');
         expect(fact.payload.ledgerIndex).toBe(42);
     });
 
-    it('derives the one retention shape of every table from shapeByTable', () => {
-        expect(shapeByTable).toEqual({
-            ledger_branch: 'changelog',
-            validation: 'sample',
-            manifest: 'changelog',
-            validator_status: 'changelog',
-            amendment_vote: 'changelog',
-            node_probe: 'sample',
-            observer_status: 'sample',
-            collector_event: 'sample',
+    it('derives the one retention shape of every fact type from shapeByFactType', () => {
+        expect(shapeByFactType).toEqual({
+            [FactType.ledgerBranch]: 'changelog',
+            [FactType.validation]: 'sample',
+            [FactType.manifest]: 'changelog',
+            [FactType.validatorStatus]: 'changelog',
+            [FactType.amendmentVote]: 'changelog',
+            [FactType.nodeProbe]: 'sample',
+            [FactType.observerStatus]: 'sample',
+            [FactType.collectorEvent]: 'sample',
         });
     });
 
-    it('narrows ledger_branch facts to corroborated branch observations', () => {
+    it('constructs corroborated ledger branch facts as changelog observations', () => {
         const firstCorroboratedAt = new Date('2026-06-25T00:00:02.000Z');
-        const fact: FactForTable<'ledger_branch'> = {
-            table: 'ledger_branch',
-            payload: {
-                ledgerIndex: ledgerIndex(42),
-                ledgerHash: ledgerHash(canonicalLedgerHash),
-                closeTime: new Date('2026-06-25T00:00:00.000Z'),
-                txnCount: 3,
-                firstCorroboratedAt,
-            },
-        };
+        const fact = queuedFact.ledgerBranch({
+            ledgerIndex: ledgerIndex(42),
+            ledgerHash: ledgerHash(canonicalLedgerHash),
+            closeTime: new Date('2026-06-25T00:00:00.000Z'),
+            txnCount: 3,
+            firstCorroboratedAt,
+        });
 
-        expect(shapeByTable[fact.table]).toBe('changelog');
+        expect(fact.factType).toBe(FactType.ledgerBranch);
+        expect(shapeByFactType[fact.factType]).toBe('changelog');
         expect(fact.payload.firstCorroboratedAt).toBe(firstCorroboratedAt);
     });
 
-    it('node_probe facts are sample-shaped envelopes narrowed to NodeProbeObservation by their table', () => {
+    it('constructs node probe facts as sample observations', () => {
         const observedAt = new Date('2026-06-26T00:00:00.000Z');
-        const fact: FactForTable<'node_probe'> = {
-            table: 'node_probe',
-            payload: {
-                nodePublicKey: nodeKey(capturedNodeKey),
-                observedAt,
-                rttMs: 42,
-                result: 'success',
-            },
-        };
+        const fact = queuedFact.nodeProbe({
+            nodePublicKey: nodeKey(capturedNodeKey),
+            observedAt,
+            rttMs: 42,
+            result: 'success',
+        });
 
-        expect(fact.table).toBe('node_probe');
-        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact.factType).toBe(FactType.nodeProbe);
+        expect(shapeByFactType[fact.factType]).toBe('sample');
         expect(fact.payload.result).toBe('success');
         expect(fact.payload.rttMs).toBe(42);
     });
@@ -207,8 +200,8 @@ describe('fact', () => {
             reason: GeoRefreshRejectedReason.lookupFailed,
         });
 
-        expect(fact.table).toBe('collector_event');
-        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact.factType).toBe(FactType.collectorEvent);
+        expect(shapeByFactType[fact.factType]).toBe('sample');
         expect(fact.payload).toMatchObject({
             observedAt,
             kind: 'geo_refresh_rejected',
@@ -232,8 +225,8 @@ describe('fact', () => {
             reason: ProbeRejectedReason.peerFull,
         });
 
-        expect(fact.table).toBe('collector_event');
-        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact.factType).toBe(FactType.collectorEvent);
+        expect(shapeByFactType[fact.factType]).toBe('sample');
         expect(fact.payload).toMatchObject({
             observedAt,
             kind: 'probe_rejected',
@@ -252,8 +245,8 @@ describe('fact', () => {
 
         const fact = makeBackpressureEvent({ observedAt, dropped: 7 });
 
-        expect(fact.table).toBe('collector_event');
-        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact.factType).toBe(FactType.collectorEvent);
+        expect(shapeByFactType[fact.factType]).toBe('sample');
         expect(fact.payload).toMatchObject({
             observedAt,
             kind: 'writer_backpressure',
@@ -263,13 +256,13 @@ describe('fact', () => {
         });
     });
 
-    it('builds writer flush stalled events keyed by table with the failure streak', () => {
+    it('builds writer flush stalled events keyed by fact type with the failure streak', () => {
         const observedAt = new Date('2026-06-26T00:00:00.000Z');
 
-        const fact = makeWriterFlushStalledEvent({ observedAt, table: 'validation', consecutiveFailures: 5 });
+        const fact = makeWriterFlushStalledEvent({ observedAt, factType: FactType.validation, consecutiveFailures: 5 });
 
-        expect(fact.table).toBe('collector_event');
-        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(fact.factType).toBe(FactType.collectorEvent);
+        expect(shapeByFactType[fact.factType]).toBe('sample');
         expect(fact.payload).toMatchObject({
             observedAt,
             kind: 'writer_flush_stalled',
@@ -289,7 +282,7 @@ describe('fact', () => {
         const fact = makeCrawlIncompleteEvent({ observedAt, reason: result, failedFetches: 3 });
 
         expect(isCrawlIncompleteResult('success')).toBe(false);
-        expect(fact.table).toBe('collector_event');
+        expect(fact.factType).toBe(FactType.collectorEvent);
         expect(fact.payload).toMatchObject({
             observedAt,
             kind: 'crawl_incomplete',
@@ -308,7 +301,7 @@ describe('fact', () => {
             reason: 'test_reason',
         });
 
-        expect(fact.table).toBe('collector_event');
+        expect(fact.factType).toBe(FactType.collectorEvent);
         expect(fact.payload).toEqual(payload);
     });
 
@@ -321,9 +314,9 @@ describe('fact', () => {
             count: 7,
         });
 
-        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(shapeByFactType[fact.factType]).toBe('sample');
         expect(fact).toEqual({
-            table: 'collector_event',
+            factType: FactType.collectorEvent,
             payload: {
                 observedAt,
                 kind: 'unl_refresh_succeeded',
@@ -346,9 +339,9 @@ describe('fact', () => {
             count: 3,
         });
 
-        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(shapeByFactType[fact.factType]).toBe('sample');
         expect(fact).toEqual({
-            table: 'collector_event',
+            factType: FactType.collectorEvent,
             payload: {
                 observedAt,
                 kind: 'negative_unl_refresh_succeeded',
@@ -369,9 +362,9 @@ describe('fact', () => {
             count: 5,
         });
 
-        expect(shapeByTable[fact.table]).toBe('sample');
+        expect(shapeByFactType[fact.factType]).toBe('sample');
         expect(fact).toEqual({
-            table: 'collector_event',
+            factType: FactType.collectorEvent,
             payload: {
                 observedAt,
                 kind: 'amendment_refresh_succeeded',
@@ -395,7 +388,7 @@ describe('fact', () => {
             count: 4,
         });
 
-        expect(fact.table).toBe('collector_event');
+        expect(fact.factType).toBe(FactType.collectorEvent);
         expect(fact.payload).toEqual({
             observedAt,
             kind: 'negative_unl_read_rejected',
@@ -462,7 +455,7 @@ describe('fact', () => {
             reason: AmendmentRefreshRejectedReason.responseInvalid,
         });
 
-        expect(fact.table).toBe('collector_event');
+        expect(fact.factType).toBe(FactType.collectorEvent);
         expect(fact.payload).toEqual({
             observedAt,
             kind: 'amendment_refresh_rejected',
@@ -477,66 +470,54 @@ describe('fact', () => {
         expect(IdentityIngestionEventReason.negativeUnlConflict).toBe('negative_unl_conflict');
     });
 
-    it('manifest facts are changelog-shaped envelopes narrowed by their table', () => {
-        const fact: FactForTable<'manifest'> = {
-            table: 'manifest',
-            payload: {
-                evidence: 'claim',
-                masterKey: validatorKey(capturedMasterKey),
-                seq: manifestSeq(4),
-                observedAt: new Date('2026-06-25T00:00:00.000Z'),
-                signingKey: signingKey(capturedSigningKey),
-                domain: 'example.com',
-                revoked: false,
-            },
-        };
+    it('constructs manifest facts as changelog observations', () => {
+        const fact = queuedFact.manifest({
+            evidence: 'claim',
+            masterKey: validatorKey(capturedMasterKey),
+            seq: manifestSeq(4),
+            observedAt: new Date('2026-06-25T00:00:00.000Z'),
+            signingKey: signingKey(capturedSigningKey),
+            domain: 'example.com',
+            revoked: false,
+        });
 
-        expect(fact.table).toBe('manifest');
-        expect(shapeByTable[fact.table]).toBe('changelog');
+        expect(fact.factType).toBe(FactType.manifest);
+        expect(shapeByFactType[fact.factType]).toBe('changelog');
         expect(fact.payload.seq).toBe(4);
     });
 
-    it('validator status and amendment vote facts are changelog-shaped', () => {
+    it('constructs validator status and amendment vote facts as changelogs', () => {
         const observedAt = new Date('2026-06-25T00:00:00.000Z');
         const flagLedgerIndex = ledgerIndex(256);
-        const statusFact: FactForTable<'validator_status'> = {
-            table: 'validator_status',
-            payload: {
-                validatorMasterKey: validatorKey(capturedMasterKey),
-                changedAt: observedAt,
-                version: serverVersion('1745990418282389504'),
-                flagLedgerIndex,
-            },
-        };
-        const voteFact: FactForTable<'amendment_vote'> = {
-            table: 'amendment_vote',
-            payload: {
-                validatorMasterKey: validatorKey(capturedMasterKey),
-                amendmentIds: [amendmentId('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')],
-                changedAt: observedAt,
-                flagLedgerIndex,
-            },
-        };
+        const statusFact = queuedFact.validatorStatus({
+            validatorMasterKey: validatorKey(capturedMasterKey),
+            changedAt: observedAt,
+            version: serverVersion('1745990418282389504'),
+            flagLedgerIndex,
+        });
+        const voteFact = queuedFact.amendmentVote({
+            validatorMasterKey: validatorKey(capturedMasterKey),
+            amendmentIds: [amendmentId('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')],
+            changedAt: observedAt,
+            flagLedgerIndex,
+        });
 
-        expect(shapeByTable[statusFact.table]).toBe('changelog');
-        expect(shapeByTable[voteFact.table]).toBe('changelog');
+        expect(shapeByFactType[statusFact.factType]).toBe('changelog');
+        expect(shapeByFactType[voteFact.factType]).toBe('changelog');
     });
 
-    it('observer status facts are sample-shaped envelopes narrowed by their table', () => {
+    it('constructs observer status facts as samples', () => {
         const observedAt = new Date('2026-06-25T00:00:00.000Z');
-        const fact: FactForTable<'observer_status'> = {
-            table: 'observer_status',
-            payload: {
-                observedAt,
-                connectedNodes: 0,
-                ledgerStreamLastMsg: null,
-                validationsStreamLastMsg: null,
-                manifestsStreamLastMsg: null,
-                version: '0.0.0',
-            },
-        };
+        const fact = queuedFact.observerStatus({
+            observedAt,
+            connectedNodes: 0,
+            ledgerStreamLastMsg: null,
+            validationsStreamLastMsg: null,
+            manifestsStreamLastMsg: null,
+            version: '0.0.0',
+        });
 
-        expect(fact.table).toBe('observer_status');
+        expect(fact.factType).toBe(FactType.observerStatus);
         expect(fact.payload.connectedNodes).toBe(0);
     });
 
@@ -551,7 +532,7 @@ describe('fact', () => {
             attemptedUrls: 12,
         });
 
-        expect(fact.table).toBe('collector_event');
+        expect(fact.factType).toBe(FactType.collectorEvent);
         expect(fact.payload).toMatchObject({
             observedAt,
             kind: 'stream_connect_failed',
@@ -572,7 +553,7 @@ describe('fact', () => {
             attemptedUrls: 4,
         });
 
-        expect(fact.table).toBe('collector_event');
+        expect(fact.factType).toBe(FactType.collectorEvent);
         expect(fact.payload).toMatchObject({
             observedAt,
             kind: 'stream_subscribe_failed',
@@ -588,7 +569,7 @@ describe('fact', () => {
 
         const fact = makeStreamDisconnectedEvent({ observedAt, nodePublicKey: key, reason: 'socket_closed' });
 
-        expect(fact.table).toBe('collector_event');
+        expect(fact.factType).toBe(FactType.collectorEvent);
         expect(fact.payload).toMatchObject({
             observedAt,
             kind: 'stream_disconnected',
@@ -603,7 +584,7 @@ describe('fact', () => {
 
         const fact = makeStreamReconnectScheduledEvent({ observedAt, nodePublicKey: key, retryCount: 3 });
 
-        expect(fact.table).toBe('collector_event');
+        expect(fact.factType).toBe(FactType.collectorEvent);
         expect(fact.payload).toMatchObject({
             observedAt,
             kind: 'stream_reconnect_scheduled',
@@ -618,7 +599,7 @@ describe('fact', () => {
 
         const fact = makeStreamSubscribedEvent({ observedAt, nodePublicKey: key });
 
-        expect(fact.table).toBe('collector_event');
+        expect(fact.factType).toBe(FactType.collectorEvent);
         expect(fact.payload).toMatchObject({
             observedAt,
             kind: 'stream_subscribed',
@@ -632,7 +613,7 @@ describe('fact', () => {
 
         const fact = makeStreamSessionSupersededEvent({ observedAt, nodePublicKey: key });
 
-        expect(fact.table).toBe('collector_event');
+        expect(fact.factType).toBe(FactType.collectorEvent);
         expect(fact.payload).toMatchObject({
             observedAt,
             kind: 'stream_session_superseded',
@@ -665,7 +646,7 @@ describe('fact', () => {
             ledgerIndex: null,
         });
 
-        expect(fact.table).toBe('collector_event');
+        expect(fact.factType).toBe(FactType.collectorEvent);
         // Distinct kind from makeStreamMessageRejectedEvent: subject here is the node key, not a stream
         // type, so a shared kind would mix vocabularies under a group-by (kind, reason).
         expect(fact.payload).toMatchObject({

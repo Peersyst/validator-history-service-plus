@@ -4,7 +4,7 @@ import { Result, parsePublisherMasterPublicKey, type PublisherMasterPublicKey } 
 import { eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import pg from 'pg';
-import { runValidationCompaction as runValidationCompactionRepository } from '../src/repositories/compaction.ts';
+import { runValidationCompaction as runValidationCompactionRepository } from '../src/repositories/compaction/validation.ts';
 import { insertValidations as insertValidationRows } from '../src/repositories/validators.ts';
 import {
     acquireValidationRetentionSharedLock,

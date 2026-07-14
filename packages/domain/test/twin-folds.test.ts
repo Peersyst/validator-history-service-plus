@@ -1,18 +1,18 @@
 // Structural twin guard for the two flag-ledger changelog folds. decideValidatorStatusTransitions and
-// decideAmendmentBallots share one skeleton (flag-ledger sort, same-flag first-evidence-wins conflict
+// decideAmendmentVoteSets share one skeleton (flag-ledger sort, same-flag first-evidence-wins conflict
 // handling that does not flip in-batch memory, stale fence, accepted-only memory update). Their fold
 // bodies compare a different value (a scalar server version there, a canonical amendment set here), so
 // this file does not compare implementations. It drives both folds through one shared case matrix
 // expressed only in the skeleton semantics and asserts they produce the same verdict, so a silent
 // divergence in the shared skeleton fails CI instead of living only in the twin-warning prose on each
-// fold header. The ballot fold now stores a whole set as one value, so the earlier divergence (a first
+// fold header. The vote set fold now stores a whole set as one value, so the earlier divergence (a first
 // no-with-no-prior was inert for the old per-amendment vote fold) is gone: a first observation now
 // emits for both folds, which the first-observation cases below pin.
 import { describe, expect, it } from '@jest/globals';
 import {
-    decideAmendmentBallots,
+    decideAmendmentVoteSets,
     decideValidatorStatusTransitions,
-    type AmendmentBallotCurrent,
+    type AmendmentVoteSetCurrent,
     type AmendmentId,
     type AmendmentVoteSetObservation,
     type LedgerIndex,
@@ -23,7 +23,7 @@ import {
 } from '../src/index.ts';
 
 // Two abstract belief states the skeleton moves between. Each fold binds them to its own payload: the
-// status fold to two server versions, the ballot fold to a non-empty set (X) and the empty set (Y).
+// status fold to two server versions, the vote set fold to a non-empty set (X) and the empty set (Y).
 type Marker = 'X' | 'Y';
 
 interface Signal {
@@ -102,13 +102,13 @@ const statusFold: TwinFold = {
     },
 };
 
-// Ballot fold binding: X is a non-empty set (the amendment is present), Y is the empty set (absent). A
-// prior is a recorded complete ballot for the single amendment, so the whole-set fold sees the same
+// Vote set fold binding: X is a non-empty set (the amendment is present), Y is the empty set (absent). A
+// prior is a recorded complete vote set for the single amendment, so the whole-set fold sees the same
 // skeleton moves as the scalar fold.
-const ballotFold: TwinFold = {
-    name: 'decideAmendmentBallots',
+const voteSetFold: TwinFold = {
+    name: 'decideAmendmentVoteSets',
     decide(prior, signals) {
-        const latest = new Map<ValidatorMasterPublicKey, AmendmentBallotCurrent>();
+        const latest = new Map<ValidatorMasterPublicKey, AmendmentVoteSetCurrent>();
         for (const state of prior) {
             latest.set(validatorA, {
                 flagLedgerIndex: state.flagLedgerIndex as LedgerIndex,
@@ -121,9 +121,9 @@ const ballotFold: TwinFold = {
             changedAt: signal.changedAt,
             amendmentIds: signal.marker === 'X' ? [amendmentA] : [],
         }));
-        const decision = decideAmendmentBallots(observations, latest);
+        const decision = decideAmendmentVoteSets(observations, latest);
         return {
-            transitions: decision.ballots.map((b) => ({
+            transitions: decision.voteSets.map((b) => ({
                 marker: b.amendmentIds.length > 0 ? ('X' as const) : ('Y' as const),
                 flagLedgerIndex: b.flagLedgerIndex,
                 changedAt: b.changedAt,
@@ -225,16 +225,16 @@ describe('twin flag-ledger folds share one skeleton', () => {
     for (const testCase of cases) {
         it(testCase.name, () => {
             const status = statusFold.decide(testCase.prior, testCase.signals);
-            const ballot = ballotFold.decide(testCase.prior, testCase.signals);
+            const voteSet = voteSetFold.decide(testCase.prior, testCase.signals);
             // Both folds must reach the shared expected verdict and therefore agree with each other. If
             // one skeleton diverges its own assertion fails and names which twin broke.
             expect(status).toEqual(testCase.expected);
-            expect(ballot).toEqual(testCase.expected);
+            expect(voteSet).toEqual(testCase.expected);
         });
     }
 
     it('carries an accepted belief across calls so a persisted refresh at a newer flag is inert', () => {
-        for (const fold of [statusFold, ballotFold]) {
+        for (const fold of [statusFold, voteSetFold]) {
             const first = fold.decide([], [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }]);
             expect(first).toEqual({
                 transitions: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }],

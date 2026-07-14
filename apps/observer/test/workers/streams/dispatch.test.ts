@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 import { Result, type ManifestObservation, type NodePublicKey } from '@vhs-plus/domain';
-import type { Fact } from '@vhs-plus/facts';
+import { FactType, type Fact } from '@vhs-plus/facts';
 import {
     createAgreedLedgerState,
     type AgreedLedgerReporter,
@@ -96,12 +96,17 @@ const signedManifest = {
 } as const;
 
 function manifestQueueFullError(): WriterQueueFullError {
-    return new WriterQueueFullError({ table: 'manifest', shape: 'changelog', queuedFacts: 1, maxBufferedFacts: 1 });
+    return new WriterQueueFullError({
+        factType: FactType.manifest,
+        shape: 'changelog',
+        queuedFacts: 1,
+        maxBufferedFacts: 1,
+    });
 }
 
 function ledgerBranchQueueFullError(): WriterQueueFullError {
     return new WriterQueueFullError({
-        table: 'ledger_branch',
+        factType: FactType.ledgerBranch,
         shape: 'changelog',
         queuedFacts: 1,
         maxBufferedFacts: 1,
@@ -146,7 +151,7 @@ function dispatchHarness(
     const warns: LogFields[] = [];
     const errors: ErrorLogFields[] = [];
     let enqueueError: Error | null = null;
-    let enqueueErrorForTable: { readonly table: Fact['table']; readonly error: Error } | null = null;
+    let enqueueErrorForTable: { readonly factType: Fact['factType']; readonly error: Error } | null = null;
     const logger: Logger = {
         debug() {},
         info() {},
@@ -160,7 +165,7 @@ function dispatchHarness(
     const dispatch = createMessageDispatch({
         writer: {
             enqueue: (fact) => {
-                if (enqueueErrorForTable !== null && enqueueErrorForTable.table === fact.table) {
+                if (enqueueErrorForTable !== null && enqueueErrorForTable.factType === fact.factType) {
                     const error = enqueueErrorForTable.error;
                     enqueueErrorForTable = null;
                     options.onRejectedFact?.(fact);
@@ -193,7 +198,7 @@ function dispatchHarness(
 
     const send = (node: string, json: unknown): void =>
         dispatch.dispatch(node as NodePublicKey, json, new Date(clock.ms));
-    const eventsOf = (kind: string) => facts.filter((f) => f.table === 'collector_event' && f.payload.kind === kind);
+    const eventsOf = (kind: string) => facts.filter((f) => f.factType === 'collector_event' && f.payload.kind === kind);
 
     return {
         clock,
@@ -207,8 +212,8 @@ function dispatchHarness(
         throwOnNextEnqueue: (error: Error) => {
             enqueueError = error;
         },
-        throwOnTableEnqueue: (table: Fact['table'], error: Error) => {
-            enqueueErrorForTable = { table, error };
+        throwOnTableEnqueue: (factType: Fact['factType'], error: Error) => {
+            enqueueErrorForTable = { factType, error };
         },
     };
 }
@@ -223,13 +228,13 @@ describe('message dispatch', () => {
 
         // One ledger source advances index progress but cannot confirm or persist its hash.
         h.send('N1', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(0);
         expect(health().ledgerStreamLastMsg).toBeNull();
 
         // The second independent source confirms the same branch and marks only the ledger stream fresh.
         h.clock.ms += 1_000;
         h.send('N2', capturedLedgerClosed);
-        const [ledgerBranch] = h.facts.filter((f) => f.table === 'ledger_branch');
+        const [ledgerBranch] = h.facts.filter((f) => f.factType === 'ledger_branch');
         // The live corroborated branch is enqueued immediately with a null parent. Enrichment fills it later.
         expect(ledgerBranch).toMatchObject({
             payload: { firstCorroboratedAt: new Date(h.clock.ms) },
@@ -240,13 +245,13 @@ describe('message dispatch', () => {
 
         // A validation at the agreed index routes to the validation family and marks the validations stream.
         h.send('N1', capturedValidation);
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
         expect(health().validationsStreamLastMsg).not.toBeNull();
         expect(health().manifestsStreamLastMsg).toBeNull();
 
         // A verified manifest routes to the manifest family and marks the manifests stream.
         h.send('N1', signedManifest);
-        expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'manifest')).toHaveLength(1);
         expect(health().manifestsStreamLastMsg).not.toBeNull();
     });
 
@@ -258,7 +263,7 @@ describe('message dispatch', () => {
         h.send('N1', capturedValidation);
         h.send('N2', capturedValidation);
 
-        expect(h.facts.filter((fact) => fact.table === 'validation')).toHaveLength(1);
+        expect(h.facts.filter((fact) => fact.factType === 'validation')).toHaveLength(1);
         expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
     });
 
@@ -327,8 +332,8 @@ describe('message dispatch', () => {
         h.send('N1', { ...capturedValidation, ledger_index: '105307000' });
         h.send('N1', capturedValidation);
 
-        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
         expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
     });
 
@@ -339,7 +344,7 @@ describe('message dispatch', () => {
         // window, so it is dropped rather than written with an uncorroborated index.
         h.send('N1', capturedValidation);
 
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(0);
         const rejected = h.eventsOf('stream_validation_rejected');
         expect(rejected).toHaveLength(1);
         expect(rejected[0]).toMatchObject({
@@ -360,7 +365,7 @@ describe('message dispatch', () => {
         // One connection advances index progress without confirming the ledger hash.
         const agreedIndex = capturedLedgerClosed.ledger_index;
         h.send('N1', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(0);
 
         const validationAt = (index: number) => ({ ...capturedValidation, ledger_index: String(index) });
 
@@ -368,12 +373,12 @@ describe('message dispatch', () => {
         // slack is intercepted earlier by the converter pre-filter (which shares the same slack).
         h.send('N1', validationAt(agreedIndex - 1024 - 1));
         h.send('N1', validationAt(agreedIndex + 17));
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(0);
 
         // Exactly on each edge: the lower bound and the ahead-slack bound both ingest unchanged.
         h.send('N1', validationAt(agreedIndex - 1024));
         h.send('N1', validationAt(agreedIndex + 16));
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(2);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(2);
 
         // Only the below-window edge reaches the admission gate: the above-slack edge was pre-filtered out
         // silently (debug log only, no diagnostic), so exactly one gate rejection is recorded.
@@ -397,12 +402,12 @@ describe('message dispatch', () => {
 
         // One source is sufficient for the validation window, but never for branch corroboration.
         h.send('N1', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(0);
         expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).toBeNull();
 
         // A validation at that agreed index clears the stale cutoff keyed on the initialized watermark.
         h.send('N1', capturedValidation);
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
     });
 
     it('retries a corroborated branch after the writer initially rejects queue acceptance', () => {
@@ -413,13 +418,13 @@ describe('message dispatch', () => {
         h.clock.ms += 1_000;
         const firstCorroboratedAt = new Date(h.clock.ms);
         h.send('N2', capturedLedgerClosed);
-        expect(h.facts.filter((fact) => fact.table === 'ledger_branch')).toHaveLength(0);
+        expect(h.facts.filter((fact) => fact.factType === 'ledger_branch')).toHaveLength(0);
         expect(h.errors).toHaveLength(1);
         expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).toBeNull();
 
         h.clock.ms += 1_000;
         h.send('N3', capturedLedgerClosed);
-        expect(h.facts.filter((fact) => fact.table === 'ledger_branch')).toEqual([
+        expect(h.facts.filter((fact) => fact.factType === 'ledger_branch')).toEqual([
             expect.objectContaining({
                 payload: expect.objectContaining({ firstCorroboratedAt }),
             }),
@@ -487,22 +492,22 @@ describe('message dispatch', () => {
         // Both nodes report the index: with two reporters k = 2 and the watermark settles at the agreed index.
         h.send('N1', capturedLedgerClosed);
         h.send('N2', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(1);
 
         // A real stall then jump. The first far-future report is uncorroborated: no ledger fact, and the
         // watermark stays at the agreed index because the far value is only the single highest.
         const gap = capturedLedgerClosed.ledger_index + 5_000;
         h.send('N1', { ...capturedLedgerClosed, ledger_index: gap });
-        expect(h.facts.filter((f) => f.table === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(0);
 
         // The second node corroborates the same far index: k = 2 is met, the far index becomes the second
         // highest, so the watermark advances and the ledger fact is written.
         h.send('N2', { ...capturedLedgerClosed, ledger_index: gap });
-        expect(h.facts.filter((f) => f.table === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(1);
 
         // The watermark advanced past the old index, so a validation back at the old index is now stale.
         h.send('N1', capturedValidation);
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(0);
     });
 
     it('warns with the renamed agreed-ledger-index log field when a lone node reports far past it', () => {
@@ -531,7 +536,7 @@ describe('message dispatch', () => {
 
         // Initialize at the real index so a later bad index cannot be confused with first-message init.
         h.send('N1', capturedLedgerClosed);
-        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(0);
 
         h.send('N1', { ...capturedLedgerClosed, ledger_index: capturedLedgerClosed.ledger_index + 0.5 });
         h.send('N1', { ...capturedLedgerClosed, ledger_index: -5 });
@@ -539,7 +544,7 @@ describe('message dispatch', () => {
         // A fractional or negative ledger_index is rejected at the parser boundary before the watermark
         // guard sees it, so neither produced a ledger fact and neither advanced the watermark. The reject
         // carries the parser reason keyed on the stream type.
-        expect(h.facts.filter((f) => f.table === 'ledger_branch')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(0);
         const rejected = h.eventsOf('stream_message_rejected');
         expect(rejected).toHaveLength(2);
         expect(rejected[0]).toMatchObject({ payload: { subject: 'ledgerClosed', reason: 'invalid_ledger_index' } });
@@ -559,13 +564,13 @@ describe('message dispatch', () => {
             h.send('N1', wrongNetwork);
         }
 
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(0);
         expect(h.eventsOf('stream_message_rejected')).toHaveLength(5);
         expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).validationsStreamLastMsg).toBeNull();
 
         // A matching-network validation ingests and does advance freshness, proving the mark works.
         h.send('N1', capturedValidation);
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
         expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).validationsStreamLastMsg).not.toBeNull();
     });
 
@@ -594,7 +599,7 @@ describe('message dispatch', () => {
         const h = dispatchHarness({
             signingKeys,
             onAcceptedFact: (fact) => {
-                if (fact.table === 'manifest') {
+                if (fact.factType === 'manifest') {
                     acceptedManifestPayload = fact.payload;
                 }
             },
@@ -604,7 +609,7 @@ describe('message dispatch', () => {
 
         expect(acceptedManifestPayload).not.toBeNull();
         expect(appliedAfterAccepted).toContain(acceptedManifestPayload);
-        expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'manifest')).toHaveLength(1);
     });
 
     it('does not warm the cache when the manifest fact is rejected by writer backpressure', () => {
@@ -621,7 +626,7 @@ describe('message dispatch', () => {
         const h = dispatchHarness({
             signingKeys,
             onRejectedFact: (fact) => {
-                if (fact.table === 'manifest') {
+                if (fact.factType === 'manifest') {
                     rejectedManifestEnqueue = true;
                 }
             },
@@ -664,9 +669,9 @@ describe('message dispatch', () => {
             server_version: '1745990418282389504',
         };
         h.throwOnTableEnqueue(
-            'validator_status',
+            FactType.validatorStatus,
             new WriterQueueFullError({
-                table: 'validator_status',
+                factType: FactType.validatorStatus,
                 shape: 'changelog',
                 queuedFacts: 1,
                 maxBufferedFacts: 1,
@@ -675,9 +680,9 @@ describe('message dispatch', () => {
         expect(() => h.send('N1', preFlagValidationWithManifest)).not.toThrow();
 
         // The writer accepted the manifest fact before the later throw, so the cache is warmed.
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
-        expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
-        expect(h.facts.filter((f) => f.table === 'validator_status')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'manifest')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'validator_status')).toHaveLength(0);
         expect(applied).toHaveLength(1);
         expect(applied[0]).toMatchObject({
             masterKey: signedManifestFixture.masterKey,
@@ -700,7 +705,7 @@ describe('message dispatch', () => {
         const h = dispatchHarness({
             signingKeys,
             onAcceptedFact: (fact) => {
-                if (fact.table === 'manifest') {
+                if (fact.factType === 'manifest') {
                     acceptedManifestPayload = fact.payload;
                 }
             },
@@ -716,16 +721,16 @@ describe('message dispatch', () => {
         };
         const validationWithManifest = { ...validationWithoutManifest, manifest: signedManifestFixture.manifest };
         h.send('N1', validationWithoutManifest);
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
-        expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(0);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'manifest')).toHaveLength(0);
         expect(acceptedManifestPayload).toBeNull();
 
         h.send('N1', validationWithManifest);
 
         expect(acceptedManifestPayload).not.toBeNull();
         expect(appliedAfterAccepted).toContain(acceptedManifestPayload);
-        expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
-        expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
+        expect(h.facts.filter((f) => f.factType === 'manifest')).toHaveLength(1);
     });
 
     it('does not apply a blobless manifest claim after enqueue', () => {
@@ -741,7 +746,7 @@ describe('message dispatch', () => {
         h.send('N1', bloblessManifest);
 
         const manifestFacts = h.facts.filter(
-            (fact): fact is Extract<Fact, { readonly table: 'manifest' }> => fact.table === 'manifest',
+            (fact): fact is Extract<Fact, { readonly factType: 'manifest' }> => fact.factType === 'manifest',
         );
         expect(manifestFacts).toHaveLength(1);
         expect(manifestFacts[0]?.payload.evidence).toBe('claim');

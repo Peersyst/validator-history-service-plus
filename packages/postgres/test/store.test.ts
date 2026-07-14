@@ -18,7 +18,7 @@ import {
     type NegativeUnlSnapshotObservation,
     type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
-import type { FactForTable } from '@vhs-plus/facts';
+import { FactType, queuedFact, type FactForType } from '@vhs-plus/facts';
 import { createPostgresStore, type ObserverStore } from '../src/index.ts';
 import { describeDb, expectRejectsWithCode, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
 import {
@@ -98,16 +98,22 @@ function validatorSigningKey(value: string) {
     return result.value;
 }
 
-function ledgerFact(payload: FactForTable<'ledger_branch'>['payload']): FactForTable<'ledger_branch'> {
-    return { table: 'ledger_branch', payload };
+function ledgerFact(
+    payload: FactForType<typeof FactType.ledgerBranch>['payload'],
+): FactForType<typeof FactType.ledgerBranch> {
+    return queuedFact.ledgerBranch(payload);
 }
 
-function validationFact(payload: FactForTable<'validation'>['payload']): FactForTable<'validation'> {
-    return { table: 'validation', payload };
+function validationFact(
+    payload: FactForType<typeof FactType.validation>['payload'],
+): FactForType<typeof FactType.validation> {
+    return queuedFact.validation(payload);
 }
 
-function manifestFact(payload: FactForTable<'manifest'>['payload']): FactForTable<'manifest'> {
-    return { table: 'manifest', payload };
+function manifestFact(
+    payload: FactForType<typeof FactType.manifest>['payload'],
+): FactForType<typeof FactType.manifest> {
+    return queuedFact.manifest(payload);
 }
 
 function manifestSeq(value: number) {
@@ -240,8 +246,8 @@ describeDb('observer store', () => {
             firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
         };
 
-        await store.persistFactBatch({ table: 'ledger_branch', facts: [ledgerFact(payload)] });
-        await store.persistFactBatch({ table: 'ledger_branch', facts: [ledgerFact(payload)] });
+        await store.persistFactBatch({ factType: FactType.ledgerBranch, facts: [ledgerFact(payload)] });
+        await store.persistFactBatch({ factType: FactType.ledgerBranch, facts: [ledgerFact(payload)] });
 
         expect(await h.db.select().from(ledger)).toHaveLength(1);
         expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
@@ -266,7 +272,7 @@ describeDb('observer store', () => {
 
     it('persists validation facts and creates validator anchors', async () => {
         await store.persistFactBatch({
-            table: 'validation',
+            factType: FactType.validation,
             facts: [
                 validationFact({
                     validatorMasterKey: validatorKey(capturedMasterKey),
@@ -279,7 +285,7 @@ describeDb('observer store', () => {
             ],
         });
         await store.persistFactBatch({
-            table: 'validation',
+            factType: FactType.validation,
             facts: [
                 validationFact({
                     validatorMasterKey: validatorKey(capturedMasterKey),
@@ -298,7 +304,7 @@ describeDb('observer store', () => {
 
     it('uses the earliest arrival time in the batch for a new validator anchor', async () => {
         await store.persistFactBatch({
-            table: 'validation',
+            factType: FactType.validation,
             facts: [
                 validationFact({
                     validatorMasterKey: validatorKey(capturedMasterKey),
@@ -326,10 +332,10 @@ describeDb('observer store', () => {
     it('persists collector event facts', async () => {
         const observedAt = new Date('2026-01-01T00:00:05.000Z');
         await store.persistFactBatch({
-            table: 'collector_event',
+            factType: FactType.collectorEvent,
             facts: [
                 {
-                    table: 'collector_event',
+                    factType: FactType.collectorEvent,
                     payload: {
                         observedAt,
                         kind: 'writer_backpressure',
@@ -351,7 +357,7 @@ describeDb('observer store', () => {
     it('loadSigningKeyResolverSnapshot includes the latest revoked row as a signing-key-less fence', async () => {
         const master = validatorKey(capturedMasterKey);
         await store.persistFactBatch({
-            table: 'manifest',
+            factType: FactType.manifest,
             facts: [
                 manifestFact({
                     evidence: 'verified',
@@ -384,7 +390,7 @@ describeDb('observer store', () => {
     it('loadSigningKeyResolverSnapshot ignores blobless stream manifest rows', async () => {
         const master = validatorKey(capturedMasterKey);
         await store.persistFactBatch({
-            table: 'manifest',
+            factType: FactType.manifest,
             facts: [
                 manifestFact({
                     evidence: 'claim',
@@ -410,7 +416,7 @@ describeDb('observer store', () => {
         const master = validatorKey(capturedMasterKey);
         const signing = validatorSigningKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
         await store.persistFactBatch({
-            table: 'manifest',
+            factType: FactType.manifest,
             facts: [
                 manifestFact({
                     evidence: 'verified',
@@ -602,7 +608,7 @@ describeDb('observer store', () => {
     it('rolls back validator anchors when a validation cannot be written', async () => {
         await expectRejectsWithCode(
             store.persistFactBatch({
-                table: 'validation',
+                factType: FactType.validation,
                 facts: [
                     validationFact({
                         validatorMasterKey: validatorKey(capturedMasterKey),

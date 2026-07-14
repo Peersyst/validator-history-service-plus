@@ -15,7 +15,7 @@ describe('stream fact network filtering', () => {
             expectedNetworkId: 0,
         });
         expect(validation.facts[0]).toMatchObject({
-            table: 'collector_event',
+            factType: 'collector_event',
             payload: { kind: 'stream_message_rejected', subject: 'validationReceived', reason: 'network_id_mismatch' },
         });
 
@@ -23,7 +23,7 @@ describe('stream fact network filtering', () => {
         expect(ledger.result).toMatchObject({
             kind: 'rejected',
             fact: {
-                table: 'collector_event',
+                factType: 'collector_event',
                 payload: { kind: 'stream_message_rejected', subject: 'ledgerClosed', reason: 'network_id_mismatch' },
             },
         });
@@ -33,12 +33,12 @@ describe('stream fact network filtering', () => {
         const validation = convert(withoutNetworkId(capturedValidation), createValidationDeduper(), {
             expectedNetworkId: 0,
         });
-        expect(validation.facts[0]).toMatchObject({ table: 'validation' });
+        expect(validation.facts[0]).toMatchObject({ factType: 'validation' });
 
         const ledger = convertLedger(withoutNetworkId(capturedLedgerClosed), 0);
         expect(ledger.result).toMatchObject({ kind: 'close' });
 
         const manifest = convert(documentedShapeManifest, createValidationDeduper(), { expectedNetworkId: 0 });
-        expect(manifest.facts[0]).toMatchObject({ table: 'manifest' });
+        expect(manifest.facts[0]).toMatchObject({ factType: 'manifest' });
     });
 });

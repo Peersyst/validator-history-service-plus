@@ -7,14 +7,15 @@ import {
     type ProbeResult,
 } from '@vhs-plus/domain';
 import { and, eq, sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/node-postgres';
 import pg from 'pg';
 import { pruneExpired, retentionPolicies } from '../src/repositories/retention.ts';
 import { recordNodeProbes } from '../src/repositories/node-probes.ts';
-import { runProbeCompaction } from '../src/repositories/probe-rollups.ts';
+import { runProbeCompaction } from '../src/repositories/compaction/probe.ts';
 import { probePartitionDdl, probePartitionStart } from '../src/probe-partitioning.ts';
 import { MILLIS_PER_HOUR as HOUR_MS } from '../src/rollup-geometry.ts';
 import type { Db } from '../src/db.ts';
-import { node, nodeProbeRollupDaily, nodeProbeRollupHourly } from '../src/schema/index.ts';
+import { node, nodeProbe, nodeProbeRollupDaily, nodeProbeRollupHourly } from '../src/schema/index.ts';
 import { describeDb, dropAllProbePartitions, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
 
 function nodeKeyBytes(fillByte: number): NodePublicKey {
@@ -476,9 +477,13 @@ describeDb('probe compaction', () => {
         // parent blocks past the 2s lock_timeout and the run counts the skip instead of dropping.
         const blocker = new pg.Client({ connectionString: h.connectionString });
         await blocker.connect();
+        const blockerDb = drizzle(blocker);
         try {
             await blocker.query('begin');
-            await blocker.query('select 1 from node_probe');
+            await blockerDb
+                .select({ value: sql<number>`1` })
+                .from(nodeProbe)
+                .limit(1);
             const summary = await runProbeCompaction(h.db, {
                 hotWindowMs: HOUR_MS,
                 now: new Date('2026-06-01T10:00:00.000Z'),

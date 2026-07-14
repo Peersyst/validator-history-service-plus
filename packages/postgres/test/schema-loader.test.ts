@@ -131,7 +131,7 @@ describe('Drizzle schema loader', () => {
         );
         expect(baseline).not.toContain('validator_status_one_per_flag');
 
-        // Packet 06: amendment ballots are a header keyed by flag ledger plus a yes-entry table with a
+        // Packet 06: amendment vote sets are a header keyed by flag ledger plus a yes-entry table with a
         // composite foreign key back to the header. No per-amendment boolean vote survives.
         expect(baseline).toContain(
             'CONSTRAINT "amendment_vote_validator_master_key_flag_ledger_index_pk" PRIMARY KEY("validator_master_key","flag_ledger_index")',

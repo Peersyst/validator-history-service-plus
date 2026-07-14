@@ -1,12 +1,12 @@
-import { Result, type PublisherMasterPublicKey } from '@vhs-plus/domain';
+import type { Result, PublisherMasterPublicKey } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
 import type { PostgresOperationFailedError } from '../errors.ts';
-import { runValidationCompaction, type ValidationCompactionSummary } from '../repositories/compaction.ts';
+import { runValidationCompaction, type ValidationCompactionSummary } from '../repositories/compaction/validation.ts';
 import {
     runProbeCompaction,
     type ProbeCompactionSummary,
     type ProbeRollupRuntimeState,
-} from '../repositories/probe-rollups.ts';
+} from '../repositories/compaction/probe.ts';
 import { runOp } from './op.ts';
 
 /** The compaction-facing Postgres write surface: partition drops and rollup aggregation, driven from a scheduler tick. */

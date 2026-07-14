@@ -20,7 +20,7 @@ describe('stream validation fact conversion', () => {
 
         expect(facts).toHaveLength(1);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: {
                 validatorMasterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
                 ledgerIndex: 105308231,
@@ -62,7 +62,7 @@ describe('stream validation fact conversion', () => {
         });
         expect(forged.facts).toEqual([
             expect.objectContaining({
-                table: 'collector_event',
+                factType: 'collector_event',
                 payload: expect.objectContaining({
                     kind: 'stream_message_rejected',
                     subject: 'validationReceived',
@@ -70,7 +70,7 @@ describe('stream validation fact conversion', () => {
                 }),
             }),
         ]);
-        expect(forged.facts.some((f) => f.table === 'validation')).toBe(false);
+        expect(forged.facts.some((f) => f.factType === 'validation')).toBe(false);
         expect(forged.warns).toHaveLength(1);
         expect(enqueued).toEqual([]);
 
@@ -78,7 +78,7 @@ describe('stream validation fact conversion', () => {
         // the dedup key.
         const honest = convert(capturedValidation, deduper);
         expect(honest.facts).toHaveLength(1);
-        expect(honest.facts[0]).toMatchObject({ table: 'validation' });
+        expect(honest.facts[0]).toMatchObject({ factType: 'validation' });
     });
 
     it('relayed copies of an honest validation dedup without re-verification', () => {
@@ -91,7 +91,7 @@ describe('stream validation fact conversion', () => {
         const agreed = { agreedLedgerIndex: 105308231, verifyValidation: countingVerifier };
 
         const first = convert(capturedValidation, deduper, agreed);
-        expect(first.facts.map((f) => f.table)).toEqual(['validation']);
+        expect(first.facts.map((f) => f.factType)).toEqual(['validation']);
 
         // Every relayed copy from other connections collapses on the dedup key before the ~2.5ms
         // signature verify runs: one verification total, no facts for the copies.
@@ -112,7 +112,7 @@ describe('stream validation fact conversion', () => {
         const agreed = { agreedLedgerIndex: 105308231, verifyValidation: countingVerifier };
 
         const honest = convert(capturedValidation, deduper, agreed);
-        expect(honest.facts.map((f) => f.table)).toEqual(['validation']);
+        expect(honest.facts.map((f) => f.factType)).toEqual(['validation']);
         expect(verifies).toBe(1);
 
         // The junk copy sits far above the agreed index + slack. The converter pre-filter drops it before
@@ -156,7 +156,7 @@ describe('stream validation fact conversion', () => {
                 validationMaxLedgerLag: 256,
             },
         );
-        expect(atSlack.facts[0]).toMatchObject({ table: 'validation' });
+        expect(atSlack.facts[0]).toMatchObject({ factType: 'validation' });
     });
 
     it('drops a pre-quorum validation and releases its dedup key, then admits an identical copy after quorum forms', () => {
@@ -178,7 +178,7 @@ describe('stream validation fact conversion', () => {
         });
         expect(preQuorum.facts).toEqual([
             expect.objectContaining({
-                table: 'collector_event',
+                factType: 'collector_event',
                 payload: expect.objectContaining({
                     kind: 'stream_validation_rejected',
                     reason: 'no_agreed_ledger_index',
@@ -187,7 +187,7 @@ describe('stream validation fact conversion', () => {
                 }),
             }),
         ]);
-        expect(preQuorum.facts.some((f) => f.table === 'validation')).toBe(false);
+        expect(preQuorum.facts.some((f) => f.factType === 'validation')).toBe(false);
         expect(verifies).toBe(1);
 
         // Once a quorum agrees an index, the identical copy is still first-seen: the deduper releases the
@@ -197,7 +197,7 @@ describe('stream validation fact conversion', () => {
             agreedLedgerIndex: 105308231,
             verifyValidation: countingVerifier,
         });
-        expect(postQuorum.facts.map((f) => f.table)).toEqual(['validation']);
+        expect(postQuorum.facts.map((f) => f.factType)).toEqual(['validation']);
         expect(verifies).toBe(2);
     });
 
@@ -215,7 +215,7 @@ describe('stream validation fact conversion', () => {
         const firstPreQuorum = convert(capturedValidation, deduper, preQuorumCtx);
         expect(firstPreQuorum.facts).toEqual([
             expect.objectContaining({
-                table: 'collector_event',
+                factType: 'collector_event',
                 payload: expect.objectContaining({
                     kind: 'stream_validation_rejected',
                     reason: 'no_agreed_ledger_index',
@@ -236,7 +236,7 @@ describe('stream validation fact conversion', () => {
         // so the identical copy is admitted as a validation fact and pays its own verify.
         const postQuorumCtx = { agreedLedgerIndex: 105308231, verifyValidation: countingVerifier };
         const postQuorum = convert(capturedValidation, deduper, postQuorumCtx);
-        expect(postQuorum.facts.map((f) => f.table)).toEqual(['validation']);
+        expect(postQuorum.facts.map((f) => f.factType)).toEqual(['validation']);
         expect(verifies).toBe(2);
 
         // Normal post-quorum dedup is unchanged: later duplicates of the admitted validation stay
@@ -247,7 +247,7 @@ describe('stream validation fact conversion', () => {
         expect(verifies).toBe(2);
     });
 
-    it('preserves attached manifest, status, and ballot facts while gating only the validation row pre-quorum', () => {
+    it('preserves attached manifest, status, and vote set facts while gating only the validation row pre-quorum', () => {
         const deduper = createValidationDeduper();
         // A full pre-flag validation carrying a manifest whose signing key misses the cold cache, so the
         // attached manifest decodes, plus a signed vote set and server version.
@@ -272,15 +272,15 @@ describe('stream validation fact conversion', () => {
         // Only the validation row is gated: the independently valid manifest, validator_status, and
         // amendment_vote facts all survive alongside exactly one rejection diagnostic, and no validation
         // fact is emitted.
-        expect(preQuorum.facts.map((f) => f.table)).toEqual([
+        expect(preQuorum.facts.map((f) => f.factType)).toEqual([
             'collector_event',
             'manifest',
             'validator_status',
             'amendment_vote',
         ]);
-        expect(preQuorum.facts.some((f) => f.table === 'validation')).toBe(false);
+        expect(preQuorum.facts.some((f) => f.factType === 'validation')).toBe(false);
         expect(preQuorum.facts[0]).toMatchObject({
-            table: 'collector_event',
+            factType: 'collector_event',
             payload: expect.objectContaining({
                 kind: 'stream_validation_rejected',
                 reason: 'no_agreed_ledger_index',
@@ -289,11 +289,11 @@ describe('stream validation fact conversion', () => {
             }),
         });
         expect(preQuorum.facts[1]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
         });
-        expect(preQuorum.facts[2]).toMatchObject({ table: 'validator_status', payload: { flagLedgerIndex: 256 } });
-        expect(preQuorum.facts[3]).toMatchObject({ table: 'amendment_vote', payload: { flagLedgerIndex: 256 } });
+        expect(preQuorum.facts[2]).toMatchObject({ factType: 'validator_status', payload: { flagLedgerIndex: 256 } });
+        expect(preQuorum.facts[3]).toMatchObject({ factType: 'amendment_vote', payload: { flagLedgerIndex: 256 } });
 
         // The first quorum-agreed call clears retained startup-phase dedup claims before checking this
         // identical copy, so it persists once quorum forms.
@@ -302,9 +302,9 @@ describe('stream validation fact conversion', () => {
             signingKeys: nullSigningKeys,
             verifyValidation: acceptingVerifierWith(signedBlob),
         });
-        expect(postQuorum.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+        expect(postQuorum.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
         expect(postQuorum.facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: signedManifestFixture.masterKey, ledgerIndex: 255, status: 'full' },
         });
     });
@@ -321,7 +321,7 @@ describe('stream validation fact conversion', () => {
             agreedLedgerIndex: 105308231,
             validationMaxLedgerLag: 256,
         });
-        expect(current.facts[0]).toMatchObject({ table: 'validation' });
+        expect(current.facts[0]).toMatchObject({ factType: 'validation' });
     });
 
     it('uppercases a lowercase ledger hash before validation and persistence', () => {
@@ -330,7 +330,7 @@ describe('stream validation fact conversion', () => {
         const { facts } = convert(lowercase);
 
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { ledgerHash: capturedValidation.ledger_hash },
         });
     });

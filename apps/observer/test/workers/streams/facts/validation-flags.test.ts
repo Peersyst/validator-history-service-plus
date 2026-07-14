@@ -5,7 +5,7 @@ import { acceptingVerifierWith, capturedValidation, convert } from './support.ts
 
 describe('stream validation flag fact conversion', () => {
     it('emits validator status and amendment yes-vote facts from full pre-flag validations', () => {
-        const withBallot = {
+        const withVoteSet = {
             ...capturedValidation,
             full: true,
             ledger_index: '255',
@@ -17,20 +17,20 @@ describe('stream validation flag fact conversion', () => {
         };
 
         // The signed blob decodes the same vote set and version the fixture declares.
-        const { facts } = convert(withBallot, createValidationDeduper(), {
+        const { facts } = convert(withVoteSet, createValidationDeduper(), {
             verifyValidation: acceptingVerifierWith({
-                amendments: withBallot.amendments,
-                serverVersion: withBallot.server_version,
+                amendments: withVoteSet.amendments,
+                serverVersion: withVoteSet.server_version,
             }),
         });
 
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'validator_status', 'amendment_vote']);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'validator_status', 'amendment_vote']);
         expect(facts[1]).toMatchObject({
-            table: 'validator_status',
+            factType: 'validator_status',
             payload: { version: '1745990418282389504', flagLedgerIndex: 256 },
         });
         expect(facts[2]).toMatchObject({
-            table: 'amendment_vote',
+            factType: 'amendment_vote',
             payload: {
                 amendmentIds: ['0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF'],
                 flagLedgerIndex: 256,
@@ -42,17 +42,17 @@ describe('stream validation flag fact conversion', () => {
         // rippled omits the Amendments field when the validator votes for nothing. On a full pre-flag
         // validation that absence is a vote for nothing, so the observation must carry an empty set,
         // letting the deriver flip a prior yes to no.
-        const withoutBallot = {
+        const withoutVoteSet = {
             ...capturedValidation,
             full: true,
             ledger_index: '255',
         };
 
-        const { facts } = convert(withoutBallot);
+        const { facts } = convert(withoutVoteSet);
 
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'amendment_vote']);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'amendment_vote']);
         expect(facts[1]).toMatchObject({
-            table: 'amendment_vote',
+            factType: 'amendment_vote',
             payload: {
                 amendmentIds: [],
                 flagLedgerIndex: 256,
@@ -71,15 +71,15 @@ describe('stream validation flag fact conversion', () => {
 
         const { facts } = convert(nonPreFlag);
 
-        expect(facts.map((f) => f.table)).toEqual(['validation']);
-        expect(facts.some((f) => f.table === 'amendment_vote')).toBe(false);
+        expect(facts.map((f) => f.factType)).toEqual(['validation']);
+        expect(facts.some((f) => f.factType === 'amendment_vote')).toBe(false);
     });
 
     it('does not emit an amendment vote for a partial validation without Amendments', () => {
         const { facts } = convert({ ...capturedValidation, ledger_index: '255' });
 
-        expect(facts.map((f) => f.table)).toEqual(['validation']);
-        expect(facts.some((f) => f.table === 'amendment_vote')).toBe(false);
+        expect(facts.map((f) => f.factType)).toEqual(['validation']);
+        expect(facts.some((f) => f.factType === 'amendment_vote')).toBe(false);
     });
 
     it('reports invalid server versions without dropping the base validation', () => {
@@ -96,8 +96,8 @@ describe('stream validation flag fact conversion', () => {
 
         // The invalid version is discarded but the base validation is stored, and a full pre-flag
         // validation with no Amendments still emits its empty vote set.
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'collector_event', 'amendment_vote']);
-        expect(facts.some((f) => f.table === 'validator_status')).toBe(false);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'collector_event', 'amendment_vote']);
+        expect(facts.some((f) => f.factType === 'validator_status')).toBe(false);
         // The base validation is stored, so this is an identity diagnostic keyed on the master, not
         // a stream_message_rejected.
         expect(facts[1]).toMatchObject({
@@ -125,8 +125,8 @@ describe('stream validation flag fact conversion', () => {
             }),
         });
 
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'validator_status', 'collector_event']);
-        expect(facts.some((f) => f.table === 'amendment_vote')).toBe(false);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'validator_status', 'collector_event']);
+        expect(facts.some((f) => f.factType === 'amendment_vote')).toBe(false);
         expect(facts[2]).toMatchObject({
             payload: {
                 kind: 'identity_ingestion_rejected',
@@ -137,7 +137,7 @@ describe('stream validation flag fact conversion', () => {
     });
 
     it('reports off-cadence flag signals without dropping the base validation', () => {
-        const withBallot = {
+        const withVoteSet = {
             ...capturedValidation,
             full: true,
             amendments: ['0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF'],
@@ -145,14 +145,14 @@ describe('stream validation flag fact conversion', () => {
         };
 
         // The signed blob carries a vote set and version on a non-pre-flag validation: off-cadence.
-        const { facts } = convert(withBallot, createValidationDeduper(), {
+        const { facts } = convert(withVoteSet, createValidationDeduper(), {
             verifyValidation: acceptingVerifierWith({
-                amendments: withBallot.amendments,
-                serverVersion: withBallot.server_version,
+                amendments: withVoteSet.amendments,
+                serverVersion: withVoteSet.server_version,
             }),
         });
 
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'collector_event']);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'collector_event']);
         expect(facts[1]).toMatchObject({
             payload: {
                 kind: 'identity_ingestion_rejected',
@@ -177,9 +177,9 @@ describe('stream validation flag fact conversion', () => {
             verifyValidation: acceptingVerifierWith({ serverVersion: verifiedVersion }),
         });
 
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'validator_status', 'amendment_vote']);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'validator_status', 'amendment_vote']);
         expect(facts[1]).toMatchObject({
-            table: 'validator_status',
+            factType: 'validator_status',
             payload: { version: verifiedVersion, flagLedgerIndex: 256 },
         });
     });
@@ -198,8 +198,8 @@ describe('stream validation flag fact conversion', () => {
 
         // Pre-flag full validation with no verified version: the empty vote set still lands, but no
         // validator_status fact is built from the untrusted echo.
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'amendment_vote']);
-        expect(facts.some((f) => f.table === 'validator_status')).toBe(false);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'amendment_vote']);
+        expect(facts.some((f) => f.factType === 'validator_status')).toBe(false);
     });
 
     it('does not flag off-cadence when the envelope echoes a version the verified blob omits', () => {
@@ -215,7 +215,7 @@ describe('stream validation flag fact conversion', () => {
             verifyValidation: acceptingVerifierWith({ serverVersion: null }),
         });
 
-        expect(facts.map((f) => f.table)).toEqual(['validation']);
-        expect(facts.some((f) => f.table === 'collector_event')).toBe(false);
+        expect(facts.map((f) => f.factType)).toEqual(['validation']);
+        expect(facts.some((f) => f.factType === 'collector_event')).toBe(false);
     });
 });

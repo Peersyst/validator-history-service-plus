@@ -15,7 +15,7 @@ import { SessionOpenBarrier } from './session-barrier.ts';
 import { createPostgresStreamStore, type PostgresStreamStore } from './stream.ts';
 import { assertSupportedPostgresVersion, createDb, type CreateDbOptions } from '../db.ts';
 import { createPersistFactBatch } from '../fact-persistence.ts';
-import type { ProbeRollupRuntimeState } from '../repositories/probe-rollups.ts';
+import type { ProbeRollupRuntimeState } from '../repositories/compaction/probe.ts';
 
 /** Default raw `node_probe` hot window (1 hour) when the caller does not pass one. */
 const DEFAULT_PROBE_HOT_WINDOW_MS = 3_600_000;

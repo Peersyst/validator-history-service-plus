@@ -5,7 +5,7 @@ import {
     Result,
     type ManifestObservation,
 } from '@vhs-plus/domain';
-import { IdentityIngestionEventReason, type Fact } from '@vhs-plus/facts';
+import { IdentityIngestionEventReason, queuedFact, type Fact } from '@vhs-plus/facts';
 import { decodeValidatorManifest, normalizeStreamManifest, type RawManifestMessage } from '@vhs-plus/xrpl';
 import {
     identityIngestionDiscarded,
@@ -39,7 +39,7 @@ export function manifestToFacts(raw: RawManifestMessage, ctx: ManifestFactContex
         // cache only after the writer accepts the fact, and only when the explicit evidence discriminator
         // marks it as signature-verified. Unverified relayed claims must not poison attribution.
         manifestObservation = { ...decoded.value, observedAt: ctx.arrivalTime };
-        const facts: Fact[] = [{ table: 'manifest', payload: manifestObservation }];
+        const facts: Fact[] = [queuedFact.manifest(manifestObservation)];
         const claimedMaster = raw.masterKey === null ? null : parseValidatorMasterPublicKey(raw.masterKey);
         if (
             claimedMaster !== null &&
@@ -103,5 +103,5 @@ export function manifestToFacts(raw: RawManifestMessage, ctx: ManifestFactContex
     manifestObservation = sequence.revoked
         ? { ...claim, seq: sequence.seq, signingKey: null, revoked: true }
         : { ...claim, seq: sequence.seq, signingKey, revoked: false };
-    return [{ table: 'manifest', payload: manifestObservation }];
+    return [queuedFact.manifest(manifestObservation)];
 }

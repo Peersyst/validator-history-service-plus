@@ -1,9 +1,11 @@
 import { parseLedgerIndex, Result, type NodePublicKey } from '@vhs-plus/domain';
 import {
+    FactType,
     makeStreamLedgerRejectedEvent,
     makeStreamMessageRejectedEvent,
     makeStreamValidationRejectedEvent,
-    type FactForTable,
+    queuedFact,
+    type FactForType,
 } from '@vhs-plus/facts';
 import { createStreamMessageParser, type StreamName, type XrplStreamMessage } from '@vhs-plus/xrpl';
 import type { AgreedLedgerReporter } from '../../runtime/agreed-ledger.ts';
@@ -132,14 +134,12 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                         return;
                     }
                     const facts = toFacts(node, result.message, arrivalTime);
-                    // Validation facts are the only family gated here: they land in the ledger-range
-                    // partitioned table, where an index far outside the agreed ledger index would target a
-                    // partition the observer must not create. Manifest, validator_status, and
-                    // amendment_vote facts keep their own flag-ledger and identity logic and enqueue
-                    // unconditionally.
+                    // Validation facts are the only family gated here by their relation to the agreed ledger
+                    // index. Manifest, validator status, and amendment vote facts keep their own flag-ledger
+                    // and identity logic and enqueue unconditionally.
                     let ingested = false;
                     for (const fact of facts) {
-                        if (fact.table === 'validation') {
+                        if (fact.factType === FactType.validation) {
                             if (enqueueGatedValidation(node, fact, arrivalTime)) {
                                 ingested = true;
                             }
@@ -149,7 +149,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                         // the same message throwing WriterQueueFullError must not skip the warm for a
                         // manifest fact the writer already accepted.
                         enqueueFactThenWarmCache(deps.writer, deps.signingKeys, fact);
-                        if (fact.table !== 'collector_event') {
+                        if (fact.factType !== FactType.collectorEvent) {
                             ingested = true;
                         }
                     }
@@ -256,13 +256,12 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
         // Promotion happens only on the threshold transition, so the observer timestamp cannot be
         // confused with an uncorroborated source report's arrival time.
         try {
-            deps.writer.enqueue({
-                table: 'ledger_branch',
-                payload: {
+            deps.writer.enqueue(
+                queuedFact.ledgerBranch({
                     ...conversion.close,
                     firstCorroboratedAt: quorumOutcome.firstCorroboratedAt,
-                },
-            });
+                }),
+            );
         } catch (error: unknown) {
             // Quorum crossed, but the must-not-drop fact never entered the queue. Re-arm only this
             // branch's transition so another source report can retry after backpressure clears.
@@ -297,7 +296,11 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
      * the first-arrival deduper inside the converter, so a burst of relayed copies of the same validation
      * collapses to one drop diagnostic rather than flooding the queue.
      */
-    function enqueueGatedValidation(node: NodePublicKey, fact: FactForTable<'validation'>, arrivalTime: Date): boolean {
+    function enqueueGatedValidation(
+        node: NodePublicKey,
+        fact: FactForType<typeof FactType.validation>,
+        arrivalTime: Date,
+    ): boolean {
         const ledgerIndex = fact.payload.ledgerIndex;
         const verdict = deps.ledgerQuorum.admitValidation(ledgerIndex);
         if (verdict === 'admitted') {
@@ -318,7 +321,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
     // Collector events are sample facts, and the writer's sample contract is drop-oldest under
     // pressure, never throw. The helper is not a guard: it names the call site as diagnostic
     // emission so product-fact dispatch and telemetry stay visually distinct.
-    function enqueueDiagnostic(fact: FactForTable<'collector_event'>): void {
+    function enqueueDiagnostic(fact: FactForType<typeof FactType.collectorEvent>): void {
         deps.writer.enqueue(fact);
     }
 

@@ -5,13 +5,14 @@ import {
     type NodePublicKey,
 } from '@vhs-plus/domain';
 import {
+    type FactType,
     makeStreamConnectFailedEvent,
     makeStreamDisconnectedEvent,
     makeStreamReconnectScheduledEvent,
     makeStreamSessionSupersededEvent,
     makeStreamSubscribedEvent,
     makeStreamSubscribeFailedEvent,
-    type FactForTable,
+    type FactForType,
 } from '@vhs-plus/facts';
 import type { StreamEndpointCandidate, StreamEndpointDefaults, XrplStreamClient } from '@vhs-plus/xrpl';
 import type { Component, ShutdownContext } from '../../../runtime/lifecycle.ts';
@@ -545,7 +546,7 @@ export class StreamSupervisor implements Component {
     // Collector events are sample facts, and the writer's sample contract is drop-oldest under
     // pressure, never throw. The helper is not a guard: it names the call site as diagnostic
     // emission so product-fact dispatch and telemetry stay visually distinct.
-    private enqueueDiagnostic(fact: FactForTable<'collector_event'>): void {
+    private enqueueDiagnostic(fact: FactForType<typeof FactType.collectorEvent>): void {
         this.deps.writer.enqueue(fact);
     }
 }

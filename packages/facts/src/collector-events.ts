@@ -1,8 +1,15 @@
-import { type CrawlIncompleteReason, type LedgerIndex, type NodePublicKey } from '@vhs-plus/domain';
-import type { CollectorEvent } from './collector-event.ts';
-import type { FactForTable, FactTable } from './envelope.ts';
+import type { CrawlIncompleteReason, LedgerIndex, NodePublicKey } from '@vhs-plus/domain';
+import { FactType, queuedFact, type FactForType } from './envelope.ts';
 
-export type { CollectorEvent } from './collector-event.ts';
+/** Diagnostic event a collector (or the writer itself) records so ingestion health is queryable. */
+export interface CollectorEvent {
+    readonly observedAt: Date;
+    readonly kind: string;
+    readonly subject?: string | null;
+    readonly ledgerIndex?: LedgerIndex | null;
+    readonly reason?: string | null;
+    readonly count?: number | null;
+}
 
 /**
  * Stable collector-event reasons owned by the observer and persistence layers: store conflicts,
@@ -100,7 +107,7 @@ export function validationRetentionRejection(args: {
  * eligible for the same memory fuse it reports on. `reason` stays groupable, while `count` carries
  * the dropped fact total for SQL aggregation.
  */
-export function makeBackpressureEvent(args: { observedAt: Date; dropped: number }): FactForTable<'collector_event'> {
+export function makeBackpressureEvent(args: { observedAt: Date; dropped: number }): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind: 'writer_backpressure',
@@ -111,20 +118,20 @@ export function makeBackpressureEvent(args: { observedAt: Date; dropped: number 
 }
 
 /**
- * Build the diagnostic fact the writer emits when a table's flush has failed enough consecutive times
+ * Build the diagnostic fact the writer emits when a fact type's flush has failed enough consecutive times
  * to be operationally stalled. Emitted once per streak escalation, not per failed flush. `subject` carries
- * the affected table and `count` carries the consecutive-failure streak for SQL aggregation. It stays
+ * the affected fact type and `count` carries the consecutive-failure streak for SQL aggregation. It stays
  * `sample`-shaped like the other writer diagnostics: best-effort telemetry, not product history.
  */
 export function makeWriterFlushStalledEvent(args: {
     observedAt: Date;
-    table: FactTable;
+    factType: FactType;
     consecutiveFailures: number;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind: 'writer_flush_stalled',
-        subject: args.table,
+        subject: args.factType,
         count: args.consecutiveFailures,
     });
 }
@@ -134,7 +141,7 @@ export function makeUnlRefreshSucceededEvent(args: {
     readonly observedAt: Date;
     readonly subject: string;
     readonly count: number;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return refreshSucceededEvent('unl_refresh_succeeded', args);
 }
 
@@ -144,7 +151,7 @@ export function makeNegativeUnlRefreshSucceededEvent(args: {
     readonly subject: string;
     readonly ledgerIndex: LedgerIndex;
     readonly count: number;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind: 'negative_unl_refresh_succeeded',
@@ -160,7 +167,7 @@ export function makeAmendmentRefreshSucceededEvent(args: {
     readonly observedAt: Date;
     readonly subject: string;
     readonly count: number;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return refreshSucceededEvent('amendment_refresh_succeeded', args);
 }
 
@@ -178,7 +185,7 @@ export function makeNegativeUnlReadRejectedEvent(args: {
     readonly reason: NegativeUnlReadRejectedReason;
     readonly ledgerIndex?: LedgerIndex | null;
     readonly count?: number | null;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind: 'negative_unl_read_rejected',
@@ -199,7 +206,7 @@ export function makeAmendmentRefreshRejectedEvent(args: {
     readonly subject: string | null;
     readonly reason: AmendmentRefreshRejectedReason;
     readonly count?: number | null;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return refreshRejectedEvent('amendment_refresh_rejected', args);
 }
 
@@ -214,7 +221,7 @@ export function makeGeoRefreshRejectedEvent(args: {
     readonly subject: string | null;
     readonly reason: GeoRefreshRejectedReason;
     readonly count?: number | null;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return refreshRejectedEvent('geo_refresh_rejected', args);
 }
 
@@ -229,7 +236,7 @@ export function makeProbeRejectedEvent(args: {
     readonly observedAt: Date;
     readonly subject: string | null;
     readonly reason: ProbeRejectedReason;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind: 'probe_rejected',
@@ -265,7 +272,7 @@ export function makeIdentityIngestionRejectedEvent(args: {
     readonly observedAt: Date;
     readonly subject: string;
     readonly reason: string;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact(identityIngestionRejection(args));
 }
 
@@ -274,7 +281,7 @@ export function makeCrawlIncompleteEvent(args: {
     readonly observedAt: Date;
     readonly reason: CrawlIncompleteReason;
     readonly failedFetches: number;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind: 'crawl_incomplete',
@@ -293,7 +300,7 @@ export function makeStreamConnectFailedEvent(args: {
     readonly nodePublicKey: NodePublicKey;
     readonly reason: string;
     readonly attemptedUrls: number;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return streamEvent('stream_connect_failed', args.observedAt, {
         subject: args.nodePublicKey,
         reason: args.reason,
@@ -307,7 +314,7 @@ export function makeStreamSubscribeFailedEvent(args: {
     readonly nodePublicKey: NodePublicKey;
     readonly reason: string;
     readonly attemptedUrls: number;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return streamEvent('stream_subscribe_failed', args.observedAt, {
         subject: args.nodePublicKey,
         reason: args.reason,
@@ -320,7 +327,7 @@ export function makeStreamDisconnectedEvent(args: {
     readonly observedAt: Date;
     readonly nodePublicKey: NodePublicKey;
     readonly reason: string;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return streamEvent('stream_disconnected', args.observedAt, {
         subject: args.nodePublicKey,
         reason: args.reason,
@@ -332,7 +339,7 @@ export function makeStreamReconnectScheduledEvent(args: {
     readonly observedAt: Date;
     readonly nodePublicKey: NodePublicKey;
     readonly retryCount: number;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return streamEvent('stream_reconnect_scheduled', args.observedAt, {
         subject: args.nodePublicKey,
         count: args.retryCount,
@@ -343,7 +350,7 @@ export function makeStreamReconnectScheduledEvent(args: {
 export function makeStreamSubscribedEvent(args: {
     readonly observedAt: Date;
     readonly nodePublicKey: NodePublicKey;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return streamEvent('stream_subscribed', args.observedAt, { subject: args.nodePublicKey });
 }
 
@@ -351,7 +358,7 @@ export function makeStreamSubscribedEvent(args: {
 export function makeStreamSessionSupersededEvent(args: {
     readonly observedAt: Date;
     readonly nodePublicKey: NodePublicKey;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return streamEvent('stream_session_superseded', args.observedAt, {
         subject: args.nodePublicKey,
         reason: 'superseded',
@@ -363,7 +370,7 @@ export function makeStreamMessageRejectedEvent(args: {
     readonly observedAt: Date;
     readonly streamType: string | null;
     readonly reason: string;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return streamEvent('stream_message_rejected', args.observedAt, {
         subject: args.streamType ?? 'unknown',
         reason: args.reason,
@@ -382,7 +389,7 @@ export function makeStreamLedgerRejectedEvent(args: {
     readonly nodePublicKey: NodePublicKey;
     readonly reason: string;
     readonly ledgerIndex: LedgerIndex | null;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind: 'stream_ledger_rejected',
@@ -404,7 +411,7 @@ export function makeStreamValidationRejectedEvent(args: {
     readonly nodePublicKey: NodePublicKey;
     readonly reason: string;
     readonly ledgerIndex: LedgerIndex | null;
-}): FactForTable<'collector_event'> {
+}): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind: 'stream_validation_rejected',
@@ -419,18 +426,18 @@ function streamEvent(
     kind: string,
     observedAt: Date,
     fields: Pick<CollectorEvent, 'subject' | 'reason' | 'count'>,
-): FactForTable<'collector_event'> {
+): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({ observedAt, kind, ...fields });
 }
 
-function collectorEventFact(payload: CollectorEvent): FactForTable<'collector_event'> {
-    return { table: 'collector_event', payload };
+function collectorEventFact(payload: CollectorEvent): FactForType<typeof FactType.collectorEvent> {
+    return queuedFact.collectorEvent(payload);
 }
 
 function refreshSucceededEvent(
     kind: string,
     args: { readonly observedAt: Date; readonly subject: string; readonly count: number },
-): FactForTable<'collector_event'> {
+): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind,
@@ -449,7 +456,7 @@ function refreshRejectedEvent(
         readonly reason: string;
         readonly count?: number | null;
     },
-): FactForTable<'collector_event'> {
+): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind,

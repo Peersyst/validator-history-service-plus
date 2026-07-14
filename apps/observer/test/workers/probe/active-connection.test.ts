@@ -92,7 +92,7 @@ function makeConnection(overrides: ConnectionOverrides = {}) {
 }
 
 const probeFacts = (facts: readonly Fact[]) =>
-    facts.filter((fact): fact is Extract<Fact, { table: 'node_probe' }> => fact.table === 'node_probe');
+    facts.filter((fact): fact is Extract<Fact, { factType: 'node_probe' }> => fact.factType === 'node_probe');
 
 describe('ActiveProbeConnection', () => {
     beforeEach(() => {

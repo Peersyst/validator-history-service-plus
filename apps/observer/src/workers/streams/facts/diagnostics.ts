@@ -1,9 +1,10 @@
 import { validatorMasterPublicKeyToString, type ValidatorMasterPublicKey } from '@vhs-plus/domain';
 import {
+    type FactType,
     makeIdentityIngestionRejectedEvent,
     makeStreamMessageRejectedEvent,
     type Fact,
-    type FactForTable,
+    type FactForType,
 } from '@vhs-plus/facts';
 import type { Logger } from '../../../runtime/logger.ts';
 
@@ -25,7 +26,11 @@ export function networkMismatched(actual: number | null, expected: number | null
     return actual !== null && expected !== null && actual !== expected;
 }
 
-export function reject(ctx: RejectionContext, streamType: string, reason: string): FactForTable<'collector_event'> {
+export function reject(
+    ctx: RejectionContext,
+    streamType: string,
+    reason: string,
+): FactForType<typeof FactType.collectorEvent> {
     const message = 'stream message rejected by fact converter';
     if (ctx.logRejection === undefined) {
         ctx.logger.warn({ module: 'streams', data: { streamType, reason } }, message);

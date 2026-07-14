@@ -1,9 +1,10 @@
 import { sql } from 'drizzle-orm';
-import type { Db } from '../db.ts';
-import { distinctCount, isLockTimeoutError } from './compaction-helpers.ts';
-import { DAY_BUCKET_SECONDS, HOUR_BUCKET_SECONDS, loadPartitionLayout } from './partitions.ts';
-import { probePartitionStart, retainedRawLowerBound } from '../probe-partitioning.ts';
-import { probeResultRollupColumnByResult, probeResults } from '../schema/nodes.ts';
+import type { Db } from '../../db.ts';
+import { probePartitionStart, retainedRawLowerBound } from '../../probe-partitioning.ts';
+import { probeResultRollupColumnByResult, probeResults } from '../../schema/nodes.ts';
+import { isLockTimeoutError } from './lock-timeout.ts';
+import { distinctCount } from './rollup-count.ts';
+import { DAY_BUCKET_SECONDS, HOUR_BUCKET_SECONDS, loadPartitionLayout } from '../partitions.ts';
 
 // Row and operation types
 //
@@ -355,10 +356,11 @@ async function dropExpiredProbePartitions(
  */
 function probePartitionStartFromBound(bound: string): Date {
     const match = /FROM \('([^']+)'\)/.exec(bound);
-    if (match === null) {
+    const timestampLiteral = match?.[1];
+    if (timestampLiteral === undefined) {
         throw new Error(`unparseable node_probe partition bound: ${bound}`);
     }
-    return parseTimestampBound(match[1]!);
+    return parseTimestampBound(timestampLiteral);
 }
 
 /** Parse a Postgres timestamptz partition-bound literal like `2026-07-07 13:00:00+00` into a Date. */

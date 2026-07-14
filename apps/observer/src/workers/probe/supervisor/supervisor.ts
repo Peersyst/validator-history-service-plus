@@ -1,5 +1,5 @@
 import { Result, nodePublicKeyToString, type NodePublicKey } from '@vhs-plus/domain';
-import { makeProbeRejectedEvent, ProbeRejectedReason, type FactForTable } from '@vhs-plus/facts';
+import { type FactType, makeProbeRejectedEvent, ProbeRejectedReason, type FactForType } from '@vhs-plus/facts';
 import type { XrplPeerProbeClient, XrplPeerProbeConnectOutcome } from '@vhs-plus/xrpl';
 import { safeErrorTag } from '../../../runtime/error-tag.ts';
 import type { Component, ShutdownContext } from '../../../runtime/lifecycle.ts';
@@ -366,7 +366,7 @@ export class ProbeSupervisor implements Component {
     }
 
     // Diagnostics are sample-shaped collector events: drop-oldest under writer backpressure, never throw.
-    private enqueueDiagnostic(fact: FactForTable<'collector_event'>): void {
+    private enqueueDiagnostic(fact: FactForType<typeof FactType.collectorEvent>): void {
         this.deps.writer.enqueue(fact);
     }
 }

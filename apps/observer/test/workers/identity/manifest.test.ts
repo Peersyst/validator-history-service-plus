@@ -324,7 +324,7 @@ describe('ManifestBackfillQueue', () => {
 
         expect(facts).toHaveLength(1);
         expect(facts[0]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: { masterKey: masterKeyValue, signingKey: signingKeyValue },
         });
         expect(cache.resolve(unresolvedSigningKey)?.masterKey).toBe(masterKeyValue);
@@ -541,7 +541,7 @@ describe('ManifestBackfillQueue', () => {
                     enqueueCalls++;
                     if (enqueueCalls === 1) {
                         throw new WriterQueueFullError({
-                            table: fact.table,
+                            factType: fact.factType,
                             shape: 'changelog',
                             queuedFacts: 10,
                             maxBufferedFacts: 10,

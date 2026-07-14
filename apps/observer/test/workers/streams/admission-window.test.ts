@@ -85,7 +85,7 @@ function converterAdmits(ledgerIndex: number, agreedLedgerIndex: number, validat
         manifestBackfill: acceptingBackfill,
         verifyValidation: acceptingVerifier,
     });
-    return facts.some((fact) => fact.table === 'validation');
+    return facts.some((fact) => fact.factType === 'validation');
 }
 
 // Admission per the real partition-protection gate. One report pins the agreed index (k = 1).

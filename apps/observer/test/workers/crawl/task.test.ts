@@ -360,10 +360,10 @@ describe('createCrawlTask', () => {
         await task.run(ctx);
 
         expect(r.calls).toEqual(['start', 'end:timeout']);
-        const events = r.facts.filter((f) => f.table === 'collector_event');
+        const events = r.facts.filter((f) => f.factType === 'collector_event');
         expect(events).toHaveLength(1);
         expect(events[0]).toMatchObject({
-            table: 'collector_event',
+            factType: 'collector_event',
             payload: { kind: 'crawl_incomplete', reason: 'timeout' },
         });
     });

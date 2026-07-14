@@ -7,7 +7,7 @@ import {
     parseValidatorMasterPublicKey,
     Result,
 } from '@vhs-plus/domain';
-import type { Fact, FactBatch, FactForTable, PersistFactBatch } from '@vhs-plus/facts';
+import type { Fact, FactBatch, FactForType, PersistFactBatch } from '@vhs-plus/facts';
 import type { ErrorLogFields, LogFields, Logger } from '../../src/runtime/logger.ts';
 import { Writer, WriterDrainError, WriterNotAcceptingError, WriterQueueFullError } from '../../src/writer/writer.ts';
 import { silentLogger } from '../support/logger.ts';
@@ -55,36 +55,36 @@ const validatorMasterKey = (() => {
 })();
 
 type RecordedCall = {
-    readonly [Table in Fact['table']]: { readonly table: Table; readonly facts: FactForTable<Table>[] };
-}[Fact['table']];
+    readonly [Table in Fact['factType']]: { readonly factType: Table; readonly facts: FactForType<Table>[] };
+}[Fact['factType']];
 
-type RecordedCallFor<Table extends Fact['table']> = Extract<RecordedCall, { readonly table: Table }>;
+type RecordedCallFor<Table extends Fact['factType']> = Extract<RecordedCall, { readonly factType: Table }>;
 
 function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
-    switch (batch.table) {
+    switch (batch.factType) {
         case 'ledger_branch':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'validation':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'collector_event':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'manifest':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'validator_status':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'amendment_vote':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'node_probe':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'observer_status':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         default: {
             const unhandledBatch: never = batch;
@@ -93,23 +93,23 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
     }
 }
 
-function findCall<Table extends Fact['table']>(
+function findCall<Type extends Fact['factType']>(
     calls: readonly RecordedCall[],
-    table: Table,
-): RecordedCallFor<Table> | undefined {
-    return calls.find((call): call is RecordedCallFor<Table> => call.table === table);
+    factType: Type,
+): RecordedCallFor<Type> | undefined {
+    return calls.find((call): call is RecordedCallFor<Type> => call.factType === factType);
 }
 
 // Records every (table, facts) the writer hands to persistence, optionally failing one table.
-function recordingPersistFactBatch(failTable?: Fact['table']): {
+function recordingPersistFactBatch(failTable?: Fact['factType']): {
     persistFactBatch: PersistFactBatch;
     calls: RecordedCall[];
 } {
     const calls: RecordedCall[] = [];
     const persistFactBatch: PersistFactBatch = async (batch) => {
         recordBatch(calls, batch);
-        if (batch.table === failTable) {
-            throw new Error(`persist failed for ${batch.table}`);
+        if (batch.factType === failTable) {
+            throw new Error(`persist failed for ${batch.factType}`);
         }
     };
     return { persistFactBatch, calls };
@@ -135,8 +135,8 @@ function recordingLogger(): { logger: Logger; logs: CapturedLog[]; errorCount: (
     };
 }
 
-const ledgerBranchFact = (id: number): FactForTable<'ledger_branch'> => ({
-    table: 'ledger_branch',
+const ledgerBranchFact = (id: number): FactForType<'ledger_branch'> => ({
+    factType: 'ledger_branch',
     payload: {
         ledgerIndex: ledgerIndex(id),
         closeTime: observedAt,
@@ -146,8 +146,8 @@ const ledgerBranchFact = (id: number): FactForTable<'ledger_branch'> => ({
     },
 });
 
-const validationFact = (id: number): FactForTable<'validation'> => ({
-    table: 'validation',
+const validationFact = (id: number): FactForType<'validation'> => ({
+    factType: 'validation',
     payload: {
         validatorMasterKey,
         ledgerIndex: ledgerIndex(id),
@@ -158,9 +158,9 @@ const validationFact = (id: number): FactForTable<'validation'> => ({
     },
 });
 
-// Manifest is a changelog table in shapeByTable, so these facts exercise the never-drop path.
-const manifestFact = (seq: number): FactForTable<'manifest'> => ({
-    table: 'manifest',
+// Manifest is a changelog table in shapeByFactType, so these facts exercise the never-drop path.
+const manifestFact = (seq: number): FactForType<'manifest'> => ({
+    factType: 'manifest',
     payload: {
         evidence: 'claim',
         masterKey: validatorMasterKey,
@@ -294,7 +294,7 @@ describe('writer', () => {
         await writer.flush();
 
         const event = findCall(calls, 'collector_event')?.facts[0];
-        if (event?.table !== 'collector_event') {
+        if (event?.factType !== 'collector_event') {
             throw new Error('expected a collector_event fact');
         }
         expect(event.payload.kind).toBe('writer_backpressure');
@@ -323,7 +323,7 @@ describe('writer', () => {
         await writer.flush();
 
         const eventCalls = calls.filter(
-            (call): call is RecordedCallFor<'collector_event'> => call.table === 'collector_event',
+            (call): call is RecordedCallFor<'collector_event'> => call.factType === 'collector_event',
         );
         expect(eventCalls).toHaveLength(2);
         expect(eventCalls.map((c) => c.facts.length)).toEqual([1, 1]);
@@ -349,7 +349,7 @@ describe('writer', () => {
         const manifests = findCall(calls, 'manifest')?.facts.map((f) => f.payload.seq);
         expect(manifests).toEqual([1, 2]);
         expect(errorCount()).toBe(1);
-        expect(calls.some((c) => c.table === 'collector_event')).toBe(false);
+        expect(calls.some((c) => c.factType === 'collector_event')).toBe(false);
     });
 
     it('drains remaining facts on stop', async () => {
@@ -420,7 +420,7 @@ describe('writer', () => {
 
         expect(attempts).toBe(6);
         expect(calls).toHaveLength(6);
-        expect(calls.every((call) => call.table === 'ledger_branch' && call.facts.length === 1)).toBe(true);
+        expect(calls.every((call) => call.factType === 'ledger_branch' && call.facts.length === 1)).toBe(true);
     });
 
     it('reports the retained fact count when cancellation follows shutdown stall escalation', async () => {
@@ -503,7 +503,7 @@ describe('writer', () => {
                     first = false;
                     await gate;
                 }
-                if (batch.table === 'ledger_branch') {
+                if (batch.factType === 'ledger_branch') {
                     persisted.push(...batch.facts.map((fact) => Number(fact.payload.ledgerIndex)));
                 }
             },
@@ -544,7 +544,7 @@ describe('writer', () => {
         await writer.flush();
 
         expect(errorCount()).toBe(1);
-        expect(calls.some((c) => c.table === 'ledger_branch')).toBe(true);
+        expect(calls.some((c) => c.factType === 'ledger_branch')).toBe(true);
     });
 
     it('retries failed batches on a later flush', async () => {
@@ -553,7 +553,7 @@ describe('writer', () => {
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
             recordBatch(calls, batch);
-            if (batch.table === 'validation' && failValidation) {
+            if (batch.factType === 'validation' && failValidation) {
                 failValidation = false;
                 throw new Error('persist failed for validation');
             }
@@ -572,9 +572,9 @@ describe('writer', () => {
         await writer.flush();
 
         expect(errorCount()).toBe(1);
-        expect(calls.map((c) => c.table)).toEqual(['validation', 'ledger_branch', 'validation']);
+        expect(calls.map((c) => c.factType)).toEqual(['validation', 'ledger_branch', 'validation']);
         const retried = calls[2];
-        if (retried?.table !== 'validation') {
+        if (retried?.factType !== 'validation') {
             throw new Error('expected retried validation facts');
         }
         expect(retried.facts.map((f) => f.payload.ledgerIndex)).toEqual([1]);
@@ -608,7 +608,7 @@ describe('writer', () => {
                 level: 'error',
                 message: 'writer flush failed',
                 fields: expect.objectContaining({
-                    data: expect.objectContaining({ table: 'validation', errorTag: 'PostgresUnavailable' }),
+                    data: expect.objectContaining({ factType: 'validation', errorTag: 'PostgresUnavailable' }),
                 }),
             }),
         );
@@ -622,7 +622,7 @@ describe('writer', () => {
                 fields: {
                     module: 'writer',
                     data: {
-                        table: 'validation',
+                        factType: 'validation',
                         count: 1,
                         errorTag: 'PostgresUnavailable',
                         failures: 3,
@@ -659,7 +659,7 @@ describe('writer', () => {
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
             recordBatch(calls, batch);
-            if (batch.table === 'manifest') {
+            if (batch.factType === 'manifest') {
                 if (firstManifest) {
                     firstManifest = false;
                     await gate;
@@ -689,7 +689,7 @@ describe('writer', () => {
         await writer.flush();
 
         const backpressure = findCall(calls, 'collector_event')?.facts[0];
-        if (backpressure?.table !== 'collector_event') {
+        if (backpressure?.factType !== 'collector_event') {
             throw new Error('expected a backpressure collector_event fact');
         }
         expect(backpressure.payload.kind).toBe('writer_backpressure');
@@ -701,7 +701,7 @@ describe('writer', () => {
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
             recordBatch(calls, batch);
-            if (batch.table === 'validation' && validationShouldFail) {
+            if (batch.factType === 'validation' && validationShouldFail) {
                 throw new Error('persist failed for validation');
             }
         };
@@ -716,7 +716,7 @@ describe('writer', () => {
 
         const stalledEvents = () =>
             calls
-                .filter((c): c is RecordedCallFor<'collector_event'> => c.table === 'collector_event')
+                .filter((c): c is RecordedCallFor<'collector_event'> => c.factType === 'collector_event')
                 .flatMap((c) => c.facts)
                 .filter((f) => f.payload.kind === 'writer_flush_stalled');
 
@@ -753,7 +753,7 @@ describe('writer', () => {
         let failValidation = true;
         const validationBatchSizes: number[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
-            if (batch.table !== 'validation') {
+            if (batch.factType !== 'validation') {
                 return;
             }
             validationBatchSizes.push(batch.facts.length);
@@ -803,7 +803,7 @@ describe('writer', () => {
             await writer.flush();
         }
 
-        const validationCalls = calls.filter((c): c is RecordedCallFor<'validation'> => c.table === 'validation');
+        const validationCalls = calls.filter((c): c is RecordedCallFor<'validation'> => c.factType === 'validation');
         // Every persisted chunk respects the batchSize bound.
         expect(validationCalls.every((c) => c.facts.length <= 2)).toBe(true);
         // At least one chunk carries more than one fact, proving real chunking rather than one-fact-at-a-time.
@@ -816,7 +816,7 @@ describe('writer', () => {
         let failSecondChunk = true;
         const validationChunks: number[][] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
-            if (batch.table !== 'validation') {
+            if (batch.factType !== 'validation') {
                 return;
             }
             const ids = batch.facts.map((f) => Number(f.payload.ledgerIndex));
@@ -856,11 +856,11 @@ describe('writer', () => {
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
             recordBatch(calls, batch);
-            if (batch.table === 'validation' && gated) {
+            if (batch.factType === 'validation' && gated) {
                 gated = false;
                 await gate; // pin the first auto-flush so all four facts land in one requeued group
             }
-            if (batch.table === 'validation' && failValidation) {
+            if (batch.factType === 'validation' && failValidation) {
                 throw new Error('persist failed for validation');
             }
         };
@@ -875,7 +875,7 @@ describe('writer', () => {
 
         const stalledEvents = () =>
             calls
-                .filter((c): c is RecordedCallFor<'collector_event'> => c.table === 'collector_event')
+                .filter((c): c is RecordedCallFor<'collector_event'> => c.factType === 'collector_event')
                 .flatMap((c) => c.facts)
                 .filter((f) => f.payload.kind === 'writer_flush_stalled');
 
@@ -923,11 +923,11 @@ describe('writer', () => {
         } => {
             const recorded: RecordedCall[] = [];
             const fn: PersistFactBatch = async (batch) => {
-                if (batch.table === 'validation' && gated) {
+                if (batch.factType === 'validation' && gated) {
                     gated = false;
                     await gate; // hold the in-flight flush so the meanwhile-enqueued batch is present at requeue
                 }
-                if (batch.table === 'validation' && failValidation) {
+                if (batch.factType === 'validation' && failValidation) {
                     throw new Error('persist failed for validation');
                 }
                 recordBatch(recorded, batch); // record only committed batches, so calls reflect what survived
@@ -965,14 +965,14 @@ describe('writer', () => {
         await writer.flush();
 
         const backpressure = calls
-            .filter((c): c is RecordedCallFor<'collector_event'> => c.table === 'collector_event')
+            .filter((c): c is RecordedCallFor<'collector_event'> => c.factType === 'collector_event')
             .flatMap((c) => c.facts)
             .find((f) => f.payload.kind === 'writer_backpressure');
         // Exactly the 1000 overflow facts were dropped, all oldest samples.
         expect(backpressure?.payload.count).toBe(cap);
 
         const persistedValidations = calls
-            .filter((c): c is RecordedCallFor<'validation'> => c.table === 'validation')
+            .filter((c): c is RecordedCallFor<'validation'> => c.factType === 'validation')
             .flatMap((c) => c.facts.map((f) => Number(f.payload.ledgerIndex)));
         // The 1000 oldest samples (indices 1..1000) were dropped. The newer batch survives.
         expect(persistedValidations).not.toContain(1);
@@ -981,7 +981,7 @@ describe('writer', () => {
         expect(persistedValidations.length).toBe(cap - 5);
 
         const persistedManifests = calls
-            .filter((c): c is RecordedCallFor<'manifest'> => c.table === 'manifest')
+            .filter((c): c is RecordedCallFor<'manifest'> => c.factType === 'manifest')
             .flatMap((c) => c.facts.map((f) => f.payload.seq));
         // Every changelog fact is preserved through compaction.
         expect(persistedManifests).toEqual([1, 2, 3, 4, 5]);
@@ -995,7 +995,7 @@ describe('writer', () => {
         let gated = true;
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
-            if (batch.table === 'validation' && gated) {
+            if (batch.factType === 'validation' && gated) {
                 gated = false;
                 await gate; // pin the first drain in flight so concurrent flush() calls must coalesce
             }
@@ -1024,7 +1024,7 @@ describe('writer', () => {
 
         const persistedIndices = () =>
             calls
-                .filter((c): c is RecordedCallFor<'validation'> => c.table === 'validation')
+                .filter((c): c is RecordedCallFor<'validation'> => c.factType === 'validation')
                 .flatMap((c) => c.facts.map((f) => f.payload.ledgerIndex));
 
         // Coalescing means fact 1 was persisted exactly once. Fact 2 was not part of that drain.

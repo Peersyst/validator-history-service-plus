@@ -708,7 +708,7 @@ describeDb('schema constraints', () => {
         const amendmentId = 'A'.repeat(64);
         await h.db.insert(validator).values({ masterKey: 'V8B', firstSeen: new Date() }).onConflictDoNothing();
         await h.db.insert(amendment).values({ amendmentId }).onConflictDoNothing();
-        // An entry with no parent ballot header violates the composite foreign key.
+        // An entry with no parent vote set header violates the composite foreign key.
         await expectRejectsWithCode(
             h.db.insert(amendmentVoteEntry).values({ validatorMasterKey: 'V8B', flagLedgerIndex: 100, amendmentId }),
             '23503', // foreign_key_violation (no parent amendment_vote header)

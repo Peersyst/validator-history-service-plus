@@ -147,10 +147,10 @@ async function flush(): Promise<void> {
 }
 
 const probeFacts = (facts: readonly Fact[]) =>
-    facts.filter((f): f is Extract<Fact, { table: 'node_probe' }> => f.table === 'node_probe');
+    facts.filter((f): f is Extract<Fact, { factType: 'node_probe' }> => f.factType === 'node_probe');
 const eventReasons = (facts: readonly Fact[]) =>
     facts
-        .filter((f): f is Extract<Fact, { table: 'collector_event' }> => f.table === 'collector_event')
+        .filter((f): f is Extract<Fact, { factType: 'collector_event' }> => f.factType === 'collector_event')
         .map((f) => String(f.payload.reason));
 
 describe('ProbeSupervisor', () => {

@@ -35,7 +35,7 @@ describe('stream manifest fact conversion', () => {
 
         expect(facts).toHaveLength(1);
         expect(facts[0]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: {
                 masterKey: signedManifestFixture.masterKey,
                 seq: 1,
@@ -59,7 +59,7 @@ describe('stream manifest fact conversion', () => {
 
         expect(facts).toEqual([
             expect.objectContaining({
-                table: 'manifest',
+                factType: 'manifest',
                 payload: expect.objectContaining({
                     evidence: 'verified',
                     seq: 0xffffffff,
@@ -79,7 +79,7 @@ describe('stream manifest fact conversion', () => {
 
         expect(facts).toEqual([
             expect.objectContaining({
-                table: 'manifest',
+                factType: 'manifest',
                 payload: expect.objectContaining({
                     evidence: 'verified',
                     masterKey: signedManifestFixture.masterKey,
@@ -103,7 +103,7 @@ describe('stream manifest fact conversion', () => {
 
         expect(facts).toEqual([
             expect.objectContaining({
-                table: 'manifest',
+                factType: 'manifest',
                 payload: expect.objectContaining({
                     evidence: 'verified',
                     masterKey: signedManifestFixture.masterKey,
@@ -122,7 +122,7 @@ describe('stream manifest fact conversion', () => {
 
         expect(facts).toEqual([
             expect.objectContaining({
-                table: 'collector_event',
+                factType: 'collector_event',
                 payload: expect.objectContaining({
                     kind: 'stream_message_rejected',
                     subject: 'manifestReceived',
@@ -142,7 +142,7 @@ describe('stream manifest fact conversion', () => {
             createValidationDeduper(),
         );
 
-        expect(facts.map((fact) => fact.table)).toEqual(['manifest', 'collector_event']);
+        expect(facts.map((fact) => fact.factType)).toEqual(['manifest', 'collector_event']);
         expect(facts[1]).toMatchObject({
             payload: {
                 kind: 'identity_ingestion_rejected',
@@ -172,7 +172,7 @@ describe('stream manifest fact conversion', () => {
 
         expect(facts).toEqual([
             expect.objectContaining({
-                table: 'collector_event',
+                factType: 'collector_event',
                 payload: expect.objectContaining({
                     kind: 'stream_message_rejected',
                     subject: 'manifestReceived',
@@ -207,13 +207,13 @@ describe('stream manifest fact conversion', () => {
 
         // The manifest is stored under the VERIFIED master, and the divergent wire claim only feeds a
         // low-severity mismatch diagnostic keyed on the claimed master.
-        expect(facts.map((f) => f.table)).toEqual(['manifest', 'collector_event']);
+        expect(facts.map((f) => f.factType)).toEqual(['manifest', 'collector_event']);
         expect(facts[0]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
         });
         expect(facts[1]).toMatchObject({
-            table: 'collector_event',
+            factType: 'collector_event',
             payload: identityRejectionPayload({
                 observedAt: arrivalTime,
                 subject: documentedShapeManifest.master_key,
@@ -237,7 +237,7 @@ describe('stream manifest fact conversion', () => {
 
         expect(facts).toHaveLength(1);
         expect(facts[0]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: {
                 masterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
                 seq: 2,
@@ -260,7 +260,7 @@ describe('stream manifest fact conversion', () => {
         const { facts } = convert(revocation);
 
         expect(facts[0]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: { seq: 4294967295, signingKey: null, revoked: true },
         });
     });
@@ -271,7 +271,7 @@ describe('stream manifest fact conversion', () => {
         const { facts, warns } = convert(missingSigningKey);
 
         expect(facts[0]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: { evidence: 'claim', seq: 3, signingKey: null, revoked: false },
         });
         expect(warns).toHaveLength(0);

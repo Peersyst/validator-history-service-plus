@@ -28,10 +28,10 @@ describe('stream validation identity fact conversion', () => {
         const first = convert(validationWithoutManifest, deduper);
         const second = convert(validationWithManifest, deduper);
 
-        expect(first.facts.map((f) => f.table)).toEqual(['validation']);
-        expect(second.facts.map((f) => f.table)).toEqual(['manifest']);
+        expect(first.facts.map((f) => f.factType)).toEqual(['validation']);
+        expect(second.facts.map((f) => f.factType)).toEqual(['manifest']);
         expect(second.facts[0]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: {
                 masterKey: signedManifestFixture.masterKey,
                 seq: 1,
@@ -71,9 +71,9 @@ describe('stream validation identity fact conversion', () => {
 
         // Only the validation fact: no manifest fact and no reject diagnostic, so the tampered blob was
         // never decoded or verified.
-        expect(facts.map((f) => f.table)).toEqual(['validation']);
+        expect(facts.map((f) => f.factType)).toEqual(['validation']);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: signedManifestFixture.masterKey },
         });
         expect(warns).toEqual([]);
@@ -103,13 +103,13 @@ describe('stream validation identity fact conversion', () => {
 
         const { facts, warns } = convert(rotation, createValidationDeduper(), { signingKeys });
 
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'manifest']);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'manifest']);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: signedManifestFixture.masterKey },
         });
         expect(facts[1]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: {
                 masterKey: signedManifestFixture.masterKey,
                 signingKey: signedManifestFixture.signingKey,
@@ -135,9 +135,9 @@ describe('stream validation identity fact conversion', () => {
             manifestBackfill,
         });
 
-        expect(facts.map((fact) => fact.table)).toEqual(['validation']);
+        expect(facts.map((fact) => fact.factType)).toEqual(['validation']);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: capturedValidation.validation_public_key },
         });
         expect(enqueued).toEqual([]);
@@ -159,9 +159,9 @@ describe('stream validation identity fact conversion', () => {
             manifestBackfill,
         });
 
-        expect(facts.map((f) => f.table)).toEqual(['validation']);
+        expect(facts.map((f) => f.factType)).toEqual(['validation']);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: capturedValidation.validation_public_key },
         });
         expect(enqueued).toEqual([]);
@@ -192,7 +192,7 @@ describe('stream validation identity fact conversion', () => {
 
         expect(first.facts).toEqual([
             expect.objectContaining({
-                table: 'collector_event',
+                factType: 'collector_event',
                 payload: expect.objectContaining({
                     kind: 'stream_message_rejected',
                     subject: 'validationReceived',
@@ -214,7 +214,7 @@ describe('stream validation identity fact conversion', () => {
             },
         ]);
         const second = convert(withDerivedFacts, deduper, { signingKeys, manifestBackfill, verifyValidation });
-        expect(second.facts.map((fact) => fact.table)).toEqual(['validation', 'validator_status', 'amendment_vote']);
+        expect(second.facts.map((fact) => fact.factType)).toEqual(['validation', 'validator_status', 'amendment_vote']);
     });
 
     it('emits one unresolved-key diagnostic per new manifest-backfill attempt window', () => {
@@ -233,7 +233,7 @@ describe('stream validation identity fact conversion', () => {
 
         expect(first.facts).toEqual([
             expect.objectContaining({
-                table: 'collector_event',
+                factType: 'collector_event',
                 payload: expect.objectContaining({
                     kind: 'stream_message_rejected',
                     subject: 'validationReceived',
@@ -265,13 +265,13 @@ describe('stream validation identity fact conversion', () => {
 
         const { facts, warns } = convert(withoutMasterKey, createValidationDeduper(), { manifestBackfill });
 
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'manifest']);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'manifest']);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: signedManifestFixture.masterKey },
         });
         expect(facts[1]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: {
                 masterKey: signedManifestFixture.masterKey,
                 seq: 1,
@@ -307,13 +307,13 @@ describe('stream validation identity fact conversion', () => {
             manifestBackfill,
         });
 
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'manifest']);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'manifest']);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: capturedValidation.validation_public_key },
         });
         expect(facts[1]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
         });
         expect(enqueued).toEqual([]);
@@ -340,17 +340,17 @@ describe('stream validation identity fact conversion', () => {
 
         // The verified manifest outranks the wire claim: attribution uses the blob's master (M1),
         // while the conflicting claim (M2) only feeds the mismatch diagnostic.
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'manifest', 'collector_event']);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'manifest', 'collector_event']);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: signedManifestFixture.masterKey },
         });
         expect(facts[1]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
         });
         expect(facts[2]).toMatchObject({
-            table: 'collector_event',
+            factType: 'collector_event',
             payload: identityRejectionPayload({
                 observedAt: arrivalTime,
                 subject: conflictingMasterKey,
@@ -374,13 +374,13 @@ describe('stream validation identity fact conversion', () => {
             signingKeys: nullSigningKeys,
         });
 
-        expect(facts.map((f) => f.table)).toEqual(['validation', 'collector_event']);
+        expect(facts.map((f) => f.factType)).toEqual(['validation', 'collector_event']);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: capturedValidation.validation_public_key },
         });
         expect(facts[1]).toMatchObject({
-            table: 'collector_event',
+            factType: 'collector_event',
             payload: {
                 kind: 'stream_message_rejected',
                 subject: 'validationReceived',
@@ -409,7 +409,7 @@ describe('stream validation identity fact conversion', () => {
 
         expect(facts).toHaveLength(1);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: capturedValidation.master_key },
         });
     });
@@ -436,10 +436,10 @@ describe('stream validation identity fact conversion', () => {
 
         expect(facts).toHaveLength(1);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: capturedValidation.master_key },
         });
-        expect(facts.some((f) => f.table === 'collector_event')).toBe(false);
+        expect(facts.some((f) => f.factType === 'collector_event')).toBe(false);
         expect(warns).toHaveLength(0);
     });
 
@@ -465,11 +465,11 @@ describe('stream validation identity fact conversion', () => {
         // Verified cache wins attribution (M1). The claimed master (M2) only feeds the diagnostic.
         expect(first.facts).toEqual([
             expect.objectContaining({
-                table: 'validation',
+                factType: 'validation',
                 payload: expect.objectContaining({ validatorMasterKey: capturedValidation.master_key }),
             }),
             expect.objectContaining({
-                table: 'collector_event',
+                factType: 'collector_event',
                 payload: identityRejectionPayload({
                     observedAt: arrivalTime,
                     subject: claimedMasterKey,
@@ -509,13 +509,13 @@ describe('stream validation identity fact conversion', () => {
             createValidationDeduper(),
             { signingKeys },
         );
-        expect(manifestFacts[0]).toMatchObject({ table: 'manifest' });
+        expect(manifestFacts[0]).toMatchObject({ factType: 'manifest' });
 
         const { facts } = convert(withoutMasterKey, createValidationDeduper(), { signingKeys });
 
         expect(facts).toHaveLength(1);
         expect(facts[0]).toMatchObject({
-            table: 'validation',
+            factType: 'validation',
             payload: { validatorMasterKey: capturedValidation.master_key },
         });
     });
@@ -526,12 +526,12 @@ describe('stream validation identity fact conversion', () => {
             signingKeys: nullSigningKeys,
         });
         expect(bad.facts[0]).toMatchObject({
-            table: 'collector_event',
+            factType: 'collector_event',
             payload: { kind: 'stream_message_rejected', reason: 'invalid_master_key' },
         });
 
         // A valid copy of the same validation from another node is still recorded.
         const good = convert(capturedValidation, deduper);
-        expect(good.facts[0]).toMatchObject({ table: 'validation' });
+        expect(good.facts[0]).toMatchObject({ factType: 'validation' });
     });
 });

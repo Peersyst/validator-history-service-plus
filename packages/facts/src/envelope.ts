@@ -7,7 +7,7 @@ import type {
     ValidationObservation,
     ValidatorStatusObservation,
 } from '@vhs-plus/domain';
-import type { CollectorEvent } from './collector-event.ts';
+import type { CollectorEvent } from './collector-events.ts';
 
 /**
  * A fact is one irreducible observation the observer sends to persistence, such as one observed
@@ -18,65 +18,93 @@ import type { CollectorEvent } from './collector-event.ts';
 export type FactShape = 'sample' | 'changelog';
 
 /**
- * Tables accepted by the append-only writer.
- *
- * Stateful store-facade writes are intentionally excluded: they need current DB state, lifecycle
- * transitions, or must-not-drop behavior that the queued writer does not model.
+ * Semantic identities accepted by the append-only writer. These values identify queued fact families,
+ * not physical PostgreSQL tables. Postgres owns the mapping from each fact type to its repository workflow.
  */
-type FactPayloadByTable = {
-    readonly ledger_branch: CorroboratedLedgerBranch;
-    readonly validation: ValidationObservation;
-    readonly manifest: ManifestObservation;
-    readonly validator_status: ValidatorStatusObservation;
-    readonly amendment_vote: AmendmentVoteSetObservation;
-    readonly node_probe: NodeProbeObservation;
-    readonly observer_status: ObserverStatusObservation;
-    readonly collector_event: CollectorEvent;
+export const FactType = Object.freeze({
+    ledgerBranch: 'ledger_branch',
+    validation: 'validation',
+    manifest: 'manifest',
+    validatorStatus: 'validator_status',
+    amendmentVote: 'amendment_vote',
+    nodeProbe: 'node_probe',
+    observerStatus: 'observer_status',
+    collectorEvent: 'collector_event',
+} as const);
+
+export type FactType = (typeof FactType)[keyof typeof FactType];
+
+type FactPayloadByType = {
+    readonly [FactType.ledgerBranch]: CorroboratedLedgerBranch;
+    readonly [FactType.validation]: ValidationObservation;
+    readonly [FactType.manifest]: ManifestObservation;
+    readonly [FactType.validatorStatus]: ValidatorStatusObservation;
+    readonly [FactType.amendmentVote]: AmendmentVoteSetObservation;
+    readonly [FactType.nodeProbe]: NodeProbeObservation;
+    readonly [FactType.observerStatus]: ObserverStatusObservation;
+    readonly [FactType.collectorEvent]: CollectorEvent;
 };
 
-/** Allowed fact table names, derived from the table to payload map. */
-export type FactTable = keyof FactPayloadByTable;
+/** The one retention shape of each semantic fact type. Callers cannot provide or override it. */
+export const shapeByFactType = Object.freeze({
+    [FactType.ledgerBranch]: 'changelog',
+    [FactType.validation]: 'sample',
+    [FactType.manifest]: 'changelog',
+    [FactType.validatorStatus]: 'changelog',
+    [FactType.amendmentVote]: 'changelog',
+    [FactType.nodeProbe]: 'sample',
+    [FactType.observerStatus]: 'sample',
+    [FactType.collectorEvent]: 'sample',
+} as const satisfies Readonly<Record<FactType, FactShape>>);
 
-/**
- * The one retention shape of each fact table. The table decides the shape, so facts do not carry a
- * shape field a caller could get wrong.
- */
-export const shapeByTable = Object.freeze({
-    ledger_branch: 'changelog',
-    validation: 'sample',
-    manifest: 'changelog',
-    validator_status: 'changelog',
-    amendment_vote: 'changelog',
-    node_probe: 'sample',
-    observer_status: 'sample',
-    collector_event: 'sample',
-} as const satisfies Readonly<Record<FactTable, FactShape>>);
-
-type FactEnvelope<Table extends FactTable, Payload> = {
-    readonly table: Table;
+type FactEnvelope<Type extends FactType, Payload> = {
+    readonly factType: Type;
     readonly payload: Payload;
 };
 
-/** A fact for one specific table. The table name decides the payload type. */
-export type FactForTable<Table extends FactTable> = FactEnvelope<Table, FactPayloadByTable[Table]>;
+/** A fact for one specific semantic type. The fact type decides the payload type. */
+export type FactForType<Type extends FactType> = FactEnvelope<Type, FactPayloadByType[Type]>;
 
-/** Any fact the writer can queue. Narrow on `table` to get the matching payload. */
+/** Any fact the writer can queue. Narrow on `factType` to get the matching payload. */
 export type Fact = {
-    readonly [Table in FactTable]: FactForTable<Table>;
-}[FactTable];
+    readonly [Type in FactType]: FactForType<Type>;
+}[FactType];
 
-type FactBatchForTable<Table extends FactTable> = {
-    readonly table: Table;
-    readonly facts: readonly FactForTable<Table>[];
+type FactBatchForType<Type extends FactType> = {
+    readonly factType: Type;
+    readonly facts: readonly FactForType<Type>[];
 };
 
-/** One same-table batch the writer hands to persistence. */
+/** One same-type batch the writer hands to persistence. */
 export type FactBatch = {
-    readonly [Table in FactTable]: FactBatchForTable<Table>;
-}[FactTable];
+    readonly [Type in FactType]: FactBatchForType<Type>;
+}[FactType];
 
 /**
- * One flush of one table's facts. The only seam between the writer and Postgres: the data layer
- * maps `table` to its insert path, so the writer stays IO-free and decoupled from SQL.
+ * One flush of one fact type. This is the writer-to-persistence seam: a persistence adapter maps the
+ * semantic type to its repository workflow, so the writer stays IO-free and decoupled from SQL.
  */
 export type PersistFactBatch = (batch: FactBatch) => Promise<void>;
+
+type FactTypeName = keyof typeof FactType;
+type QueuedFactFactory = {
+    readonly [Name in FactTypeName]: (
+        payload: FactPayloadByType[(typeof FactType)[Name]],
+    ) => FactForType<(typeof FactType)[Name]>;
+};
+
+/** Construct typed queue envelopes without exposing routing identifiers to producers. */
+export const queuedFact = Object.freeze({
+    ledgerBranch: (payload) => fact(FactType.ledgerBranch, payload),
+    validation: (payload) => fact(FactType.validation, payload),
+    manifest: (payload) => fact(FactType.manifest, payload),
+    validatorStatus: (payload) => fact(FactType.validatorStatus, payload),
+    amendmentVote: (payload) => fact(FactType.amendmentVote, payload),
+    nodeProbe: (payload) => fact(FactType.nodeProbe, payload),
+    observerStatus: (payload) => fact(FactType.observerStatus, payload),
+    collectorEvent: (payload) => fact(FactType.collectorEvent, payload),
+} satisfies QueuedFactFactory);
+
+function fact<Type extends FactType>(factType: Type, payload: FactPayloadByType[Type]): FactForType<Type> {
+    return { factType, payload };
+}

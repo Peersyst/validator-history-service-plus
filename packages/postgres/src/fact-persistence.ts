@@ -1,4 +1,4 @@
-import type { FactTable, PersistFactBatch } from '@vhs-plus/facts';
+import { FactType, type PersistFactBatch } from '@vhs-plus/facts';
 import { getTableColumns, type Table } from 'drizzle-orm';
 import type { Db } from './db.ts';
 import { recordCorroboratedLedgerBranches } from './repositories/ledgers.ts';
@@ -18,24 +18,23 @@ import {
     validatorStatus,
 } from './schema/index.ts';
 
-// Postgres caps one statement at 65535 bind parameters, and the writer sends a same-table batch as a
-// single multi-row INSERT, so (columns per row) x (rows) must stay under that cap. The widest queued
-// fact table bounds what any insert projection can provide, so deriving the width from the schema keeps
-// this correct when a fact family gains a column. Counting defaulted columns a projection never sends
-// (collector_event.id) only makes the bound conservative.
-const schemaByFactTable = {
-    ledger_branch: ledgerBranch,
-    validation,
-    manifest,
-    validator_status: validatorStatus,
-    amendment_vote: amendmentVote,
-    node_probe: nodeProbe,
-    observer_status: observerStatus,
-    collector_event: collectorEvent,
-} as const satisfies Readonly<Record<FactTable, Table>>;
+// Postgres caps one statement at 65535 bind parameters, and the writer sends a same-type batch as a
+// single persistence call. The widest primary insert projection bounds the generic batch size, so deriving
+// the width here keeps physical statement limits inside Postgres. Counting defaulted columns a projection
+// never sends (collector_event.id) only makes the bound conservative.
+const primarySchemaByFactType = {
+    [FactType.ledgerBranch]: ledgerBranch,
+    [FactType.validation]: validation,
+    [FactType.manifest]: manifest,
+    [FactType.validatorStatus]: validatorStatus,
+    [FactType.amendmentVote]: amendmentVote,
+    [FactType.nodeProbe]: nodeProbe,
+    [FactType.observerStatus]: observerStatus,
+    [FactType.collectorEvent]: collectorEvent,
+} as const satisfies Readonly<Record<FactType, Table>>;
 
 const widestFactRowColumns = Math.max(
-    ...Object.values(schemaByFactTable).map((table) => Object.keys(getTableColumns(table)).length),
+    ...Object.values(primarySchemaByFactType).map((table) => Object.keys(getTableColumns(table)).length),
 );
 export const MAX_FACT_ROWS_PER_INSERT = Math.floor(65535 / widestFactRowColumns);
 
@@ -52,44 +51,44 @@ export interface PersistFactBatchOptions {
 }
 
 /**
- * The writer-to-Postgres adapter: route one same-table batch to the repository workflow that owns
- * that table family's persistence rules.
+ * The writer-to-Postgres adapter: route one same-type batch to the repository workflow that owns
+ * that fact family's persistence rules.
  */
 export function createPersistFactBatch(db: Db, opts: PersistFactBatchOptions): PersistFactBatch {
     return async (batch) => {
-        switch (batch.table) {
-            case 'ledger_branch':
+        switch (batch.factType) {
+            case FactType.ledgerBranch:
                 return recordCorroboratedLedgerBranches(
                     db,
                     batch.facts.map((f) => f.payload),
                 );
-            case 'validation':
+            case FactType.validation:
                 return recordValidationObservations(
                     db,
                     batch.facts.map((f) => f.payload),
                     { observedAt: opts.now(), confirmedPartitions: opts.confirmedPartitions },
                 );
-            case 'collector_event':
+            case FactType.collectorEvent:
                 return recordCollectorEvents(
                     db,
                     batch.facts.map((f) => f.payload),
                 );
-            case 'manifest':
+            case FactType.manifest:
                 return recordManifestObservations(
                     db,
                     batch.facts.map((f) => f.payload),
                 );
-            case 'validator_status':
+            case FactType.validatorStatus:
                 return recordValidatorStatusObservations(
                     db,
                     batch.facts.map((f) => f.payload),
                 );
-            case 'amendment_vote':
+            case FactType.amendmentVote:
                 return recordAmendmentVoteObservations(
                     db,
                     batch.facts.map((f) => f.payload),
                 );
-            case 'node_probe':
+            case FactType.nodeProbe:
                 return recordNodeProbes(
                     db,
                     batch.facts.map((f) => f.payload),
@@ -100,7 +99,7 @@ export function createPersistFactBatch(db: Db, opts: PersistFactBatchOptions): P
                         dirtyRollupHourVersions: opts.dirtyProbeRollupHourVersions,
                     },
                 );
-            case 'observer_status':
+            case FactType.observerStatus:
                 return recordObserverStatusObservations(
                     db,
                     batch.facts.map((f) => f.payload),

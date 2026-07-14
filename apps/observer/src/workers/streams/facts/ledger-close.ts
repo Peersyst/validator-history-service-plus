@@ -1,12 +1,12 @@
 import { parseLedgerHash, parseLedgerIndex, Result, type LedgerClose } from '@vhs-plus/domain';
-import type { FactForTable } from '@vhs-plus/facts';
+import type { FactType, FactForType } from '@vhs-plus/facts';
 import { rippleTimeToDate, type XrplStreamMessage } from '@vhs-plus/xrpl';
 import { LEDGER_CLOSED_STREAM_TYPE, networkMismatched, reject, type RejectionContext } from './diagnostics.ts';
 
 /** Outcome of normalizing one parsed ledger stream message before observer corroboration. */
 export type LedgerMessageToCloseResult =
     | { readonly kind: 'close'; readonly close: LedgerClose }
-    | { readonly kind: 'rejected'; readonly fact: FactForTable<'collector_event'> };
+    | { readonly kind: 'rejected'; readonly fact: FactForType<typeof FactType.collectorEvent> };
 
 /** Normalize one parsed ledger stream message without claiming that its branch is corroborated. */
 export function streamLedgerMessageToClose(

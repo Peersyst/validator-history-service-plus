@@ -241,7 +241,7 @@ describe('createUnlTask', () => {
         expect(r.snapshots).toHaveLength(0);
         expect(r.facts).toEqual([
             expect.objectContaining({
-                table: 'collector_event',
+                factType: 'collector_event',
                 payload: identityRejectionPayload({
                     observedAt: now(),
                     subject: publisher.uri,

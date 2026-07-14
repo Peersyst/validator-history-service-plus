@@ -1,5 +1,5 @@
 import type { LedgerIndex, NodePublicKey } from '@vhs-plus/domain';
-import { makeStreamValidationRejectedEvent, type Fact } from '@vhs-plus/facts';
+import { makeStreamValidationRejectedEvent, queuedFact, type Fact } from '@vhs-plus/facts';
 import { rippleTimeToDate, type RawValidationMessage } from '@vhs-plus/xrpl';
 import type { Logger } from '../../../runtime/logger.ts';
 import type { ValidationDeduper } from '../deduper.ts';
@@ -67,9 +67,8 @@ export function validationToFacts(raw: RawValidationMessage, ctx: ValidationFact
             }),
         );
     } else {
-        facts.push({
-            table: 'validation',
-            payload: {
+        facts.push(
+            queuedFact.validation({
                 validatorMasterKey: identity.masterKey,
                 ledgerIndex: admission.ledgerIndex,
                 ledgerHash: admission.ledgerHash,
@@ -77,8 +76,8 @@ export function validationToFacts(raw: RawValidationMessage, ctx: ValidationFact
                 signingTime,
                 // First observer receive time for the accepted dedup key, not writer flush time.
                 arrivalTime: ctx.arrivalTime,
-            },
-        });
+            }),
+        );
     }
 
     facts.push(...identity.facts);

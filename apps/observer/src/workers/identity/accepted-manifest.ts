@@ -1,5 +1,5 @@
 import type { VerifiedManifestObservation } from '@vhs-plus/domain';
-import type { Fact } from '@vhs-plus/facts';
+import { FactType, type Fact } from '@vhs-plus/facts';
 
 /** The narrow cache seam the accept-then-warm rule needs: apply one accepted manifest. */
 export interface ManifestCacheSink {
@@ -24,7 +24,7 @@ interface FactSink {
  */
 export function enqueueFactThenWarmCache(writer: FactSink, cache: ManifestCacheSink, fact: Fact): void {
     writer.enqueue(fact);
-    if (fact.table === 'manifest' && fact.payload.evidence === 'verified') {
+    if (fact.factType === FactType.manifest && fact.payload.evidence === 'verified') {
         cache.applyManifest(fact.payload);
     }
 }

@@ -8,7 +8,7 @@ import {
     type LedgerIndex,
     type ValidatorMasterPublicKey,
 } from '@vhs-plus/domain';
-import { IdentityIngestionEventReason, type Fact } from '@vhs-plus/facts';
+import { IdentityIngestionEventReason, queuedFact, type Fact } from '@vhs-plus/facts';
 import type { RawValidationMessage, VerifiedValidation } from '@vhs-plus/xrpl';
 import { identityIngestionDiscarded, VALIDATION_RECEIVED_STREAM_TYPE } from './diagnostics.ts';
 import type { ValidationFactContext } from './validation.ts';
@@ -57,15 +57,14 @@ export function projectValidationFlagFacts(args: {
                 }),
             );
         } else {
-            facts.push({
-                table: 'validator_status',
-                payload: {
+            facts.push(
+                queuedFact.validatorStatus({
                     validatorMasterKey: args.masterKey,
                     changedAt: args.changedAt,
                     version: version.value,
                     flagLedgerIndex,
-                },
-            });
+                }),
+            );
         }
     }
 
@@ -87,14 +86,13 @@ export function projectValidationFlagFacts(args: {
         }
         amendmentIds.push(amendmentId.value);
     }
-    facts.push({
-        table: 'amendment_vote',
-        payload: {
+    facts.push(
+        queuedFact.amendmentVote({
             validatorMasterKey: args.masterKey,
             amendmentIds,
             changedAt: args.changedAt,
             flagLedgerIndex,
-        },
-    });
+        }),
+    );
     return facts;
 }

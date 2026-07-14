@@ -13,7 +13,7 @@ import {
     Result,
     type NodePublicKey,
 } from '@vhs-plus/domain';
-import type { FactForTable } from '@vhs-plus/facts';
+import { FactType, queuedFact } from '@vhs-plus/facts';
 import { sql } from 'drizzle-orm';
 import { createPostgresStore, MAX_FACT_ROWS_PER_INSERT, type ObserverStore } from '../src/index.ts';
 import {
@@ -74,28 +74,24 @@ const validatorKey = (value = 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh
     return result.value;
 };
 
-const ledgerFact = (): FactForTable<'ledger_branch'> => ({
-    table: 'ledger_branch',
-    payload: {
+const ledgerFact = () =>
+    queuedFact.ledgerBranch({
         ledgerIndex: ledgerIndex(10),
         ledgerHash: ledgerHash(canonicalLedgerHash),
         closeTime: observedAt,
         txnCount: 3,
         firstCorroboratedAt: new Date('2026-06-26T00:00:02.000Z'),
-    },
-});
+    });
 
-const validationFact = (index = 10): FactForTable<'validation'> => ({
-    table: 'validation',
-    payload: {
+const validationFact = (index = 10) =>
+    queuedFact.validation({
         validatorMasterKey: validatorKey(),
         ledgerIndex: ledgerIndex(index),
         ledgerHash: ledgerHash(canonicalLedgerHash),
         status: 'full',
         signingTime: null,
         arrivalTime: observedAt,
-    },
-});
+    });
 
 const signingKey = (value = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc') => {
     const result = parseValidatorSigningPublicKey(value);
@@ -117,9 +113,8 @@ const manifestSeq = (value: number) => {
     return classified.seq;
 };
 
-const manifestFact = (): FactForTable<'manifest'> => ({
-    table: 'manifest',
-    payload: {
+const manifestFact = () =>
+    queuedFact.manifest({
         evidence: 'claim',
         masterKey: validatorKey(),
         seq: manifestSeq(4),
@@ -127,20 +122,17 @@ const manifestFact = (): FactForTable<'manifest'> => ({
         signingKey: signingKey(),
         domain: null,
         revoked: false,
-    },
-});
+    });
 
-const observerStatusFact = (): FactForTable<'observer_status'> => ({
-    table: 'observer_status',
-    payload: {
+const observerStatusFact = () =>
+    queuedFact.observerStatus({
         observedAt,
         connectedNodes: 5,
         ledgerStreamLastMsg: observedAt,
         validationsStreamLastMsg: null,
         manifestsStreamLastMsg: null,
         version: '1.0.0',
-    },
-});
+    });
 
 const serverVersion = (value: string) => {
     const result = parseXrplServerVersion(value);
@@ -158,36 +150,30 @@ const amendmentId = (value: string) => {
     return result.value;
 };
 
-const validatorStatusFact = (): FactForTable<'validator_status'> => ({
-    table: 'validator_status',
-    payload: {
+const validatorStatusFact = () =>
+    queuedFact.validatorStatus({
         validatorMasterKey: validatorKey(),
         changedAt: observedAt,
         version: serverVersion('1745990418282389504'),
         flagLedgerIndex: ledgerIndex(256),
-    },
-});
+    });
 
-const amendmentVoteFact = (): FactForTable<'amendment_vote'> => ({
-    table: 'amendment_vote',
-    payload: {
+const amendmentVoteFact = () =>
+    queuedFact.amendmentVote({
         validatorMasterKey: validatorKey(),
         flagLedgerIndex: ledgerIndex(256),
         changedAt: observedAt,
         amendmentIds: [amendmentId('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')],
-    },
-});
+    });
 
-const collectorEventFact = (): FactForTable<'collector_event'> => ({
-    table: 'collector_event',
-    payload: {
+const collectorEventFact = () =>
+    queuedFact.collectorEvent({
         observedAt,
         kind: 'writer_backpressure',
         subject: 'sample',
         reason: 'buffer_over_capacity',
         count: 2,
-    },
-});
+    });
 
 function probeKey(): NodePublicKey {
     const bytes = new Uint8Array(33).fill(0x44);
@@ -201,15 +187,13 @@ function probeKey(): NodePublicKey {
 
 // The default store uses the real clock and a 1h probe hot window, so the probe observation must be
 // recent to clear the raw-retention admission guard: a fresh probe carries the current instant.
-const probeFact = (): FactForTable<'node_probe'> => ({
-    table: 'node_probe',
-    payload: {
+const probeFact = () =>
+    queuedFact.nodeProbe({
         nodePublicKey: probeKey(),
         observedAt: new Date(),
         rttMs: 42,
         result: 'success',
-    },
-});
+    });
 
 describeDb('persist fact batch', () => {
     let h: TestDb;
@@ -237,15 +221,15 @@ describeDb('persist fact batch', () => {
     });
 
     it('routes corroborated ledger branch facts to the branch write path', async () => {
-        await persistFactBatch({ table: 'ledger_branch', facts: [ledgerFact()] });
+        await persistFactBatch({ factType: FactType.ledgerBranch, facts: [ledgerFact()] });
 
         expect(await h.db.select().from(ledger)).toHaveLength(1);
         expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
     });
 
     it('routes validation facts, keeping the earliest validator anchor', async () => {
-        await persistFactBatch({ table: 'validation', facts: [validationFact()] });
-        await persistFactBatch({ table: 'validation', facts: [validationFact()] });
+        await persistFactBatch({ factType: FactType.validation, facts: [validationFact()] });
+        await persistFactBatch({ factType: FactType.validation, facts: [validationFact()] });
 
         expect(await h.db.select().from(validator)).toHaveLength(1);
         expect(await h.db.select().from(validation)).toHaveLength(1);
@@ -258,7 +242,7 @@ describeDb('persist fact batch', () => {
 
         try {
             await scoped.persistFactBatch({
-                table: 'validation',
+                factType: FactType.validation,
                 facts: [validationFact(10), validationFact(11), validationFact(512)],
             });
         } finally {
@@ -287,7 +271,7 @@ describeDb('persist fact batch', () => {
     });
 
     it('routes collector_event facts (the writer backpressure path) to the event log', async () => {
-        await persistFactBatch({ table: 'collector_event', facts: [collectorEventFact()] });
+        await persistFactBatch({ factType: FactType.collectorEvent, facts: [collectorEventFact()] });
 
         const rows = await h.db.select().from(collectorEvent);
         expect(rows).toHaveLength(1);
@@ -297,7 +281,7 @@ describeDb('persist fact batch', () => {
     });
 
     it('routes manifest facts to the manifest write path, creating the validator anchor', async () => {
-        await persistFactBatch({ table: 'manifest', facts: [manifestFact()] });
+        await persistFactBatch({ factType: FactType.manifest, facts: [manifestFact()] });
 
         expect(await h.db.select().from(validator)).toHaveLength(1);
         const rows = await h.db.select().from(manifest);
@@ -306,7 +290,7 @@ describeDb('persist fact batch', () => {
     });
 
     it('routes validator_status facts to the validator status write path', async () => {
-        await persistFactBatch({ table: 'validator_status', facts: [validatorStatusFact()] });
+        await persistFactBatch({ factType: FactType.validatorStatus, facts: [validatorStatusFact()] });
 
         expect(await h.db.select().from(validator)).toHaveLength(1);
         const rows = await h.db.select().from(validatorStatus);
@@ -315,7 +299,7 @@ describeDb('persist fact batch', () => {
     });
 
     it('routes amendment_vote facts to the header-plus-entry write path', async () => {
-        await persistFactBatch({ table: 'amendment_vote', facts: [amendmentVoteFact()] });
+        await persistFactBatch({ factType: FactType.amendmentVote, facts: [amendmentVoteFact()] });
 
         expect(await h.db.select().from(validator)).toHaveLength(1);
         const headers = await h.db.select().from(amendmentVote);
@@ -327,7 +311,7 @@ describeDb('persist fact batch', () => {
     });
 
     it('routes observer_status facts to the heartbeat write path', async () => {
-        await persistFactBatch({ table: 'observer_status', facts: [observerStatusFact()] });
+        await persistFactBatch({ factType: FactType.observerStatus, facts: [observerStatusFact()] });
 
         const rows = await h.db.select().from(observerStatus);
         expect(rows).toHaveLength(1);
@@ -336,7 +320,7 @@ describeDb('persist fact batch', () => {
 
     it('routes node_probe facts to the probe write path, creating the node anchor', async () => {
         const fact = probeFact();
-        await persistFactBatch({ table: 'node_probe', facts: [fact] });
+        await persistFactBatch({ factType: FactType.nodeProbe, facts: [fact] });
 
         expect(await h.db.select().from(node)).toHaveLength(1);
         const rows = await h.db.select().from(nodeProbe);
@@ -348,7 +332,7 @@ describeDb('persist fact batch', () => {
     });
 
     it('no-ops on an empty node_probe batch (no rows, no partitions)', async () => {
-        await persistFactBatch({ table: 'node_probe', facts: [] });
+        await persistFactBatch({ factType: FactType.nodeProbe, facts: [] });
         expect(await h.db.select().from(nodeProbe)).toHaveLength(0);
     });
 });

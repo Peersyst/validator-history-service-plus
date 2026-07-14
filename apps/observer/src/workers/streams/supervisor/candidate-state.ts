@@ -1,6 +1,5 @@
 import type { NodeConnectionSessionId, NodePublicKey } from '@vhs-plus/domain';
 import type { ConnectedXrplStream, StreamEndpointCandidate, StreamEndpointDefaults } from '@vhs-plus/xrpl';
-import { countByStateKind } from '../../state-count.ts';
 import { isCandidateEndpointUrl } from './endpoint-attempt.ts';
 
 export interface ActiveStreamSession {
@@ -111,8 +110,8 @@ export class StreamCandidateState {
             counts: {
                 candidates: this.entries.size,
                 active: this.activeCount(),
-                connecting: countByStateKind(this.entries.values(), 'connecting'),
-                cooldown: countByStateKind(this.entries.values(), 'cooldown'),
+                connecting: this.countByStateKind('connecting'),
+                cooldown: this.countByStateKind('cooldown'),
             },
         };
     }
@@ -205,7 +204,7 @@ export class StreamCandidateState {
     }
 
     activeCount(): number {
-        return countByStateKind(this.entries.values(), 'active');
+        return this.countByStateKind('active');
     }
 
     shouldRecordAttemptFailure(consecutiveFailures: number): boolean {
@@ -305,8 +304,18 @@ export class StreamCandidateState {
         };
     }
 
+    private countByStateKind(kind: CandidateState['kind']): number {
+        let count = 0;
+        for (const entry of this.entries.values()) {
+            if (entry.state.kind === kind) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
     private scheduleDueAttempts(nowMs: number): readonly StreamAttemptLease[] {
-        let connecting = countByStateKind(this.entries.values(), 'connecting');
+        let connecting = this.countByStateKind('connecting');
         const attempts: StreamAttemptLease[] = [];
 
         // Restore previously proven sessions before surveying new nodes. Unproven retries stay behind
