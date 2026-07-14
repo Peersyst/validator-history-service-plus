@@ -868,8 +868,7 @@ function partitionStartFromBound(bound: string): number {
 
 /** Fully covered UTC-hour range between the lower and upper ledger-close frontiers. */
 function coveredHourRange(coverage: Coverage, lowerBoundary: CoverageLowerBoundary): CoveredHourRange | null {
-    const first =
-        lowerBoundary === 'observer_start' ? floorToHourUtc(coverage.lower) : ceilToHourUtc(coverage.lower);
+    const first = lowerBoundary === 'observer_start' ? floorToHourUtc(coverage.lower) : ceilToHourUtc(coverage.lower);
     const end = floorToHourUtc(coverage.upper);
     return first.getTime() < end.getTime() ? { first, end } : null;
 }

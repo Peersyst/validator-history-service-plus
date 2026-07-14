@@ -7,7 +7,12 @@ import {
     type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
 import { asRecord, parseJsonRecord, toNonEmptyStringOrNull } from './value-parsers.ts';
-import { composeAbortSignal, defaultRequester, validateAndReadBoundedResponseBody, type HttpRequester } from './response-body.ts';
+import {
+    composeAbortSignal,
+    defaultRequester,
+    validateAndReadBoundedResponseBody,
+    type HttpRequester,
+} from './response-body.ts';
 import { rippleTimeToDate } from './time.ts';
 import { validatorMasterKeyFromHex, verifySafely } from './keys.ts';
 import { decodeValidatorManifest, decodeVerifiedPublisherManifest, type ManifestDecodeReason } from './manifest.ts';

@@ -95,13 +95,10 @@ describeDb('time-based row retention', () => {
     }
 
     async function seedRawFloor(db: Db, rawFloorLedgerIndex: number): Promise<void> {
-        await db
-            .insert(validationRetentionState)
-            .values({ rawFloorLedgerIndex })
-            .onConflictDoUpdate({
-                target: validationRetentionState.singleton,
-                set: { rawFloorLedgerIndex },
-            });
+        await db.insert(validationRetentionState).values({ rawFloorLedgerIndex }).onConflictDoUpdate({
+            target: validationRetentionState.singleton,
+            set: { rawFloorLedgerIndex },
+        });
     }
 
     it('deletes rows older than the window, keeps recent rows, and keeps the daily rollup forever at 0', async () => {

@@ -430,7 +430,16 @@ export function createObserverComposition(options: ObserverCompositionOptions): 
         crawlFetcher,
         streamCandidates,
     });
-    registerLedgerStateTasks({ config, logger, now, scheduler: taskRegistrar, store, writer, signingKeys, agreedLedger });
+    registerLedgerStateTasks({
+        config,
+        logger,
+        now,
+        scheduler: taskRegistrar,
+        store,
+        writer,
+        signingKeys,
+        agreedLedger,
+    });
     registerMaintenanceTasks({
         config,
         logger,

@@ -98,7 +98,10 @@ describe('config', () => {
         const cases = [
             { env: { ...baseEnv, VERSION: '   ' }, tag: 'InvalidConfig_VERSION' },
             { env: { ...baseEnv, MANIFEST_RPC_URLS: '' }, tag: 'InvalidConfig_MANIFEST_RPC_URLS' },
-            { env: { ...baseEnv, WRITER_FLUSH_INTERVAL_MS: 'secret-value' }, tag: 'InvalidConfig_WRITER_FLUSH_INTERVAL_MS' },
+            {
+                env: { ...baseEnv, WRITER_FLUSH_INTERVAL_MS: 'secret-value' },
+                tag: 'InvalidConfig_WRITER_FLUSH_INTERVAL_MS',
+            },
         ];
 
         for (const testCase of cases) {
@@ -492,9 +495,7 @@ describe('config', () => {
             'VALIDATION_HOT_WINDOW_LEDGERS',
             'ROLLUP_DAILY_RETENTION_DAYS',
         ]) {
-            expect(() => loadConfig({ ...baseEnv, [name]: '9007199254740993' })).toThrow(
-                new RegExp(`Invalid ${name}`),
-            );
+            expect(() => loadConfig({ ...baseEnv, [name]: '9007199254740993' })).toThrow(new RegExp(`Invalid ${name}`));
         }
     });
 

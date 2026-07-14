@@ -170,12 +170,7 @@ function parseLogLevel(value: string | undefined): LogLevel {
     throw new Error(`Invalid LOG_LEVEL '${value}', expected one of: ${LOG_LEVELS.join(', ')}`);
 }
 
-function parseDecimalSafeInteger(
-    text: string,
-    minimum: number,
-    maximum: number,
-    errorMessage: string,
-): number {
+function parseDecimalSafeInteger(text: string, minimum: number, maximum: number, errorMessage: string): number {
     const parsed = Number(text);
     if (!/^\d+$/.test(text) || !Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) {
         throw new Error(errorMessage);

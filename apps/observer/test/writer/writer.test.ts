@@ -640,10 +640,7 @@ describe('writer', () => {
         await writer.flush();
         const recoveries = logs.filter((log) => log.message === 'writer flush recovered');
         expect(recoveries).toHaveLength(2);
-        expect(recoveries.map((log) => log.fields.data?.errorTag)).toEqual([
-            'PostgresUnavailable',
-            'PostgresTimeout',
-        ]);
+        expect(recoveries.map((log) => log.fields.data?.errorTag)).toEqual(['PostgresUnavailable', 'PostgresTimeout']);
 
         shouldFail = true;
         writer.enqueue(validationFact(2));

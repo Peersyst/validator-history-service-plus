@@ -605,7 +605,14 @@ describeDb('schema constraints', () => {
     it('accepts only domain node connection close reasons', async () => {
         const openedAt = new Date('2026-04-01T00:00:00.000Z');
         const closedAt = new Date('2026-04-01T00:01:00.000Z');
-        const closeReasons = ['close', 'error', 'observer_shutdown', 'observer_restart', 'superseded', 'stale'] as const;
+        const closeReasons = [
+            'close',
+            'error',
+            'observer_shutdown',
+            'observer_restart',
+            'superseded',
+            'stale',
+        ] as const;
         await h.db
             .insert(node)
             .values(closeReasons.map((reason) => ({ publicKey: `CONNECTION_${reason}`, firstSeen: openedAt })));
@@ -1001,12 +1008,19 @@ describeDb('schema constraints', () => {
 
     it('constrains node coverage ledger indexes to positive safe integers', async () => {
         const observedAt = new Date('2026-04-01T00:00:00.000Z');
-        await h.db.insert(node).values([
-            { publicKey: 'COVERAGE_VALID', firstSeen: observedAt },
-            ...['OLDEST_ZERO', 'OLDEST_NEGATIVE', 'OLDEST_UNSAFE', 'NEWEST_ZERO', 'NEWEST_NEGATIVE', 'NEWEST_UNSAFE'].map(
-                (suffix) => ({ publicKey: `COVERAGE_${suffix}`, firstSeen: observedAt }),
-            ),
-        ]);
+        await h.db
+            .insert(node)
+            .values([
+                { publicKey: 'COVERAGE_VALID', firstSeen: observedAt },
+                ...[
+                    'OLDEST_ZERO',
+                    'OLDEST_NEGATIVE',
+                    'OLDEST_UNSAFE',
+                    'NEWEST_ZERO',
+                    'NEWEST_NEGATIVE',
+                    'NEWEST_UNSAFE',
+                ].map((suffix) => ({ publicKey: `COVERAGE_${suffix}`, firstSeen: observedAt })),
+            ]);
         await h.db.insert(nodeCoverage).values({
             nodePublicKey: 'COVERAGE_VALID',
             oldestLedger: 1,

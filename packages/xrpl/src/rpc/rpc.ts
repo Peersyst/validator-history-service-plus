@@ -1,5 +1,10 @@
 import { Result } from '@vhs-plus/domain';
-import { composeAbortSignal, defaultRequester, validateAndReadBoundedResponseBody, type HttpRequester } from '../response-body.ts';
+import {
+    composeAbortSignal,
+    defaultRequester,
+    validateAndReadBoundedResponseBody,
+    type HttpRequester,
+} from '../response-body.ts';
 import { parseJsonRecord } from '../value-parsers.ts';
 
 export type { HttpRequester } from '../response-body.ts';
