@@ -3,7 +3,7 @@ import { GeoRefreshRejectedReason, makeGeoRefreshRejectedEvent } from '@vhs-plus
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
-import type { GeoLookup, GeoLookupResult } from '../../geo/geo-lookup.ts';
+import type { GeoLookup, GeoLookupResult } from '../../geo/lookup.ts';
 import type { GeoStore } from './store.ts';
 
 const MILLIS_PER_DAY = 86_400_000;

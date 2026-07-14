@@ -2,7 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 import { Result, nodePublicKeyToString, parseNodePublicKey, type NodePublicKey } from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
 import type { FactWriter } from '../../../src/writer/writer.ts';
-import type { GeoLookup, GeoLookupResult } from '../../../src/geo/geo-lookup.ts';
+import type { GeoLookup, GeoLookupResult } from '../../../src/geo/lookup.ts';
 import { createGeoTask, type GeoTaskDeps } from '../../../src/workers/geo/task.ts';
 import type { GeoStore, GeoStoreError } from '../../../src/workers/geo/store.ts';
 import { silentLogger } from '../../support/logger.ts';

@@ -1,5 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import { createIpqueryGeoLookup } from '../../src/geo/geo-lookup.ts';
+import { createIpqueryGeoLookup } from '../../../src/geo/providers/ipquery.ts';
 
 function lookupWith(result: unknown) {
     return createIpqueryGeoLookup({
@@ -48,7 +48,6 @@ describe('createIpqueryGeoLookup', () => {
         await lookup.lookup('2001:4860:4860::8888');
 
         expect(requestedUrl).toBe('https://api.ipquery.io/2001%3A4860%3A4860%3A%3A8888');
-        expect(new URL(requestedUrl).search).toBe('');
     });
 
     it('nulls out optional location fields ipquery.io did not resolve', async () => {

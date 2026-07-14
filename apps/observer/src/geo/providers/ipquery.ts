@@ -1,37 +1,9 @@
-/** One resolved location. `lat`/`lon` are always present (the adapter only emits `found` with both). */
-export interface GeoReading {
-    readonly lat: number;
-    readonly lon: number;
-    readonly country: string | null;
-    readonly countryCode: string | null;
-    readonly region: string | null;
-    readonly regionCode: string | null;
-}
+import type { GeoLookup, GeoLookupOptions, GeoLookupResult } from '../lookup.ts';
 
-/**
- * Discriminated so the worker separates a definitive no-location result, caller cancellation, and
- * service/data failures. Cancellation never becomes a false lookup diagnostic or backoff stamp.
- */
-export type GeoLookupResult =
-    | { readonly kind: 'found'; readonly reading: GeoReading }
-    | { readonly kind: 'not-found' }
-    | { readonly kind: 'cancelled' }
-    | { readonly kind: 'error'; readonly message: string };
-
-/** Cancellation options for one geo lookup. */
-export interface GeoLookupOptions {
-    readonly signal?: AbortSignal;
-}
-
-/** External GeoIP lookup seam consumed by the refresh worker. */
-export interface GeoLookup {
-    lookup(ip: string, opts?: GeoLookupOptions): Promise<GeoLookupResult>;
-}
-
-/** Native-fetch seam used by the ipquery.io adapter. */
+/** Native-fetch seam used by the ipquery.io provider. */
 export type GeoFetch = (url: string, opts: { readonly signal: AbortSignal }) => Promise<Response>;
 
-/** Construction options for the bounded, cancellable ipquery.io adapter. */
+/** Construction options for the bounded, cancellable ipquery.io provider. */
 export interface IpqueryGeoLookupOptions {
     readonly timeoutMs: number;
     readonly maxResponseBytes?: number;
@@ -66,7 +38,11 @@ export function createIpqueryGeoLookup(opts: IpqueryGeoLookupOptions): GeoLookup
             const timeoutSignal = AbortSignal.timeout(opts.timeoutMs);
             const signal = callerSignal === undefined ? timeoutSignal : AbortSignal.any([callerSignal, timeoutSignal]);
             try {
-                const response = await fetchImpl(ipqueryUrl(ip), { signal });
+                const url = ipqueryUrl(ip);
+                if (url === null) {
+                    return { kind: 'error', message: 'Geo lookup request failed' };
+                }
+                const response = await fetchImpl(url, { signal });
                 const body = await readBoundedText(response, maxResponseBytes);
                 if (body.kind === 'too-large') {
                     return { kind: 'error', message: 'Geo lookup response is too large' };
@@ -94,8 +70,12 @@ export function createIpqueryGeoLookup(opts: IpqueryGeoLookupOptions): GeoLookup
     };
 }
 
-function ipqueryUrl(ip: string): string {
-    return new URL(`https://api.ipquery.io/${encodeURIComponent(ip)}`).toString();
+function ipqueryUrl(ip: string): string | null {
+    try {
+        return new URL(`https://api.ipquery.io/${encodeURIComponent(ip)}`).toString();
+    } catch {
+        return null;
+    }
 }
 
 async function cancelResponseBody(response: Response): Promise<void> {
