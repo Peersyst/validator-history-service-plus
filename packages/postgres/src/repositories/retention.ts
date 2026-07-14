@@ -17,7 +17,7 @@ import {
 import { loadOrInitializeValidationRawFloor } from './validation-retention.ts';
 
 // Time-based row retention. One declarative list of tables, one bounded delete pass. This is the only
-// place that trims rows by age; whole-partition eviction for the raw sample tables (validation,
+// place that trims rows by age. Whole-partition eviction for the raw sample tables (validation,
 // node_probe) lives in the compaction worker and never touches this list.
 
 // Row and operation types
@@ -101,7 +101,7 @@ export function retentionPolicies(days: RetentionDays): readonly RetentionPolicy
         { kind: 'ledger_branch', label: 'ledger_branch', retentionDays: days.retention },
         // crawl_run.finished_at and node_connection_session.closed_at are NULL while the row is open, and a
         // NULL never satisfies `< cutoff`, so the running crawl and every live session are retained with no
-        // extra guard; only closed rows past the window are eligible.
+        // extra guard. Only closed rows past the window are eligible.
         {
             kind: 'table',
             label: 'crawl_run',
@@ -128,7 +128,7 @@ export function retentionPolicies(days: RetentionDays): readonly RetentionPolicy
             retentionDays: days.retention,
         },
         // node_coverage is current-only state (one row per node) and node_prune_event / node_endpoint_change
-        // are rare forever histories, so none of them enter this list; only closed peer-listing intervals do.
+        // are rare forever histories, so none of them enter this list. Only closed peer-listing intervals do.
         // Open topology intervals have no superseded_at and therefore remain current regardless of age.
         {
             kind: 'table',
@@ -139,7 +139,7 @@ export function retentionPolicies(days: RetentionDays): readonly RetentionPolicy
         },
         // Rollups. Hourly is the fine-grained recent view. Daily is the long-range trend store: only ~10-14k
         // rows/month total (bounded by validator and node count), so days.daily of 0 keeps it forever for a
-        // trivial cost; raise ROLLUP_DAILY_RETENTION_DAYS, or edit these two lines, to put a cap on it.
+        // trivial cost. Raise ROLLUP_DAILY_RETENTION_DAYS, or edit these two lines, to put a cap on it.
         {
             kind: 'table',
             label: 'validation_rollup_hourly',
@@ -173,7 +173,7 @@ export function retentionPolicies(days: RetentionDays): readonly RetentionPolicy
 
 /**
  * Run every policy as a bounded, batched DELETE against the DB clock. Each policy is independent and each
- * batch is its own statement, so a crash mid-pass just leaves the rest for the next daily tick; every
+ * batch is its own statement, so a crash mid-pass just leaves the rest for the next daily tick. Every
  * delete is idempotent (already-gone rows are simply not re-selected). `batchSize` is injectable so tests
  * can exercise the multi-batch loop without inserting ten thousand rows.
  */
@@ -204,7 +204,7 @@ export async function pruneExpired(
 //
 /**
  * Delete eligible rows in batches until a batch comes back short, which means the table drained. The
- * ctid subquery is the standard way to cap a Postgres DELETE, which has no LIMIT of its own; the cutoff
+ * ctid subquery is the standard way to cap a Postgres DELETE, which has no LIMIT of its own. The cutoff
  * is re-evaluated per statement against now(), so a long first sweep stays correct as the clock advances.
  */
 async function deleteInBatches(db: Db, policy: TableRetentionPolicy, batchSize: number): Promise<number> {
@@ -266,7 +266,7 @@ async function deleteOrdinaryLedgerBranchesInBatches(
 }
 
 // Retention boundary evaluated against the DB clock (now()), not the app clock, so pruning stays correct
-// regardless of app/DB skew. The days count is the only bound value; the rest is a fixed fragment.
+// regardless of app/DB skew. The days count is the only bound value. The rest is a fixed fragment.
 function retentionCutoff(days: number): SQL {
     return sql`now() - make_interval(days => ${days})`;
 }

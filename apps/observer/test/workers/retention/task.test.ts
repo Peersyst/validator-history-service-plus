@@ -93,7 +93,7 @@ describe('createRetentionTask', () => {
             expect.objectContaining({
                 level: 'info',
                 message: 'retention prune complete',
-                // keptForever tables are omitted from the log; the rest are keyed by table name.
+                // keptForever tables are omitted from the log. The rest are keyed by table name.
                 fields: { module: 'retention', data: { ledger_branch: 12, crawl_run: 0 } },
             }),
         ]);

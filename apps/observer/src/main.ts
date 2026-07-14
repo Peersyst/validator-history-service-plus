@@ -9,8 +9,8 @@ import {
 } from '@vhs-plus/xrpl';
 import { createAmendmentRefreshTask } from './workers/amendments/task.ts';
 import { createCrawlTask } from './workers/crawl/task.ts';
-import { createListedKeyGate } from './workers/crawl/listed-key-gate.ts';
-import { createIpqueryGeoLookup } from './geo/providers/ipquery.ts';
+import { createNodeAdmission } from './workers/crawl/node-admission.ts';
+import { createIpqueryGeoLookup } from './workers/geo/ipquery.ts';
 import { createGeoTask } from './workers/geo/task.ts';
 import { ProbeSupervisor } from './workers/probe/supervisor.ts';
 import { createStreamCandidateRegistry } from './workers/streams/registry.ts';
@@ -24,8 +24,8 @@ import { SigningKeyResolverCache } from './workers/identity/signing-key.ts';
 import { createSigningKeySeedComponent } from './workers/identity/seed.ts';
 import { createNegativeUnlTask } from './workers/negative-unl/task.ts';
 import { createUnlTask } from './workers/unl/task.ts';
-import { createProbeCompactionTask } from './workers/compaction/probe-task.ts';
-import { createValidationCompactionTask } from './workers/compaction/validation-task.ts';
+import { createProbeCompactionTask } from './workers/compaction/probe.ts';
+import { createValidationCompactionTask } from './workers/compaction/validation.ts';
 import { createLedgerBackfillService } from './workers/ledger-backfill/service.ts';
 import { createRetentionTask } from './workers/retention/task.ts';
 import { loadConfig, type Config } from './runtime/config.ts';
@@ -242,7 +242,7 @@ function registerHeartbeatAndCrawlTasks(args: {
     // Listed-only keys must recur before they anchor: hubs list one-shot ephemeral identities from
     // transient P2P tools, and the observer's own probe key is listed back by every probed node.
     // The staging TTL spans several crawl cycles so a real node's second sighting always lands.
-    const listedKeyGate = createListedKeyGate({
+    const nodeAdmission = createNodeAdmission({
         loadKnownNodeKeys: async () => {
             const known = await args.store.crawl.loadNodePublicKeys();
             if (Result.isError(known)) {
@@ -259,7 +259,7 @@ function registerHeartbeatAndCrawlTasks(args: {
         createCrawlTask({
             writer: args.writer,
             store: args.store.crawl,
-            gate: listedKeyGate,
+            nodeAdmission,
             fetchCrawl: args.crawlFetcher.fetchCrawl,
             seeds: args.config.crawlSeeds,
             intervalMs: args.config.crawlIntervalMs,

@@ -148,7 +148,7 @@ export const nodeCoverage = pgTable(
 
 // Forever history: one row per direct ledger-count decrease (a prune), keyed by (node, observed_at) so
 // replaying the same crawl stays idempotent. `new_ledger_count < previous_ledger_count` is the defining
-// invariant; `oldest_ledger` is the newly reported oldest and is non-null because a prune decision only
+// invariant. `oldest_ledger` is the newly reported oldest and is non-null because a prune decision only
 // ever comes from parsed direct coverage. This rare history is kept forever, never routed through
 // generic retention.
 export const nodePruneEvent = pgTable(
@@ -178,7 +178,7 @@ export const nodePruneEvent = pgTable(
 
 // Observer-relative adjacency history from successful direct `/crawl` responses. Each source -> listed
 // identity pair has at most one open interval. An empty successful snapshot closes every currently open
-// edge for that source; an unseen or failed source produces no snapshot and therefore changes nothing.
+// edge for that source. An unseen or failed source produces no snapshot and therefore changes nothing.
 export const nodePeerListing = pgTable(
     'node_peer_listing',
     {

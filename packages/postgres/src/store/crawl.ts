@@ -16,7 +16,7 @@ import { runOp } from './op.ts';
 /** The crawl-facing Postgres write surface. */
 export interface PostgresCrawlStore {
     startCrawl(args: { readonly startedAt: Date }): Promise<Result<CrawlRunId, PostgresOperationFailedError>>;
-    // finishCrawlRun returns a tagged CrawlRunNotOpen when the run is missing or already closed; every
+    // finishCrawlRun returns a tagged CrawlRunNotOpen when the run is missing or already closed. Every
     // other failure is a thrown exception wrapped as PostgresOperationFailed.
     endCrawl(args: {
         readonly crawlId: CrawlRunId;
@@ -56,7 +56,7 @@ export function createPostgresCrawlStore(db: Db): PostgresCrawlStore {
         // One crawl's node observations: compare version/state with latest persisted values, update the
         // current coverage row (with prune history), and apply direct endpoints (with change history) in
         // the same transaction. A divergent endpoint-change key rolls back with its tagged conflict
-        // preserved; every other failure is wrapped as PostgresOperationFailed like the shared runOp.
+        // preserved. Every other failure is wrapped as PostgresOperationFailed like the shared runOp.
         async recordNodeObservations(observations, directEndpoints, peerListings = []) {
             try {
                 await recordNodeObservationRows(db, observations, directEndpoints, peerListings);

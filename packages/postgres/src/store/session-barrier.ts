@@ -119,7 +119,7 @@ export interface AbortCompensationRetryPolicy {
     readonly attempts: number;
     /** Delay between attempts. Interrupted early when the barrier seals. */
     readonly delayMs: number;
-    /** Injectable sleep for deterministic tests; defaults to an unref'd timer that wakes on the seal signal. */
+    /** Injectable sleep for deterministic tests. Defaults to an unref'd timer that wakes on the seal signal. */
     readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
@@ -174,7 +174,7 @@ export async function runOpenConnectionSessionWorkflow(args: {
 /**
  * Close the row an aborted open inserted, retrying transient failures a bounded number of times while
  * the barrier still holds the pool open. Never issues a query once the barrier is sealed. On genuine
- * exhaustion the final error is propagated so the caller observes it; the slot still releases either way.
+ * exhaustion the final error is propagated so the caller observes it. The slot still releases either way.
  */
 async function runAbortCompensatingClose(args: {
     readonly barrier: SessionOpenBarrier;

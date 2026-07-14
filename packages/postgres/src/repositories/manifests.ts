@@ -142,7 +142,7 @@ async function applyManifests(db: Db, rows: ManifestInsert[]): Promise<Reconcile
     // but only keys whose winner actually differs from the persisted row are written: a losing conflict
     // that keeps the persisted row and an exact replay both stay out of the upsert, so no tuple update
     // is issued for a no-op. Because the write rows are already merged, the upsert overwrites
-    // unconditionally under the held locks; no on-conflict predicate is needed as the persistence gate.
+    // unconditionally under the held locks. No on-conflict predicate is needed as the persistence gate.
     const writeRows: ManifestInsert[] = [];
     const finalByKey = new Map<string, ManifestInsert>();
     const displacedRows: ManifestInsert[] = [];
@@ -331,7 +331,7 @@ function manifestRowKey(masterKey: string, seq: number): string {
  * Collapse conflict sightings that describe the same observation before they become collector events.
  * Two entries dedupe only when master, seq, observed time, and the full candidate evidence match, so a
  * replayed input row and the identical persisted row it displaced yield one event, while a distinct
- * conflicting candidate or a distinct observation time keeps its own. First occurrence wins; ordering of
+ * conflicting candidate or a distinct observation time keeps its own. First occurrence wins. Ordering of
  * the recorded events is otherwise irrelevant.
  */
 function dedupeManifestConflictSightings(rows: readonly ManifestInsert[]): ManifestInsert[] {

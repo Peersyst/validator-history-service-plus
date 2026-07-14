@@ -70,7 +70,7 @@ describe('validation deduper', () => {
     it('suppresses pre-quorum relays while startup, then releases the claim on the first agreed index', () => {
         const deduper = createValidationDeduper();
 
-        // The first pre-quorum copy claims the key; relayed copies stay suppressed so they never re-pay the
+        // The first pre-quorum copy claims the key. Relayed copies stay suppressed so they never re-pay the
         // downstream signature verify or re-emit a diagnostic.
         expect(deduper.firstSeen(key(), null)).toBe(true);
         expect(deduper.firstSeen(key(), null)).toBe(false);

@@ -26,7 +26,7 @@ export interface RetentionDays {
 /**
  * The narrow retention surface this worker drives. It mirrors the Postgres retention facade structurally,
  * so `store.retention` satisfies it without the worker depending on the concrete store. All retention
- * policy (which tables, which columns) lives in packages/postgres; this seam only passes the windows.
+ * policy (which tables, which columns) lives in packages/postgres. This seam only passes the windows.
  */
 export interface RetentionStore {
     pruneExpired(days: RetentionDays): Promise<Result<readonly RetentionOutcome[], RetentionStoreError>>;
@@ -47,7 +47,7 @@ export function createRetentionTask(deps: RetentionTaskDeps): ScheduledTask {
     return {
         name: 'retention',
         intervalMs: deps.intervalMs,
-        // A restart or downtime leaves a delete backlog (rows crossed the window while down); the first
+        // A restart or downtime leaves a delete backlog (rows crossed the window while down). The first
         // tick clears it. Every delete is idempotent and batched, so running it on start is safe.
         runOnStart: true,
         run: (ctx) => runRetention(deps, ctx),

@@ -8,16 +8,24 @@ import type { HttpRequester } from '../src/response-body.ts';
 import { asRecord } from '../src/value-parsers.ts';
 import { jsonHttpResponse, rawHttpResponse, requesterReturning, requesterRouting } from './support/http.ts';
 
-// Captured 2026-07-07 from a public XRPL server. That capture requested transactions=false;
-// validBody adds the array required by this adapter while retaining the captured ledger metadata.
+// Captured 2026-07-07 from a public XRPL server. That capture requested transactions=false.
+// `validBody` adds the array required by this adapter while retaining the captured ledger metadata.
 const here = dirname(fileURLToPath(import.meta.url));
-const capturedLedger = JSON.parse(readFileSync(join(here, 'fixtures/ledger-validated.json'), 'utf8')) as Record<
-    string,
-    unknown
->;
+const capturedLedger = loadCapturedLedger();
+
+function loadCapturedLedger(): Record<string, unknown> {
+    try {
+        const parsed: unknown = JSON.parse(readFileSync(join(here, 'fixtures/ledger-validated.json'), 'utf8'));
+        const ledger = asRecord(parsed);
+        if (ledger === null) throw new Error('fixture root must be an object');
+        return ledger;
+    } catch (error: unknown) {
+        throw new Error('captured ledger fixture must be valid JSON', { cause: error });
+    }
+}
 
 function cloneJson<T>(value: T): T {
-    return JSON.parse(JSON.stringify(value)) as T;
+    return structuredClone(value);
 }
 
 function resultOf(body: Record<string, unknown>): Record<string, unknown> {

@@ -19,8 +19,8 @@ import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-k
 
 // These dispatch tests craft synthetic validations with edited keys and ledger indices, which have no
 // matching signed blob, so they stub verification. A real verifier decodes signingTime, amendments, and
-// serverVersion from the signed blob; the raw envelope no longer carries those echoes, so the stub
-// synthesizes the decoded values directly. signingTime is the captured fixture's signing time; the flag
+// serverVersion from the signed blob. The raw envelope no longer carries those echoes, so the stub
+// synthesizes the decoded values directly. signingTime is the captured fixture's signing time. The flag
 // signals default to an omitted (null) signed set and are overridden per test. Real crypto is exercised
 // in packages/xrpl.
 const CAPTURED_SIGNING_TIME = 836253972;
@@ -230,7 +230,7 @@ describe('message dispatch', () => {
         h.clock.ms += 1_000;
         h.send('N2', capturedLedgerClosed);
         const [ledgerBranch] = h.facts.filter((f) => f.table === 'ledger_branch');
-        // The live corroborated branch is enqueued immediately with a null parent; enrichment fills it later.
+        // The live corroborated branch is enqueued immediately with a null parent. Enrichment fills it later.
         expect(ledgerBranch).toMatchObject({
             payload: { firstCorroboratedAt: new Date(h.clock.ms) },
         });
@@ -364,7 +364,7 @@ describe('message dispatch', () => {
 
         const validationAt = (index: number) => ({ ...capturedValidation, ledger_index: String(index) });
 
-        // Just outside each edge: one ledger below the lower bound reaches the gate; one past the ahead
+        // Just outside each edge: one ledger below the lower bound reaches the gate. One past the ahead
         // slack is intercepted earlier by the converter pre-filter (which shares the same slack).
         h.send('N1', validationAt(agreedIndex - 1024 - 1));
         h.send('N1', validationAt(agreedIndex + 17));

@@ -87,8 +87,8 @@ describe('decideNodeCoverage', () => {
     });
 
     it('takes the observed span as-is even when newest moved backward (snapshot, not high-water)', () => {
-        // Only a direct reading reaches the apply branch, so the node itself just reported this span;
-        // there is no forward-only guard on current coverage.
+        // Only a direct reading reaches the apply branch, so the node itself just reported this span.
+        // There is no forward-only guard on current coverage.
         const d = decideNodeCoverage(current(101), coverage({ oldestLedger: 150, newestLedger: 180, ledgerCount: 31 }));
         expect(d).toEqual({
             kind: 'apply',

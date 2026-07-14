@@ -219,7 +219,7 @@ async function runLimited(tasks: readonly (() => Promise<void>)[], concurrency: 
 }
 
 function storeFailureReason(error: UnlStoreError): string {
-    // Both tags are permanent divergent-evidence conflicts for one publisher sequence; they must
+    // Both tags are permanent divergent-evidence conflicts for one publisher sequence. They must
     // not be reported as the transient unlStoreFailed, which reads as a retryable DB failure.
     if (error._tag === 'UnlSequenceConflict' || error._tag === 'PublisherManifestConflict') {
         return IdentityIngestionEventReason.unlSequenceConflict;

@@ -56,7 +56,7 @@ function okNegativeUnlResponse(mutator?: (body: Record<string, unknown>) => void
     const body = cloneJson(negativeUnlEntry);
     // A compliant server echoes the pinned index. The two fixtures were captured at different
     // ledgers (the populated NegativeUNL episode predates the validated-ledger capture), so align
-    // the echo with the step 1 pin here; the mismatch rejection has its own case below.
+    // the echo with the step 1 pin here. The mismatch rejection has its own case below.
     ledgerResult(body).ledger_index = ledgerResult(cloneJson(ledgerValidated)).ledger_index;
     mutator?.(body);
     return responseFor({ body });

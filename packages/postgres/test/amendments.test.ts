@@ -289,7 +289,7 @@ describeDb('amendments', () => {
             },
             { ...base, flagLedgerIndex: ledgerIndex(768), changedAt: new Date('2026-01-03T00:00:00.000Z') },
         ]);
-        // Three headers: the middle empty ballot is a durable header with zero entries; yes entries
+        // Three headers: the middle empty ballot is a durable header with zero entries. Yes entries
         // exist only at flags 256 and 768.
         const headers = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
         expect(headers.map((r) => r.flagLedgerIndex)).toEqual([256, 512, 768]);
@@ -324,7 +324,7 @@ describeDb('amendments', () => {
         const headers = await h.db.select().from(amendmentVote).orderBy(amendmentVote.flagLedgerIndex);
         expect(headers.map((r) => r.flagLedgerIndex)).toEqual([256, 512]);
         const entries = await h.db.select().from(amendmentVoteEntry);
-        // The later empty ballot has zero entries; the earlier yes entry is untouched.
+        // The later empty ballot has zero entries. The earlier yes entry is untouched.
         expect(entries.map((r) => [r.flagLedgerIndex, r.amendmentId])).toEqual([[256, amendmentIdA]]);
     });
 

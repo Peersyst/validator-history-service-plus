@@ -76,7 +76,7 @@ export function streamMessageToFacts(args: {
     }) => void;
     // null is a real runtime state (no configured network filter), not an absent argument.
     readonly expectedNetworkId: number | null;
-    // null before the first quorum forms; every production caller passes the current agreed index.
+    // null before the first quorum forms. Every production caller passes the current agreed index.
     readonly agreedLedgerIndex: LedgerIndex | null;
     readonly validationMaxLedgerLag: number;
     readonly signingKeys: SigningKeyResolver;
@@ -480,7 +480,7 @@ function manifestToFacts(raw: RawManifestMessage, ctx: ConvertContext): readonly
         // master and ignore the untrusted wire master_key claim, so a lying relayer cannot suppress a
         // legitimate manifest by attaching a wrong master_key. Only a blob that fails to verify is
         // rejected (handled above). A valid-but-divergent wire claim only feeds a low-severity mismatch
-        // diagnostic; the manifest fact is still emitted under the verified key.
+        // diagnostic. The manifest fact is still emitted under the verified key.
         // The converter never mutates signing-key attribution: the supervisor applies the manifest to the
         // cache only after the writer accepts the fact, and only when the explicit evidence discriminator
         // marks it as signature-verified. Unverified relayed claims must not poison attribution.

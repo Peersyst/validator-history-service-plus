@@ -13,7 +13,7 @@ import type { ValidationManifestEvidence } from './identity.ts';
  *
  * A distinct wire `master_key` without verified evidence remains unresolved. This function is pure and
  * IO-free: the streams worker owns backfill, diagnostics, and dedup release for unresolved decisions.
- * This maps signing key to validator master only; node identity is never involved.
+ * This maps signing key to validator master only. Node identity is never involved.
  */
 export type AttributionDecision =
     | {
@@ -67,7 +67,7 @@ function validationPublicKeyAsMasterKey(raw: RawValidationMessage): ValidatorMas
 
 // Attribute to the master proven by verified evidence (the signing-key cache or a verified manifest).
 // A valid wire master_key that diverges from it only feeds the post-dedup mismatch diagnostic, never
-// the attribution; a null, invalid, or matching claim yields a clean accept. Shared by the cache and
+// the attribution. A null, invalid, or matching claim yields a clean accept. Shared by the cache and
 // manifest branches so the "verified evidence wins, the claim only annotates" rule cannot diverge
 // between them.
 function acceptWithVerifiedMaster(

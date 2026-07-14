@@ -31,7 +31,7 @@ export interface RawValidationMessage {
 }
 
 /**
- * One `ledgerClosed` stream payload. Fee and reserve parameters are deliberately not carried; the
+ * One `ledgerClosed` stream payload. Fee and reserve parameters are deliberately not carried. The
  * observer records ledger close facts, not the chain's economic parameters.
  */
 export interface RawLedgerClosedMessage {

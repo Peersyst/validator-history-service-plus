@@ -46,7 +46,7 @@ export function createValidationCompactionTask(deps: ValidationCompactionTaskDep
     return {
         name: 'validation-compaction',
         intervalMs: deps.intervalMs,
-        // A restart or downtime leaves an aggregation and partition-drop backlog; the first tick clears it
+        // A restart or downtime leaves an aggregation and partition-drop backlog. The first tick clears it
         // immediately. The underlying work is idempotent, so running it on start is safe.
         runOnStart: true,
         run: (ctx) => runValidationCompaction(deps, ctx),
@@ -146,7 +146,7 @@ function logValidationCompactionSummary(summary: ValidationCompactionSummary, ct
     };
     logMaintenanceOutcome(ctx.logger, active, fields, 'validation compaction complete');
     if (summary.partitionsSkippedOnLock > 0) {
-        // Expected while a long-running reader holds the partition; surfaced so it stays visible.
+        // Expected while a long-running reader holds the partition. Surfaced so it stays visible.
         ctx.logger.warn(
             { module: 'compaction', data: { partitionsSkippedOnLock: summary.partitionsSkippedOnLock } },
             'validation compaction skipped partitions held by a reader lock',

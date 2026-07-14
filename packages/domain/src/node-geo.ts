@@ -6,7 +6,7 @@ import type { NodePublicKey } from './values/node-public-key.ts';
  * One GeoIP reading resolved by a periodic lookup against a node's current crawled endpoint IP. Keys on
  * canonical `NodePublicKey`, never validator identity. `ip` is the crawled IP the reading was resolved
  * from: connection context, never identity. The adapter is responsible for never producing an observation
- * without `lat`/`lon` (the persisted columns are not null); `country`/`region` fields are null when GeoIP
+ * without `lat`/`lon` (the persisted columns are not null). `country`/`region` fields are null when GeoIP
  * did not resolve them.
  */
 export interface NodeGeoObservation {

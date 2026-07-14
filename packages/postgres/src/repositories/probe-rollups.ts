@@ -102,8 +102,8 @@ const rttHistogramConflictAssignments = sql.raw(
  *
  * Aggregate covers hours fully beyond the hot window (`hour_end <= now - hotWindowMs`). The first run
  * discovers actual raw partition starts, so an observer that starts at 10:29 still rolls the 10:00 hour
- * instead of beginning at 11:00. Store-backed runs then rebuild only newly completed or dirtied hours;
- * direct repository calls without runtime state retain the full recompute behavior. Every write is a full
+ * instead of beginning at 11:00. Store-backed runs then rebuild only newly completed or dirtied hours.
+ * Direct repository calls without runtime state retain the full recompute behavior. Every write is a full
  * recompute-and-replace upsert, so a crash between the upsert and a DROP lets the re-run recompute from raw
  * and overwrite (never `onConflictDoNothing` loss). Raw retention keeps PROBE_RAW_BUFFER_PARTITIONS complete,
  * immutable partitions behind the writable frontier before dropping older ones. Normal persistence cannot
@@ -311,7 +311,7 @@ async function upsertProbeDailyRollups(db: Db, dayStarts: readonly Date[]): Prom
  * Drop complete partitions whose start is strictly older than the retained-raw boundary, oldest first.
  * Each DROP runs in its own transaction with a short lock_timeout, since DROP briefly takes ACCESS
  * EXCLUSIVE on the parent. On a lock timeout the skip is counted and the loop stops, because dropping out
- * of oldest-first order could strand a still-needed partition behind a dropped newer one; the next run retries.
+ * of oldest-first order could strand a still-needed partition behind a dropped newer one. The next run retries.
  */
 async function dropExpiredProbePartitions(
     db: Db,

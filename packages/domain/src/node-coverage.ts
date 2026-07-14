@@ -1,13 +1,13 @@
-// Domain-only rule for node ledger coverage. A crawl reports one node's current ledger span; this
+// Domain-only rule for node ledger coverage. A crawl reports one node's current ledger span. This
 // module decides whether that observation may update the node's single current coverage row and, when
 // it does, whether the node now reports strictly fewer ledgers than before (a prune). Only a direct
-// observation carrying fully parsed coverage may touch the row; every other observation leaves it
+// observation carrying fully parsed coverage may touch the row. Every other observation leaves it
 // untouched. The store owns the persisted current row and the forever prune-event history. IO-free.
 import type { NodePublicKey } from './values/node-public-key.ts';
 
 /**
  * One node's ledger coverage seen at one crawl. `direct` is true only when the node answered its own
- * `/crawl` (it reported its own `complete_ledgers`); a listed-only peer is second-hand and never counts
+ * `/crawl` (it reported its own `complete_ledgers`). A listed-only peer is second-hand and never counts
  * as coverage. Coverage fields are null when the source did not report a parseable `complete_ledgers`
  * span.
  */

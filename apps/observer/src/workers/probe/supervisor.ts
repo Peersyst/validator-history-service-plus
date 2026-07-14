@@ -1,6 +1,6 @@
 import { Result, nodePublicKeyToString, type NodePublicKey } from '@vhs-plus/domain';
 import { makeProbeRejectedEvent, ProbeRejectedReason, type FactForTable } from '@vhs-plus/facts';
-import { type ConnectedPeerProbe, type XrplPeerProbeClient, type XrplPeerProbeConnectOutcome } from '@vhs-plus/xrpl';
+import type { ConnectedPeerProbe, XrplPeerProbeClient, XrplPeerProbeConnectOutcome } from '@vhs-plus/xrpl';
 import { safeErrorTag } from '../../runtime/error-tag.ts';
 import type { Component, ShutdownContext } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
@@ -41,7 +41,7 @@ interface ActiveConnection {
     readonly probe: ConnectedPeerProbe;
     pingTimer: NodeJS.Timeout | undefined;
     readonly inFlight: Map<number, InFlightPing>;
-    // Dedup guard: onClose and onError can both fire for one dying socket; only the first is handled.
+    // Dedup guard: onClose and onError can both fire for one dying socket. Only the first is handled.
     down: boolean;
 }
 
@@ -103,7 +103,7 @@ export class ProbeSupervisor implements Component {
             this.teardownEntry(entry);
             entry.state = { kind: 'idle' };
         }
-        // Aborted connecting attempts settle as ProbeConnectError; their handlers no-op because the
+        // Aborted connecting attempts settle as ProbeConnectError. Their handlers no-op because the
         // entry is no longer 'connecting'. Await them so the writer can drain a fully quiet supervisor,
         // but bound the wait by a short local settling cap: one attempt that ignores its abort must not
         // block reverse-order teardown or consume the shared grace the writer drain and datastore close
@@ -228,7 +228,7 @@ export class ProbeSupervisor implements Component {
         const abort = new AbortController();
         entry.state = { kind: 'connecting', abort };
         const attempt = this.runAttempt(entry, abort).catch((error: unknown) => {
-            // runAttempt owns its failures; this is a supervisor-bug backstop only.
+            // runAttempt owns its failures. This is a supervisor-bug backstop only.
             this.deps.logger.error(
                 { module: 'probe', err: error, data: { node: entry.target.nodePublicKey } },
                 'probe attempt escaped its error handling',
@@ -265,7 +265,7 @@ export class ProbeSupervisor implements Component {
         const probe = outcome.probe;
 
         // Reconcile or stop may have dropped, replaced, or aborted this entry while connecting. Only
-        // adopt the socket if this attempt still owns the entry; otherwise close it and walk away.
+        // adopt the socket if this attempt still owns the entry. Otherwise close it and walk away.
         if (
             this.entries.get(target.nodePublicKey) !== entry ||
             entry.state.kind !== 'connecting' ||
@@ -289,7 +289,7 @@ export class ProbeSupervisor implements Component {
         outcome: Exclude<XrplPeerProbeConnectOutcome, { readonly kind: 'connected' }>,
     ): void {
         // Only mutate state this attempt still owns. A reconcile drop / endpoint change / stop may have
-        // replaced or removed the entry; a stale attempt must never clobber the new state.
+        // replaced or removed the entry. A stale attempt must never clobber the new state.
         if (entry.state.kind !== 'connecting' || entry.state.abort !== abort) {
             return;
         }
@@ -352,7 +352,7 @@ export class ProbeSupervisor implements Component {
         }
         const seq = connection.probe.ping();
         if (seq === null) {
-            return; // socket already terminated; onClose/onError will run the teardown
+            return; // socket already terminated. The onClose/onError handlers will run the teardown
         }
         const sendTimeMs = this.deps.now().getTime();
         const timer = setTimeout(() => this.handlePongTimeout(entry, connection, seq), this.deps.pongTimeoutMs);
@@ -397,11 +397,11 @@ export class ProbeSupervisor implements Component {
 
     private handleConnectionDown(entry: ProbeEntry, connection: ActiveConnection, kind: 'close' | 'error'): void {
         if (connection.down) {
-            return; // onClose and onError can both fire; only the first is handled
+            return; // onClose and onError can both fire. Only the first is handled
         }
         this.closeConnection(connection);
         if (entry.state.kind !== 'active' || entry.state.connection !== connection) {
-            return; // reconcile/stop already replaced this entry; the socket is closed, nothing more to do
+            return; // reconcile/stop already replaced this entry. The socket is closed, nothing more to do
         }
         if (kind === 'error') {
             // Active protocol and socket errors are intentionally represented as diagnostics rather than

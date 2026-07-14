@@ -719,7 +719,7 @@ describeDb('schema constraints', () => {
             changedAt: new Date('2026-04-01T00:00:00.000Z'),
         });
         await h.db.insert(amendmentVoteEntry).values({ validatorMasterKey: 'V8B', flagLedgerIndex: 100, amendmentId });
-        // Presence is a yes; a second identical yes conflicts on the entry primary key.
+        // Presence is a yes. A second identical yes conflicts on the entry primary key.
         await expectRejectsWithCode(
             h.db.insert(amendmentVoteEntry).values({ validatorMasterKey: 'V8B', flagLedgerIndex: 100, amendmentId }),
             '23505', // unique_violation (amendment_vote_entry primary key)

@@ -639,8 +639,8 @@ function parseStreamAdmissionConfig(env: NodeJS.ProcessEnv): StreamAdmissionConf
         // partition size would place its lower edge inside a partition, so compaction could not drop a
         // fully-aged partition without cutting into still-hot data. Floor: hourly rollups only compact a
         // clock hour once the retained raw span (window to 2x window) fully covers it, so the span must
-        // exceed one hour plus one partition step at the fastest plausible ledger cadence (about 3 seconds);
-        // below 1024 most hours would be dropped without ever being rolled up, silently losing history.
+        // exceed one hour plus one partition step at the fastest plausible ledger cadence (about 3 seconds).
+        // Below 1024 most hours would be dropped without ever being rolled up, silently losing history.
         throw new Error(
             `Invalid VALIDATION_HOT_WINDOW_LEDGERS '${validationHotWindowLedgers}', must be at least '${VALIDATION_HOT_WINDOW_MIN_LEDGERS}' and an exact multiple of VALIDATION_PARTITION_LEDGERS '${VALIDATION_PARTITION_LEDGERS}'`,
         );

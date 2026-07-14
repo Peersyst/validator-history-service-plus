@@ -352,7 +352,7 @@ async function waitForNegativeUnlRetry(
     delayMs: number,
     opts: { readonly signal: AbortSignal },
 ): Promise<'elapsed' | 'aborted'> {
-    // sleepOrAbort resolves on both outcomes; the signal read afterwards keeps the seam's
+    // sleepOrAbort resolves on both outcomes. The signal read afterwards keeps the seam's
     // 'elapsed' | 'aborted' discriminator, since an abort is the only way the delay ends early.
     await sleepOrAbort(delayMs, opts.signal, { onAbort: 'resolve' });
     return opts.signal.aborted ? 'aborted' : 'elapsed';

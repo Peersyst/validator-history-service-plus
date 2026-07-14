@@ -317,7 +317,7 @@ describe('crawl', () => {
     it('ranks a seed timeout over a seed error when no seed reaches a node', async () => {
         // Two seeds fail differently: one times out, one errors, and neither reaches a live node. The
         // result must be 'timeout' so a slow or unreachable network is not reported as a hard failure.
-        // Homogeneous fetchers cannot catch an inverted precedence; a mixed run pins it.
+        // Homogeneous fetchers cannot catch an inverted precedence. A mixed run pins it.
         const mixedFetcher: CrawlFetcher = async (host) =>
             host === 'slow' ? { ok: false, reason: 'timeout' } : { ok: false, reason: 'error' };
 

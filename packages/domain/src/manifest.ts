@@ -56,7 +56,7 @@ export type DecodedManifestObservation = WithoutObservedAt<VerifiedManifestObser
 
 /**
  * The evidence two manifest candidates contending for one `(masterKey, seq)` carry, projected to the
- * persistence-facing primitive shape. Signature-verified evidence carries a non-null `manifestHex`; a
+ * persistence-facing primitive shape. Signature-verified evidence carries a non-null `manifestHex`. A
  * weaker relayed claim carries null. One comparator over this shape orders both the in-memory
  * signing-key cache candidates and the persisted changelog rows, so the two arbitrate an equal-sequence
  * conflict identically without any acknowledgment channel from the write path back to the cache.

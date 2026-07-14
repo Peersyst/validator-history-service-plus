@@ -418,7 +418,7 @@ export class Writer implements Component, FactWriter {
         // never succeed. Slicing into batchSize chunks keeps every statement inside the cap (runtime
         // config bounds WRITER_BATCH_SIZE to MAX_FACT_ROWS_PER_INSERT, the widest queued fact-row limit),
         // so a transient stall cannot become a permanent per-table stall. Chunks
-        // persist in order; the first chunk failure requeues that chunk plus the group's unsent remainder
+        // persist in order. The first chunk failure requeues that chunk plus the group's unsent remainder
         // (preserving order) and stops this group, so already-committed chunks are never resent. The streak
         // counts at most one failed flush per table because we return on the first failing chunk.
         for (let start = 0; start < group.facts.length; start += this.batchSize) {

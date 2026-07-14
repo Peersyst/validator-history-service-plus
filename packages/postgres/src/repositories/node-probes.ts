@@ -49,7 +49,7 @@ export async function recordNodeProbes(
     const admitted: NodeProbeObservation[] = [];
     const stale: NodeProbeObservation[] = [];
     for (const observation of observations) {
-        // Admit at or after the boundary; anything older targets a complete hour that compaction may roll.
+        // Admit at or after the boundary. Anything older targets a complete hour that compaction may roll.
         if (observation.observedAt.getTime() < lowerBound.getTime()) {
             stale.push(observation);
         } else {

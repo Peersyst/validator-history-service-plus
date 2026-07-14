@@ -50,7 +50,7 @@ export interface MessageDispatch {
  * facts on the ledger quorum, warm the signing-key cache only after an accepted manifest, and advance
  * per-stream freshness. Every path is synchronous with fire-and-forget writer enqueues, so the socket
  * callback that drives it never awaits Postgres. The connection state machine and quorum eviction on
- * teardown stay in the supervisor; this module never touches sockets, sessions, or the entries map.
+ * teardown stay in the supervisor. This module never touches sockets, sessions, or the entries map.
  */
 export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatch {
     const parseStreamMessage = createStreamMessageParser();
@@ -219,7 +219,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
 
         // A normalized ledger close passed network-id and hash validation. Only then does this node's
         // report count toward index progress and branch quorum. The far-future
-        // signal is checked before the report overwrites the node's prior entry; the agreed index read
+        // signal is checked before the report overwrites the node's prior entry. The agreed index read
         // here is still the pre-report value the warn line quotes. A network-id or hash rejection produces
         // only a diagnostic and returned above.
         if (deps.ledgerQuorum.shouldWarnFarFuture(node, ledgerIndex)) {

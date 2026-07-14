@@ -5,7 +5,7 @@ import { node } from './nodes.ts';
 // One current endpoint row per node, existing ONLY for direct nodes (nodes the observer reached
 // first-hand at a public IP via /crawl). Listed second-hand peers are never stored: not-direct means
 // the observer could not contact it. `ip`/`peer_port` and `last_seen` are connection context owned by
-// the crawl path; `last_geo_check_at` is owned by the geo worker. The two writers must never clobber each
+// the crawl path. `last_geo_check_at` is owned by the geo worker. The two writers must never clobber each
 // other's columns: the crawl upsert sets ip/peer_port/last_seen (and resets last_geo_check_at only on an
 // IP change), the geo worker stamps last_geo_check_at only when the current IP still matches its lookup
 // target, atomically with any geo changelog write. `peer_port` is the peer port that answered /crawl

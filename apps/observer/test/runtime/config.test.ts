@@ -506,7 +506,7 @@ describe('config', () => {
     });
 
     it('rejects integer knobs written in scientific or hex notation', () => {
-        // Number coercion accepts '1e3' and '0x10'; the digit-only guard rejects them like ports do.
+        // Number coercion accepts '1e3' and '0x10'. The digit-only guard rejects them like ports do.
         expect(() => loadConfig({ ...baseEnv, ROLLUP_DAILY_RETENTION_DAYS: '0x10' })).toThrow(
             /Invalid ROLLUP_DAILY_RETENTION_DAYS/,
         );

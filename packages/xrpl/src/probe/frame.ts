@@ -1,5 +1,5 @@
 // Hand-rolled, tolerant codec for the two XRPL peer-protocol frames the probe needs: TMPing (ptPING)
-// and its reply (ptPONG). Only these two are produced; every other message type is decoded just far
+// and its reply (ptPONG). Only these two are produced. Every other message type is decoded just far
 // enough to skip it. Wire bytes are untrusted boundary data.
 
 /** XRPL peer message type for `TMPing` (rippled `protocol.proto` mtPING). */
@@ -11,12 +11,12 @@ export const PT_PONG = 1;
 
 /** The 6-byte uncompressed XRPL peer frame header: 4-byte payload length + 2-byte message type. */
 export const HEADER_BYTES = 6;
-/** High bit of the first length byte flags a compressed frame; we never advertise compression. */
+/** High bit of the first length byte flags a compressed frame. We never advertise compression. */
 const COMPRESSED_FLAG = 0x80;
 /**
  * rippled's `parseMessageHeader` accepts an uncompressed frame only when `(byte0 & 0xFC) == 0`: the top
  * 6 header bits are reserved and must be zero. The low 26 bits are the payload length, so a valid
- * uncompressed frame is always under `kMaximumMessageSize` (64 MiB); a set reserved bit is corruption
+ * uncompressed frame is always under `kMaximumMessageSize` (64 MiB). A set reserved bit is corruption
  * or a lost frame boundary, not a real length.
  */
 const RESERVED_HEADER_BITS = 0xfc;
@@ -56,7 +56,7 @@ function encodePingLikeFrame(pingType: 0 | 1, seq: number): Buffer {
  * bits rather than masking them turns a lost frame boundary into a clean protocol error the caller can
  * close and retry on, instead of silently reading a garbage length. Because the 26-bit length cannot
  * express 64 MiB or more, a header that survives this check is always under rippled's
- * `kMaximumMessageSize`; anything larger necessarily sets a reserved bit and is rejected here.
+ * `kMaximumMessageSize`. Anything larger necessarily sets a reserved bit and is rejected here.
  */
 export function parseFrameHeader(buf: Buffer): { readonly payloadLength: number; readonly messageType: number } {
     const flags = buf.readUInt8(0);
@@ -107,7 +107,7 @@ export function decodeTMPing(payload: Buffer): { readonly pingType: 0 | 1; reado
     return { pingType, seq };
 }
 
-/** Advance past a non-varint protobuf field (64-bit, length-delimited, 32-bit); null if truncated. */
+/** Advance past a non-varint protobuf field (64-bit, length-delimited, 32-bit). Returns null if truncated. */
 function skipField(buf: Buffer, offset: number, wireType: number): number | null {
     if (wireType === 1) {
         return offset + 8 <= buf.length ? offset + 8 : null;
@@ -126,7 +126,7 @@ function skipField(buf: Buffer, offset: number, wireType: number): number | null
     return null;
 }
 
-/** Read a base-128 varint at `offset`; null if it runs off the end or exceeds a safe integer. */
+/** Read a base-128 varint at `offset`. Returns null if it runs off the end or exceeds a safe integer. */
 function readVarint(buf: Buffer, offset: number): { readonly value: number; readonly next: number } | null {
     let value = 0;
     let shift = 1;

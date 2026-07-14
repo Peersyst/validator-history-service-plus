@@ -51,7 +51,7 @@ export interface ObserverStore {
      * workflow is drained (so its row insert or compensating close lands first) before the pool ends,
      * and a straggler past the deadline is sealed out rather than left to race `pool.end()`. The
      * `pool.end()` await itself is bounded by the same deadline, so an unresponsive pool cannot overrun
-     * the shutdown watchdog; a failure that lands after the deadline is observed, not left unhandled.
+     * the shutdown watchdog. A failure that lands after the deadline is observed, not left unhandled.
      */
     close(opts?: { readonly signal?: AbortSignal }): Promise<void>;
 }

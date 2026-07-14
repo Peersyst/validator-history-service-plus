@@ -118,7 +118,7 @@ describe('createCrawlFetcher', () => {
     });
 
     it('reports a timeout when the per-request timeout fires and the caller signal stays clear', async () => {
-        // The GET never resolves on its own; it rejects only when the composite (timeout) signal fires.
+        // The GET never resolves on its own. It rejects only when the composite (timeout) signal fires.
         const httpGet: HttpGet = (_url, signal) =>
             new Promise((_resolve, reject) => {
                 signal.addEventListener('abort', () => reject(new Error('composite aborted')), { once: true });
@@ -131,7 +131,7 @@ describe('createCrawlFetcher', () => {
 });
 
 describe('createCrawlFetcherHandle default HTTP GET', () => {
-    // The default implementation reads over an undici dispatcher; a MockAgent stands in for the peer
+    // The default implementation reads over an undici dispatcher. A MockAgent stands in for the peer
     // so status and body-bound handling can be exercised without a real socket. Bounded-read behavior
     // itself is pinned in response-body.test.ts.
     it('fails the attempt instead of following a redirect response', async () => {

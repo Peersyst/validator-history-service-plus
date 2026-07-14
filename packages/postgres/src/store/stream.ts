@@ -44,7 +44,7 @@ export interface PostgresStreamStore {
 
 /** Composition dependencies for the stream store: the pool-shutdown barrier and a shared clock. */
 export interface PostgresStreamStoreDeps {
-    /** Guards late open workflows against pool shutdown; the pool close drains it before `pool.end()`. */
+    /** Guards late open workflows against pool shutdown. The pool close drains it before `pool.end()`. */
     readonly barrier: SessionOpenBarrier;
     /** Clock for the abort-compensating close timestamp. */
     readonly now: () => Date;

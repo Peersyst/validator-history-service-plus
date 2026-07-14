@@ -32,7 +32,7 @@ export function createProbeCompactionTask(deps: ProbeCompactionTaskDeps): Schedu
     return {
         name: 'probe-compaction',
         intervalMs: deps.intervalMs,
-        // A restart or downtime leaves an aggregation and partition-drop backlog; the first tick clears it
+        // A restart or downtime leaves an aggregation and partition-drop backlog. The first tick clears it
         // immediately. The underlying work is idempotent, so running it on start is safe.
         runOnStart: true,
         run: (ctx) => runProbeCompaction(deps, ctx),

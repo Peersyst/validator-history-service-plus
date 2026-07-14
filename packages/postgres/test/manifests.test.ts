@@ -38,7 +38,7 @@ describeDb('manifests', () => {
     });
 
     // Real canonical validator signing keys for manifest conflict fixtures. A persisted non-null
-    // signing key must parse at the boundary, so these replace placeholder strings; 'n94Dw...' sorts
+    // signing key must parse at the boundary, so these replace placeholder strings. 'n94Dw...' sorts
     // canonically ahead of 'n9Jqf...', which pins the evidence tie-break winner.
     const earlierSigningKey = 'n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT';
     const laterSigningKey = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc';
@@ -517,7 +517,7 @@ describeDb('manifests', () => {
         expect(rows).toHaveLength(1);
         expect(firstRow(rows).signingKey).toBe(earlierSigningKey);
         expect(firstRow(rows).manifestHex).toBe('AB');
-        // The displaced claim's earlier timestamp leaves with the claim; the verified sighting stays.
+        // The displaced claim's earlier timestamp leaves with the claim. The verified sighting stays.
         expect(firstRow(rows).observedAt).toEqual(t2);
         const events = await h.db.select().from(collectorEvent);
         expect(events).toHaveLength(1);

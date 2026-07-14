@@ -7,7 +7,7 @@ import { validationPartitionDdl } from '../src/validation-partitioning.ts';
 import { probePartitionDdl } from '../src/probe-partitioning.ts';
 import { createPostgresStore } from '../src/store/store.ts';
 
-// The drizzle handle owns the pg Pool; reach it through the documented $client accessor to drive the
+// The drizzle handle owns the pg Pool. Reach it through the documented $client accessor to drive the
 // pool's event seam and inspect the final node-postgres options without dialing a database.
 function poolOf(db: Db): Pool {
     return (db as unknown as { readonly $client: Pool }).$client;

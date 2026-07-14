@@ -26,7 +26,7 @@ export type PositiveSafeIntegerReason = 'not_number' | 'not_integer' | 'not_safe
 /**
  * Validate an unknown value as a positive safe integer (>= 1). Returns null when valid, otherwise the
  * error built by makeError from the failure reason. Mirrors invalidSequence for id-style branded
- * numbers whose only shared shape is this ladder; each caller keeps its own branded type and error.
+ * numbers whose only shared shape is this ladder. Each caller keeps its own branded type and error.
  */
 export function invalidPositiveSafeInteger<E extends Error>(
     input: unknown,
@@ -49,7 +49,7 @@ export function invalidPositiveSafeInteger<E extends Error>(
 
 /**
  * Run a validator ladder and wrap its outcome in a Result. The cast to the branded type is safe
- * because the validator fully checked the runtime value; keeping the cast here keeps it out of
+ * because the validator fully checked the runtime value. Keeping the cast here keeps it out of
  * every per-value parser body.
  */
 export function parseValidated<V, E>(input: unknown, validate: (input: unknown) => E | null): Result<V, E> {

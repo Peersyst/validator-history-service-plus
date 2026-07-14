@@ -14,7 +14,7 @@
 // frames decode immediately even when they trail a large frame that is still being skipped.
 import { decodeTMPing, HEADER_BYTES, MT_PING, parseFrameHeader, ProbeFrameError, PT_PING } from './frame.ts';
 
-/** A real TMPing is a handful of bytes; a frame that claims to be a ping but is larger is skipped, not buffered. */
+/** A real TMPing is a handful of bytes. A frame that claims to be a ping but is larger is skipped, not buffered. */
 const MAX_PING_PAYLOAD_BYTES = 1024;
 
 export interface FrameReaderCallbacks {
@@ -22,7 +22,7 @@ export interface FrameReaderCallbacks {
     readonly onPing: (seq: number) => void;
     /** Inbound `ptPONG` seq: the echo of one of our pings. */
     readonly onPong: (seq: number) => void;
-    /** A protocol error (compressed/reserved header, corruption). The reader is now terminal; the caller tears down. */
+    /** A protocol error (compressed/reserved header, corruption). The reader is now terminal. The caller tears down. */
     readonly onError: (err: ProbeFrameError) => void;
 }
 
@@ -39,7 +39,7 @@ export interface FrameReaderStats {
 }
 
 export interface FrameReader {
-    /** Feed post-upgrade bytes. Decodes ping/pong immediately; skips other frames without buffering. */
+    /** Feed post-upgrade bytes. Decodes ping/pong immediately. Skips other frames without buffering. */
     push(chunk: Buffer): void;
     stats(): FrameReaderStats;
 }

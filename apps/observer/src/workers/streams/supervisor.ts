@@ -232,7 +232,7 @@ export class StreamSupervisor implements Component {
         this.removedCandidateRetries.clear();
 
         // Await session closes already issued before shutdown, within the same short cap. Their retry
-        // delays were just cancelled, so this only drains a close that was already mid-write; the rest
+        // delays were just cancelled, so this only drains a close that was already mid-write. The rest
         // bail and defer to the bulk write.
         await awaitOwnedWorkWithinShutdown({
             tasks: this.sessionCloses,
@@ -255,7 +255,7 @@ export class StreamSupervisor implements Component {
     private async bulkCloseOpenSessionsWithinShutdown(signal: AbortSignal | undefined): Promise<void> {
         if (signal?.aborted) {
             // The shutdown deadline already elapsed. Starting the bulk close now would launch a query
-            // that can outlive the budget and race pool.end(); skip it and let the next boot's
+            // that can outlive the budget and race pool.end(). Skip it and let the next boot's
             // reap-on-start pass close still-open rows as observer_restart.
             this.deps.logger.warn(
                 { module: 'streams' },
@@ -537,7 +537,7 @@ export class StreamSupervisor implements Component {
     /**
      * Record attempt failures only while the cooldown is still ramping toward its cap. Most crawl
      * candidates expose no public WebSocket endpoint, so a candidate parked at the capped cooldown
-     * fails identically forever; the ramp already recorded the transition into that state, and each
+     * fails identically forever. The ramp already recorded the transition into that state, and each
      * further row would restate it. A success resets the streak, so any later regression starts a
      * fresh ramp and is recorded again. Retries themselves continue at the cap regardless.
      */
@@ -791,7 +791,7 @@ export class StreamSupervisor implements Component {
 
     /**
      * Close the interval, emit diagnostics, and cool down. A stable session cools down from base
-     * so a brief drop recovers fast; a short-lived one escalates so a flapper keeps backing off.
+     * so a brief drop recovers fast. A short-lived one escalates so a flapper keeps backing off.
      */
     private handleDisconnect(
         node: NodePublicKey,
@@ -866,7 +866,8 @@ export class StreamSupervisor implements Component {
      * launches: the bulk observer_shutdown write owns every still-open row, and a fresh retry loop would
      * only race it. A late open that aborts is instead compensated inside the store's own open workflow,
      * which pool shutdown drains, so no close needs to run past the running guard. A close issued before
-     * shutdown is tracked here and drained by stop; one that lands after the drain still runs observed.
+     * shutdown is tracked here and drained by stop. A close that settles after the drain still has its outcome
+     * observed.
      */
     private trackSessionClose(
         node: NodePublicKey,
@@ -878,7 +879,7 @@ export class StreamSupervisor implements Component {
             return; // shutdown owns every open row via the bulk observer_shutdown close
         }
         const close = this.closeSessionWithRetries(node, sessionId, reason, closeCode).catch((cause: unknown) => {
-            // closeSessionWithRetries handles its own store failures; this backstops a supervisor bug
+            // closeSessionWithRetries handles its own store failures. This backstops a supervisor bug
             // and observes a rejection that could land after stop stops awaiting it.
             this.deps.logger.error(
                 { module: 'streams', err: cause, data: { node } },

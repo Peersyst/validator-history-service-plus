@@ -466,7 +466,7 @@ describe('ProbeSupervisor', () => {
         probe.emitPong(0);
         probe.emitError(new Error('x'));
         probe.emitClose();
-        // The only store surface is loadProbeTargets; callbacks must not trigger any further load.
+        // The only store surface is loadProbeTargets. Callbacks must not trigger any further load.
         expect(loadSpy.mock.calls.length).toBe(loadsAfterStart);
         await supervisor.stop();
     });

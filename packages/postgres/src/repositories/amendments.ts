@@ -88,8 +88,8 @@ export async function recordFeatureSnapshot(db: Db, snapshot: AmendmentFeatureSn
  * ({@link decideAmendmentBallots}): the first ballot for a validator is stored even when empty, an
  * unchanged later set writes nothing, a changed later set writes one new header plus its yes entries,
  * stale sets are fenced, and same-flag contradictions come back as conflicts. This only executes the
- * verdict. The header and its entries commit together, so a failed entry chunk rolls the header back;
- * chunking keeps every insert under the Postgres bind-parameter cap. Conflicting evidence is recorded
+ * verdict. The header and its entries commit together, so a failed entry chunk rolls the header back.
+ * Chunking keeps every insert under the Postgres bind-parameter cap. Conflicting evidence is recorded
  * as a collector event instead of failing the batch: the writer retries a failed group forever, so a
  * thrown conflict would wedge amendment persistence.
  */
@@ -118,7 +118,7 @@ export async function recordAmendmentVoteObservations(
         // domain only emits ballots at a new flag ledger, so onConflictDoNothing here just keeps a
         // replay idempotent and stops any conflicting insert from throwing and wedging the writer's
         // forever-retrying group. First observation wins, matching this table's first-evidence-wins
-        // semantics; the same-flag contradictions the domain already surfaced become collector events.
+        // semantics. The same-flag contradictions the domain already surfaced become collector events.
         for (const headerChunk of chunks(decision.ballots.map(toAmendmentVoteHeaderRow), amendmentVoteRowsPerInsert)) {
             await tx.insert(amendmentVote).values(headerChunk).onConflictDoNothing();
         }

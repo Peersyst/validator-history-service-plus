@@ -31,7 +31,7 @@ export interface ValidationDeduper {
 const PRUNE_WINDOW_LEDGERS = 256;
 
 // Hard cap on tracked ledgers, a backstop for the null-agreed-index startup path and any far-future
-// index the converter pre-filter did not stop. The quorum-anchored prune is the normal path; only
+// index the converter pre-filter did not stop. The quorum-anchored prune is the normal path. Only
 // ledgers above the agreed index escape it, so over the cap the eviction removes entries furthest above
 // the agreed index + slack first. The protected window [agreed - PRUNE_WINDOW_LEDGERS, agreed + slack]
 // holds the honest hot-window entries and is never cut while any above-window entry remains, so a

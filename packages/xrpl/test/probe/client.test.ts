@@ -317,7 +317,7 @@ describe('createXrplPeerProbeClient', () => {
 
         // A rippled peer's large post-upgrade frame arrives first, split across chunks, then the pong for
         // our ping and an inbound ptPING. The old whole-frame buffering held these behind the big frame
-        // (and burned the event loop copying it); the streaming reader must surface both immediately.
+        // (and burned the event loop copying it). The streaming reader must surface both immediately.
         const bigLen = 5 * 1024 * 1024;
         socket.receive(frameHeader(2, bigLen));
         const filler = Buffer.alloc(64 * 1024);

@@ -2,7 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 import { Result, type ManifestSequence } from '@vhs-plus/domain';
 import { normalizeStreamManifest } from '../../src/streams/manifest.ts';
 
-// The wire parser brands seq; construct branded fixtures without re-running the domain parser here.
+// The wire parser brands seq. Construct branded fixtures without re-running the domain parser here.
 const manifestSeq = (n: number): ManifestSequence => n as ManifestSequence;
 
 describe('normalizeStreamManifest', () => {

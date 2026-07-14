@@ -354,8 +354,8 @@ async function loadValidationPartitionLayout(db: Db): Promise<readonly Partition
  * Establish the covered close-time window from one deterministic anchor per ledger index. The anchor is
  * the earliest corroborated branch close time, which is commutative and never chooses a winning hash.
  * coverageUpper is the minimum anchor in the active partition, where writing is still happening. When
- * the active partition has no ledger index yet, the frontier collapses to the newest complete anchor;
- * the hour containing it remains excluded. coverageLower is the minimum anchor in the oldest partition.
+ * the active partition has no ledger index yet, the frontier collapses to the newest complete anchor.
+ * The hour containing it remains excluded. coverageLower is the minimum anchor in the oldest partition.
  */
 async function loadCoverage(db: Db, oldestPresentStart: number, activeStart: number): Promise<Coverage | null> {
     const activeEnd = validationPartitionEnd(activeStart);
@@ -496,8 +496,8 @@ async function recomputeRollups(
 
 /**
  * Build one classification per candidate validator and ledger index, then sum by hour. Candidates are the
- * union of configured-publisher membership and raw observations. Membership alone controls opportunities;
- * observed classifications cover every candidate. The earliest branch close anchors the time bucket, while
+ * union of configured-publisher membership and raw observations. Membership alone controls opportunities.
+ * Observed classifications cover every candidate. The earliest branch close anchors the time bucket, while
  * validation latency stays relative to its matching branch and never selects a winning hash.
  */
 async function insertHourlyRollups(
@@ -757,7 +757,7 @@ async function dropExpiredPartitions(
     confirmedPartitions: Set<string> | undefined,
 ): Promise<{ partitionsDropped: number; partitionsSkippedOnLock: number; rawFloorLedgerIndex: number }> {
     const keepCount = 2 * (hotWindowLedgers / VALIDATION_PARTITION_LEDGERS);
-    // The newest partition is active; the rest are complete. Keep the newest keepCount complete ones.
+    // The newest partition is active. The rest are complete. Keep the newest keepCount complete ones.
     const completeCount = partitions.length - 1;
     const dropCount = completeCount - keepCount;
     if (dropCount <= 0) {

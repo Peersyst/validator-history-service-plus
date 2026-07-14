@@ -1,5 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import { createIpqueryGeoLookup } from '../../../src/geo/providers/ipquery.ts';
+import { createIpqueryGeoLookup } from '../../../src/workers/geo/ipquery.ts';
 
 function lookupWith(result: unknown) {
     return createIpqueryGeoLookup({
@@ -78,7 +78,11 @@ describe('createIpqueryGeoLookup', () => {
     });
 
     it('returns not-found when a coordinate is not finite', async () => {
-        const lookup = lookupWith({ location: { latitude: null, longitude: 2 } });
+        const lookup = createIpqueryGeoLookup({
+            timeoutMs: 1000,
+            fetchImpl: async () => new Response('{"location":{"latitude":1e400,"longitude":2}}'),
+        });
+
         expect(await lookup.lookup('1.2.3.4')).toEqual({ kind: 'not-found' });
     });
 

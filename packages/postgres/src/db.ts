@@ -37,7 +37,7 @@ export interface CreateDbOptions {
     readonly onPoolError?: (error: Error) => void;
     readonly pool?: Partial<PostgresPoolOptions>;
     readonly ssl?: PostgresSslOptions;
-    /** Runtime protects built-ins; migration permits unqualified CREATE statements in public. */
+    /** Runtime protects built-ins. Migration permits unqualified CREATE statements in public. */
     readonly purpose?: 'runtime' | 'migration';
 }
 

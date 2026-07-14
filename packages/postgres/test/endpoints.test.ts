@@ -296,7 +296,7 @@ describeDb('node endpoints', () => {
                 { nodePublicKey: STR_A, ip: '2.2.2.2', peerPort: 2459, lastSeen: t('01') },
             ]);
             // Rewind the current row to the pre-move endpoint to simulate a retried transaction that
-            // re-attempts the exact same (node, changed_at) move; identical values stay idempotent.
+            // re-attempts the exact same (node, changed_at) move. Identical values stay idempotent.
             await h.db.update(nodeEndpoint).set({ ip: '1.1.1.1' }).where(eq(nodeEndpoint.nodePublicKey, STR_A));
             await endpoints.applyNodeEndpoints(h.db, [
                 { nodePublicKey: STR_A, ip: '2.2.2.2', peerPort: 2459, lastSeen: t('01') },

@@ -125,7 +125,7 @@ describe('Drizzle schema loader', () => {
     });
 
     it('keeps validator and amendment vote schema backstops', () => {
-        // Packet 06: validator_status keyed by (master_key, flag_ledger_index); redundant unique index gone.
+        // Packet 06: validator_status keyed by (master_key, flag_ledger_index). Redundant unique index gone.
         expect(baseline).toContain(
             'CONSTRAINT "validator_status_master_key_flag_ledger_index_pk" PRIMARY KEY("master_key","flag_ledger_index")',
         );
@@ -143,8 +143,8 @@ describe('Drizzle schema loader', () => {
     });
 
     it('keeps node, rollup, and NegativeUNL schema backstops', () => {
-        // Packet 05: node_coverage is one current row (last_observed_at, no epoch/superseded history);
-        // rare prune and endpoint moves are their own forever-history tables.
+        // Packet 05: node_coverage is one current row (last_observed_at, no epoch/superseded history).
+        // Rare prune and endpoint moves are their own forever-history tables.
         expect(baseline).toContain('"last_observed_at" timestamp with time zone NOT NULL');
         expect(baseline).not.toContain('node_coverage_superseded_brin');
         expect(baseline).not.toContain('node_coverage_one_current');

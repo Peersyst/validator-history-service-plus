@@ -34,7 +34,7 @@ interface LatestManifestState {
 
 /** In-memory signing-key to master-key resolver warmed from persisted manifests and UNL snapshots. */
 export class SigningKeyResolverCache {
-    // Only the master a signing key resolves to is read downstream; the seq lives in the
+    // Only the master a signing key resolves to is read downstream. The seq lives in the
     // latestByMasterKey fence below, which is what orders replays and rotations.
     private readonly bySigningKey = new Map<string, ValidatorMasterPublicKey>();
     private readonly latestByMasterKey = new Map<string, LatestManifestState>();

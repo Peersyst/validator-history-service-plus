@@ -91,7 +91,7 @@ describe('verifyValidationSignature', () => {
         if (Result.isError(verified)) {
             throw verified.error;
         }
-        // The codec renders the UInt64 as upper-hex; the reader canonicalizes it back to decimal text.
+        // The codec renders the UInt64 as upper-hex. The reader canonicalizes it back to decimal text.
         expect(verified.value.serverVersion).toBe('1745990418282389504');
     });
 

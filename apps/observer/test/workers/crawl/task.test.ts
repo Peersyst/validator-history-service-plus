@@ -10,7 +10,7 @@ import {
 import type { Fact } from '@vhs-plus/facts';
 import type { CrawlFetcher, DirectEndpoint, RawCrawl, StreamEndpointCandidate } from '@vhs-plus/xrpl';
 import { createCrawlTask } from '../../../src/workers/crawl/task.ts';
-import { createListedKeyGate, type ListedKeyGate } from '../../../src/workers/crawl/listed-key-gate.ts';
+import { createNodeAdmission, type NodeAdmission } from '../../../src/workers/crawl/node-admission.ts';
 import type { CrawlStore } from '../../../src/workers/crawl/store.ts';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
 import { silentLogger } from '../../support/logger.ts';
@@ -86,15 +86,15 @@ function recorder() {
     };
 }
 
-// Most tests exercise the crawl flow itself, so they bypass admission with a pass-through gate.
-const passThroughGate: ListedKeyGate = {
+// Most tests exercise the crawl flow itself, so they bypass admission decisions with a pass-through adapter.
+const passThroughAdmission: NodeAdmission = {
     filterCrawlData: async (data) => ({ data, deferredKeys: 0, droppedOwnKeys: 0 }),
 };
 
 const baseDeps = (r: ReturnType<typeof recorder>, fetchCrawl: CrawlFetcher) => ({
     writer: r.writer,
     store: r.store,
-    gate: passThroughGate,
+    nodeAdmission: passThroughAdmission,
     fetchCrawl,
     normalizeKey: (raw: string) => raw as NodePublicKey,
     seeds: [{ host: 'seed', port: 51235 }],
@@ -409,7 +409,7 @@ describe('createCrawlTask', () => {
         };
         const task = createCrawlTask({
             ...baseDeps(r, withPeerGraph),
-            gate: createListedKeyGate({
+            nodeAdmission: createNodeAdmission({
                 loadKnownNodeKeys: async () => [],
                 ownNodeKeys: [],
                 now,
@@ -448,7 +448,7 @@ describe('createCrawlTask', () => {
         };
         const task = createCrawlTask({
             ...baseDeps(r, withOwnKeyGraph),
-            gate: createListedKeyGate({
+            nodeAdmission: createNodeAdmission({
                 loadKnownNodeKeys: async () => [],
                 ownNodeKeys: ['OWN'],
                 now,

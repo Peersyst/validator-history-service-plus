@@ -10,16 +10,19 @@ import { crawl, type CrawlData, type CrawlFetcher, type CrawlSeed, type Normaliz
 import type { Logger } from '../../runtime/logger.ts';
 import type { TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
-import type { ListedKeyGate } from './listed-key-gate.ts';
+import type { NodeAdmission } from './node-admission.ts';
 import type { CrawlStore } from './store.ts';
 
 export type SuccessfulCrawlHandler = (data: CrawlData) => void | Promise<void>;
 
-/** Dependencies for one crawl execution. Composition supplies the configured expected network ID; null disables the chain comparison. */
+/**
+ * Dependencies for one crawl execution. Composition supplies the configured expected network ID. A null value
+ * disables the chain comparison.
+ */
 export interface RunCrawlDeps {
     readonly writer: FactWriter;
     readonly store: CrawlStore;
-    readonly gate: ListedKeyGate;
+    readonly nodeAdmission: NodeAdmission;
     readonly fetchCrawl: CrawlFetcher;
     readonly seeds: readonly CrawlSeed[];
     readonly concurrency: number;
@@ -104,7 +107,7 @@ async function runCrawlWork(deps: RunCrawlDeps, ctx: TaskContext, crawlId: Crawl
 
         // Admission-filter listed-only keys before anything downstream (persistence and the
         // stream-candidate snapshot) can anchor a one-shot identity or the observer's own probe key.
-        const { data, deferredKeys, droppedOwnKeys } = await deps.gate.filterCrawlData(walked);
+        const { data, deferredKeys, droppedOwnKeys } = await deps.nodeAdmission.filterCrawlData(walked);
         if (deferredKeys > 0 || droppedOwnKeys > 0) {
             deps.logger.debug(
                 { module: 'crawler', data: { crawlId, deferredKeys, droppedOwnKeys } },

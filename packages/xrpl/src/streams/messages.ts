@@ -173,7 +173,7 @@ function parseValidationMessage(
                 full: record.full,
                 manifest: toStringOrNull(record.manifest),
                 // The serialized signed STValidation blob. Honest rippled always includes it on the
-                // validations stream; the fact converter verifies it before trusting the message.
+                // validations stream. The fact converter verifies it before trusting the message.
                 data: toStringOrNull(record.data),
                 networkId: networkId.value,
             },

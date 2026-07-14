@@ -42,7 +42,7 @@ export function toNonEmptyStringOrNull(value: unknown): string | null {
 
 /**
  * Read a codec field as canonical upper-hex or null. rippled's binary codec renders blob fields as
- * hex strings; a field that is absent, non-string, non-hex, or odd-length byte count returns null so
+ * hex strings. A field that is absent, non-string, non-hex, or odd-length byte count returns null so
  * downstream signature and identity checks reject it uniformly rather than trusting a partial value.
  */
 export function readHexField(decoded: Record<string, unknown>, field: string): string | null {

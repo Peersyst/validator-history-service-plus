@@ -3,7 +3,7 @@
 // and same-flag contradictions to surface. Persistence mechanics stay with the caller.
 //
 // The unit of change is the whole amendment set one validator signed in one pre-flag full validation,
-// not one amendment. Presence in a written ballot's entries is a yes; absence from that complete
+// not one amendment. Presence in a written ballot's entries is a yes. Absence from that complete
 // ballot is a no. The first ballot is stored even when empty, because an empty ballot (a vote for
 // nothing) is still an observation and later yes-to-no derivation needs the baseline. No row is ever
 // written for a no vote.
@@ -19,7 +19,7 @@ import { type ValidatorMasterPublicKey } from './values/validator-public-key.ts'
 
 /**
  * The complete amendment vote set one validator published in one observed pre-flag full validation.
- * Presence in `amendmentIds` is a yes vote; absence is a no. An empty set is itself an observation
+ * Presence in `amendmentIds` is a yes vote. Absence is a no. An empty set is itself an observation
  * (the validator voted for nothing), which is why the whole set is one fact: the persistence layer
  * can only derive a later yes-to-no change when it knows the list was observed and complete.
  */

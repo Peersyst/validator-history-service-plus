@@ -9,8 +9,8 @@ import type { CrawlData } from '@vhs-plus/xrpl';
 // and rejects one-shot identities entirely. Direct nodes are first-hand evidence and admit
 // immediately. The observer's own probe identity is never a network node and is always dropped.
 
-/** Dependencies for one gate instance. The loader seeds already-interned keys once, lazily. */
-export interface ListedKeyGateDeps {
+/** Dependencies for one admission instance. The loader seeds already-interned keys once, lazily. */
+export interface NodeAdmissionDeps {
     /**
      * Keys already anchored in the DB. Seeding them keeps a restart from deferring long-known
      * listed-only keys, which would close and reopen their open peer-listing intervals.
@@ -24,7 +24,7 @@ export interface ListedKeyGateDeps {
 }
 
 /** One crawl's data after admission filtering, with counts for the worker's log line. */
-export interface GatedCrawlData {
+export interface NodeAdmissionResult {
     readonly data: CrawlData;
     /** Unique listed-only keys seen this crawl and staged instead of admitted. */
     readonly deferredKeys: number;
@@ -32,11 +32,11 @@ export interface GatedCrawlData {
     readonly droppedOwnKeys: number;
 }
 
-export interface ListedKeyGate {
-    filterCrawlData(data: CrawlData): Promise<GatedCrawlData>;
+export interface NodeAdmission {
+    filterCrawlData(data: CrawlData): Promise<NodeAdmissionResult>;
 }
 
-export function createListedKeyGate(deps: ListedKeyGateDeps): ListedKeyGate {
+export function createNodeAdmission(deps: NodeAdmissionDeps): NodeAdmission {
     const own = new Set(deps.ownNodeKeys);
     const admitted = new Set<string>();
     // Staged first sightings: key -> last-seen epoch ms. Bounded by TTL eviction, so a sustained
@@ -53,7 +53,7 @@ export function createListedKeyGate(deps: ListedKeyGateDeps): ListedKeyGate {
         seeded = true;
     }
 
-    async function filterCrawlData(data: CrawlData): Promise<GatedCrawlData> {
+    async function filterCrawlData(data: CrawlData): Promise<NodeAdmissionResult> {
         await ensureSeeded();
         const nowMs = deps.now().getTime();
         evictStale(staged, nowMs - deps.stagingTtlMs);
@@ -98,7 +98,7 @@ export function createListedKeyGate(deps: ListedKeyGateDeps): ListedKeyGate {
         }
 
         const keep = (key: string): boolean => !own.has(key) && admitted.has(key);
-        const gated: CrawlData = {
+        const filtered: CrawlData = {
             ...data,
             observations: data.observations.filter((o) => o.direct || keep(nodePublicKeyToString(o.nodePublicKey))),
             peerListings: data.peerListings.map((snapshot) => ({
@@ -109,7 +109,7 @@ export function createListedKeyGate(deps: ListedKeyGateDeps): ListedKeyGate {
                 (candidate) => candidate.source === 'direct' || keep(nodePublicKeyToString(candidate.nodePublicKey)),
             ),
         };
-        return { data: gated, deferredKeys: deferred, droppedOwnKeys: droppedOwn.size };
+        return { data: filtered, deferredKeys: deferred, droppedOwnKeys: droppedOwn.size };
     }
 
     return { filterCrawlData };

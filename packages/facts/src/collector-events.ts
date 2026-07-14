@@ -206,7 +206,7 @@ export function makeAmendmentRefreshRejectedEvent(args: {
 /**
  * Build the diagnostic fact for a geo-refresh outcome the worker could not carry through: a lookup
  * error, a store write failure, or a target-load failure. Its own `kind` keeps geo failures a distinct
- * series. `subject` is the node public key or IP when attributable, else null; `count` is reserved for
+ * series. `subject` is the node public key or IP when attributable, else null. `count` is reserved for
  * batched failures.
  */
 export function makeGeoRefreshRejectedEvent(args: {

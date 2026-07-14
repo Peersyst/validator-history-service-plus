@@ -722,7 +722,7 @@ describe('writer', () => {
 
         await writer.start();
         writer.enqueue(validationFact(1));
-        // Five failing flushes reach the escalation threshold; a sixth delivers the queued diagnostic.
+        // Five failing flushes reach the escalation threshold. A sixth delivers the queued diagnostic.
         for (let i = 0; i < 6; i++) {
             await writer.flush();
         }
@@ -798,7 +798,7 @@ describe('writer', () => {
         for (let i = 1; i <= 5; i++) {
             writer.enqueue(validationFact(i));
         }
-        // batchSize 2 auto-flushes mid-enqueue and grabs the first pair; drain the rest with repeated flushes.
+        // batchSize 2 auto-flushes mid-enqueue and grabs the first pair. Drain the rest with repeated flushes.
         for (let i = 0; i < 4; i++) {
             await writer.flush();
         }
@@ -820,7 +820,7 @@ describe('writer', () => {
                 return;
             }
             const ids = batch.facts.map((f) => Number(f.payload.ledgerIndex));
-            // Fail only the first attempt of the second chunk ([3, 4]); the committed first chunk must not resend.
+            // Fail only the first attempt of the second chunk ([3, 4]). The committed first chunk must not resend.
             if (failSecondChunk && ids.includes(3)) {
                 failSecondChunk = false;
                 throw new Error('persist failed for validation');
@@ -842,7 +842,7 @@ describe('writer', () => {
             await writer.flush();
         }
 
-        // [1, 2] committed once, [3, 4] re-attempted after its failure, [5] last; nothing lost or duplicated.
+        // [1, 2] committed once, [3, 4] re-attempted after its failure, [5] last. Nothing lost or duplicated.
         expect(validationChunks).toEqual([[1, 2], [3, 4], [5]]);
     });
 
@@ -885,7 +885,7 @@ describe('writer', () => {
         hold();
         await writer.flush(); // settle the gated flush: [1, 2] fails, requeues, queue = [1, 2, 3, 4], streak = 1
 
-        // Group of 4 splits into two chunks per flush; each failing flush increments the streak by exactly one.
+        // Group of 4 splits into two chunks per flush. Each failing flush increments the streak by exactly one.
         await writer.flush(); // streak 2
         await writer.flush(); // streak 3
         await writer.flush(); // streak 4
@@ -974,7 +974,7 @@ describe('writer', () => {
         const persistedValidations = calls
             .filter((c): c is RecordedCallFor<'validation'> => c.table === 'validation')
             .flatMap((c) => c.facts.map((f) => Number(f.payload.ledgerIndex)));
-        // The 1000 oldest samples (indices 1..1000) were dropped; the newer batch survives.
+        // The 1000 oldest samples (indices 1..1000) were dropped. The newer batch survives.
         expect(persistedValidations).not.toContain(1);
         expect(persistedValidations).not.toContain(cap);
         expect(persistedValidations).toContain(cap + 1);
@@ -1027,7 +1027,7 @@ describe('writer', () => {
                 .filter((c): c is RecordedCallFor<'validation'> => c.table === 'validation')
                 .flatMap((c) => c.facts.map((f) => f.payload.ledgerIndex));
 
-        // Coalescing means fact 1 was persisted exactly once; fact 2 was not part of that drain.
+        // Coalescing means fact 1 was persisted exactly once. Fact 2 was not part of that drain.
         expect(persistedIndices()).toEqual([1]);
 
         // A subsequent flush drains what was enqueued while the single in-flight drain was running.

@@ -288,7 +288,7 @@ describeDb('probe compaction', () => {
         );
         expect(afterFirst.successCount).toBe(2);
 
-        // A late probe lands in the still-present 07:00 partition; the next roll recomputes (not do-nothing).
+        // A late probe lands in the still-present 07:00 partition. The next roll recomputes (not do-nothing).
         await seedProbe(h.db, { observedAt: '2026-06-01T07:30:00.000Z', result: 'success', rttMs: 30 });
         await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now: new Date('2026-06-01T10:00:00.000Z') });
         const afterSecond = firstRow(
@@ -346,7 +346,7 @@ describeDb('probe compaction', () => {
         expect(summary.partitionsDropped).toBe(2); // 05:00 and 06:00
         expect(summary.partitionsSkippedOnLock).toBe(0);
 
-        // 07:00 and 08:00 are the two retained buffer partitions; 09:00 (hot window) and 10:00 (now) stay.
+        // 07:00 and 08:00 are the two retained buffer partitions. 09:00 (hot window) and 10:00 (now) stay.
         const retainedNames = [
             'node_probe_p2026060107',
             'node_probe_p2026060108',
@@ -448,7 +448,7 @@ describeDb('probe compaction', () => {
 
     it('sums a day from hourly rollups and tolerates missing hours (observer downtime)', async () => {
         await seedNode(h.db);
-        // Day 2026-06-01 with data only in hours 00:00 and 05:00; hours 01-04 are downtime gaps.
+        // Day 2026-06-01 with data only in hours 00:00 and 05:00. Hours 01-04 are downtime gaps.
         await seedProbe(h.db, { observedAt: '2026-06-01T00:30:00.000Z', result: 'success', rttMs: 10 });
         await seedProbe(h.db, { observedAt: '2026-06-01T05:30:00.000Z', result: 'success', rttMs: 20 });
         await seedProbe(h.db, { observedAt: '2026-06-01T05:31:00.000Z', result: 'timeout', rttMs: null });
@@ -495,7 +495,7 @@ describeDb('probe compaction', () => {
 
     it('never emits a premature daily row for a day still inside the hot window', async () => {
         await seedNode(h.db);
-        // Only a single hour of "today"; with now just one hour later the day is not yet complete.
+        // Only a single hour of "today". With now just one hour later the day is not yet complete.
         await seedProbe(h.db, { observedAt: '2026-06-01T00:30:00.000Z', result: 'success', rttMs: 10 });
 
         const summary = await runProbeCompaction(h.db, {

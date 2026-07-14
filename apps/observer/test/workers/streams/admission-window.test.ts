@@ -65,7 +65,7 @@ signingKeys.seed([
 ]);
 const acceptingBackfill: ManifestBackfill = { enqueue: () => true };
 
-// Admission per the real converter: an admitted index produces a validation fact; a stale or far-future
+// Admission per the real converter: an admitted index produces a validation fact. A stale or far-future
 // index is pre-filtered to no facts.
 function converterAdmits(ledgerIndex: number, agreedLedgerIndex: number, validationMaxLedgerLag: number): boolean {
     const result = parseStreamMessage({ ...capturedValidation, ledger_index: String(ledgerIndex) });

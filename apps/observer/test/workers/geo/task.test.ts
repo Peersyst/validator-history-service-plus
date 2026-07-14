@@ -2,7 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 import { Result, nodePublicKeyToString, parseNodePublicKey, type NodePublicKey } from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
 import type { FactWriter } from '../../../src/writer/writer.ts';
-import type { GeoLookup, GeoLookupResult } from '../../../src/geo/lookup.ts';
+import type { GeoLookup, GeoLookupResult } from '../../../src/workers/geo/lookup.ts';
 import { createGeoTask, type GeoTaskDeps } from '../../../src/workers/geo/task.ts';
 import type { GeoStore, GeoStoreError } from '../../../src/workers/geo/store.ts';
 import { silentLogger } from '../../support/logger.ts';
@@ -396,7 +396,7 @@ describe('createGeoTask', () => {
         const controller = new AbortController();
         const targets = [1, 2, 3].map((n) => ({ nodePublicKey: nodeKey(n), ip: `10.0.0.${n}` }));
         const { store, calls } = makeStore({ targets });
-        // The first lookup cancels the run; concurrency 1 means the remaining targets are processed
+        // The first lookup cancels the run. Concurrency 1 means the remaining targets are processed
         // sequentially after it, so they must see the abort and skip their lookups.
         const ips: string[] = [];
         let seenSignal: AbortSignal | undefined;

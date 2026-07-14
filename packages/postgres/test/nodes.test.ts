@@ -193,7 +193,7 @@ describeDb('nodes', () => {
         await nodeObservations.recordNodeObservations(h.db, [obs({ version: '2.0.0' })]);
         await nodeObservations.recordNodeObservations(h.db, [listed({ observedAt: t('02'), version: '1.9.0' })]);
 
-        // The direct 2.0.0 stands; the second-hand 1.9.0 writes no downgrade row.
+        // The direct 2.0.0 stands. The second-hand 1.9.0 writes no downgrade row.
         expect(await versionRows()).toEqual([{ version: '2.0.0', direct: true }]);
     });
 
@@ -382,7 +382,7 @@ describeDb('nodes', () => {
 
     it('insertNodeProbe stores one row per probe', async () => {
         await nodeIdentities.insertNodeIdentities(h.db, [{ publicKey: 'N1', firstSeen: new Date() }]);
-        // node_probe is range partitioned by observed_at; the raw insert primitive assumes its
+        // node_probe is range partitioned by observed_at. The raw insert primitive assumes its
         // covering partition already exists (recordNodeProbes creates it, this direct test must not).
         await ensureProbePartition(h.db, t('01'));
         await nodeProbes.insertNodeProbe(h.db, [

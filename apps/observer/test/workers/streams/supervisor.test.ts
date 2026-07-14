@@ -32,8 +32,8 @@ import type { StreamStore } from '../../../src/workers/streams/store.ts';
 
 // These supervisor tests craft synthetic validations with edited keys and ledger indices, which have
 // no matching signed blob, so they stub verification. A real verifier decodes signingTime, amendments,
-// and serverVersion from the signed blob; the raw envelope no longer carries those echoes, so the stub
-// synthesizes the decoded values directly. signingTime is the captured fixture's signing time; the flag
+// and serverVersion from the signed blob. The raw envelope no longer carries those echoes, so the stub
+// synthesizes the decoded values directly. signingTime is the captured fixture's signing time. The flag
 // signals default to an omitted (null) signed set and are overridden per test. Real crypto is exercised
 // in packages/xrpl.
 const CAPTURED_SIGNING_TIME = 836253972;
@@ -1590,7 +1590,7 @@ describe('stream supervisor', () => {
             h.store.failCloses(3);
             h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
             await h.settle();
-            // First attempt failed; the node already cooled down and counts disconnected.
+            // First attempt failed. The node already cooled down and counts disconnected.
             expect(h.errors).toHaveLength(1);
             expect(connectedNodesOf(h.health)).toBe(0);
             expect(h.eventsOf('stream_reconnect_scheduled')).toHaveLength(1);
@@ -1626,7 +1626,7 @@ describe('stream supervisor', () => {
             await h.supervisor.start();
             await h.settle();
 
-            // The first close write fails; the retry is waiting out its delay when stop() runs.
+            // The first close write fails. The retry is waiting out its delay when stop() runs.
             h.store.failCloses(1);
             h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
             await h.settle();
@@ -1719,7 +1719,7 @@ describe('stream supervisor', () => {
             await h.supervisor.start();
             await h.settle();
 
-            // A disconnect issues the detached close; the store holds it mid-write.
+            // A disconnect issues the detached close. The store holds it mid-write.
             h.store.holdCloses();
             h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
             await h.settle();
@@ -1731,7 +1731,7 @@ describe('stream supervisor', () => {
                 stopped = true;
             });
             await h.settle();
-            // stop is blocked awaiting the owned in-flight close; the bulk write has not run yet.
+            // stop is blocked awaiting the owned in-flight close. The bulk write has not run yet.
             expect(stopped).toBe(false);
             expect(h.store.bulkCloses).toHaveLength(1);
 

@@ -140,7 +140,7 @@ async function applyNodeCoverage(db: Db, observations: readonly NodeCoverageObse
     const currentByKey = new Map<string, number | null>(currentRows.map((r) => [r.nodePublicKey, r.ledgerCount]));
 
     // Fold sequentially so a batch behaves like the same observations applied one crawl at a time. The
-    // current row is last-wins per node; every accepted decrease still appends its own prune event.
+    // current row is last-wins per node. Every accepted decrease still appends its own prune event.
     const stateByKey = new Map<string, NodeCoverageInsert>();
     const pruneRows: NodePruneEventInsert[] = [];
     for (const obs of ordered) {

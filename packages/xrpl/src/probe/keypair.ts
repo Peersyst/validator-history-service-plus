@@ -1,5 +1,5 @@
 // Ephemeral node keypair generation for the probe handshake. This lives in packages/xrpl because
-// ripple-keypairs / ripple-address-codec are already dependencies here; apps/observer must never gain
+// ripple-keypairs / ripple-address-codec are already dependencies here. The apps/observer package must never gain
 // a ripple-* dependency, so it calls this once and passes the keypair down.
 import { encodeNodePublic } from 'ripple-address-codec';
 import { deriveKeypair, generateSeed } from 'ripple-keypairs';

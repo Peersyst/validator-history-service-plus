@@ -160,7 +160,7 @@ export class ManifestBackfillQueue implements Component {
         }
         // Floor every scheduling path at the inter-fetch spacing measured from the last fetch's
         // completion. The zero-delay enqueue and start paths must not bypass the rate limit just because
-        // the queue emptied between keys; the in-drain path already asks for minIntervalMs, and since the
+        // the queue emptied between keys. The in-drain path already asks for minIntervalMs, and since the
         // spacing can never exceed it right after a fetch, the max leaves that path unchanged.
         this.timer = setTimeout(
             () => {

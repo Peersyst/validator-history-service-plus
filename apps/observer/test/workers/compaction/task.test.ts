@@ -12,13 +12,13 @@ import {
     type ProbeCompactionStore,
     type ProbeCompactionStoreError,
     type ProbeCompactionSummary,
-} from '../../../src/workers/compaction/probe-task.ts';
+} from '../../../src/workers/compaction/probe.ts';
 import {
     createValidationCompactionTask,
     type ValidationCompactionStore,
     type ValidationCompactionStoreError,
     type ValidationCompactionSummary,
-} from '../../../src/workers/compaction/validation-task.ts';
+} from '../../../src/workers/compaction/validation.ts';
 import type { LedgerBackfillResult, LedgerBackfillService } from '../../../src/workers/ledger-backfill/service.ts';
 
 function storeError(message: string): ValidationCompactionStoreError & ProbeCompactionStoreError {

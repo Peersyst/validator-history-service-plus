@@ -84,7 +84,7 @@ export class Scheduler implements Component {
         }
         // A task that ignores its abort signal must not block reverse-order teardown or the writer
         // drain that follows this component. Await the in-flight runs only up to a short local settling
-        // cap so the shared grace period stays available for the writer drain and datastore close; a run
+        // cap so the shared grace period stays available for the writer drain and datastore close. A run
         // that settles afterward keeps its rejection observer so it cannot crash late.
         const inFlight = this.tasks
             .map((state) => state.inFlight)

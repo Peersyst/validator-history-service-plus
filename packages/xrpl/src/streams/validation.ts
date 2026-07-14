@@ -111,7 +111,7 @@ export function verifyValidationSignature(
         ledgerHash,
         full,
         signingTime: readUInt32Field(decoded, 'SigningTime'),
-        // STValidation carries the amendment vote set as an optional STVector256; the codec renders each
+        // STValidation carries the amendment vote set as an optional STVector256. The codec renders each
         // entry as a 64-char upper-hex hash. rippled omits the whole field when the vote set is empty, so
         // an absent field decodes to null. A malformed decode (non-array, or non-string entries) is treated
         // as absent rather than throwing, matching the boundary-tolerant style of the other field readers.
@@ -120,7 +120,7 @@ export function verifyValidationSignature(
     });
 }
 
-// STValidation carries ServerVersion as an optional UInt64; the codec renders it as a 1..16 char
+// STValidation carries ServerVersion as an optional UInt64. The codec renders it as a 1..16 char
 // upper-hex string. rippled omits the whole field when the validator signs no version, so an absent
 // field is reported as null. A malformed value (non-string, or not 1..16 hex chars) is treated as
 // absent rather than throwing, matching the boundary-tolerant style of the other field readers. The

@@ -260,7 +260,7 @@ describe('ledger quorum', () => {
 
             reportsCorroboration(quorum, node('N1'), report(2000));
 
-            // Lower bound is agreed - hotWindow; upper bound is agreed + 16 (the ahead slack).
+            // Lower bound is agreed - hotWindow. Upper bound is agreed + 16 (the ahead slack).
             expect(quorum.admitValidation(index(2000 - 1024))).toBe('admitted');
             expect(quorum.admitValidation(index(2000 - 1024 - 1))).toBe('outside_hot_window');
             expect(quorum.admitValidation(index(2000 + 16))).toBe('admitted');

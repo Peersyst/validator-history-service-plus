@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, expect, it } from '@jest/globals';
 import { Result, parsePublisherMasterPublicKey, type PublisherMasterPublicKey } from '@vhs-plus/domain';
 import { eq, sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/node-postgres';
 import pg from 'pg';
 import { runValidationCompaction as runValidationCompactionRepository } from '../src/repositories/compaction.ts';
 import { insertValidations as insertValidationRows } from '../src/repositories/validators.ts';
@@ -1901,7 +1902,8 @@ describeDb('validation compaction', () => {
             arrivalTime: '2026-03-01T03:00:00.300Z',
         });
 
-        // W = 512 keeps 2 complete partitions; p0, p1, p2 are complete (p3 active), so the oldest (p0) drops.
+        // W = 512 keeps 2 complete partitions. Partitions p0, p1, and p2 are complete (p3 active), so the oldest
+        // partition (p0) drops.
         const result = await runValidationCompaction(db, { hotWindowLedgers: 512 });
         expect(result.partitionsDropped).toBe(1);
         expect(result.partitionsSkippedOnLock).toBe(0);
@@ -1910,7 +1912,7 @@ describeDb('validation compaction', () => {
         expect(names).not.toContain('validation_p0');
         expect(names).toEqual(expect.arrayContaining(['validation_p512', 'validation_p1024', 'validation_p1536']));
 
-        // The straddling hour rolled up before p0 dropped; its raw for index 500 is now gone.
+        // The straddling hour rolled up before p0 dropped. The raw row for index 500 is now gone.
         expect(findHour(await hourlyRows(db), 'VAL_A', '2026-03-01T01:00:00.000Z')?.signedInWindow).toBe(2);
         const survivingRaw = await db.select().from(validation).where(eq(validation.ledgerIndex, 520));
         expect(survivingRaw).toHaveLength(1);
@@ -2036,8 +2038,9 @@ describeDb('validation compaction', () => {
         // DROP needs. The drop's 2s lock_timeout fires and the run reports the skip.
         const blocker = new pg.Pool({ connectionString: h.connectionString });
         const client = await blocker.connect();
+        const blockerDb = drizzle(client);
         await client.query('begin');
-        await client.query('select count(*) from validation');
+        await blockerDb.select({ count: sql<number>`count(*)` }).from(validation);
 
         try {
             const skipped = await runValidationCompaction(db, { hotWindowLedgers: 512 });

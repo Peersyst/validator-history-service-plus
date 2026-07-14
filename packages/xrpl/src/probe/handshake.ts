@@ -17,7 +17,7 @@ export interface HandshakeKeypair {
 
 /**
  * Compute the base64 session signature over the TLS Finished mix. `mix = SHA512(finished) XOR
- * SHA512(peerFinished)`; an all-zero mix (identical Finished messages) is rejected. The DER secp256k1
+ * SHA512(peerFinished)`. An all-zero mix (identical Finished messages) is rejected. The DER secp256k1
  * signature is returned base64-encoded for the `Session-Signature` header.
  */
 export function computeSessionSignature(args: {
@@ -65,7 +65,7 @@ export type HandshakeOutcome =
 
 /**
  * Parse the response head. On 101 the server `Public-Key` must equal `expectedKey` and the response
- * `Session-Signature` must verify over the same mix; any failure is `rejected` with reason
+ * `Session-Signature` must verify over the same mix. Any failure is `rejected` with reason
  * `identity_mismatch`, so a success RTT is never attributed to the wrong node. HTTP 503 is `peer-full`,
  * every other status is `rejected`.
  */

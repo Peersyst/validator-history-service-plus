@@ -4,7 +4,7 @@ import type { Result, UnlSnapshotObservation, VerifiedManifestObservation } from
  * UNL-store failure surfaced by the UNL refresh worker. Unlike the other worker seams, this one
  * classifies the failure: the two conflict tags are permanent divergent-evidence rejections, while
  * everything else is a retryable store failure. The tags are declared locally (not imported from the
- * global postgres error registry) so the seam advertises only what the UNL workflow can produce; a tag
+ * global postgres error registry) so the seam advertises only what the UNL workflow can produce. A tag
  * rename in packages/postgres still fails compilation where the facade is wired into this store.
  */
 export type UnlStoreError = Error & {

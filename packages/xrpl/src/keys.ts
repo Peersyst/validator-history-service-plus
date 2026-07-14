@@ -54,7 +54,7 @@ function validatorPublicKeyBytesFromHex(hexPublicKey: string): Result<Buffer, Xr
     return Result.ok(Buffer.from(hexPublicKey, 'hex'));
 }
 
-/** `ripple-keypairs.verify` throws on malformed signatures or keys; remote data must map to false. */
+/** `ripple-keypairs.verify` throws on malformed signatures or keys. Remote data must map to false. */
 export function verifySafely(messageHex: string, signatureHex: string, publicKeyHex: string): boolean {
     try {
         return verify(messageHex, signatureHex, publicKeyHex);

@@ -169,7 +169,7 @@ export async function truncateAll(db: Db): Promise<void> {
 }
 
 // Drop every lazily-created node_probe range partition, mirroring how validation partitions are reset.
-// truncateAll empties partition data but leaves the child tables in place; probe partition/compaction
+// truncateAll empties partition data but leaves the child tables in place. Probe partition/compaction
 // tests need a clean layout (zero partitions) so counts do not carry across cases.
 export async function dropAllProbePartitions(db: Db): Promise<void> {
     const res = await db.execute(sql`

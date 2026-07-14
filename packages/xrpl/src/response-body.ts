@@ -53,7 +53,7 @@ export type BoundedBodyResult =
  * The untrusted-response envelope shared by every public XRPL surface: reject a non-2xx status, reject
  * an over-cap body announced by content-length before buffering it, then buffer within the byte
  * bound. On every rejection the socket is drained so the connection can be reused. The reason is
- * returned as data; each caller maps it to its own module error.
+ * returned as data. Each caller maps it to its own module error.
  */
 export async function validateAndReadBoundedResponseBody(
     response: BoundedHttpResponse,

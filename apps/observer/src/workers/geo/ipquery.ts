@@ -1,7 +1,7 @@
-import type { GeoLookup, GeoLookupOptions, GeoLookupResult } from '../lookup.ts';
+import type { GeoLookup, GeoLookupOptions, GeoLookupResult } from './lookup.ts';
 
 /** Native-fetch seam used by the ipquery.io provider. */
-export type GeoFetch = (url: string, opts: { readonly signal: AbortSignal }) => Promise<Response>;
+type GeoFetch = (url: string, opts: { readonly signal: AbortSignal }) => Promise<Response>;
 
 /** Construction options for the bounded, cancellable ipquery.io provider. */
 export interface IpqueryGeoLookupOptions {
@@ -31,17 +31,14 @@ export function createIpqueryGeoLookup(opts: IpqueryGeoLookupOptions): GeoLookup
     return {
         async lookup(ip: string, lookupOpts?: GeoLookupOptions): Promise<GeoLookupResult> {
             const callerSignal = lookupOpts?.signal;
-            if (isSignalAborted(callerSignal)) {
+            if (callerSignal?.aborted) {
                 return { kind: 'cancelled' };
             }
 
             const timeoutSignal = AbortSignal.timeout(opts.timeoutMs);
             const signal = callerSignal === undefined ? timeoutSignal : AbortSignal.any([callerSignal, timeoutSignal]);
             try {
-                const url = ipqueryUrl(ip);
-                if (url === null) {
-                    return { kind: 'error', message: 'Geo lookup request failed' };
-                }
+                const url = new URL(`https://api.ipquery.io/${encodeURIComponent(ip)}`).toString();
                 const response = await fetchImpl(url, { signal });
                 const body = await readBoundedText(response, maxResponseBytes);
                 if (body.kind === 'too-large') {
@@ -58,7 +55,7 @@ export function createIpqueryGeoLookup(opts: IpqueryGeoLookupOptions): GeoLookup
                     retryAfter: optionalString(response.headers.get('retry-after')),
                 });
             } catch {
-                if (isSignalAborted(callerSignal)) {
+                if (callerSignal?.aborted) {
                     return { kind: 'cancelled' };
                 }
                 if (timeoutSignal.aborted) {
@@ -68,14 +65,6 @@ export function createIpqueryGeoLookup(opts: IpqueryGeoLookupOptions): GeoLookup
             }
         },
     };
-}
-
-function ipqueryUrl(ip: string): string | null {
-    try {
-        return new URL(`https://api.ipquery.io/${encodeURIComponent(ip)}`).toString();
-    } catch {
-        return null;
-    }
 }
 
 async function cancelResponseBody(response: Response): Promise<void> {
@@ -208,10 +197,6 @@ function mapIpquerySuccess(location: Readonly<Record<string, unknown>>): GeoLook
 
 function isFiniteNumber(value: unknown): value is number {
     return typeof value === 'number' && Number.isFinite(value);
-}
-
-function isSignalAborted(signal: AbortSignal | undefined): boolean {
-    return signal?.aborted === true;
 }
 
 function optionalString(value: unknown): string | null {

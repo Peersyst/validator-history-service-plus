@@ -14,9 +14,9 @@ import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-k
 import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-manifest.ts';
 
 // The captured validations in this suite carry no signed `data` blob, so verification is stubbed.
-// A real verifier decodes signingTime, amendments, and serverVersion from the signed STValidation blob;
-// the raw envelope deliberately no longer carries those relayer-editable echoes, so the stub synthesizes
-// the decoded values directly. signingTime is the captured fixture's signing time; amendments and
+// A real verifier decodes signingTime, amendments, and serverVersion from the signed STValidation blob.
+// The raw envelope deliberately no longer carries those relayer-editable echoes, so the stub synthesizes
+// the decoded values directly. signingTime is the captured fixture's signing time. Amendments and
 // serverVersion default to an omitted (null) signed set and are overridden per test to model exactly what
 // the validator signed, independent of any envelope echo. Real crypto is exercised in packages/xrpl.
 const CAPTURED_SIGNING_TIME = 836253972;
@@ -166,7 +166,7 @@ function identityRejectionPayload(args: Parameters<typeof identityIngestionRejec
     });
 }
 
-// The converter requires all five wiring inputs; production always passes them. Only expectedNetworkId
+// The converter requires all five wiring inputs. Production always passes them. Only expectedNetworkId
 // and agreedLedgerIndex are genuinely nullable at runtime (no configured network filter, no quorum yet).
 const nullSigningKeys: SigningKeyResolver = { resolve: () => null };
 const capturedSigningKeys = new SigningKeyResolverCache();
@@ -195,7 +195,7 @@ type ConvertOverrides = {
 // low pre-flag indexes), so conversion tests need not restate admission: the lag floors the lower bound at
 // 0 and the upper bound is the captured index + slack. A quorum is presumed to have agreed an index, since
 // the pre-quorum drop otherwise rejects every validation. Admission-boundary and pre-quorum-drop tests
-// override agreedLedgerIndex (and validationMaxLedgerLag) explicitly; an explicit null is preserved.
+// override agreedLedgerIndex (and validationMaxLedgerLag) explicitly. An explicit null is preserved.
 const ADMITTING_AGREED_INDEX = 105308231;
 const ADMITTING_MAX_LAG = 105308231;
 
@@ -985,7 +985,7 @@ describe('streamMessageToFacts', () => {
         const first = convert(mismatchedValidation, deduper, { signingKeys });
         const second = convert(mismatchedValidation, deduper, { signingKeys });
 
-        // Verified cache wins attribution (M1); the claimed master (M2) only feeds the diagnostic.
+        // Verified cache wins attribution (M1). The claimed master (M2) only feeds the diagnostic.
         expect(first.facts).toEqual([
             expect.objectContaining({
                 table: 'validation',
@@ -1178,7 +1178,7 @@ describe('streamMessageToFacts', () => {
                 manifestHex: expect.any(String),
             },
         });
-        // Post-enqueue application is the supervisor's job; the converter only marks verified
+        // Post-enqueue application is the supervisor's job. The converter only marks verified
         // evidence with a non-null manifestHex.
         expect(applied).toHaveLength(0);
     });

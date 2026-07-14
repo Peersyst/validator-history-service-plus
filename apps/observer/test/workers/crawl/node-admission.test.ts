@@ -1,7 +1,7 @@
 import { describe, it, expect } from '@jest/globals';
 import type { NodePublicKey } from '@vhs-plus/domain';
 import type { CrawlData } from '@vhs-plus/xrpl';
-import { createListedKeyGate, type ListedKeyGateDeps } from '../../../src/workers/crawl/listed-key-gate.ts';
+import { createNodeAdmission, type NodeAdmissionDeps } from '../../../src/workers/crawl/node-admission.ts';
 
 const key = (raw: string): NodePublicKey => raw as NodePublicKey;
 
@@ -30,7 +30,7 @@ function listedObservation(publicKey: string, observedAt = new Date('2026-05-01T
     return { nodePublicKey: key(publicKey), observedAt, direct: false, version: '2.0.0' };
 }
 
-function gateDeps(over: Partial<ListedKeyGateDeps> = {}): ListedKeyGateDeps {
+function admissionDeps(over: Partial<NodeAdmissionDeps> = {}): NodeAdmissionDeps {
     return {
         loadKnownNodeKeys: async () => [],
         ownNodeKeys: [],
@@ -40,11 +40,11 @@ function gateDeps(over: Partial<ListedKeyGateDeps> = {}): ListedKeyGateDeps {
     };
 }
 
-describe('createListedKeyGate', () => {
+describe('createNodeAdmission', () => {
     it('defers a first-sighting listed-only key from observations, listings, and stream candidates', async () => {
-        const gate = createListedKeyGate(gateDeps());
+        const admission = createNodeAdmission(admissionDeps());
 
-        const result = await gate.filterCrawlData(
+        const result = await admission.filterCrawlData(
             crawlData({
                 observations: [listedObservation('P')],
                 peerListings: [listing('S', ['P'])],
@@ -59,10 +59,10 @@ describe('createListedKeyGate', () => {
     });
 
     it('admits a direct key immediately and keeps its listing and candidate rows', async () => {
-        const gate = createListedKeyGate(gateDeps());
+        const admission = createNodeAdmission(admissionDeps());
         const direct = { nodePublicKey: key('D'), observedAt: new Date('2026-05-01T00:00:00.000Z'), direct: true };
 
-        const result = await gate.filterCrawlData(
+        const result = await admission.filterCrawlData(
             crawlData({
                 observations: [direct],
                 peerListings: [listing('S', ['D'])],
@@ -77,10 +77,10 @@ describe('createListedKeyGate', () => {
     });
 
     it('admits a listed-only key on its second crawl sighting', async () => {
-        const gate = createListedKeyGate(gateDeps());
+        const admission = createNodeAdmission(admissionDeps());
 
-        const first = await gate.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
-        const second = await gate.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
+        const first = await admission.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
+        const second = await admission.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
 
         expect(first.data.peerListings).toEqual([listing('S', [])]);
         expect(second.deferredKeys).toBe(0);
@@ -88,9 +88,9 @@ describe('createListedKeyGate', () => {
     });
 
     it('admits a listed-only key corroborated by two sources in one crawl', async () => {
-        const gate = createListedKeyGate(gateDeps());
+        const admission = createNodeAdmission(admissionDeps());
 
-        const result = await gate.filterCrawlData(
+        const result = await admission.filterCrawlData(
             crawlData({ peerListings: [listing('S1', ['P']), listing('S2', ['P'])] }),
         );
 
@@ -99,12 +99,12 @@ describe('createListedKeyGate', () => {
     });
 
     it("never admits the observer's own key, even when corroborated and recurring", async () => {
-        const gate = createListedKeyGate(gateDeps({ ownNodeKeys: ['OWN'] }));
+        const admission = createNodeAdmission(admissionDeps({ ownNodeKeys: ['OWN'] }));
 
-        const first = await gate.filterCrawlData(
+        const first = await admission.filterCrawlData(
             crawlData({ peerListings: [listing('S1', ['OWN']), listing('S2', ['OWN'])] }),
         );
-        const second = await gate.filterCrawlData(crawlData({ peerListings: [listing('S1', ['OWN'])] }));
+        const second = await admission.filterCrawlData(crawlData({ peerListings: [listing('S1', ['OWN'])] }));
 
         expect(first.droppedOwnKeys).toBe(1);
         expect(first.data.peerListings).toEqual([listing('S1', []), listing('S2', [])]);
@@ -113,8 +113,8 @@ describe('createListedKeyGate', () => {
 
     it('seeds already-anchored keys once so a restart does not re-defer known keys', async () => {
         let loads = 0;
-        const gate = createListedKeyGate(
-            gateDeps({
+        const admission = createNodeAdmission(
+            admissionDeps({
                 loadKnownNodeKeys: async () => {
                     loads += 1;
                     return ['P'];
@@ -122,8 +122,8 @@ describe('createListedKeyGate', () => {
             }),
         );
 
-        const first = await gate.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
-        await gate.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
+        const first = await admission.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
+        await admission.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
 
         expect(first.deferredKeys).toBe(0);
         expect(first.data.peerListings).toEqual([listing('S', ['P'])]);
@@ -132,8 +132,8 @@ describe('createListedKeyGate', () => {
 
     it('retries the seed after a failed first load', async () => {
         let loads = 0;
-        const gate = createListedKeyGate(
-            gateDeps({
+        const admission = createNodeAdmission(
+            admissionDeps({
                 loadKnownNodeKeys: async () => {
                     loads += 1;
                     if (loads === 1) {
@@ -144,8 +144,8 @@ describe('createListedKeyGate', () => {
             }),
         );
 
-        await expect(gate.filterCrawlData(crawlData({}))).rejects.toThrow('db unavailable');
-        const second = await gate.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
+        await expect(admission.filterCrawlData(crawlData({}))).rejects.toThrow('db unavailable');
+        const second = await admission.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
 
         expect(second.data.peerListings).toEqual([listing('S', ['P'])]);
         expect(loads).toBe(2);
@@ -153,16 +153,16 @@ describe('createListedKeyGate', () => {
 
     it('forgets a staged sighting older than the TTL, so a re-listing far later defers again', async () => {
         let nowMs = Date.parse('2026-05-01T00:00:00.000Z');
-        const gate = createListedKeyGate(
-            gateDeps({
+        const admission = createNodeAdmission(
+            admissionDeps({
                 now: () => new Date(nowMs),
                 stagingTtlMs: 600_000,
             }),
         );
 
-        const first = await gate.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
+        const first = await admission.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
         nowMs += 600_001;
-        const second = await gate.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
+        const second = await admission.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
 
         expect(first.deferredKeys).toBe(1);
         expect(second.deferredKeys).toBe(1);
@@ -171,29 +171,29 @@ describe('createListedKeyGate', () => {
 
     it('keeps a staged sighting alive within the TTL across a gap crawl', async () => {
         let nowMs = Date.parse('2026-05-01T00:00:00.000Z');
-        const gate = createListedKeyGate(
-            gateDeps({
+        const admission = createNodeAdmission(
+            admissionDeps({
                 now: () => new Date(nowMs),
                 stagingTtlMs: 600_000,
             }),
         );
 
-        await gate.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
+        await admission.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
         nowMs += 120_000;
-        await gate.filterCrawlData(crawlData({ peerListings: [listing('S', [])] }));
+        await admission.filterCrawlData(crawlData({ peerListings: [listing('S', [])] }));
         nowMs += 120_000;
-        const third = await gate.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
+        const third = await admission.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
 
         expect(third.deferredKeys).toBe(0);
         expect(third.data.peerListings).toEqual([listing('S', ['P'])]);
     });
 
     it('admits a formerly deferred key retroactively once seen direct', async () => {
-        const gate = createListedKeyGate(gateDeps());
+        const admission = createNodeAdmission(admissionDeps());
 
-        await gate.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
+        await admission.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
         const direct = { nodePublicKey: key('P'), observedAt: new Date('2026-05-01T00:02:00.000Z'), direct: true };
-        const second = await gate.filterCrawlData(
+        const second = await admission.filterCrawlData(
             crawlData({ observations: [direct], peerListings: [listing('S', ['P'])] }),
         );
 

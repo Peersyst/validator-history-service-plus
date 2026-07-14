@@ -31,7 +31,7 @@ const PEER_LISTING_BATCH_SIZE = 1_000;
  * reconciled, so a fetch failure or an unseen source cannot close its current edges. The caller must
  * anchor every source and target identity first and keep this operation in the crawl transaction.
  * Crawl runs are scheduled serially with a non-decreasing clock. Existing history supplies a source
- * watermark as an extra stale-write guard; an initial empty snapshot intentionally writes no edge row.
+ * watermark as an extra stale-write guard. An initial empty snapshot intentionally writes no edge row.
  */
 export async function applyNodePeerListingSnapshots(
     db: Db,

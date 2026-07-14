@@ -423,7 +423,7 @@ describeDb('publisher UNL', () => {
         const masterKey = validatorKey(masterValue);
         const seq = activeManifestSeq(7);
         // exact must sort canonically ahead of divergent so the replay stays the accepted winner
-        // across batches; 'n94Dw...' sorts before 'n9Jqf...'.
+        // across batches. 'n94Dw...' sorts before 'n9Jqf...'.
         const acceptedSigningKey = signingKey('n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT');
         const conflictingSigningKey = signingKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
         const exact = {
@@ -465,7 +465,7 @@ describeDb('publisher UNL', () => {
         const masterKey = validatorKey(masterValue);
         const seq = activeManifestSeq(8);
         // The persisted evidence must sort canonically ahead of the embedded conflict so it stays
-        // the winner and the embedded manifest is the rejected candidate whose link is nulled;
+        // the winner and the embedded manifest is the rejected candidate whose link is nulled.
         // 'n94Dw...' sorts before 'n9Jqf...'.
         const existingSigningKey = signingKey('n94DwExqkZmG313EigtAftFsLbQmEig4bTqmZo6A3j4PZorfLkBT');
         const conflictingSigningKey = signingKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');

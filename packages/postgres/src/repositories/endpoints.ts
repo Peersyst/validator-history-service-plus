@@ -52,10 +52,10 @@ export class NodeEndpointChangeConflictError extends Error {
  * Apply direct-node endpoint sightings against their current rows. Existing current rows are locked with
  * SELECT FOR UPDATE so a concurrent crawl or geo stamp cannot interleave between the read and the write.
  * Same-node sightings fold in observation-time order (decideNodeEndpointChange), so a batch behaves like
- * the same sightings applied one crawl at a time. Initial discovery inserts only the current row; an
- * unchanged endpoint refreshes `last_seen` and writes no history; a changed IP or peer port appends one
+ * the same sightings applied one crawl at a time. Initial discovery inserts only the current row. An
+ * unchanged endpoint refreshes `last_seen` and writes no history. A changed IP or peer port appends one
  * `node_endpoint_change` row and updates the current row. A changed IP resets `last_geo_check_at` (so the
- * geo worker re-locates the new IP); a port-only change keeps it. Exact change replay is idempotent; a
+ * geo worker re-locates the new IP). A port-only change keeps it. Exact change replay is idempotent. A
  * different move at the same key raises {@link NodeEndpointChangeConflictError} and rolls the whole
  * transaction back. Identity is anchored by the caller. Empty batch returns early.
  */
@@ -124,7 +124,7 @@ export async function applyNodeEndpoints(db: Db, rows: readonly NodeEndpointInse
                     ip: row.ip,
                     peerPort: row.peerPort,
                     lastSeen: laterOf(current!.lastSeen, row.lastSeen),
-                    // A changed IP resets the geo check; a port-only move keeps the existing stamp.
+                    // A changed IP resets the geo check. A port-only move keeps the existing stamp.
                     lastGeoCheckAt: ipMoved ? null : current!.lastGeoCheckAt,
                 });
                 break;

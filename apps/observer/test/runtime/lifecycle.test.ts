@@ -172,7 +172,7 @@ describe('lifecycle', () => {
         const controller = new AbortController();
         const stopPromise = app.stop({ signal: controller.signal });
         await Promise.resolve();
-        // 'b' is parked on the deadline; the earlier-registered writer-like 'a' has not stopped yet.
+        // 'b' is parked on the deadline. The earlier-registered writer-like 'a' has not stopped yet.
         expect(log).toEqual(['start:a', 'start:b', 'stop:b:begin']);
 
         controller.abort();

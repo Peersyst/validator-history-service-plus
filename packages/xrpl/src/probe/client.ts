@@ -28,7 +28,7 @@ export class ProbeHandshakeError extends XrplReasonError<string> {}
 
 /**
  * One upgraded probe connection. `ping()` sends a fresh `ptPING` and returns the sequence it used so
- * the caller can time the round trip; the echoed sequence arrives via `onPong`. It returns `null` when
+ * the caller can time the round trip. The echoed sequence arrives via `onPong`. It returns `null` when
  * the connection is already closed. Callbacks are set by the caller immediately after connect resolves.
  */
 export interface ConnectedPeerProbe {
