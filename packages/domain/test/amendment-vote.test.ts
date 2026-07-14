@@ -1,8 +1,8 @@
 import { describe, expect, it } from '@jest/globals';
 import {
-    decideAmendmentVoteTransitions,
+    decideAmendmentVoteSets,
+    type AmendmentVoteSetCurrent,
     type AmendmentId,
-    type AmendmentVoteCurrent,
     type AmendmentVoteSetObservation,
     type LedgerIndex,
     type ValidatorMasterPublicKey,
@@ -12,6 +12,7 @@ const validatorA = 'VA' as ValidatorMasterPublicKey;
 const validatorB = 'VB' as ValidatorMasterPublicKey;
 const amendmentA = 'A'.repeat(64) as AmendmentId;
 const amendmentB = 'B'.repeat(64) as AmendmentId;
+const amendmentC = 'C'.repeat(64) as AmendmentId;
 
 const t0 = new Date('2026-01-01T00:00:00.000Z');
 const t1 = new Date('2026-01-02T00:00:00.000Z');
@@ -28,238 +29,209 @@ function set(over: Partial<AmendmentVoteSetObservation> = {}): AmendmentVoteSetO
 }
 
 function latest(
-    entries: readonly [string, string, AmendmentVoteCurrent][],
-): ReadonlyMap<string, ReadonlyMap<string, AmendmentVoteCurrent>> {
-    const byValidator = new Map<string, Map<string, AmendmentVoteCurrent>>();
-    for (const [validatorKey, amendmentId, current] of entries) {
-        const votes = byValidator.get(validatorKey) ?? new Map<string, AmendmentVoteCurrent>();
-        votes.set(amendmentId, current);
-        byValidator.set(validatorKey, votes);
-    }
-    return byValidator;
+    entries: readonly [string, { flagLedgerIndex: number; amendmentIds: readonly AmendmentId[] }][],
+): ReadonlyMap<ValidatorMasterPublicKey, AmendmentVoteSetCurrent> {
+    return new Map(
+        entries.map(([key, value]) => [
+            key as ValidatorMasterPublicKey,
+            { flagLedgerIndex: value.flagLedgerIndex as LedgerIndex, amendmentIds: value.amendmentIds },
+        ]),
+    );
 }
 
-describe('decideAmendmentVoteTransitions', () => {
+describe('decideAmendmentVoteSets', () => {
     it('returns an empty decision for an empty batch', () => {
-        expect(decideAmendmentVoteTransitions([], latest([]))).toEqual({ transitions: [], conflicts: [] });
+        expect(decideAmendmentVoteSets([], latest([]))).toEqual({ voteSets: [], conflicts: [] });
     });
 
-    it('derives a yes transition from presence when no vote is known yet', () => {
-        const d = decideAmendmentVoteTransitions([set()], latest([]));
-        expect(d.transitions).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: true, flagLedgerIndex: 256 },
+    it('emits one complete vote set for a first empty set (a vote for nothing is still an observation)', () => {
+        const d = decideAmendmentVoteSets([set({ amendmentIds: [] })], latest([]));
+        expect(d.voteSets).toEqual([
+            { validatorMasterKey: 'VA', flagLedgerIndex: 256, changedAt: t0, amendmentIds: [] },
         ]);
         expect(d.conflicts).toEqual([]);
     });
 
-    it('derives a no transition from absence in a newer observed set (validator stopped voting)', () => {
-        const d = decideAmendmentVoteTransitions(
+    it('emits one complete vote set for a first non-empty set', () => {
+        const d = decideAmendmentVoteSets([set()], latest([]));
+        expect(d.voteSets).toEqual([
+            { validatorMasterKey: 'VA', flagLedgerIndex: 256, changedAt: t0, amendmentIds: [amendmentA] },
+        ]);
+        expect(d.conflicts).toEqual([]);
+    });
+
+    it('suppresses a repeated empty vote set across flag ledgers', () => {
+        const d = decideAmendmentVoteSets(
             [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1, amendmentIds: [] })],
-            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 256 }]]),
+            latest([['VA', { flagLedgerIndex: 256, amendmentIds: [] }]]),
         );
-        expect(d.transitions).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: false, flagLedgerIndex: 512 },
+        expect(d).toEqual({ voteSets: [], conflicts: [] });
+    });
+
+    it('suppresses a repeated non-empty vote set across flag ledgers regardless of order and duplicates', () => {
+        // The persisted latest is {A, B}. A later observation lists the same two ids reordered and
+        // duplicated: canonicalization collapses it to the same set, so nothing is emitted.
+        const d = decideAmendmentVoteSets(
+            [
+                set({
+                    flagLedgerIndex: 512 as LedgerIndex,
+                    changedAt: t1,
+                    amendmentIds: [amendmentB, amendmentA, amendmentA],
+                }),
+            ],
+            latest([['VA', { flagLedgerIndex: 256, amendmentIds: [amendmentA, amendmentB] }]]),
+        );
+        expect(d).toEqual({ voteSets: [], conflicts: [] });
+    });
+
+    it('canonicalizes a first non-empty set: order and duplicates do not change the stored vote set', () => {
+        const d = decideAmendmentVoteSets(
+            [set({ amendmentIds: [amendmentC, amendmentA, amendmentB, amendmentA] })],
+            latest([]),
+        );
+        expect(d.voteSets).toEqual([
+            {
+                validatorMasterKey: 'VA',
+                flagLedgerIndex: 256,
+                changedAt: t0,
+                amendmentIds: [amendmentA, amendmentB, amendmentC],
+            },
         ]);
         expect(d.conflicts).toEqual([]);
     });
 
-    it('emits no transition when the vote did not change across flag ledgers', () => {
-        const yes = decideAmendmentVoteTransitions(
-            [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1 })],
-            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 256 }]]),
+    it('emits one complete vote set when an amendment is added at a later flag', () => {
+        const d = decideAmendmentVoteSets(
+            [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1, amendmentIds: [amendmentA, amendmentB] })],
+            latest([['VA', { flagLedgerIndex: 256, amendmentIds: [amendmentA] }]]),
         );
-        expect(yes.transitions).toEqual([]);
-        const no = decideAmendmentVoteTransitions(
+        expect(d.voteSets).toEqual([
+            {
+                validatorMasterKey: 'VA',
+                flagLedgerIndex: 512,
+                changedAt: t1,
+                amendmentIds: [amendmentA, amendmentB],
+            },
+        ]);
+        expect(d.conflicts).toEqual([]);
+    });
+
+    it('emits one complete vote set when every amendment is removed at a later flag (validator stopped voting)', () => {
+        const d = decideAmendmentVoteSets(
             [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1, amendmentIds: [] })],
-            latest([['VA', amendmentA, { vote: false, flagLedgerIndex: 256 }]]),
+            latest([['VA', { flagLedgerIndex: 256, amendmentIds: [amendmentA] }]]),
         );
-        expect(no.transitions).toEqual([]);
-    });
-
-    it('derives a yes-to-no flip from a previously-no amendment reappearing', () => {
-        const d = decideAmendmentVoteTransitions(
-            [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1 })],
-            latest([['VA', amendmentA, { vote: false, flagLedgerIndex: 256 }]]),
-        );
-        expect(d.transitions).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: true, flagLedgerIndex: 512 },
+        expect(d.voteSets).toEqual([
+            { validatorMasterKey: 'VA', flagLedgerIndex: 512, changedAt: t1, amendmentIds: [] },
         ]);
+        expect(d.conflicts).toEqual([]);
     });
 
-    it('fences out a set strictly older than the latest evidence for an amendment', () => {
-        const d = decideAmendmentVoteTransitions(
-            [set({ flagLedgerIndex: 256 as LedgerIndex, changedAt: t0, amendmentIds: [] })],
-            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 512 }]]),
+    it('emits one complete vote set when the set is replaced at a later flag', () => {
+        const d = decideAmendmentVoteSets(
+            [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1, amendmentIds: [amendmentB] })],
+            latest([['VA', { flagLedgerIndex: 256, amendmentIds: [amendmentA] }]]),
         );
-        expect(d.transitions).toEqual([]);
+        expect(d.voteSets).toEqual([
+            { validatorMasterKey: 'VA', flagLedgerIndex: 512, changedAt: t1, amendmentIds: [amendmentB] },
+        ]);
         expect(d.conflicts).toEqual([]);
+    });
+
+    it('fences out a set strictly older than the latest evidence for a validator', () => {
+        const d = decideAmendmentVoteSets(
+            [set({ flagLedgerIndex: 256 as LedgerIndex, changedAt: t0, amendmentIds: [amendmentB] })],
+            latest([['VA', { flagLedgerIndex: 512, amendmentIds: [amendmentA] }]]),
+        );
+        expect(d).toEqual({ voteSets: [], conflicts: [] });
     });
 
     it('does not fence a set at exactly the latest flag ledger (boundary is strictly-less)', () => {
-        // Same flag, same vote: an exact replay is neither a transition nor a conflict.
-        const replay = decideAmendmentVoteTransitions(
+        // Same flag, same set: an exact replay is neither a vote set nor a conflict.
+        const replay = decideAmendmentVoteSets(
             [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1 })],
-            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 512 }]]),
+            latest([['VA', { flagLedgerIndex: 512, amendmentIds: [amendmentA] }]]),
         );
-        expect(replay).toEqual({ transitions: [], conflicts: [] });
-        // Same flag, absent where a yes is recorded: contradictory evidence, first evidence wins.
-        const contradiction = decideAmendmentVoteTransitions(
+        expect(replay).toEqual({ voteSets: [], conflicts: [] });
+        // Same flag, different set against persisted evidence: contradictory, first evidence wins.
+        const contradiction = decideAmendmentVoteSets(
             [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1, amendmentIds: [] })],
-            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 512 }]]),
+            latest([['VA', { flagLedgerIndex: 512, amendmentIds: [amendmentA] }]]),
         );
-        expect(contradiction.transitions).toEqual([]);
-        expect(contradiction.conflicts).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: false, flagLedgerIndex: 512 },
-        ]);
+        expect(contradiction.voteSets).toEqual([]);
+        expect(contradiction.conflicts).toEqual([{ validatorMasterKey: 'VA', flagLedgerIndex: 512, changedAt: t1 }]);
     });
 
-    it('folds one batch in flag-ledger order regardless of arrival order (yes, no, yes)', () => {
-        const d = decideAmendmentVoteTransitions(
+    it('folds one batch in flag-ledger order regardless of arrival order (yes, empty, changed)', () => {
+        const d = decideAmendmentVoteSets(
             [
-                set({ flagLedgerIndex: 768 as LedgerIndex, changedAt: t2 }),
-                set({ flagLedgerIndex: 256 as LedgerIndex, changedAt: t0 }),
+                set({ flagLedgerIndex: 768 as LedgerIndex, changedAt: t2, amendmentIds: [amendmentB] }),
+                set({ flagLedgerIndex: 256 as LedgerIndex, changedAt: t0, amendmentIds: [amendmentA] }),
                 set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1, amendmentIds: [] }),
             ],
             latest([]),
         );
-        expect(d.transitions.map((t) => [t.vote, t.flagLedgerIndex])).toEqual([
-            [true, 256],
-            [false, 512],
-            [true, 768],
+        expect(d.voteSets.map((b) => [b.flagLedgerIndex, b.amendmentIds])).toEqual([
+            [256, [amendmentA]],
+            [512, []],
+            [768, [amendmentB]],
         ]);
         expect(d.conflicts).toEqual([]);
     });
 
     it('reports an in-batch same-flag contradiction, first evidence wins', () => {
-        const d = decideAmendmentVoteTransitions(
+        const d = decideAmendmentVoteSets(
             [set({ changedAt: t0 }), set({ changedAt: t1, amendmentIds: [] })],
             latest([]),
         );
-        expect(d.transitions).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: true, flagLedgerIndex: 256 },
+        expect(d.voteSets).toEqual([
+            { validatorMasterKey: 'VA', flagLedgerIndex: 256, changedAt: t0, amendmentIds: [amendmentA] },
         ]);
-        expect(d.conflicts).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: false, flagLedgerIndex: 256 },
-        ]);
+        expect(d.conflicts).toEqual([{ validatorMasterKey: 'VA', flagLedgerIndex: 256, changedAt: t1 }]);
     });
 
-    it('reports an in-batch same-flag yes contradicting a pending no', () => {
-        // The no lands first (derived from absence against persisted evidence), then a set at the
-        // same flag says yes. The pending no wins and the yes is surfaced as the conflict.
-        const d = decideAmendmentVoteTransitions(
-            [
-                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, amendmentIds: [] }),
-                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1 }),
-            ],
-            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 256 }]]),
-        );
-        expect(d.transitions).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: false, flagLedgerIndex: 512 },
-        ]);
-        expect(d.conflicts).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: true, flagLedgerIndex: 512 },
-        ]);
-    });
-
-    it('collapses an in-batch exact duplicate to one transition without a conflict', () => {
-        const d = decideAmendmentVoteTransitions([set({ changedAt: t0 }), set({ changedAt: t1 })], latest([]));
-        expect(d.transitions).toHaveLength(1);
+    it('collapses an in-batch exact duplicate vote set to one write without a conflict', () => {
+        const d = decideAmendmentVoteSets([set({ changedAt: t0 }), set({ changedAt: t1 })], latest([]));
+        expect(d.voteSets).toHaveLength(1);
         expect(d.conflicts).toEqual([]);
     });
 
-    it('does not flip in-batch memory to a conflicting yes, so no spurious no follows', () => {
-        const d = decideAmendmentVoteTransitions(
-            [
-                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, amendmentIds: [] }),
-                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1 }),
-                set({ flagLedgerIndex: 768 as LedgerIndex, changedAt: t2, amendmentIds: [] }),
-            ],
-            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 256 }]]),
-        );
-        expect(d.transitions).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: false, flagLedgerIndex: 512 },
-        ]);
-        expect(d.conflicts).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: true, flagLedgerIndex: 512 },
-        ]);
-    });
-
-    it('still emits a later clean transition after a conflicting yes left memory as no', () => {
-        const d = decideAmendmentVoteTransitions(
-            [
-                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, amendmentIds: [] }),
-                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1 }),
-                set({ flagLedgerIndex: 768 as LedgerIndex, changedAt: t2 }),
-            ],
-            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 256 }]]),
-        );
-        expect(d.transitions).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: false, flagLedgerIndex: 512 },
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t2, vote: true, flagLedgerIndex: 768 },
-        ]);
-        expect(d.conflicts).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: true, flagLedgerIndex: 512 },
-        ]);
-    });
-
-    it('does not flip in-batch memory to a conflicting yes, so a later present still emits its yes', () => {
-        // Persisted no at 512. Present at 512 contradicts it (conflict, no wins), and present at
-        // the newer flag 768 is genuine new evidence that must still emit its yes: the conflicting
-        // present must not flip in-batch memory to yes, which would silently swallow the 768 yes.
-        const d = decideAmendmentVoteTransitions(
-            [
-                set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0 }),
-                set({ flagLedgerIndex: 768 as LedgerIndex, changedAt: t1 }),
-            ],
-            latest([['VA', amendmentA, { vote: false, flagLedgerIndex: 512 }]]),
-        );
-        expect(d.transitions).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: true, flagLedgerIndex: 768 },
-        ]);
-        expect(d.conflicts).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: true, flagLedgerIndex: 512 },
-        ]);
-    });
-
-    it('reports a same-flag present contradicting a persisted no, first evidence wins', () => {
-        const d = decideAmendmentVoteTransitions(
-            [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0 })],
-            latest([['VA', amendmentA, { vote: false, flagLedgerIndex: 512 }]]),
-        );
-        expect(d.transitions).toEqual([]);
-        expect(d.conflicts).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: true, flagLedgerIndex: 512 },
-        ]);
-    });
-
-    it('mirrors presence: same-flag absent conflicts, later absent still emits no', () => {
-        const d = decideAmendmentVoteTransitions(
+    it('does not flip in-batch memory to a conflicting set, so a later change still emits its vote set', () => {
+        // Persisted {A}@512. A changed empty vote set at the same flag 512 contradicts it (conflict, {A}
+        // wins), and an empty vote set at the newer flag 768 is genuine new evidence that must still emit:
+        // the conflicting empty@512 must not flip in-batch memory to empty, which would fold empty@768
+        // into an accepted-set refresh and silently swallow it.
+        const d = decideAmendmentVoteSets(
             [
                 set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t0, amendmentIds: [] }),
                 set({ flagLedgerIndex: 768 as LedgerIndex, changedAt: t1, amendmentIds: [] }),
             ],
-            latest([['VA', amendmentA, { vote: true, flagLedgerIndex: 512 }]]),
+            latest([['VA', { flagLedgerIndex: 512, amendmentIds: [amendmentA] }]]),
         );
-        expect(d.transitions).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t1, vote: false, flagLedgerIndex: 768 },
+        expect(d.voteSets).toEqual([
+            { validatorMasterKey: 'VA', flagLedgerIndex: 768, changedAt: t1, amendmentIds: [] },
         ]);
-        expect(d.conflicts).toEqual([
-            { validatorMasterKey: 'VA', amendmentId: amendmentA, changedAt: t0, vote: false, flagLedgerIndex: 512 },
-        ]);
+        expect(d.conflicts).toEqual([{ validatorMasterKey: 'VA', flagLedgerIndex: 512, changedAt: t0 }]);
     });
 
-    it('keys transitions per validator, so one validator absence never speaks for another', () => {
-        const d = decideAmendmentVoteTransitions(
+    it('keys vote sets per validator, so one validator set never speaks for another', () => {
+        const d = decideAmendmentVoteSets(
             [
                 set({ amendmentIds: [amendmentA, amendmentB] }),
                 set({ validatorMasterKey: validatorB, amendmentIds: [] }),
             ],
             latest([]),
         );
-        // Validator B voted for nothing and has no prior yes votes: no transitions at all for B.
-        expect(d.transitions.map((t) => [t.validatorMasterKey, t.amendmentId, t.vote])).toEqual([
-            ['VA', amendmentA, true],
-            ['VA', amendmentB, true],
+        // Validator B voted for nothing and has no prior vote set: its first vote set is still emitted (an
+        // empty header), independently of A.
+        expect(d.voteSets).toEqual([
+            {
+                validatorMasterKey: 'VA',
+                flagLedgerIndex: 256,
+                changedAt: t0,
+                amendmentIds: [amendmentA, amendmentB],
+            },
+            { validatorMasterKey: 'VB', flagLedgerIndex: 256, changedAt: t0, amendmentIds: [] },
         ]);
         expect(d.conflicts).toEqual([]);
     });

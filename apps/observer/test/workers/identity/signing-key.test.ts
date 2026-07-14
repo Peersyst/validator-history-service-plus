@@ -1,10 +1,11 @@
 import { describe, expect, it } from '@jest/globals';
 import {
+    classifyManifestSequence,
     parseManifestSequence,
     parseValidatorMasterPublicKey,
     parseValidatorSigningPublicKey,
     Result,
-    type ManifestObservation,
+    type VerifiedManifestObservation,
     type ValidatorMasterPublicKey,
     type ValidatorSigningPublicKey,
 } from '@vhs-plus/domain';
@@ -35,20 +36,29 @@ function manifest(
     seqValue: number,
     nextSigningKey: ValidatorSigningPublicKey | null,
     owner = masterKey(),
-): ManifestObservation {
+): VerifiedManifestObservation {
     const seq = parseManifestSequence(seqValue);
     if (Result.isError(seq)) {
         throw seq.error;
     }
-    return {
+    const classified = classifyManifestSequence(seq.value);
+    const common = {
+        evidence: 'verified' as const,
         masterKey: owner,
-        seq: seq.value,
         observedAt: new Date('2026-07-02T00:00:00.000Z'),
-        signingKey: nextSigningKey,
         domain: null,
-        revoked: nextSigningKey === null,
-        manifestHex: null,
+        manifestHex: 'AA',
     };
+    if (nextSigningKey === null) {
+        if (!classified.revoked) {
+            throw new Error('revocation test manifest must use the revocation sequence');
+        }
+        return { ...common, seq: classified.seq, signingKey: null, revoked: true };
+    }
+    if (classified.revoked) {
+        throw new Error('active test manifest cannot use the revocation sequence');
+    }
+    return { ...common, seq: classified.seq, signingKey: nextSigningKey, revoked: false };
 }
 
 describe('SigningKeyResolverCache', () => {
@@ -59,9 +69,30 @@ describe('SigningKeyResolverCache', () => {
 
         expect(() =>
             cache.seed([
-                { signingKey: signingKeyOneValue, masterKey: masterKeyValue, seq: 1 },
-                { signingKey: 'not-a-key', masterKey: masterKeyTwoValue, seq: 1 },
-                { signingKey: signingKeyTwoValue, masterKey: masterKeyTwoValue, seq: 2 },
+                {
+                    signingKey: signingKeyOneValue,
+                    masterKey: masterKeyValue,
+                    seq: 1,
+                    domain: null,
+                    revoked: false,
+                    manifestHex: 'AA',
+                },
+                {
+                    signingKey: 'not-a-key',
+                    masterKey: masterKeyTwoValue,
+                    seq: 1,
+                    domain: null,
+                    revoked: false,
+                    manifestHex: 'AA',
+                },
+                {
+                    signingKey: signingKeyTwoValue,
+                    masterKey: masterKeyTwoValue,
+                    seq: 2,
+                    domain: null,
+                    revoked: false,
+                    manifestHex: 'AA',
+                },
             ]),
         ).not.toThrow();
 
@@ -74,8 +105,22 @@ describe('SigningKeyResolverCache', () => {
         const validSigningKey = signingKey(signingKeyOneValue);
 
         const discarded = cache.seed([
-            { signingKey: signingKeyOneValue, masterKey: masterKeyValue, seq: 1 },
-            { signingKey: 'not-a-key', masterKey: masterKeyTwoValue, seq: 2 },
+            {
+                signingKey: signingKeyOneValue,
+                masterKey: masterKeyValue,
+                seq: 1,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
+            {
+                signingKey: 'not-a-key',
+                masterKey: masterKeyTwoValue,
+                seq: 2,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
         ]);
 
         expect(discarded).toBe(1);
@@ -88,8 +133,22 @@ describe('SigningKeyResolverCache', () => {
         const cache = new SigningKeyResolverCache();
 
         const discarded = cache.seed([
-            { signingKey: signingKeyOneValue, masterKey: masterKeyValue, seq: 1 },
-            { signingKey: signingKeyTwoValue, masterKey: masterKeyTwoValue, seq: 2 },
+            {
+                signingKey: signingKeyOneValue,
+                masterKey: masterKeyValue,
+                seq: 1,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
+            {
+                signingKey: signingKeyTwoValue,
+                masterKey: masterKeyTwoValue,
+                seq: 2,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
         ]);
 
         expect(discarded).toBe(0);
@@ -118,16 +177,90 @@ describe('SigningKeyResolverCache', () => {
         expect(cache.resolve(oldSigningKey)).toBeNull();
     });
 
-    it('preserves the first signing key when the same sequence conflicts for one master', () => {
-        const cache = new SigningKeyResolverCache();
+    it('arbitrates a same-sequence conflict by the canonical comparator, not arrival order', () => {
         const firstSigningKey = signingKey(signingKeyOneValue);
         const conflictingSigningKey = signingKey(signingKeyTwoValue);
 
-        cache.applyManifest(manifest(7, firstSigningKey));
-        cache.applyManifest(manifest(7, conflictingSigningKey));
+        const forward = new SigningKeyResolverCache();
+        forward.applyManifest(manifest(7, firstSigningKey));
+        forward.applyManifest(manifest(7, conflictingSigningKey));
 
-        expect(cache.resolve(firstSigningKey)?.masterKey).toBe(masterKeyValue);
-        expect(cache.resolve(conflictingSigningKey)).toBeNull();
+        const reverse = new SigningKeyResolverCache();
+        reverse.applyManifest(manifest(7, conflictingSigningKey));
+        reverse.applyManifest(manifest(7, firstSigningKey));
+
+        // signingKeyTwoValue sorts canonically ahead of signingKeyOneValue, so it wins either order.
+        // This is the same winner the persistence fold keeps, so cache and DB agree without a channel.
+        expect(forward.resolve(conflictingSigningKey)?.masterKey).toBe(masterKeyValue);
+        expect(forward.resolve(firstSigningKey)).toBeNull();
+        expect(reverse.resolve(conflictingSigningKey)?.masterKey).toBe(masterKeyValue);
+        expect(reverse.resolve(firstSigningKey)).toBeNull();
+    });
+
+    it('seeds the canonical same-sequence winner so a restarted cache agrees with the live one', () => {
+        const firstSigningKey = signingKey(signingKeyOneValue);
+        const conflictingSigningKey = signingKey(signingKeyTwoValue);
+
+        const live = new SigningKeyResolverCache();
+        live.applyManifest(manifest(7, firstSigningKey));
+        live.applyManifest(manifest(7, conflictingSigningKey));
+
+        // The boot snapshot carries the winner persistence kept (canonical winner signingKeyTwoValue).
+        const restarted = new SigningKeyResolverCache();
+        restarted.seed([
+            {
+                signingKey: signingKeyTwoValue,
+                masterKey: masterKeyValue,
+                seq: 7,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
+        ]);
+
+        expect(restarted.resolve(conflictingSigningKey)?.masterKey).toBe(
+            live.resolve(conflictingSigningKey)?.masterKey,
+        );
+        expect(restarted.resolve(conflictingSigningKey)?.masterKey).toBe(masterKeyValue);
+        expect(restarted.resolve(firstSigningKey)).toBeNull();
+    });
+
+    it('arbitrates a live same-sequence conflict against the seeded winner deterministically', () => {
+        const canonicalWinner = signingKey(signingKeyTwoValue);
+        const loser = signingKey(signingKeyOneValue);
+
+        // Seed the canonically weaker candidate, then let its equivocating twin arrive live. The cache
+        // retains the seeded evidence, so the comparator displaces it exactly as the DB fold would.
+        const displaced = new SigningKeyResolverCache();
+        displaced.seed([
+            {
+                signingKey: signingKeyOneValue,
+                masterKey: masterKeyValue,
+                seq: 7,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
+        ]);
+        displaced.applyManifest(manifest(7, canonicalWinner));
+        expect(displaced.resolve(canonicalWinner)?.masterKey).toBe(masterKeyValue);
+        expect(displaced.resolve(loser)).toBeNull();
+
+        // Seeding the canonical winner is not displaced by the weaker live twin.
+        const kept = new SigningKeyResolverCache();
+        kept.seed([
+            {
+                signingKey: signingKeyTwoValue,
+                masterKey: masterKeyValue,
+                seq: 7,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
+        ]);
+        kept.applyManifest(manifest(7, loser));
+        expect(kept.resolve(canonicalWinner)?.masterKey).toBe(masterKeyValue);
+        expect(kept.resolve(loser)).toBeNull();
     });
 
     it('does not let a foreign master rotation evict another master mapping for the same signing key', () => {
@@ -138,7 +271,7 @@ describe('SigningKeyResolverCache', () => {
 
         cache.applyManifest(manifest(1, sharedSigningKey, foreignMaster));
         cache.applyManifest(manifest(2, sharedSigningKey, firstMaster));
-        cache.applyManifest(manifest(3, null, foreignMaster));
+        cache.applyManifest(manifest(0xffffffff, null, foreignMaster));
 
         expect(cache.resolve(sharedSigningKey)?.masterKey).toBe(masterKeyValue);
     });
@@ -170,10 +303,52 @@ describe('SigningKeyResolverCache', () => {
         const cache = new SigningKeyResolverCache();
         const staleSigningKey = signingKey(signingKeyOneValue);
 
-        cache.seed([{ signingKey: null, masterKey: masterKeyValue, seq: 5 }]);
+        cache.seed([
+            { signingKey: null, masterKey: masterKeyValue, seq: 5, domain: null, revoked: true, manifestHex: 'AA' },
+        ]);
         // An older manifest for the revoked master must be rejected by the stale-seq guard.
         cache.applyManifest(manifest(1, staleSigningKey));
 
         expect(cache.resolve(staleSigningKey)).toBeNull();
+    });
+
+    it('requires verified manifest evidence on every seeded snapshot row', () => {
+        const cache = new SigningKeyResolverCache();
+        cache.seed([
+            {
+                signingKey: signingKeyOneValue,
+                masterKey: masterKeyValue,
+                seq: 1,
+                domain: null,
+                revoked: false,
+                // @ts-expect-error a null blob would downgrade a persisted verified winner to a claim
+                manifestHex: null,
+            },
+        ]);
+        expect(cache.resolve(signingKey(signingKeyOneValue))?.masterKey).toBe(masterKeyValue);
+    });
+
+    it('keeps a seeded verified winner rather than downgrading it to a claim a live manifest can displace', () => {
+        // The snapshot carries the canonical winner's full verified evidence (manifest hex present). A
+        // live equal-sequence manifest for a canonically weaker signing key is itself verified, so only
+        // complete seed evidence stops it from displacing the winner: a seed that dropped the blob would
+        // rank as a claim and lose to any live verified manifest.
+        const winner = signingKey(signingKeyTwoValue);
+        const weaker = signingKey(signingKeyOneValue);
+        const cache = new SigningKeyResolverCache();
+        cache.seed([
+            {
+                signingKey: signingKeyTwoValue,
+                masterKey: masterKeyValue,
+                seq: 7,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
+        ]);
+        cache.applyManifest(manifest(7, weaker));
+
+        expect(cache.resolve(winner)?.masterKey).toBe(masterKeyValue);
+        expect(cache.resolve(weaker)).toBeNull();
     });
 });

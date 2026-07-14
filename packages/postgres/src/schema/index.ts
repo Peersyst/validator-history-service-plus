@@ -4,5 +4,7 @@ export * from './ledgers.ts';
 export * from './amendments.ts';
 export * from './manifests.ts';
 export * from './nodes.ts';
+export * from './endpoints.ts';
 export * from './unl.ts';
 export * from './ops.ts';
+export * from './validation-retention.ts';

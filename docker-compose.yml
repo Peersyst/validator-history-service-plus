@@ -11,7 +11,7 @@ services:
             POSTGRES_PASSWORD: vhs
             POSTGRES_DB: vhs_plus
         ports:
-            - '55432:5432'
+            - '127.0.0.1:55432:5432'
         volumes:
             - vhs-plus-pgdata:/var/lib/postgresql/data
         healthcheck:

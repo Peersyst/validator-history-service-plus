@@ -1,6 +1,17 @@
-import { crawlRunResults } from '@vhs-plus/domain';
+import type { CrawlRunResult } from '@vhs-plus/domain';
 import { sql } from 'drizzle-orm';
 import { pgTable, text, bigint, bigserial, integer, timestamp, index, uniqueIndex, check } from 'drizzle-orm/pg-core';
+
+// Keep the schema loadable by drizzle-kit without requiring a CommonJS-compatible runtime export from domain.
+const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
+
+const crawlRunResultCoverage = {
+    success: true,
+    timeout: true,
+    error: true,
+    interrupted: true,
+} as const satisfies Record<CrawlRunResult, true>;
+const crawlRunResults = Object.keys(crawlRunResultCoverage) as [CrawlRunResult, ...CrawlRunResult[]];
 
 // Domain-owned literals, not runtime input. raw keeps the generated CHECK constraint literal.
 const crawlRunResultSqlList = sql.raw(crawlRunResults.map((result) => `'${result}'`).join(', '));
@@ -28,6 +39,7 @@ export const crawlRun = pgTable(
             .on(sql`(1)`)
             .where(sql`${t.finishedAt} is null`),
         check('crawl_run_result_check', sql`${t.result} is null or ${t.result} in (${crawlRunResultSqlList})`),
+        check('crawl_run_nodes_discovered_nonneg', sql`${t.nodesDiscovered} is null or ${t.nodesDiscovered} >= 0`),
         check(
             'crawl_run_lifecycle_check',
             sql`(${t.finishedAt} is null and ${t.result} is null) or (${t.finishedAt} is not null and ${t.result} is not null)`,
@@ -47,5 +59,11 @@ export const collectorEvent = pgTable(
         reason: text('reason'),
         count: integer('count'),
     },
-    (t) => [index('collector_event_observed_brin').using('brin', t.observedAt)],
+    (t) => [
+        index('collector_event_observed_brin').using('brin', t.observedAt),
+        check(
+            'collector_event_ledger_index_safe_positive',
+            sql`${t.ledgerIndex} is null or (${t.ledgerIndex} > 0 and ${t.ledgerIndex} <= ${maxSafeIntegerSql})`,
+        ),
+    ],
 );

@@ -9,7 +9,14 @@ import {
 import type { SigningKeyResolverSnapshotRow } from '../../../src/workers/identity/signing-key.ts';
 import { silentLogger } from '../../support/logger.ts';
 
-const row: SigningKeyResolverSnapshotRow = { signingKey: null, masterKey: 'master-key', seq: 1 };
+const row: SigningKeyResolverSnapshotRow = {
+    signingKey: null,
+    masterKey: 'master-key',
+    seq: 1,
+    domain: null,
+    revoked: true,
+    manifestHex: 'AA',
+};
 
 function recordingLogger(): { readonly logger: Logger; readonly warns: ErrorLogFields[] } {
     const warns: ErrorLogFields[] = [];

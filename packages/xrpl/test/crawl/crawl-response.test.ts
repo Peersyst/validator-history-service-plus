@@ -12,6 +12,11 @@ describe('parseCrawlResponse', () => {
                 load_factor_server: '1.5',
                 uptime: 3600,
                 build_version: '2.0.0',
+                network_id: 0,
+                ports: [
+                    { port: '6006', protocol: ['ws', 'peer'] },
+                    { port: 443, protocol: ['wss2'] },
+                ],
             },
             overlay: {
                 active: [
@@ -33,6 +38,11 @@ describe('parseCrawlResponse', () => {
             completeLedgers: '100-200',
             serverState: 'full',
             version: '2.0.0',
+            networkId: 0,
+            advertisedEndpoints: [
+                { scheme: 'ws', port: 6006 },
+                { scheme: 'wss', port: 443 },
+            ],
         });
         expect(parsed?.peers).toHaveLength(1);
         expect(parsed?.peers[0]).toEqual({
@@ -99,6 +109,8 @@ describe('parseCrawlServer', () => {
             completeLedgers: '100-200',
             serverState: 'full',
             version: '2.0.0',
+            networkId: null,
+            advertisedEndpoints: [],
         });
     });
 
@@ -108,7 +120,44 @@ describe('parseCrawlServer', () => {
             completeLedgers: null,
             serverState: null,
             version: null,
+            networkId: null,
+            advertisedEndpoints: [],
         });
+    });
+
+    it('parses a safe numeric network id and maps only usable WS/WSS port descriptors', () => {
+        expect(
+            parseCrawlServer({
+                pubkey_node: 'n',
+                network_id: 21337,
+                ports: [
+                    { port: '6006', protocol: ['peer', 'ws', 'ws2'] },
+                    { port: 6006, protocol: ['ws2'] },
+                    { port: '443', protocol: ['wss', 'wss2'] },
+                    { port: 51235, protocol: ['peer'] },
+                    { port: 0, protocol: ['ws'] },
+                    { port: 65536, protocol: ['wss'] },
+                    { port: 6007, protocol: ['ws', 1] },
+                    { port: 6008, protocol: 'ws' },
+                    null,
+                ],
+            }),
+        ).toMatchObject({
+            networkId: 21337,
+            advertisedEndpoints: [
+                { scheme: 'ws', port: 6006 },
+                { scheme: 'wss', port: 443 },
+            ],
+        });
+    });
+
+    it('turns malformed network ids and server port collections into absent values', () => {
+        for (const networkId of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '0', null]) {
+            expect(parseCrawlServer({ pubkey_node: 'n', network_id: networkId })?.networkId).toBeNull();
+        }
+        for (const ports of [null, 'ports', { 0: { port: 443, protocol: ['wss'] } }]) {
+            expect(parseCrawlServer({ pubkey_node: 'n', ports })?.advertisedEndpoints).toEqual([]);
+        }
     });
 
     it('returns null when pubkey_node is missing or not a string', () => {
@@ -138,9 +187,10 @@ describe('parseCrawlPeer', () => {
         });
     });
 
-    it('discards non-integer or non-numeric advertised ports', () => {
-        expect(parseCrawlPeer({ public_key: 'p', port: '51235' })?.port).toBeNull();
+    it('accepts numeric-string ports and discards malformed or out-of-range ports', () => {
+        expect(parseCrawlPeer({ public_key: 'p', port: '51235' })?.port).toBe(51235);
         expect(parseCrawlPeer({ public_key: 'p', port: 51235.5 })?.port).toBeNull();
+        expect(parseCrawlPeer({ public_key: 'p', port: ' 51235' })?.port).toBeNull();
         expect(parseCrawlPeer({ public_key: 'p', port: 0 })?.port).toBeNull();
         expect(parseCrawlPeer({ public_key: 'p', port: 65536 })?.port).toBeNull();
     });

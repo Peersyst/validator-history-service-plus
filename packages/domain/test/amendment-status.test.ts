@@ -29,7 +29,9 @@ function snapshot(amendments: readonly AmendmentFeatureObservation[] = []): Amen
     return { observedAt, amendments };
 }
 
-function latest(entries: readonly [string, AmendmentStatusCurrent][]): ReadonlyMap<string, AmendmentStatusCurrent> {
+function latest(
+    entries: readonly [AmendmentId, AmendmentStatusCurrent][],
+): ReadonlyMap<AmendmentId, AmendmentStatusCurrent> {
     return new Map(entries);
 }
 
@@ -60,20 +62,6 @@ describe('decideAmendmentStatusTransitions', () => {
             latest([[amendmentA, { enabled: true }]]),
         );
         expect(d).toEqual([]);
-    });
-
-    it('counts nullable latest enabled as different from booleans', () => {
-        const d = decideAmendmentStatusTransitions(
-            snapshot([feature(amendmentA, { enabled: false }), feature(amendmentB, { enabled: true })]),
-            latest([
-                [amendmentA, { enabled: null }],
-                [amendmentB, { enabled: null }],
-            ]),
-        );
-        expect(d).toEqual([
-            { amendmentId: amendmentA, changedAt: observedAt, enabled: false },
-            { amendmentId: amendmentB, changedAt: observedAt, enabled: true },
-        ]);
     });
 
     it('does not treat name difference alone as a status change', () => {

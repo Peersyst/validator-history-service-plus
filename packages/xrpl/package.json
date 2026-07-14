@@ -2,6 +2,9 @@
     "name": "@vhs-plus/xrpl",
     "private": true,
     "type": "module",
+    "files": [
+        "dist"
+    ],
     "exports": {
         ".": {
             "types": "./src/index.ts",

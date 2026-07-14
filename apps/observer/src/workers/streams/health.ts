@@ -1,4 +1,5 @@
 import type { ObserverStatusObservation } from '@vhs-plus/domain';
+import { queuedFact } from '@vhs-plus/facts';
 import type { StreamName } from '@vhs-plus/xrpl';
 import type { ScheduledTask } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
@@ -8,10 +9,13 @@ import type { FactWriter } from '../../writer/writer.ts';
  * subscribed sessions with durable DB session rows. The message dispatcher updates last-message
  * times. The DB is durable history, not the live heartbeat source.
  */
-export interface StreamHealth {
+export interface StreamHealthReader {
+    snapshot(args: { readonly observedAt: Date; readonly version: string }): ObserverStatusObservation;
+}
+
+export interface StreamHealth extends StreamHealthReader {
     markMessage(stream: StreamName, at: Date): void;
     setConnectedNodes(count: number): void;
-    snapshot(args: { readonly observedAt: Date; readonly version: string }): ObserverStatusObservation;
 }
 
 /** Build the health tracker. Stream timestamps stay null until the first message arrives. */
@@ -21,7 +25,7 @@ export function createStreamHealth(): StreamHealth {
 
     return {
         markMessage(stream, at) {
-            lastMessage.set(stream, at);
+            lastMessage.set(stream, new Date(at.getTime()));
         },
         setConnectedNodes(count) {
             connected = count;
@@ -30,13 +34,17 @@ export function createStreamHealth(): StreamHealth {
             return {
                 observedAt,
                 connectedNodes: connected,
-                ledgerStreamLastMsg: lastMessage.get('ledger') ?? null,
-                validationsStreamLastMsg: lastMessage.get('validations') ?? null,
-                manifestsStreamLastMsg: lastMessage.get('manifests') ?? null,
+                ledgerStreamLastMsg: cloneDate(lastMessage.get('ledger')),
+                validationsStreamLastMsg: cloneDate(lastMessage.get('validations')),
+                manifestsStreamLastMsg: cloneDate(lastMessage.get('manifests')),
                 version,
             };
         },
     };
+}
+
+function cloneDate(value: Date | undefined): Date | null {
+    return value === undefined ? null : new Date(value.getTime());
 }
 
 /**
@@ -46,7 +54,7 @@ export function createStreamHealth(): StreamHealth {
  */
 export function createStreamHealthTask(deps: {
     readonly writer: FactWriter;
-    readonly health: StreamHealth;
+    readonly health: StreamHealthReader;
     readonly version: string;
     readonly intervalMs: number;
     readonly now?: () => Date;
@@ -59,10 +67,7 @@ export function createStreamHealthTask(deps: {
         runOnStart: true,
         run: () => {
             const observedAt = now();
-            deps.writer.enqueue({
-                table: 'observer_status',
-                payload: deps.health.snapshot({ observedAt, version: deps.version }),
-            });
+            deps.writer.enqueue(queuedFact.observerStatus(deps.health.snapshot({ observedAt, version: deps.version })));
         },
     };
 }

@@ -1,25 +1,19 @@
 import { Result, parseAmendmentId, type AmendmentFeatureObservation } from '@vhs-plus/domain';
+import { XrplReasonError } from '../reason-error.ts';
 import { asRecord, toNonEmptyStringOrNull } from '../value-parsers.ts';
 import {
-    classifyJsonRpcRootError,
+    mapRpcTransportError,
     postJsonRpcRoot,
     type HttpRequester,
     type JsonRpcPostArgs,
     type JsonRpcRequestBody,
     type JsonRpcRootError,
 } from './rpc.ts';
+import { unwrapRpcResult } from './unwrap-result.ts';
 
 export type FeatureRpcReason = 'feature_rpc_failed' | 'feature_rpc_invalid';
 
-export class FeatureRpcError extends Error {
-    readonly reason: FeatureRpcReason;
-
-    constructor(reason: FeatureRpcReason, message: string) {
-        super(message);
-        this.name = 'FeatureRpcError';
-        this.reason = reason;
-    }
-}
+export class FeatureRpcError extends XrplReasonError<FeatureRpcReason> {}
 
 /** Fetch public amendment feature status from one answering XRPL server. */
 export async function fetchFeatureRpc(
@@ -40,14 +34,15 @@ function featureRequestBody(): JsonRpcRequestBody {
 function parseFeatureResult(
     root: Record<string, unknown>,
 ): Result<readonly AmendmentFeatureObservation[], FeatureRpcError> {
-    const result = asRecord(root.result);
-    if (result === null) {
-        return invalid('feature RPC result must be an object');
+    const unwrapped = unwrapRpcResult(root, {
+        label: 'feature',
+        invalid: (message) => new FeatureRpcError('feature_rpc_invalid', message),
+        failed: (message) => new FeatureRpcError('feature_rpc_failed', message),
+    });
+    if (Result.isError(unwrapped)) {
+        return Result.err(unwrapped.error);
     }
-
-    if (result.error !== undefined) {
-        return Result.err(new FeatureRpcError('feature_rpc_failed', `feature RPC returned ${String(result.error)}`));
-    }
+    const result = unwrapped.value;
 
     const features = asRecord(result.features);
     if (features === null) {
@@ -82,8 +77,12 @@ function parseFeatureResult(
 }
 
 function mapFeatureTransportError(error: JsonRpcRootError): FeatureRpcError {
-    const { severity, message } = classifyJsonRpcRootError(error, 'feature RPC response is too large');
-    return new FeatureRpcError(severity === 'failed' ? 'feature_rpc_failed' : 'feature_rpc_invalid', message);
+    return mapRpcTransportError(
+        error,
+        'feature RPC response is too large',
+        { failed: 'feature_rpc_failed', invalid: 'feature_rpc_invalid' },
+        FeatureRpcError,
+    );
 }
 
 function invalid<T>(message: string): Result<T, FeatureRpcError> {

@@ -2,8 +2,8 @@ import type { CollectorEvent } from '@vhs-plus/facts';
 
 /**
  * Partition changelog rows against already-persisted evidence for the same keys. A row whose key is
- * not persisted is kept for insert; a row whose key is persisted with a different value becomes a
- * conflict event; a row that matches persisted evidence is dropped as an idempotent replay. Callers
+ * not persisted is kept for insert. A row whose key is persisted with a different value becomes a
+ * conflict event. A row that matches persisted evidence is dropped as an idempotent replay. Callers
  * run their own typed superset SELECT and pass the rows back in, so the changelog repositories share
  * this one insert-vs-conflict-event-vs-replay rule without it drifting between tables.
  */

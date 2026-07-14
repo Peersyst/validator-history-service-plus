@@ -14,7 +14,7 @@ export interface CrawlTaskDeps extends Omit<RunCrawlDeps, 'normalizeKey' | 'now'
 }
 
 /**
- * Build the scheduled crawl task. Runtime config owns seed mandatoriness (see parseCrawlSeeds); this
+ * Build the scheduled crawl task. Runtime config owns seed mandatoriness (see parseCrawlSeeds). This
  * guard is a programmer-error backstop for direct callers, so it stays free of env-var vocabulary.
  */
 export function createCrawlTask(deps: CrawlTaskDeps): ScheduledTask {

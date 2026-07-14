@@ -1,8 +1,7 @@
 import { Agent, request, type Dispatcher } from 'undici';
-import { Result } from '@vhs-plus/domain';
 import { parseCrawlResponse } from './crawl-response.ts';
 import { hostForUrl } from '../ip.ts';
-import { dumpResponseBody, readBoundedResponseBody } from '../response-body.ts';
+import { validateAndReadBoundedResponseBody } from '../response-body.ts';
 import type { CrawlFetcher, CrawlFetchResult } from './types.ts';
 
 /** Low-level HTTP GET seam: fetch a URL and return parsed JSON, or throw. Injected for testing. */
@@ -56,7 +55,7 @@ export function createCrawlFetcher(opts: { readonly httpGet: HttpGet; readonly t
                 const json = await httpGet(`https://${hostForUrl(host)}:${candidate}/crawl`, composite);
                 const node = parseCrawlResponse(json);
                 if (node !== null) {
-                    return { ok: true, node };
+                    return { ok: true, node, peerPort: candidate };
                 }
             } catch (error) {
                 if (signal.aborted) {
@@ -78,28 +77,19 @@ function createDefaultHttpGet(dispatcher?: Dispatcher): { readonly httpGet: Http
     return {
         httpGet: async (url, signal) => {
             const response = await request(url, { dispatcher: agent, signal });
-            // undici request() never follows redirects, so a non-2xx status (a 3xx redirect included)
-            // is a hard failure here. Not following redirects is load-bearing for the IP blocklist: it
-            // stops a malicious peer from 302-redirecting the crawl to a private address the blocklist
-            // never saw.
-            if (response.statusCode < 200 || response.statusCode >= 300) {
-                await dumpResponseBody(response.body);
-                throw new Error(`crawl http ${response.statusCode}`);
+            // undici request() never follows redirects. The shared bounded-body envelope drains every
+            // rejected response, while this adapter keeps crawl-specific throw-based error wording.
+            const boundedBody = await validateAndReadBoundedResponseBody(response, MAX_CRAWL_RESPONSE_BYTES);
+            switch (boundedBody.kind) {
+                case 'ok':
+                    return JSON.parse(boundedBody.body.toString('utf8'));
+                case 'http_error':
+                    throw new Error(`crawl http ${boundedBody.statusCode}`);
+                case 'too_large':
+                    throw new Error('crawl response body too large');
+                case 'stream_error':
+                    throw new Error(String(boundedBody.cause));
             }
-            // Cheap precheck: reject an over-cap body announced by content-length before buffering it.
-            const contentLength = response.headers['content-length'];
-            if (typeof contentLength === 'string' && Number(contentLength) > MAX_CRAWL_RESPONSE_BYTES) {
-                await dumpResponseBody(response.body);
-                throw new Error('crawl response body too large');
-            }
-            // The HttpGet seam is throw-based; callers map a thrown error to { ok: false }.
-            const body = await readBoundedResponseBody(response.body, MAX_CRAWL_RESPONSE_BYTES);
-            if (Result.isError(body)) {
-                throw new Error(
-                    body.error.kind === 'too_large' ? 'crawl response body too large' : String(body.error.cause),
-                );
-            }
-            return JSON.parse(body.value.toString('utf8'));
         },
         async close() {
             await agent.close();

@@ -31,7 +31,7 @@ export interface RawValidationMessage {
 }
 
 /**
- * One `ledgerClosed` stream payload. Fee and reserve parameters are deliberately not carried; the
+ * One `ledgerClosed` stream payload. Fee and reserve parameters are deliberately not carried. The
  * observer records ledger close facts, not the chain's economic parameters.
  */
 export interface RawLedgerClosedMessage {
@@ -42,20 +42,29 @@ export interface RawLedgerClosedMessage {
     readonly networkId: number | null;
 }
 
-/**
- * One `manifestReceived` stream payload. `signingKey` is absent on revocation manifests. `seq` is
- * codec-parsed to the branded manifest sequence in the wire parser so the UInt32 rule has one owner;
- * `masterKey` and `signingKey` stay raw strings because the fact converter owns their reject-or-soft
- * policy, which must not let a non-canonical wire key suppress an authoritative signed manifest blob.
- */
-export interface RawManifestMessage {
-    readonly masterKey: string;
-    readonly seq: ManifestSequence;
+interface RawManifestClaims {
+    readonly masterKey: string | null;
+    readonly seq: ManifestSequence | null;
     readonly signingKey: string | null;
     readonly domain: string | null;
-    readonly manifest: string | null;
     readonly networkId: number | null;
 }
+
+/** A signed blob whose verified contents are authoritative. Outer fields are optional claims. */
+export interface RawBlobManifestMessage extends RawManifestClaims {
+    readonly kind: 'blob';
+    readonly manifest: string;
+}
+
+/** A blobless stream claim, which must carry the structured fields needed for persistence. */
+export interface RawFieldsManifestMessage extends Omit<RawManifestClaims, 'masterKey' | 'seq'> {
+    readonly kind: 'fields';
+    readonly masterKey: string;
+    readonly seq: ManifestSequence;
+    readonly manifest: null;
+}
+
+export type RawManifestMessage = RawBlobManifestMessage | RawFieldsManifestMessage;
 
 /** A stream message the fact dispatcher can convert, narrowed by `type`. */
 export type XrplStreamMessage =

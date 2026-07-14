@@ -1,12 +1,10 @@
 import type { AmendmentFeatureSnapshotObservation, Result } from '@vhs-plus/domain';
-import type { ObserverStoreError } from '@vhs-plus/postgres';
 
 /**
- * Tagged amendment-store failure surfaced by the amendment refresh worker. The tag is narrowed to the
- * store's own error union (type-only, in the allowed dependency direction) so a tag rename in
- * packages/postgres fails compilation at the worker boundary instead of silently misrouting the diagnostic.
+ * Amendment-store failure surfaced by the amendment refresh worker. The worker only logs and emits a
+ * diagnostic for it, never branching on a specific outcome, so a generic Error is all this seam needs.
  */
-export type AmendmentStoreError = Error & { readonly _tag: ObserverStoreError['_tag'] };
+export type AmendmentStoreError = Error;
 
 /** The store method the amendment worker uses: accepted snapshots are transactional and not queued. */
 export interface AmendmentStore {

@@ -39,13 +39,9 @@ function expectInvalidUnlListSequence(input: unknown, reason: InvalidSequenceRea
 describe('manifest and UNL list sequence parsers', () => {
     it('bounds manifest and UNL list sequences to uint32, including the 0xffffffff revocation boundary', () => {
         expect(manifestSequenceToNumber(unwrap(parseManifestSequence(0)))).toBe(0);
-        expect(manifestSequenceToNumber(unwrap(parseManifestSequence(MANIFEST_REVOCATION_SEQUENCE)))).toBe(
-            0xffffffff,
-        );
+        expect(manifestSequenceToNumber(unwrap(parseManifestSequence(MANIFEST_REVOCATION_SEQUENCE)))).toBe(0xffffffff);
         expect(unlListSequenceToNumber(unwrap(parseUnlListSequence(0)))).toBe(0);
-        expect(unlListSequenceToNumber(unwrap(parseUnlListSequence(MANIFEST_REVOCATION_SEQUENCE)))).toBe(
-            0xffffffff,
-        );
+        expect(unlListSequenceToNumber(unwrap(parseUnlListSequence(MANIFEST_REVOCATION_SEQUENCE)))).toBe(0xffffffff);
         expectInvalidManifestSequence(-1, 'negative');
         expectInvalidManifestSequence(MANIFEST_REVOCATION_SEQUENCE + 1, 'too_large');
         expectInvalidUnlListSequence(-1, 'negative');

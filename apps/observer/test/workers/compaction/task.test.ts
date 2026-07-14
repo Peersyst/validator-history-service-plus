@@ -1,38 +1,90 @@
 import { describe, expect, it } from '@jest/globals';
-import { Result } from '@vhs-plus/domain';
+import {
+    Result,
+    parseLedgerIndex,
+    parsePublisherMasterPublicKey,
+    type LedgerIndex,
+    type PublisherMasterPublicKey,
+} from '@vhs-plus/domain';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import {
-    createCompactionTask,
-    type CompactionStore,
-    type CompactionStoreError,
-    type CompactionSummary,
-    type PruneSummary,
-} from '../../../src/workers/compaction/task.ts';
+    createProbeCompactionTask,
+    type ProbeCompactionStore,
+    type ProbeCompactionStoreError,
+    type ProbeCompactionSummary,
+} from '../../../src/workers/compaction/probe.ts';
+import {
+    createValidationCompactionTask,
+    type ValidationCompactionStore,
+    type ValidationCompactionStoreError,
+    type ValidationCompactionSummary,
+} from '../../../src/workers/compaction/validation.ts';
+import type { LedgerBackfillResult, LedgerBackfillService } from '../../../src/workers/compaction/backfill.ts';
 
-const ctxLoggerName = 'compaction';
-
-function storeError(message: string): CompactionStoreError {
-    // The worker only reads it as an opaque cause for the error log, so a tagged Error is enough.
+function storeError(message: string): ValidationCompactionStoreError & ProbeCompactionStoreError {
+    // The workers only read it as an opaque cause for the error log, so a tagged Error is enough.
     return Object.assign(new Error(message), { _tag: 'PostgresOperationFailed' });
 }
 
-function validationSummary(overrides: Partial<CompactionSummary> = {}): CompactionSummary {
+function validationSummary(
+    overrides: Partial<{
+        readonly hoursRecomputed: number;
+        readonly daysRecomputed: number;
+        readonly partitionsDropped: number;
+        readonly partitionsSkippedOnLock: number;
+        readonly dropsWithheldNoCoverage: boolean;
+        readonly kind: 'complete' | 'unl_coverage_required';
+    }> = {},
+): ValidationCompactionSummary {
+    const counters = {
+        hoursRecomputed: 0,
+        daysRecomputed: 0,
+        partitionsDropped: 0,
+        partitionsSkippedOnLock: 0,
+        dropsWithheldNoCoverage: false,
+        ...overrides,
+    };
+    if (counters.kind === 'unl_coverage_required') {
+        return { ...counters, kind: 'unl_coverage_required' };
+    }
+    return { ...counters, kind: 'complete' };
+}
+
+function ledgerIndex(value: number): LedgerIndex {
+    const result = parseLedgerIndex(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function publisherMasterPublicKey(value: string): PublisherMasterPublicKey {
+    const result = parsePublisherMasterPublicKey(value);
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
+}
+
+function backfillRequired(indexes: readonly LedgerIndex[]): ValidationCompactionSummary {
+    return {
+        kind: 'ledger_backfill_required',
+        missingLedgerIndexCount: indexes.length,
+        missingLedgerIndexes: indexes,
+        hoursRecomputed: 0,
+        daysRecomputed: 0,
+        partitionsDropped: 0,
+        partitionsSkippedOnLock: 0,
+        dropsWithheldNoCoverage: false,
+    };
+}
+
+function probeSummary(overrides: Partial<ProbeCompactionSummary> = {}): ProbeCompactionSummary {
     return {
         hoursRecomputed: 0,
         daysRecomputed: 0,
         partitionsDropped: 0,
         partitionsSkippedOnLock: 0,
-        recomputeSkipped: true,
-        ...overrides,
-    };
-}
-
-function pruneSummary(overrides: Partial<PruneSummary> = {}): PruneSummary {
-    return {
-        collectorEventsDeleted: 0,
-        observerStatusDeleted: 0,
-        hourlyRollupsDeleted: 0,
-        dailyRollupsDeleted: 0,
         ...overrides,
     };
 }
@@ -56,33 +108,53 @@ function recordingLogger(): { readonly logger: Logger; readonly logs: CapturedLo
     };
 }
 
-interface RecordedStore {
-    readonly store: CompactionStore;
-    readonly validationCalls: Array<{ readonly hotWindowLedgers: number }>;
-    readonly pruneCalls: Array<{
-        readonly opsRetentionDays: number;
-        readonly hourlyRetentionDays: number;
-        readonly dailyRetentionDays: number;
+interface RecordedValidationStore {
+    readonly store: ValidationCompactionStore;
+    readonly calls: Array<{
+        readonly hotWindowLedgers: number;
+        readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
     }>;
 }
 
-function recorder(opts: {
-    readonly validation: Result<CompactionSummary, CompactionStoreError>;
-    readonly prune: Result<PruneSummary, CompactionStoreError>;
-}): RecordedStore {
-    const validationCalls: RecordedStore['validationCalls'] = [];
-    const pruneCalls: RecordedStore['pruneCalls'] = [];
+function validationRecorder(
+    results:
+        | Result<ValidationCompactionSummary, ValidationCompactionStoreError>
+        | readonly Result<ValidationCompactionSummary, ValidationCompactionStoreError>[],
+): RecordedValidationStore {
+    const calls: RecordedValidationStore['calls'] = [];
+    let resultIndex = 0;
     return {
-        validationCalls,
-        pruneCalls,
+        calls,
         store: {
             runValidationCompaction: async (args) => {
-                validationCalls.push(args);
-                return opts.validation;
+                calls.push(args);
+                if (!Array.isArray(results)) {
+                    return results;
+                }
+                const result = results[resultIndex] ?? results.at(-1);
+                resultIndex += 1;
+                if (result === undefined) {
+                    throw new Error('validation result sequence must not be empty');
+                }
+                return result;
             },
-            pruneOps: async (args) => {
-                pruneCalls.push(args);
-                return opts.prune;
+        },
+    };
+}
+
+interface RecordedProbeStore {
+    readonly store: ProbeCompactionStore;
+    readonly calls: Array<{ readonly hotWindowMs: number }>;
+}
+
+function probeRecorder(result: Result<ProbeCompactionSummary, ProbeCompactionStoreError>): RecordedProbeStore {
+    const calls: RecordedProbeStore['calls'] = [];
+    return {
+        calls,
+        store: {
+            runProbeCompaction: async (args) => {
+                calls.push(args);
+                return result;
             },
         },
     };
@@ -91,155 +163,305 @@ function recorder(opts: {
 const config = {
     intervalMs: 300000,
     hotWindowLedgers: 1024,
-    opsRetentionDays: 90,
-    hourlyRetentionDays: 30,
-    dailyRetentionDays: 0,
+    configuredPublisherMasterKeys: [
+        publisherMasterPublicKey('ED' + '1'.repeat(64)),
+        publisherMasterPublicKey('ED' + '2'.repeat(64)),
+    ],
+    probeHotWindowMs: 3600000,
 };
 
-function taskDeps(store: CompactionStore) {
-    return { store, ...config };
+function validationTaskDeps(
+    store: ValidationCompactionStore,
+    ledgerBackfill: LedgerBackfillService = fixedBackfill({
+        kind: 'completed',
+        indexesRequested: 0,
+        branchesRecorded: 0,
+    }),
+) {
+    return {
+        store,
+        ledgerBackfill,
+        intervalMs: config.intervalMs,
+        hotWindowLedgers: config.hotWindowLedgers,
+        configuredPublisherMasterKeys: config.configuredPublisherMasterKeys,
+    };
 }
 
-function makeCtx(logger: Logger) {
-    return { task: ctxLoggerName, signal: new AbortController().signal, logger };
+function fixedBackfill(result: LedgerBackfillResult): LedgerBackfillService {
+    return { backfillLedgerIndexes: async () => result };
 }
 
-describe('createCompactionTask', () => {
-    it('exposes the expected task shape', () => {
-        const r = recorder({ validation: Result.ok(validationSummary()), prune: Result.ok(pruneSummary()) });
-        const task = createCompactionTask(taskDeps(r.store));
+function recordingBackfill(result: LedgerBackfillResult): {
+    readonly service: LedgerBackfillService;
+    readonly calls: Array<{ readonly indexes: readonly LedgerIndex[]; readonly signal: AbortSignal }>;
+} {
+    const calls: Array<{ readonly indexes: readonly LedgerIndex[]; readonly signal: AbortSignal }> = [];
+    return {
+        calls,
+        service: {
+            backfillLedgerIndexes: async (indexes, signal) => {
+                calls.push({ indexes, signal });
+                return result;
+            },
+        },
+    };
+}
 
-        expect(task.name).toBe('compaction');
+function makeCtx(task: string, logger: Logger) {
+    return { task, signal: new AbortController().signal, logger };
+}
+
+describe('createValidationCompactionTask', () => {
+    it('exposes an independent validation task shape', () => {
+        const recorded = validationRecorder(Result.ok(validationSummary()));
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
+
+        expect(task.name).toBe('validation-compaction');
         expect(task.intervalMs).toBe(config.intervalMs);
         expect(task.runOnStart).toBe(true);
     });
 
-    it('calls both facade methods once with the configured values and logs info on activity', async () => {
-        const r = recorder({
-            validation: Result.ok(validationSummary({ hoursRecomputed: 3, recomputeSkipped: false })),
-            prune: Result.ok(pruneSummary({ collectorEventsDeleted: 5 })),
-        });
+    it('calls only validation compaction with the configured values and logs activity', async () => {
+        const recorded = validationRecorder(Result.ok(validationSummary({ hoursRecomputed: 3 })));
         const logs = recordingLogger();
-        const task = createCompactionTask(taskDeps(r.store));
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
 
-        await task.run(makeCtx(logs.logger));
+        await task.run(makeCtx(task.name, logs.logger));
 
-        expect(r.validationCalls).toEqual([{ hotWindowLedgers: config.hotWindowLedgers }]);
-        expect(r.pruneCalls).toEqual([
+        expect(recorded.calls).toEqual([
             {
-                opsRetentionDays: config.opsRetentionDays,
-                hourlyRetentionDays: config.hourlyRetentionDays,
-                dailyRetentionDays: config.dailyRetentionDays,
+                hotWindowLedgers: config.hotWindowLedgers,
+                configuredPublisherMasterKeys: config.configuredPublisherMasterKeys,
             },
         ]);
         expect(logs.logs).toEqual([
             expect.objectContaining({ level: 'info', message: 'validation compaction complete' }),
-            expect.objectContaining({ level: 'info', message: 'ops prune complete' }),
         ]);
     });
 
-    it('logs debug, not info, for an all-zero or skipped summary', async () => {
-        const r = recorder({ validation: Result.ok(validationSummary()), prune: Result.ok(pruneSummary()) });
+    it('logs debug, not info, for an all-zero summary', async () => {
+        const recorded = validationRecorder(Result.ok(validationSummary()));
         const logs = recordingLogger();
-        const task = createCompactionTask(taskDeps(r.store));
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
 
-        await task.run(makeCtx(logs.logger));
+        await task.run(makeCtx(task.name, logs.logger));
 
         expect(logs.logs).toEqual([
             expect.objectContaining({ level: 'debug', message: 'validation compaction complete' }),
-            expect.objectContaining({ level: 'debug', message: 'ops prune complete' }),
         ]);
-        expect(logs.logs.some((log) => log.level === 'info')).toBe(false);
     });
 
-    it('logs the error and still prunes when validation compaction fails', async () => {
-        const r = recorder({
-            validation: Result.err(storeError('compaction blew up')),
-            prune: Result.ok(pruneSummary()),
-        });
+    it('logs the error without throwing when validation compaction fails', async () => {
+        const recorded = validationRecorder(Result.err(storeError('compaction blew up')));
         const logs = recordingLogger();
-        const task = createCompactionTask(taskDeps(r.store));
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
 
-        await task.run(makeCtx(logs.logger));
+        await expect(task.run(makeCtx(task.name, logs.logger))).resolves.toBeUndefined();
 
-        expect(r.pruneCalls).toHaveLength(1);
         expect(logs.logs).toEqual([
             expect.objectContaining({
                 level: 'error',
                 message: 'validation compaction failed',
                 fields: expect.objectContaining({ module: 'compaction' }),
             }),
-            expect.objectContaining({ level: 'debug', message: 'ops prune complete' }),
         ]);
-    });
-
-    it('logs the error without throwing when the prune fails', async () => {
-        const r = recorder({
-            validation: Result.ok(validationSummary()),
-            prune: Result.err(storeError('prune blew up')),
-        });
-        const logs = recordingLogger();
-        const task = createCompactionTask(taskDeps(r.store));
-
-        await expect(task.run(makeCtx(logs.logger))).resolves.toBeUndefined();
-
-        expect(logs.logs).toEqual([
-            expect.objectContaining({ level: 'debug', message: 'validation compaction complete' }),
-            expect.objectContaining({
-                level: 'error',
-                message: 'ops prune failed',
-                fields: expect.objectContaining({ module: 'compaction' }),
-            }),
-        ]);
-    });
-
-    it('skips the prune when a shutdown aborts the signal during compaction', async () => {
-        const controller = new AbortController();
-        const pruneCalls: RecordedStore['pruneCalls'] = [];
-        const store: CompactionStore = {
-            runValidationCompaction: async () => {
-                // A shutdown lands mid-compaction; the worker must not start the prune afterward.
-                controller.abort();
-                return Result.ok(validationSummary());
-            },
-            pruneOps: async (args) => {
-                pruneCalls.push(args);
-                return Result.ok(pruneSummary());
-            },
-        };
-        const logs = recordingLogger();
-        const task = createCompactionTask(taskDeps(store));
-
-        await task.run({ task: ctxLoggerName, signal: controller.signal, logger: logs.logger });
-
-        expect(pruneCalls).toHaveLength(0);
-    });
-
-    it('runs both steps when the signal is not aborted', async () => {
-        const r = recorder({ validation: Result.ok(validationSummary()), prune: Result.ok(pruneSummary()) });
-        const logs = recordingLogger();
-        const task = createCompactionTask(taskDeps(r.store));
-
-        await task.run(makeCtx(logs.logger));
-
-        expect(r.validationCalls).toHaveLength(1);
-        expect(r.pruneCalls).toHaveLength(1);
     });
 
     it('warns when partitions were skipped on a reader lock', async () => {
-        const r = recorder({
-            validation: Result.ok(validationSummary({ partitionsSkippedOnLock: 2 })),
-            prune: Result.ok(pruneSummary()),
-        });
+        const recorded = validationRecorder(Result.ok(validationSummary({ partitionsSkippedOnLock: 2 })));
         const logs = recordingLogger();
-        const task = createCompactionTask(taskDeps(r.store));
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
 
-        await task.run(makeCtx(logs.logger));
+        await task.run(makeCtx(task.name, logs.logger));
 
         expect(logs.logs).toContainEqual(
             expect.objectContaining({
                 level: 'warn',
                 message: 'validation compaction skipped partitions held by a reader lock',
+                fields: expect.objectContaining({ data: { partitionsSkippedOnLock: 2 } }),
+            }),
+        );
+    });
+
+    it('warns when drops are withheld without an enumerable lower coverage anchor', async () => {
+        const recorded = validationRecorder(Result.ok(validationSummary({ dropsWithheldNoCoverage: true })));
+        const logs = recordingLogger();
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(logs.logs).toContainEqual(
+            expect.objectContaining({
+                level: 'warn',
+                message: 'validation compaction withheld partition drops without enumerable ledger coverage',
+            }),
+        );
+    });
+
+    it('backfills exact gaps once and retries compaction once after completion', async () => {
+        const missing = [ledgerIndex(101), ledgerIndex(102)];
+        const recorded = validationRecorder([
+            Result.ok(backfillRequired(missing)),
+            Result.ok(validationSummary({ partitionsDropped: 1 })),
+        ]);
+        const backfill = recordingBackfill({
+            kind: 'completed',
+            indexesRequested: 2,
+            branchesRecorded: 2,
+        });
+        const logs = recordingLogger();
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store, backfill.service));
+        const ctx = makeCtx(task.name, logs.logger);
+
+        await task.run(ctx);
+
+        expect(backfill.calls).toEqual([{ indexes: missing, signal: ctx.signal }]);
+        expect(recorded.calls).toHaveLength(2);
+        expect(logs.logs).toContainEqual(
+            expect.objectContaining({ level: 'info', message: 'validation compaction complete' }),
+        );
+    });
+
+    it('does not retry compaction when ledger backfill is incomplete', async () => {
+        const missing = [ledgerIndex(101), ledgerIndex(102)];
+        const recorded = validationRecorder(Result.ok(backfillRequired(missing)));
+        const backfill = recordingBackfill({
+            kind: 'incomplete',
+            indexesRequested: 2,
+            branchesRecorded: 1,
+            missingLedgerIndexCount: 1,
+            missingLedgerIndexes: [missing[1] ?? ledgerIndex(102)],
+        });
+        const logs = recordingLogger();
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store, backfill.service));
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(backfill.calls).toHaveLength(1);
+        expect(recorded.calls).toHaveLength(1);
+        expect(logs.logs).toContainEqual(
+            expect.objectContaining({ level: 'warn', message: 'validation ledger backfill incomplete' }),
+        );
+    });
+
+    it('does not retry compaction when ledger backfill aborts', async () => {
+        const recorded = validationRecorder(Result.ok(backfillRequired([ledgerIndex(101)])));
+        const backfill = recordingBackfill({ kind: 'aborted' });
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store, backfill.service));
+
+        await task.run(makeCtx(task.name, recordingLogger().logger));
+
+        expect(backfill.calls).toHaveLength(1);
+        expect(recorded.calls).toHaveLength(1);
+    });
+
+    it('never starts a second backfill loop when the single retry still reports gaps', async () => {
+        const missing = [ledgerIndex(101)];
+        const recorded = validationRecorder([
+            Result.ok(backfillRequired(missing)),
+            Result.ok(backfillRequired(missing)),
+        ]);
+        const backfill = recordingBackfill({
+            kind: 'completed',
+            indexesRequested: 1,
+            branchesRecorded: 1,
+        });
+        const logs = recordingLogger();
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store, backfill.service));
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(backfill.calls).toHaveLength(1);
+        expect(recorded.calls).toHaveLength(2);
+        expect(logs.logs).toContainEqual(
+            expect.objectContaining({
+                level: 'warn',
+                message: 'validation compaction still requires ledger backfill after retry',
+            }),
+        );
+    });
+
+    it('warns when validation compaction requires UNL coverage', async () => {
+        const recorded = validationRecorder(Result.ok(validationSummary({ kind: 'unl_coverage_required' })));
+        const logs = recordingLogger();
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(logs.logs).toContainEqual(
+            expect.objectContaining({
+                level: 'warn',
+                message: 'validation compaction requires UNL coverage',
+                fields: expect.objectContaining({ data: { kind: 'unl_coverage_required' } }),
+            }),
+        );
+    });
+});
+
+describe('createProbeCompactionTask', () => {
+    it('exposes an independent probe task shape', () => {
+        const recorded = probeRecorder(Result.ok(probeSummary()));
+        const task = createProbeCompactionTask({
+            store: recorded.store,
+            intervalMs: config.intervalMs,
+            hotWindowMs: config.probeHotWindowMs,
+        });
+
+        expect(task.name).toBe('probe-compaction');
+        expect(task.intervalMs).toBe(config.intervalMs);
+        expect(task.runOnStart).toBe(true);
+    });
+
+    it('calls only probe compaction with the configured value and logs activity', async () => {
+        const recorded = probeRecorder(Result.ok(probeSummary({ hoursRecomputed: 2 })));
+        const logs = recordingLogger();
+        const task = createProbeCompactionTask({
+            store: recorded.store,
+            intervalMs: config.intervalMs,
+            hotWindowMs: config.probeHotWindowMs,
+        });
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(recorded.calls).toEqual([{ hotWindowMs: config.probeHotWindowMs }]);
+        expect(logs.logs).toEqual([expect.objectContaining({ level: 'info', message: 'probe compaction complete' })]);
+    });
+
+    it('logs the error without throwing when probe compaction fails', async () => {
+        const recorded = probeRecorder(Result.err(storeError('probe compaction blew up')));
+        const logs = recordingLogger();
+        const task = createProbeCompactionTask({
+            store: recorded.store,
+            intervalMs: config.intervalMs,
+            hotWindowMs: config.probeHotWindowMs,
+        });
+
+        await expect(task.run(makeCtx(task.name, logs.logger))).resolves.toBeUndefined();
+
+        expect(logs.logs).toEqual([
+            expect.objectContaining({
+                level: 'error',
+                message: 'probe compaction failed',
+                fields: expect.objectContaining({ module: 'compaction' }),
+            }),
+        ]);
+    });
+
+    it('warns when probe partitions were skipped on a reader lock', async () => {
+        const recorded = probeRecorder(Result.ok(probeSummary({ partitionsSkippedOnLock: 2 })));
+        const logs = recordingLogger();
+        const task = createProbeCompactionTask({
+            store: recorded.store,
+            intervalMs: config.intervalMs,
+            hotWindowMs: config.probeHotWindowMs,
+        });
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(logs.logs).toContainEqual(
+            expect.objectContaining({
+                level: 'warn',
+                message: 'probe compaction skipped partitions held by a reader lock',
                 fields: expect.objectContaining({ data: { partitionsSkippedOnLock: 2 } }),
             }),
         );

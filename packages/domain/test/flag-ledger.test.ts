@@ -18,7 +18,6 @@ describe('flag ledger cadence', () => {
         expect(flagLedgerIndexForValidation(ledgerIndex(511))).toBe(512);
         expect(isPreFlagLedgerValidation(ledgerIndex(512))).toBe(false);
 
-        // A far higher period behaves identically.
         expect(isPreFlagLedgerValidation(ledgerIndex(90111))).toBe(true); // 90111 + 1 = 90112 = 352 * 256
         expect(flagLedgerIndexForValidation(ledgerIndex(90111))).toBe(90112);
         expect(isPreFlagLedgerValidation(ledgerIndex(90112))).toBe(false);

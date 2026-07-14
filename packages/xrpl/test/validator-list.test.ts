@@ -137,7 +137,7 @@ describe('validator-list parsing', () => {
         expect(snapshots.value[0]?.snapshot.entries).toHaveLength(35);
         expect(snapshots.value[0]?.snapshot.entries[0]).toMatchObject({
             validatorMasterKey: 'nHBWa56Vr7csoFcCnEPzCCKVvnDQw3L28mATgHYQMGtbEfUjuYyB',
-            validatorManifestSeq: 1,
+            manifest: { seq: 1 },
         });
     });
 
@@ -215,7 +215,6 @@ describe('validator-list parsing', () => {
         expect(snapshots.value[0]?.snapshot.entries).toEqual([
             {
                 validatorMasterKey: encodeNodePublic(Buffer.from(validatorMaster.publicKey, 'hex')),
-                validatorManifestSeq: null,
                 manifest: null,
             },
         ]);
@@ -459,13 +458,13 @@ describe('validator-list parsing', () => {
 
         expect(snapshots.value).toHaveLength(1);
         expect(snapshots.value[0]?.expired).toBe(true);
-        // The blob still decodes and verifies; expiration is an outcome, not a parse failure.
+        // The blob still decodes and verifies. Expiration is an outcome, not a parse failure.
         expect(snapshots.value[0]?.snapshot.listSequence).toBe(7);
     });
 
     it('treats an expiration exactly at the observer clock as expired', () => {
         const validatorMaster = keypair();
-        // Ripple time 900000000 -> 2028-07-08T16:00:00Z; use it as both expiration and the observer clock.
+        // Ripple time 900000000 -> 2028-07-08T16:00:00Z. Use it as both expiration and the observer clock.
         const list = makeSignedList({
             validators: [{ validation_public_key: validatorMaster.publicKey }],
             expiration: 900000000,

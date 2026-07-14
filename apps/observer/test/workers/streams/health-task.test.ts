@@ -27,7 +27,7 @@ describe('stream health task', () => {
             await flush();
             expect(facts).toHaveLength(1);
             expect(facts[0]).toMatchObject({
-                table: 'observer_status',
+                factType: 'observer_status',
                 payload: {
                     connectedNodes: 0,
                     ledgerStreamLastMsg: null,
@@ -67,7 +67,7 @@ describe('stream health task', () => {
         });
 
         expect(facts[0]).toMatchObject({
-            table: 'observer_status',
+            factType: 'observer_status',
             payload: {
                 observedAt: new Date('2026-07-01T00:00:02.000Z'),
                 connectedNodes: 3,

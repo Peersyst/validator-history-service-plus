@@ -1,5 +1,5 @@
 import { Result, TaggedError } from 'better-result';
-import { describeType, type Parsed } from './parse.ts';
+import { describeType, parseUppercaseHex, type Parsed } from './parse.ts';
 import { isValidPublicKeyPrefix } from './public-key-bytes.ts';
 
 /** Canonical uppercase hexadecimal XRPL validator-list publisher master public key bytes. */
@@ -27,22 +27,14 @@ export class InvalidPublisherPublicKeyError extends InvalidPublisherPublicKeyErr
 export function parsePublisherMasterPublicKey(
     input: unknown,
 ): Result<PublisherMasterPublicKey, InvalidPublisherPublicKeyError> {
-    const parsed = parseCanonicalPublisherPublicKey(input);
-    if (Result.isError(parsed)) {
-        return Result.err(parsed.error);
-    }
-    return Result.ok(parsed.value as PublisherMasterPublicKey);
+    return Result.map(parseCanonicalPublisherPublicKey(input), (key) => key as PublisherMasterPublicKey);
 }
 
 /** Parse and normalize a publisher manifest signing key carried by validator-list JSON. */
 export function parsePublisherSigningPublicKey(
     input: unknown,
 ): Result<PublisherSigningPublicKey, InvalidPublisherPublicKeyError> {
-    const parsed = parseCanonicalPublisherPublicKey(input);
-    if (Result.isError(parsed)) {
-        return Result.err(parsed.error);
-    }
-    return Result.ok(parsed.value as PublisherSigningPublicKey);
+    return Result.map(parseCanonicalPublisherPublicKey(input), (key) => key as PublisherSigningPublicKey);
 }
 
 export function publisherMasterPublicKeyToString(publicKey: PublisherMasterPublicKey): string {
@@ -54,24 +46,18 @@ export function publisherSigningPublicKeyToString(publicKey: PublisherSigningPub
 }
 
 function parseCanonicalPublisherPublicKey(input: unknown): Result<string, InvalidPublisherPublicKeyError> {
-    if (typeof input !== 'string') {
-        return Result.err(
-            new InvalidPublisherPublicKeyError({ reason: 'not_string', actualType: describeType(input) }),
-        );
+    const normalized = parseUppercaseHex(
+        input,
+        66,
+        (reason, actualType) => new InvalidPublisherPublicKeyError({ reason, actualType }),
+    );
+    if (Result.isError(normalized)) {
+        return normalized;
     }
-    const normalized = input.toUpperCase();
-    if (normalized.length !== 66) {
-        return Result.err(
-            new InvalidPublisherPublicKeyError({ reason: 'bad_length', actualType: describeType(input) }),
-        );
-    }
-    if (!/^[0-9A-F]{66}$/.test(normalized)) {
-        return Result.err(new InvalidPublisherPublicKeyError({ reason: 'not_hex', actualType: describeType(input) }));
-    }
-    if (!isValidPublicKeyPrefix(Number.parseInt(normalized.slice(0, 2), 16))) {
+    if (!isValidPublicKeyPrefix(Number.parseInt(normalized.value.slice(0, 2), 16))) {
         return Result.err(
             new InvalidPublisherPublicKeyError({ reason: 'invalid_key_prefix', actualType: describeType(input) }),
         );
     }
-    return Result.ok(normalized);
+    return Result.ok(normalized.value);
 }

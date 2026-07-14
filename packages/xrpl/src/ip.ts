@@ -11,13 +11,12 @@ import { BlockList, isIP } from 'node:net';
  * their embedded IPv4, so they pass through unchanged (and the IPv6 blocklist rejects them anyway).
  * Non-IPv6 input (plain IPv4, hostnames, non-IP strings) passes through unchanged.
  */
-export function toIPv4Address(ip: string): string {
+export function normalizeIpv4MappedAddress(ip: string): string {
     if (isIP(ip) !== 6) return ip;
     const bytes = ipv6ToBytes(ip);
     if (bytes === null) return ip;
 
-    const isV4Mapped =
-        bytes.subarray(0, 10).every((b) => b === 0) && bytes[10] === 0xff && bytes[11] === 0xff;
+    const isV4Mapped = bytes.subarray(0, 10).every((b) => b === 0) && bytes[10] === 0xff && bytes[11] === 0xff;
     return isV4Mapped ? `${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}` : ip;
 }
 

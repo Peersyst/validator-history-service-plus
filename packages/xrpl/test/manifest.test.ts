@@ -72,7 +72,7 @@ describe('manifest decoding', () => {
         expect(decoded.value.domain).toBe('xrp.vet');
     });
 
-    it('rejects a tampered signature unless verification is explicitly skipped', () => {
+    it('never labels a tampered signature as verified evidence', () => {
         const blob = JSON.parse(Buffer.from(rippleList.blob, 'base64').toString('utf8')) as {
             validators: { manifest: string }[];
         };
@@ -81,7 +81,6 @@ describe('manifest decoding', () => {
         fields.Signature = '11'.repeat(64);
         const tampered = encode(fields);
 
-        expect(Result.isError(decodeValidatorManifest(tampered, { verifySignatures: false }))).toBe(false);
         const verified = decodeValidatorManifest(tampered);
         expect(Result.isError(verified)).toBe(true);
         if (Result.isError(verified)) {
@@ -98,7 +97,7 @@ describe('manifest decoding', () => {
         fields.Signature = '00';
         const malformed = encode(fields);
 
-        const verified = decodeValidatorManifest(malformed, { verifySignatures: true });
+        const verified = decodeValidatorManifest(malformed);
         expect(Result.isError(verified)).toBe(true);
         if (Result.isError(verified)) {
             expect(verified.error.reason).toBe('signature_verification_failed');

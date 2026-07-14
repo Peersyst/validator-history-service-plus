@@ -2,18 +2,35 @@ import {
     FLAG_LEDGER_INTERVAL,
     Result,
     ledgerIndexToNumber,
+    parseLedgerIndex,
     type LedgerIndex,
     type NegativeUnlSnapshotObservation,
 } from '@vhs-plus/domain';
-import { NegativeUnlReadRejectedReason, makeNegativeUnlReadRejectedEvent } from '@vhs-plus/facts';
-import { collectPublicRpcResponses, fetchNegativeUnlRpc } from '@vhs-plus/xrpl';
+import {
+    NegativeUnlReadRejectedReason,
+    makeNegativeUnlReadRejectedEvent,
+    makeNegativeUnlRefreshSucceededEvent,
+} from '@vhs-plus/facts';
+import { fetchNegativeUnlRpc, NegativeUnlRpcError, type NegativeUnlRpcSnapshot } from '@vhs-plus/xrpl';
 import type { AgreedLedgerReader, AgreedLedgerSnapshot } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
+import { sleepOrAbort } from '../../runtime/sleep.ts';
+import { httpUrlLogOrigin } from '../../runtime/url-log.ts';
 import type { FactWriter } from '../../writer/writer.ts';
+import { collectPublicRpcResponses, firstSuccessfulAttempt } from '../rpc-pool.ts';
 import type { NegativeUnlStore } from './store.ts';
 
-export type FetchNegativeUnl = typeof fetchNegativeUnlRpc;
+export interface FetchNegativeUnlArgs {
+    readonly url: string;
+    readonly timeoutMs: number;
+    readonly ledgerIndex: LedgerIndex;
+    readonly signal?: AbortSignal;
+}
+
+export type FetchNegativeUnl = (
+    args: FetchNegativeUnlArgs,
+) => Promise<Result<NegativeUnlRpcSnapshot, NegativeUnlRpcError>>;
 
 export interface NegativeUnlTaskDeps {
     readonly rpcUrls: readonly string[];
@@ -26,29 +43,38 @@ export interface NegativeUnlTaskDeps {
     readonly logger: Logger;
     readonly now: () => Date;
     readonly fetchNegativeUnl?: FetchNegativeUnl;
+    readonly waitForRetry?: WaitForNegativeUnlRetry;
 }
+
+/** Cancellable delay seam used between the two best-effort reads of one exact target. */
+export type WaitForNegativeUnlRetry = (
+    delayMs: number,
+    opts: { readonly signal: AbortSignal },
+) => Promise<'elapsed' | 'aborted'>;
 
 export interface NegativeUnlRefreshTarget {
     readonly flagLedgerIndex: number;
-    readonly targetLedgerIndex: number;
+    readonly targetLedgerIndex: LedgerIndex;
     readonly eligibleAt: Date;
     readonly dueAt: Date;
 }
 
-interface NegativeUnlCandidate {
-    readonly url: string;
-    readonly snapshot: Omit<NegativeUnlSnapshotObservation, 'observedAt'>;
-    readonly ledgerIndex: number;
-}
-
-interface PendingNegativeUnlTarget extends NegativeUnlRefreshTarget {
-    readonly attempted: boolean;
-}
-
 interface NegativeUnlTaskState {
-    pendingTarget: PendingNegativeUnlTarget | null;
-    completedThroughTargetLedgerIndex: number | null;
+    pendingTarget: NegativeUnlRefreshTarget | null;
+    handledThroughTargetLedgerIndex: LedgerIndex | null;
 }
+
+interface NegativeUnlPoolFailure {
+    readonly lastInvalidUrl: string | null;
+    readonly attemptCount: number;
+}
+
+type NegativeUnlPoolResult =
+    | { readonly kind: 'success'; readonly url: string; readonly snapshot: NegativeUnlRpcSnapshot }
+    | { readonly kind: 'failed'; readonly failure: NegativeUnlPoolFailure }
+    | { readonly kind: 'aborted' };
+
+const RETRY_DELAY_MS = 5_000;
 
 export function createNegativeUnlTask(deps: NegativeUnlTaskDeps): ScheduledTask {
     if (!Number.isInteger(deps.graceMs) || deps.graceMs < 0) {
@@ -57,7 +83,7 @@ export function createNegativeUnlTask(deps: NegativeUnlTaskDeps): ScheduledTask 
 
     const state: NegativeUnlTaskState = {
         pendingTarget: null,
-        completedThroughTargetLedgerIndex: null,
+        handledThroughTargetLedgerIndex: null,
     };
 
     return {
@@ -82,95 +108,106 @@ async function runNegativeUnlRefresh(
         return;
     }
 
-    const attempts = await collectPublicRpcResponses({
-        urls: deps.rpcUrls,
-        timeoutMs: deps.timeoutMs,
-        signal: ctx.signal,
-        fetch: deps.fetchNegativeUnl ?? fetchNegativeUnlRpc,
-    });
-    if (attempts.kind === 'aborted') {
+    const first = await fetchExactTargetFromPool(deps, target, ctx.signal);
+    if (first.kind === 'aborted') {
+        return;
+    }
+    if (first.kind === 'success') {
+        await recordSnapshot(deps, state, target, first.url, { ...first.snapshot, observedAt: deps.now() }, ctx.signal);
         return;
     }
 
-    const candidates: NegativeUnlCandidate[] = [];
-    let lastInvalidUrl: string | null = null;
-    let lastStale: { readonly url: string; readonly ledgerIndex: LedgerIndex } | null = null;
-
-    for (const attempt of attempts.attempts) {
-        if (Result.isError(attempt.result)) {
-            if (attempt.result.error.reason === 'negative_unl_rpc_invalid') {
-                lastInvalidUrl = attempt.url;
-            }
-            deps.logger.warn(
-                {
-                    module: 'negative-unl',
-                    err: attempt.result.error,
-                    data: { url: attempt.url, reason: attempt.result.error.reason },
-                },
-                'negative unl fetch failed',
-            );
-            continue;
-        }
-
-        const fetchedLedgerIndex = ledgerIndexToNumber(attempt.result.value.ledgerIndex);
-        if (fetchedLedgerIndex < target.targetLedgerIndex) {
-            lastStale = { url: attempt.url, ledgerIndex: attempt.result.value.ledgerIndex };
-            deps.logger.warn(
-                {
-                    module: 'negative-unl',
-                    data: {
-                        url: attempt.url,
-                        ledgerIndex: fetchedLedgerIndex,
-                        targetLedgerIndex: target.targetLedgerIndex,
-                        reason: NegativeUnlReadRejectedReason.staleRead,
-                    },
-                },
-                'negative unl read is below the target ledger',
-            );
-            continue;
-        }
-
-        candidates.push({ url: attempt.url, snapshot: attempt.result.value, ledgerIndex: fetchedLedgerIndex });
-    }
-
-    if (ctx.signal.aborted) {
+    const waited = await (deps.waitForRetry ?? waitForNegativeUnlRetry)(RETRY_DELAY_MS, { signal: ctx.signal });
+    if (waited === 'aborted' || ctx.signal.aborted) {
         return;
     }
 
-    const selected = chooseHighestLedgerCandidate(candidates);
-    if (selected !== null) {
-        await recordSnapshot(deps, state, target, selected.url, {
-            ...selected.snapshot,
-            observedAt: deps.now(),
-        });
+    const second = await fetchExactTargetFromPool(deps, target, ctx.signal);
+    if (second.kind === 'aborted') {
         return;
     }
-
-    // One event per failed run. A run where some server answered below the target ledger reports
-    // stale_read (the pool had data, just not target-fresh), otherwise attribution falls to the last
-    // server that answered garbage, and a fully unattributable run reports a null subject.
-    if (lastStale !== null) {
-        deps.writer.enqueue(
-            makeNegativeUnlReadRejectedEvent({
-                observedAt: deps.now(),
-                subject: lastStale.url,
-                reason: NegativeUnlReadRejectedReason.staleRead,
-                ledgerIndex: lastStale.ledgerIndex,
-            }),
+    if (second.kind === 'success') {
+        await recordSnapshot(
+            deps,
+            state,
+            target,
+            second.url,
+            { ...second.snapshot, observedAt: deps.now() },
+            ctx.signal,
         );
         return;
     }
+
+    // Both best-effort passes failed on transient RPC-pool conditions. Emit the diagnostic but leave the
+    // pending target in place so the next scheduled run retries it. Marking it handled here would drop the
+    // interval transition permanently if endpoints recover before the next 256-ledger target. The target is
+    // only marked handled once a snapshot is durably recorded, or once a newer agreed ledger makes it obsolete.
+    const lastInvalidUrl = second.failure.lastInvalidUrl ?? first.failure.lastInvalidUrl;
+    const attemptCount = first.failure.attemptCount + second.failure.attemptCount;
+    deps.logger.warn(
+        {
+            module: 'negative-unl',
+            data: { targetLedgerIndex: target.targetLedgerIndex, retryDelayMs: RETRY_DELAY_MS, attemptCount },
+        },
+        'negative unl target unavailable after retry, keeping pending for next run',
+    );
     deps.writer.enqueue(
         makeNegativeUnlReadRejectedEvent({
             observedAt: deps.now(),
             subject: lastInvalidUrl,
-            reason:
-                lastInvalidUrl === null
-                    ? NegativeUnlReadRejectedReason.fetchFailed
-                    : NegativeUnlReadRejectedReason.responseInvalid,
-            count: attempts.attempts.length,
+            reason: NegativeUnlReadRejectedReason.targetUnavailableAfterRetry,
+            ledgerIndex: targetLedgerIndex(target),
+            count: attemptCount,
         }),
     );
+}
+
+async function fetchExactTargetFromPool(
+    deps: NegativeUnlTaskDeps,
+    target: NegativeUnlRefreshTarget,
+    signal: AbortSignal,
+): Promise<NegativeUnlPoolResult> {
+    const fetchNegativeUnl = deps.fetchNegativeUnl ?? fetchNegativeUnlRpc;
+    const expectedLedgerIndex = targetLedgerIndex(target);
+    const attempts = await collectPublicRpcResponses({
+        urls: deps.rpcUrls,
+        timeoutMs: deps.timeoutMs,
+        signal,
+        stopAfterFirstSuccess: true,
+        fetch: async (args) => {
+            const result = await fetchNegativeUnl({ ...args, ledgerIndex: expectedLedgerIndex });
+            if (Result.isError(result)) {
+                return result;
+            }
+            if (result.value.ledgerIndex !== expectedLedgerIndex) {
+                return Result.err(
+                    new NegativeUnlRpcError(
+                        'negative_unl_rpc_invalid',
+                        'negative unl RPC returned a snapshot for a different target ledger',
+                    ),
+                );
+            }
+            return result;
+        },
+    });
+    if (attempts.kind === 'aborted') {
+        return { kind: 'aborted' };
+    }
+
+    const outcome = firstSuccessfulAttempt(attempts.attempts, {
+        module: 'negative-unl',
+        invalidReason: 'negative_unl_rpc_invalid',
+        logger: deps.logger,
+        failMessage: 'negative unl fetch failed',
+        extraLogData: { targetLedgerIndex: target.targetLedgerIndex },
+    });
+    if (outcome.success !== null) {
+        return { kind: 'success', url: outcome.success.url, snapshot: outcome.success.value };
+    }
+    return {
+        kind: 'failed',
+        failure: { lastInvalidUrl: outcome.lastInvalidUrl, attemptCount: attempts.attempts.length },
+    };
 }
 
 function dueNegativeUnlTarget(
@@ -183,16 +220,15 @@ function dueNegativeUnlTarget(
         return null;
     }
 
-    if (state.pendingTarget?.attempted === true && !targetIsCompleted(state, state.pendingTarget.targetLedgerIndex)) {
-        return dueAttemptedNegativeUnlTarget(state.pendingTarget, current, now);
-    }
-
     const target = negativeUnlTargetFromAgreedLedger(current.ledgerIndex);
     if (target === null) {
         state.pendingTarget = null;
         return null;
     }
-    if (targetIsCompleted(state, target.targetLedgerIndex)) {
+    if (
+        state.handledThroughTargetLedgerIndex !== null &&
+        target.targetLedgerIndex <= state.handledThroughTargetLedgerIndex
+    ) {
         state.pendingTarget = null;
         return null;
     }
@@ -202,7 +238,6 @@ function dueNegativeUnlTarget(
             ...target,
             eligibleAt,
             dueAt: new Date(eligibleAt.getTime() + graceMs),
-            attempted: false,
         };
     }
     if (state.pendingTarget === null) {
@@ -214,49 +249,18 @@ function dueNegativeUnlTarget(
     if (now.getTime() < state.pendingTarget.dueAt.getTime()) {
         return null;
     }
-    state.pendingTarget = { ...state.pendingTarget, attempted: true };
     return cloneNegativeUnlRefreshTarget(state.pendingTarget);
 }
 
-function dueAttemptedNegativeUnlTarget(
-    pendingTarget: PendingNegativeUnlTarget,
-    current: AgreedLedgerSnapshot,
-    now: Date,
-): NegativeUnlRefreshTarget | null {
-    if (current.ledgerIndex < pendingTarget.targetLedgerIndex) {
-        return null;
-    }
-    if (now.getTime() < pendingTarget.dueAt.getTime()) {
-        return null;
-    }
-    return cloneNegativeUnlRefreshTarget(pendingTarget);
-}
-
-function targetIsCompleted(state: NegativeUnlTaskState, targetLedgerIndex: number): boolean {
-    return (
-        state.completedThroughTargetLedgerIndex !== null && targetLedgerIndex <= state.completedThroughTargetLedgerIndex
-    );
-}
-
 function negativeUnlTargetFromAgreedLedger(
-    ledgerIndex: number,
+    ledgerIndex: LedgerIndex,
 ): Pick<NegativeUnlRefreshTarget, 'flagLedgerIndex' | 'targetLedgerIndex'> | null {
     const flagLedgerIndex = Math.floor(ledgerIndex / FLAG_LEDGER_INTERVAL) * FLAG_LEDGER_INTERVAL;
-    const targetLedgerIndex = flagLedgerIndex + 1;
-    if (flagLedgerIndex <= 0 || ledgerIndex < targetLedgerIndex) {
+    const targetLedgerIndex = parseLedgerIndex(flagLedgerIndex + 1);
+    if (flagLedgerIndex <= 0 || Result.isError(targetLedgerIndex) || ledgerIndex < targetLedgerIndex.value) {
         return null;
     }
-    return { flagLedgerIndex, targetLedgerIndex };
-}
-
-function chooseHighestLedgerCandidate(candidates: readonly NegativeUnlCandidate[]): NegativeUnlCandidate | null {
-    let selected: NegativeUnlCandidate | null = null;
-    for (const candidate of candidates) {
-        if (selected === null || candidate.ledgerIndex > selected.ledgerIndex) {
-            selected = candidate;
-        }
-    }
-    return selected;
+    return { flagLedgerIndex, targetLedgerIndex: targetLedgerIndex.value };
 }
 
 async function recordSnapshot(
@@ -265,16 +269,27 @@ async function recordSnapshot(
     target: NegativeUnlRefreshTarget,
     url: string,
     snapshot: NegativeUnlSnapshotObservation,
+    signal: AbortSignal,
 ): Promise<void> {
     const ledgerIndex = ledgerIndexToNumber(snapshot.ledgerIndex);
 
+    if (signal.aborted) {
+        return;
+    }
     const written = await deps.store.recordNegativeUnlSnapshot(snapshot);
+    if (signal.aborted) {
+        return;
+    }
     if (Result.isError(written)) {
         deps.logger.error(
             {
                 module: 'negative-unl',
                 err: written.error,
-                data: { url, ledgerIndex, reason: NegativeUnlReadRejectedReason.storeFailed },
+                data: {
+                    endpoint: httpUrlLogOrigin(url),
+                    ledgerIndex,
+                    reason: NegativeUnlReadRejectedReason.storeFailed,
+                },
             },
             'negative unl snapshot store failed',
         );
@@ -289,40 +304,35 @@ async function recordSnapshot(
         return;
     }
 
-    markNegativeUnlTargetComplete(state, target, ledgerIndex);
+    markNegativeUnlTargetHandled(state, target.targetLedgerIndex);
     deps.logger.info(
         { module: 'negative-unl', data: { ledgerIndex, entryCount: snapshot.entries.length } },
         'negative unl snapshot recorded',
     );
+    deps.writer.enqueue(
+        makeNegativeUnlRefreshSucceededEvent({
+            observedAt: snapshot.observedAt,
+            subject: url,
+            ledgerIndex: snapshot.ledgerIndex,
+            count: snapshot.entries.length,
+        }),
+    );
 }
 
-function markNegativeUnlTargetComplete(
-    state: NegativeUnlTaskState,
-    target: NegativeUnlRefreshTarget,
-    snapshotLedgerIndex: number,
-): void {
-    const coveredTargetLedgerIndex = completedTargetLedgerForSnapshot(snapshotLedgerIndex) ?? target.targetLedgerIndex;
-    const completedThroughTargetLedgerIndex = Math.max(target.targetLedgerIndex, coveredTargetLedgerIndex);
+function markNegativeUnlTargetHandled(state: NegativeUnlTaskState, targetLedgerIndexValue: LedgerIndex): void {
     if (
-        state.completedThroughTargetLedgerIndex === null ||
-        completedThroughTargetLedgerIndex > state.completedThroughTargetLedgerIndex
+        state.handledThroughTargetLedgerIndex === null ||
+        targetLedgerIndexValue > state.handledThroughTargetLedgerIndex
     ) {
-        state.completedThroughTargetLedgerIndex = completedThroughTargetLedgerIndex;
+        state.handledThroughTargetLedgerIndex = targetLedgerIndexValue;
     }
-    if (
-        state.pendingTarget !== null &&
-        state.pendingTarget.targetLedgerIndex <= state.completedThroughTargetLedgerIndex
-    ) {
+    if (state.pendingTarget?.targetLedgerIndex === targetLedgerIndexValue) {
         state.pendingTarget = null;
     }
 }
 
-function completedTargetLedgerForSnapshot(ledgerIndex: number): number | null {
-    const flagLedgerIndex = Math.floor((ledgerIndex - 1) / FLAG_LEDGER_INTERVAL) * FLAG_LEDGER_INTERVAL;
-    if (flagLedgerIndex <= 0) {
-        return null;
-    }
-    return flagLedgerIndex + 1;
+function targetLedgerIndex(target: NegativeUnlRefreshTarget): LedgerIndex {
+    return target.targetLedgerIndex;
 }
 
 function cloneNegativeUnlRefreshTarget(target: NegativeUnlRefreshTarget): NegativeUnlRefreshTarget {
@@ -336,4 +346,14 @@ function cloneNegativeUnlRefreshTarget(target: NegativeUnlRefreshTarget): Negati
 
 function cloneDate(value: Date): Date {
     return new Date(value.getTime());
+}
+
+async function waitForNegativeUnlRetry(
+    delayMs: number,
+    opts: { readonly signal: AbortSignal },
+): Promise<'elapsed' | 'aborted'> {
+    // sleepOrAbort resolves on both outcomes. The signal read afterwards keeps the seam's
+    // 'elapsed' | 'aborted' discriminator, since an abort is the only way the delay ends early.
+    await sleepOrAbort(delayMs, opts.signal, { onAbort: 'resolve' });
+    return opts.signal.aborted ? 'aborted' : 'elapsed';
 }

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import {
+    classifyManifestSequence,
     parseManifestSequence,
     parseValidatorMasterPublicKey,
     parseValidatorSigningPublicKey,
@@ -49,9 +50,14 @@ function decodedManifest(): DecodedManifestObservation {
     if (Result.isError(masterKey) || Result.isError(signing) || Result.isError(seq)) {
         throw new Error('invalid test keys');
     }
+    const classified = classifyManifestSequence(seq.value);
+    if (classified.revoked) {
+        throw new Error('active manifest test sequence was classified as revoked');
+    }
     return {
+        evidence: 'verified',
         masterKey: masterKey.value,
-        seq: seq.value,
+        seq: classified.seq,
         signingKey: signing.value,
         domain: 'example.com',
         revoked: false,
@@ -64,6 +70,7 @@ function createQueue(args: {
     readonly now: () => Date;
     readonly minIntervalMs?: number;
     readonly rpcUrls?: readonly string[];
+    readonly logger?: Logger;
 }) {
     const facts: Fact[] = [];
     const cache = new SigningKeyResolverCache();
@@ -73,7 +80,7 @@ function createQueue(args: {
         timeoutMs: 10,
         writer: { enqueue: (fact) => facts.push(fact) },
         cache,
-        logger: silentLogger,
+        logger: args.logger ?? silentLogger,
         now: args.now,
         fetchManifest: args.fetchManifest,
     });
@@ -85,6 +92,12 @@ afterEach(() => {
 });
 
 describe('ManifestBackfillQueue', () => {
+    it('exposes a one-argument worker fetch seam', () => {
+        const argumentCount: 1 = 1 as Parameters<ManifestFetcher>['length'];
+
+        expect(argumentCount).toBe(1);
+    });
+
     it('accepts a key into a new attempt window, then rejects it while it is queued', async () => {
         jest.useFakeTimers();
         const calls: string[] = [];
@@ -223,6 +236,82 @@ describe('ManifestBackfillQueue', () => {
         expect(factsWhenStopResolved).toBe(1);
     });
 
+    it('propagates shutdown abort and suppresses a successful result that arrives after cancellation', async () => {
+        jest.useFakeTimers();
+        const controller = new AbortController();
+        let seenSignal: AbortSignal | undefined;
+        let resolveFetch: (() => void) | undefined;
+        let warnings = 0;
+        let errors = 0;
+        const logger: Logger = {
+            ...silentLogger,
+            warn: () => {
+                warnings++;
+            },
+            error: () => {
+                errors++;
+            },
+        };
+        const fetchManifest: ManifestFetcher = async (args) => {
+            seenSignal = args.signal;
+            return new Promise((resolve) => {
+                resolveFetch = () => resolve(Result.ok(decodedManifest()));
+            });
+        };
+        const { cache, facts, queue } = createQueue({ fetchManifest, logger, now: () => new Date(0) });
+
+        await queue.start();
+        expect(queue.enqueue(signingKey())).toBe(true);
+        await jest.advanceTimersByTimeAsync(0);
+        const stopped = queue.stop({ signal: controller.signal });
+        controller.abort(new Error('shutdown deadline'));
+
+        expect(seenSignal?.aborted).toBe(true);
+        resolveFetch?.();
+        await stopped;
+
+        expect(facts).toHaveLength(0);
+        expect(cache.resolve(signingKey())).toBeNull();
+        expect(warnings).toBe(0);
+        expect(errors).toBe(0);
+        expect(queue.enqueue(secondSigningKey())).toBe(false);
+    });
+
+    it('owns an abort rejection and does not try the next RPC endpoint or log it as a failure', async () => {
+        jest.useFakeTimers();
+        const controller = new AbortController();
+        const urls: string[] = [];
+        let warnings = 0;
+        let errors = 0;
+        const logger: Logger = {
+            ...silentLogger,
+            warn: () => {
+                warnings++;
+            },
+            error: () => {
+                errors++;
+            },
+        };
+        const fetchManifest: ManifestFetcher = async (args) => {
+            urls.push(args.url);
+            return new Promise((_resolve, reject) => {
+                args.signal?.addEventListener('abort', () => reject(new Error('fetch aborted')), { once: true });
+            });
+        };
+        const { queue } = createQueue({ fetchManifest, logger, now: () => new Date(0) });
+
+        await queue.start();
+        expect(queue.enqueue(signingKey())).toBe(true);
+        await jest.advanceTimersByTimeAsync(0);
+        const stopped = queue.stop({ signal: controller.signal });
+        controller.abort();
+
+        await expect(stopped).resolves.toBeUndefined();
+        expect(urls).toEqual(['https://s1.example.test']);
+        expect(warnings).toBe(0);
+        expect(errors).toBe(0);
+    });
+
     it('persists a successful manifest and warms the cache', async () => {
         jest.useFakeTimers();
         const fetchManifest: ManifestFetcher = async () => Result.ok(decodedManifest());
@@ -235,16 +324,16 @@ describe('ManifestBackfillQueue', () => {
 
         expect(facts).toHaveLength(1);
         expect(facts[0]).toMatchObject({
-            table: 'manifest',
+            factType: 'manifest',
             payload: { masterKey: masterKeyValue, signingKey: signingKeyValue },
         });
         expect(cache.resolve(unresolvedSigningKey)?.masterKey).toBe(masterKeyValue);
         await queue.stop();
     });
 
-    it('falls through to the next rpc url when the first fails, warning about the failed url', async () => {
+    it('falls through after failure and logs the failed RPC only as a sanitized origin', async () => {
         jest.useFakeTimers();
-        const failingUrl = 'https://s1.example.test';
+        const failingUrl = 'https://user:password@s1.example.test/private?token=secret';
         const succeedingUrl = 'https://s2.example.test';
         const fetchManifest: ManifestFetcher = async (args) =>
             args.url === succeedingUrl
@@ -278,10 +367,11 @@ describe('ManifestBackfillQueue', () => {
         // The success on the second url propagated: the manifest fact landed and the cache warmed.
         expect(facts).toHaveLength(1);
         expect(cache.resolve(unresolvedSigningKey)?.masterKey).toBe(masterKeyValue);
-        // Exactly one warn, naming the failed first url (the succeeding url must not warn).
+        // Exactly one warn identifies the failed first origin (the succeeding url must not warn).
         expect(warnings).toHaveLength(1);
         expect(warnings[0]?.msg).toBe('manifest RPC backfill failed');
-        expect(warnings[0]?.data).toMatchObject({ url: failingUrl });
+        expect(warnings[0]?.data).toMatchObject({ endpoint: 'https://s1.example.test' });
+        expect(JSON.stringify(warnings)).not.toMatch(/password|token=secret/);
         await queue.stop();
     });
 
@@ -451,7 +541,7 @@ describe('ManifestBackfillQueue', () => {
                     enqueueCalls++;
                     if (enqueueCalls === 1) {
                         throw new WriterQueueFullError({
-                            table: fact.table,
+                            factType: fact.factType,
                             shape: 'changelog',
                             queuedFacts: 10,
                             maxBufferedFacts: 10,

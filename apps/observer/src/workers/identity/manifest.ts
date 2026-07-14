@@ -1,12 +1,29 @@
-import { Result, type DecodedManifestObservation, type ValidatorSigningPublicKey } from '@vhs-plus/domain';
-import { fetchManifestRpc } from '@vhs-plus/xrpl';
-import type { Component } from '../../runtime/lifecycle.ts';
+import {
+    Result,
+    type DecodedManifestObservation,
+    type ValidatorMasterPublicKey,
+    type ValidatorSigningPublicKey,
+} from '@vhs-plus/domain';
+import { queuedFact } from '@vhs-plus/facts';
+import { fetchManifestRpc, type ManifestRpcError } from '@vhs-plus/xrpl';
+import { safeErrorTag } from '../../runtime/error-tag.ts';
+import type { Component, ShutdownContext } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
+import { httpUrlLogOrigin } from '../../runtime/url-log.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import type { SigningKeyResolverCache } from './signing-key.ts';
 import { enqueueFactThenWarmCache } from './accepted-manifest.ts';
 
-export type ManifestFetcher = typeof fetchManifestRpc;
+export interface ManifestFetchArgs {
+    readonly url: string;
+    readonly publicKey: ValidatorMasterPublicKey | ValidatorSigningPublicKey;
+    readonly timeoutMs: number;
+    readonly signal: AbortSignal;
+}
+
+export type ManifestFetcher = (
+    args: ManifestFetchArgs,
+) => Promise<Result<DecodedManifestObservation, ManifestRpcError>>;
 
 export interface ManifestBackfillQueueOptions {
     readonly rpcUrls: readonly string[];
@@ -25,6 +42,11 @@ interface KeyBackoffState {
     readonly nextAllowedAtMs: number;
     readonly intervalMs: number;
 }
+
+type ManifestFetchOutcome =
+    | { readonly kind: 'found'; readonly manifest: DecodedManifestObservation }
+    | { readonly kind: 'unresolved' }
+    | { readonly kind: 'cancelled' };
 
 // Unresolvable signing keys are low-value: back off hard rather than retrying an unresolvable key
 // at a flat rate forever.
@@ -48,7 +70,10 @@ export class ManifestBackfillQueue implements Component {
     private timer?: NodeJS.Timeout | undefined;
     private current?: Promise<void> | undefined;
     private running = false;
+    private accepting = true;
     private inFlight = false;
+    private readonly fetchAbort = new AbortController();
+    private stopPromise: Promise<void> | undefined;
     // Completion instant of the most recent fetch. The rate limit is a promise to upstream RPCs, not an
     // internal batching detail, so the spacing between fetches must survive the queue draining empty:
     // without a durable record, a sustained drip of one key at a time (the adversarial flood of one
@@ -68,6 +93,9 @@ export class ManifestBackfillQueue implements Component {
      * but no queue item is created.
      */
     enqueue(signingKey: ValidatorSigningPublicKey): boolean {
+        if (!this.accepting || this.fetchAbort.signal.aborted) {
+            return false;
+        }
         const key = signingKey as string;
         if (this.pendingKeys.has(key) || this.inFlightKeys.has(key) || !this.windowOpen(key)) {
             return false;
@@ -95,16 +123,36 @@ export class ManifestBackfillQueue implements Component {
         }
     }
 
-    async stop(): Promise<void> {
+    /** Stop scheduling work, propagate shutdown cancellation, and await the owned in-flight request. */
+    stop(ctx?: ShutdownContext): Promise<void> {
+        if (this.stopPromise !== undefined) {
+            return this.stopPromise;
+        }
+        this.stopPromise = this.stopRunning(ctx);
+        return this.stopPromise;
+    }
+
+    private async stopRunning(ctx?: ShutdownContext): Promise<void> {
         this.running = false;
+        this.accepting = false;
         if (this.timer) {
             clearTimeout(this.timer);
             this.timer = undefined;
         }
-        // An in-flight fetch may still enqueue a changelog manifest fact. This component stops
-        // before the writer drains, so wait for it here or the fact would land in a drained writer
-        // and be lost silently (mirrors StreamSupervisor awaiting its in-flight attempts).
-        await this.current;
+        const shutdownSignal = ctx?.signal;
+        const forwardAbort = (): void => this.fetchAbort.abort(shutdownSignal?.reason);
+        if (shutdownSignal?.aborted === true) {
+            forwardAbort();
+        } else {
+            shutdownSignal?.addEventListener('abort', forwardAbort, { once: true });
+        }
+        try {
+            // Before the cooperative deadline, an accepted in-flight result may still reach the writer.
+            // Once the caller aborts, the same cancellation lifetime reaches the RPC and suppresses it.
+            await this.current;
+        } finally {
+            shutdownSignal?.removeEventListener('abort', forwardAbort);
+        }
     }
 
     private schedule(delayMs: number): void {
@@ -113,12 +161,26 @@ export class ManifestBackfillQueue implements Component {
         }
         // Floor every scheduling path at the inter-fetch spacing measured from the last fetch's
         // completion. The zero-delay enqueue and start paths must not bypass the rate limit just because
-        // the queue emptied between keys; the in-drain path already asks for minIntervalMs, and since the
+        // the queue emptied between keys. The in-drain path already asks for minIntervalMs, and since the
         // spacing can never exceed it right after a fetch, the max leaves that path unchanged.
-        this.timer = setTimeout(() => {
-            this.timer = undefined;
-            this.current = this.runOnce();
-        }, Math.max(delayMs, this.spacingDelayMs()));
+        this.timer = setTimeout(
+            () => {
+                this.timer = undefined;
+                const current = this.runOnce();
+                this.current = current;
+                // The timer owns this detached promise until stop awaits it. Attach a rejection observer now
+                // so a programmer defect cannot become an unhandled rejection before shutdown begins.
+                void current.catch((cause: unknown) => {
+                    if (!this.fetchAbort.signal.aborted) {
+                        this.opts.logger.error(
+                            { module: 'manifest-backfill', data: { errorTag: safeErrorTag(cause) } },
+                            'manifest backfill run failed',
+                        );
+                    }
+                });
+            },
+            Math.max(delayMs, this.spacingDelayMs()),
+        );
     }
 
     // Remaining wait before another fetch is allowed to start, given when the last one finished. Zero
@@ -144,11 +206,16 @@ export class ManifestBackfillQueue implements Component {
         this.inFlightKeys.add(key);
         this.inFlight = true;
         try {
-            const manifest = await this.fetchFromAny(signingKey);
-            if (manifest === null) {
-                this.recordFailure(key);
-            } else {
-                this.persistDecodedManifest(key, manifest);
+            const outcome = await this.fetchFromAny(signingKey, this.fetchAbort.signal);
+            switch (outcome.kind) {
+                case 'found':
+                    this.persistDecodedManifest(key, outcome.manifest, this.fetchAbort.signal);
+                    return;
+                case 'unresolved':
+                    this.recordFailure(key);
+                    return;
+                case 'cancelled':
+                    return;
             }
         } finally {
             this.inFlightKeys.delete(key);
@@ -156,28 +223,56 @@ export class ManifestBackfillQueue implements Component {
             // Record completion so the spacing outlives an empty queue: the next fetch is bounded from
             // here whether it is chained by the in-drain reschedule or triggered by a later enqueue.
             this.lastFetchCompletedAtMs = this.opts.now().getTime();
-            if (this.pending.length > 0) {
+            if (this.pending.length > 0 && !this.fetchAbort.signal.aborted) {
                 this.schedule(this.opts.minIntervalMs);
             }
         }
     }
 
-    private async fetchFromAny(signingKey: ValidatorSigningPublicKey): Promise<DecodedManifestObservation | null> {
+    private async fetchFromAny(
+        signingKey: ValidatorSigningPublicKey,
+        signal: AbortSignal,
+    ): Promise<ManifestFetchOutcome> {
         for (const url of this.opts.rpcUrls) {
-            const result = await this.fetchManifest({
-                url,
-                publicKey: signingKey,
-                timeoutMs: this.opts.timeoutMs,
-            });
+            if (signal.aborted) {
+                return { kind: 'cancelled' };
+            }
+            let result: Awaited<ReturnType<ManifestFetcher>>;
+            try {
+                result = await this.fetchManifest({
+                    url,
+                    publicKey: signingKey,
+                    timeoutMs: this.opts.timeoutMs,
+                    signal,
+                });
+            } catch (cause: unknown) {
+                if (signal.aborted) {
+                    return { kind: 'cancelled' };
+                }
+                this.opts.logger.warn(
+                    {
+                        module: 'manifest-backfill',
+                        data: { endpoint: httpUrlLogOrigin(url), signingKey, errorTag: safeErrorTag(cause) },
+                    },
+                    'manifest RPC backfill rejected',
+                );
+                continue;
+            }
+            if (signal.aborted) {
+                return { kind: 'cancelled' };
+            }
             if (!Result.isError(result)) {
-                return result.value;
+                return { kind: 'found', manifest: result.value };
             }
             this.opts.logger.warn(
-                { module: 'manifest-backfill', data: { url, signingKey, reason: result.error.reason } },
+                {
+                    module: 'manifest-backfill',
+                    data: { endpoint: httpUrlLogOrigin(url), signingKey, reason: result.error.reason },
+                },
                 'manifest RPC backfill failed',
             );
         }
-        return null;
+        return { kind: 'unresolved' };
     }
 
     private windowOpen(key: string): boolean {
@@ -209,27 +304,22 @@ export class ManifestBackfillQueue implements Component {
         this.backoffByKey.delete(key);
     }
 
-    private persistDecodedManifest(key: string, decoded: DecodedManifestObservation): void {
+    private persistDecodedManifest(key: string, decoded: DecodedManifestObservation, signal: AbortSignal): void {
+        if (signal.aborted) {
+            return;
+        }
         const observedAt = this.opts.now();
-        const manifest = {
-            masterKey: decoded.masterKey,
-            seq: decoded.seq,
-            observedAt,
-            signingKey: decoded.signingKey,
-            domain: decoded.domain,
-            revoked: decoded.revoked,
-            manifestHex: decoded.manifestHex,
-        };
+        const manifest = { ...decoded, observedAt };
         try {
             // The shared accept-then-warm helper enqueues before the cache mutation: a
             // WriterQueueFullError skips applyManifest, so the cache never attributes validations to a
             // mapping the writer never accepted.
-            enqueueFactThenWarmCache(this.opts.writer, this.opts.cache, {
-                table: 'manifest',
-                payload: manifest,
-            });
+            enqueueFactThenWarmCache(this.opts.writer, this.opts.cache, queuedFact.manifest(manifest));
             this.recordSuccess(key);
         } catch (error: unknown) {
+            if (signal.aborted) {
+                return;
+            }
             // Writer saturated (WriterQueueFullError): apply the per-key backoff as a soft failure so the
             // RPC pool is not re-fetched every cycle while the writer drains. This is not a hard give-up:
             // the key stays eligible once the backoff window expires, exactly like a failed fetch.

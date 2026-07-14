@@ -1,6 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { Component } from './lifecycle.ts';
 import type { Logger } from './logger.ts';
+import type { ReadinessInfo } from './readiness.ts';
 
 export interface HealthInfo {
     status: 'ok';
@@ -14,22 +15,46 @@ export class HealthServer implements Component {
     private readonly logger: Logger;
     private readonly configuredPort: number;
     private readonly info: () => HealthInfo;
+    private readonly readiness: () => Promise<ReadinessInfo>;
     private readonly server: Server;
 
-    constructor(deps: { readonly logger: Logger; readonly port: number; readonly info: () => HealthInfo }) {
+    constructor(deps: {
+        readonly logger: Logger;
+        readonly port: number;
+        readonly info: () => HealthInfo;
+        readonly readiness: () => Promise<ReadinessInfo>;
+    }) {
         this.logger = deps.logger;
         this.configuredPort = deps.port;
         this.info = deps.info;
+        this.readiness = deps.readiness;
         this.server = createServer((req, res) => {
-            if (req.method === 'GET' && req.url === '/healthz') {
-                const body = JSON.stringify(this.info());
-                res.writeHead(200, { 'content-type': 'application/json' });
-                res.end(body);
-                return;
-            }
-            res.writeHead(404, { 'content-type': 'application/json' });
-            res.end(JSON.stringify({ error: 'not found' }));
+            void this.handleRequest(req.method, req.url, (status, body) => {
+                res.writeHead(status, { 'content-type': 'application/json' });
+                res.end(JSON.stringify(body));
+            });
         });
+    }
+
+    private async handleRequest(
+        method: string | undefined,
+        url: string | undefined,
+        respond: (status: number, body: unknown) => void,
+    ): Promise<void> {
+        if (method === 'GET' && url === '/healthz') {
+            respond(200, this.info());
+            return;
+        }
+        if (method === 'GET' && url === '/readyz') {
+            try {
+                const readiness = await this.readiness();
+                respond(readiness.status === 'ready' ? 200 : 503, readiness);
+            } catch {
+                respond(503, { status: 'not_ready' });
+            }
+            return;
+        }
+        respond(404, { error: 'not found' });
     }
 
     async start(): Promise<void> {

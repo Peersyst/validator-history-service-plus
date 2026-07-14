@@ -1,0 +1,52 @@
+# Node modules
+node_modules
+# OS
+.DS_Store
+# IDE
+.idea
+.vscode
+# Builds
+dist
+# Logs
+logs
+*/**/logs/
+*/**/*.log
+# Env
+.env*
+!.env.example
+# Tests
+coverage
+# Docker
+docker-data
+# Caches
+.turbo
+.cache
+
+*/**/node_modules
+*/**/dist
+.env
+*/**/.env
+
+docker/*
+.dockerignore
+
+.github
+.idea
+logs
+
+# Local working corpus, not part of the deployable source
+.agents
+.claude
+.claude-octopus
+.codex
+.pi-subagents
+TASK-NOTION
+docs
+specs
+SPEC.md
+CONTEXT.md
+FINDINGS-REVIEW.md
+FIX-PLAN-2.md
+FUTURE-FIX.md
+local-crawler-check.sh
+local-test.sh

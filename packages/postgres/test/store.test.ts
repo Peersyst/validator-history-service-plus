@@ -1,6 +1,8 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq } from 'drizzle-orm';
 import {
+    classifyManifestSequence,
+    nodePublicKeyToString,
     parseAmendmentId,
     parseLedgerHash,
     parseLedgerIndex,
@@ -16,15 +18,18 @@ import {
     type NegativeUnlSnapshotObservation,
     type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
-import type { FactForTable } from '@vhs-plus/facts';
+import { FactType, queuedFact, type FactForType } from '@vhs-plus/facts';
 import { createPostgresStore, type ObserverStore } from '../src/index.ts';
 import { describeDb, expectRejectsWithCode, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
 import {
     collectorEvent,
     crawlRun,
     ledger,
+    ledgerBranch,
     node,
     nodeConnectionSession,
+    nodeEndpoint,
+    nodeEndpointChange,
     nodeState,
     nodeVersion,
     amendment,
@@ -93,16 +98,22 @@ function validatorSigningKey(value: string) {
     return result.value;
 }
 
-function ledgerFact(payload: FactForTable<'ledger'>['payload']): FactForTable<'ledger'> {
-    return { table: 'ledger', payload };
+function ledgerFact(
+    payload: FactForType<typeof FactType.ledgerBranch>['payload'],
+): FactForType<typeof FactType.ledgerBranch> {
+    return queuedFact.ledgerBranch(payload);
 }
 
-function validationFact(payload: FactForTable<'validation'>['payload']): FactForTable<'validation'> {
-    return { table: 'validation', payload };
+function validationFact(
+    payload: FactForType<typeof FactType.validation>['payload'],
+): FactForType<typeof FactType.validation> {
+    return queuedFact.validation(payload);
 }
 
-function manifestFact(payload: FactForTable<'manifest'>['payload']): FactForTable<'manifest'> {
-    return { table: 'manifest', payload };
+function manifestFact(
+    payload: FactForType<typeof FactType.manifest>['payload'],
+): FactForType<typeof FactType.manifest> {
+    return queuedFact.manifest(payload);
 }
 
 function manifestSeq(value: number) {
@@ -111,6 +122,22 @@ function manifestSeq(value: number) {
         throw result.error;
     }
     return result.value;
+}
+
+function activeManifestSeq(value: number) {
+    const classified = classifyManifestSequence(manifestSeq(value));
+    if (classified.revoked) {
+        throw new Error('active manifest fixture cannot use the revocation sequence');
+    }
+    return classified.seq;
+}
+
+function revocationManifestSeq() {
+    const classified = classifyManifestSequence(manifestSeq(0xffffffff));
+    if (!classified.revoked) {
+        throw new Error('revocation manifest fixture was classified as active');
+    }
+    return classified.seq;
 }
 
 const publisherIdValue = `ED${'1'.repeat(64)}`;
@@ -210,24 +237,42 @@ describeDb('observer store', () => {
         }
     });
 
-    it('exposes a queued fact persistence seam for ledger closes', async () => {
+    it('exposes a queued fact persistence seam for corroborated ledger branches', async () => {
         const payload = {
             ledgerIndex: ledgerIndex(10),
             ledgerHash: ledgerHash('A'.repeat(64)),
             closeTime: new Date('2026-01-01T00:00:01.000Z'),
             txnCount: 3,
+            firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
         };
 
-        await store.persistFactBatch({ table: 'ledger', facts: [ledgerFact(payload)] });
-        await store.persistFactBatch({ table: 'ledger', facts: [ledgerFact(payload)] });
+        await store.persistFactBatch({ factType: FactType.ledgerBranch, facts: [ledgerFact(payload)] });
+        await store.persistFactBatch({ factType: FactType.ledgerBranch, facts: [ledgerFact(payload)] });
 
         expect(await h.db.select().from(ledger)).toHaveLength(1);
+        expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
         expect(await h.db.select().from(validation)).toHaveLength(0);
+    });
+
+    it('exposes a direct Result-safe ledger-backfill persistence seam', async () => {
+        const branch = {
+            ledgerIndex: ledgerIndex(10),
+            ledgerHash: ledgerHash('A'.repeat(64)),
+            closeTime: new Date('2026-01-01T00:00:01.000Z'),
+            txnCount: 3,
+            firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
+        };
+
+        const result = await store.ledgerBackfill.recordCorroboratedLedgerBranches([branch]);
+
+        expect(Result.isOk(result)).toBe(true);
+        expect(await h.db.select().from(ledger)).toHaveLength(1);
+        expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
     });
 
     it('persists validation facts and creates validator anchors', async () => {
         await store.persistFactBatch({
-            table: 'validation',
+            factType: FactType.validation,
             facts: [
                 validationFact({
                     validatorMasterKey: validatorKey(capturedMasterKey),
@@ -240,7 +285,7 @@ describeDb('observer store', () => {
             ],
         });
         await store.persistFactBatch({
-            table: 'validation',
+            factType: FactType.validation,
             facts: [
                 validationFact({
                     validatorMasterKey: validatorKey(capturedMasterKey),
@@ -259,7 +304,7 @@ describeDb('observer store', () => {
 
     it('uses the earliest arrival time in the batch for a new validator anchor', async () => {
         await store.persistFactBatch({
-            table: 'validation',
+            factType: FactType.validation,
             facts: [
                 validationFact({
                     validatorMasterKey: validatorKey(capturedMasterKey),
@@ -287,10 +332,10 @@ describeDb('observer store', () => {
     it('persists collector event facts', async () => {
         const observedAt = new Date('2026-01-01T00:00:05.000Z');
         await store.persistFactBatch({
-            table: 'collector_event',
+            factType: FactType.collectorEvent,
             facts: [
                 {
-                    table: 'collector_event',
+                    factType: FactType.collectorEvent,
                     payload: {
                         observedAt,
                         kind: 'writer_backpressure',
@@ -312,11 +357,12 @@ describeDb('observer store', () => {
     it('loadSigningKeyResolverSnapshot includes the latest revoked row as a signing-key-less fence', async () => {
         const master = validatorKey(capturedMasterKey);
         await store.persistFactBatch({
-            table: 'manifest',
+            factType: FactType.manifest,
             facts: [
                 manifestFact({
+                    evidence: 'verified',
                     masterKey: master,
-                    seq: manifestSeq(0xffffffff),
+                    seq: revocationManifestSeq(),
                     observedAt: new Date('2026-05-01T00:01:00.000Z'),
                     signingKey: null,
                     domain: null,
@@ -331,22 +377,29 @@ describeDb('observer store', () => {
             throw snapshot.error;
         }
         const row = snapshot.value.find((r) => r.masterKey === capturedMasterKey);
-        expect(row).toMatchObject({ masterKey: capturedMasterKey, signingKey: null, seq: 0xffffffff });
+        expect(row).toMatchObject({
+            masterKey: capturedMasterKey,
+            signingKey: null,
+            seq: 0xffffffff,
+            domain: null,
+            revoked: true,
+            manifestHex: 'revocation-manifest-hex',
+        });
     });
 
     it('loadSigningKeyResolverSnapshot ignores blobless stream manifest rows', async () => {
         const master = validatorKey(capturedMasterKey);
         await store.persistFactBatch({
-            table: 'manifest',
+            factType: FactType.manifest,
             facts: [
                 manifestFact({
+                    evidence: 'claim',
                     masterKey: master,
-                    seq: manifestSeq(5),
+                    seq: activeManifestSeq(5),
                     observedAt: new Date('2026-05-01T00:02:00.000Z'),
                     signingKey: validatorSigningKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc'),
                     domain: null,
                     revoked: false,
-                    manifestHex: null,
                 }),
             ],
         });
@@ -363,11 +416,12 @@ describeDb('observer store', () => {
         const master = validatorKey(capturedMasterKey);
         const signing = validatorSigningKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
         await store.persistFactBatch({
-            table: 'manifest',
+            factType: FactType.manifest,
             facts: [
                 manifestFact({
+                    evidence: 'verified',
                     masterKey: master,
-                    seq: manifestSeq(4),
+                    seq: activeManifestSeq(4),
                     observedAt: new Date('2026-05-01T00:03:00.000Z'),
                     signingKey: signing,
                     domain: null,
@@ -375,13 +429,13 @@ describeDb('observer store', () => {
                     manifestHex: 'verified-manifest-hex',
                 }),
                 manifestFact({
+                    evidence: 'claim',
                     masterKey: master,
-                    seq: manifestSeq(5),
+                    seq: activeManifestSeq(5),
                     observedAt: new Date('2026-05-01T00:04:00.000Z'),
                     signingKey: signing,
                     domain: null,
                     revoked: false,
-                    manifestHex: null,
                 }),
             ],
         });
@@ -399,17 +453,42 @@ describeDb('observer store', () => {
     });
 
     it('unl store records a snapshot and treats a same-sequence replay as a no-op', async () => {
-        const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
+        const first = await store.publisherUnl.recordPublisherUnlSnapshot(unlSnapshot());
         expect(Result.isOk(first)).toBe(true);
-        const replay = await store.unl.recordPublisherUnlSnapshot(
+        const replay = await store.publisherUnl.recordPublisherUnlSnapshot(
             unlSnapshot({ sourceUri: 'https://mirror.test/unl' }),
         );
         expect(Result.isOk(replay)).toBe(true);
         expect(await h.db.select().from(validator)).toHaveLength(0); // no entries, so no anchors
     });
 
+    it('unl store facade returns the verified embedded manifests accepted for cache warming', async () => {
+        const acceptedAt = new Date('2026-01-01T00:00:00.000Z');
+        const masterKey = validatorKey(capturedMasterKey);
+        const embeddedManifest = {
+            evidence: 'verified' as const,
+            masterKey,
+            seq: activeManifestSeq(2),
+            signingKey: validatorSigningKey('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc'),
+            domain: 'validator.example',
+            revoked: false as const,
+            manifestHex: 'VERIFIED-MANIFEST',
+        };
+        const recorded = await store.publisherUnl.recordPublisherUnlSnapshot(
+            unlSnapshot({
+                acceptedAt,
+                entries: [{ validatorMasterKey: masterKey, manifest: embeddedManifest }],
+            }),
+        );
+
+        if (Result.isError(recorded)) {
+            throw recorded.error;
+        }
+        expect(recorded.value).toEqual([{ ...embeddedManifest, observedAt: acceptedAt }]);
+    });
+
     it('unl store maps a divergent same-sequence snapshot to a tagged UnlSequenceConflict result', async () => {
-        const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
+        const first = await store.publisherUnl.recordPublisherUnlSnapshot(unlSnapshot());
         if (Result.isError(first)) {
             throw first.error;
         }
@@ -417,7 +496,7 @@ describeDb('observer store', () => {
         // Same publisher and list sequence, identical manifest, but a divergent signed blob: the store
         // facade must surface this as the tagged UnlSequenceConflict (not a generic PostgresOperationFailed),
         // which the observer maps to the unl_sequence_conflict collector event.
-        const conflict = await store.unl.recordPublisherUnlSnapshot(
+        const conflict = await store.publisherUnl.recordPublisherUnlSnapshot(
             unlSnapshot({ blobSha256: 'B'.repeat(64), signature: 'DIVERGENT' }),
         );
         expect(Result.isError(conflict)).toBe(true);
@@ -431,8 +510,26 @@ describeDb('observer store', () => {
         expect(firstRow(rows).signature).toBe('ABCD');
     });
 
+    it('unl store maps blob reuse under another sequence to a tagged UnlSequenceConflict result', async () => {
+        const first = await store.publisherUnl.recordPublisherUnlSnapshot(unlSnapshot());
+        if (Result.isError(first)) {
+            throw first.error;
+        }
+
+        const conflict = await store.publisherUnl.recordPublisherUnlSnapshot(
+            unlSnapshot({ listSequence: unlListSeq(2) }),
+        );
+
+        expect(Result.isError(conflict)).toBe(true);
+        if (!Result.isError(conflict)) {
+            throw new Error('expected a UNL sequence conflict');
+        }
+        expect(conflict.error).toMatchObject({ _tag: 'UnlSequenceConflict', listSequence: 2 });
+        expect(await h.db.select().from(unlList)).toHaveLength(1);
+    });
+
     it('unl store maps divergent same-sequence publisher manifest evidence to a tagged PublisherManifestConflict result', async () => {
-        const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
+        const first = await store.publisherUnl.recordPublisherUnlSnapshot(unlSnapshot());
         if (Result.isError(first)) {
             throw first.error;
         }
@@ -442,7 +539,7 @@ describeDb('observer store', () => {
         // PublisherManifestConflict (not a generic PostgresOperationFailed), which the observer maps to
         // the publisher_manifest_conflict collector event.
         const base = unlSnapshot();
-        const conflict = await store.unl.recordPublisherUnlSnapshot(
+        const conflict = await store.publisherUnl.recordPublisherUnlSnapshot(
             unlSnapshot({ publisherManifest: { ...base.publisherManifest, manifestHex: 'DIVERGENT' } }),
         );
         expect(Result.isError(conflict)).toBe(true);
@@ -457,21 +554,20 @@ describeDb('observer store', () => {
     });
 
     it('unl store records a NegativeUNL snapshot through the facade', async () => {
-        const recorded = await store.unl.recordNegativeUnlSnapshot(negativeUnlSnapshot());
+        const recorded = await store.negativeUnl.recordNegativeUnlSnapshot(negativeUnlSnapshot());
 
         expect(Result.isOk(recorded)).toBe(true);
         expect(await h.db.select().from(validator)).toHaveLength(1);
         const row = firstRow(await h.db.select().from(negativeUnl));
         expect(row.validatorMasterKey).toBe(capturedMasterKey);
         expect(row.disabledFromIndex).toBe(100);
-        expect(row.disabledFromTime).toBeNull();
     });
 
     it('unl store wraps unexpected NegativeUNL snapshot failures in a tagged error', async () => {
         const broken = createPostgresStore(h.connectionString);
         await broken.close();
 
-        const recorded = await broken.unl.recordNegativeUnlSnapshot(negativeUnlSnapshot());
+        const recorded = await broken.negativeUnl.recordNegativeUnlSnapshot(negativeUnlSnapshot());
 
         expect(Result.isError(recorded)).toBe(true);
         if (!Result.isError(recorded)) {
@@ -512,7 +608,7 @@ describeDb('observer store', () => {
     it('rolls back validator anchors when a validation cannot be written', async () => {
         await expectRejectsWithCode(
             store.persistFactBatch({
-                table: 'validation',
+                factType: FactType.validation,
                 facts: [
                     validationFact({
                         validatorMasterKey: validatorKey(capturedMasterKey),
@@ -533,61 +629,189 @@ describeDb('observer store', () => {
 
     it('crawl store writes node history and suppresses unchanged changelog rows', async () => {
         const key = nodeKeyBytes(3);
-        await store.crawl.recordNodeObservations([
-            {
-                publicKey: key,
-                observedAt: new Date('2026-03-01T00:00:01.000Z'),
-                direct: true,
-                version: '2.0.0',
-                serverState: 'full',
-                oldestLedger: 100,
-                newestLedger: 200,
-                ledgerRanges: 1,
-                ledgerCount: 101,
-            },
-        ]);
-        await store.crawl.recordNodeObservations([
-            {
-                publicKey: key,
-                observedAt: new Date('2026-03-01T00:00:02.000Z'),
-                direct: true,
-                version: '2.0.0',
-                serverState: 'full',
-                oldestLedger: 100,
-                newestLedger: 240,
-                ledgerRanges: 1,
-                ledgerCount: 141,
-            },
-        ]);
+        await store.crawl.recordNodeObservations(
+            [
+                {
+                    nodePublicKey: key,
+                    observedAt: new Date('2026-03-01T00:00:01.000Z'),
+                    direct: true,
+                    version: '2.0.0',
+                    serverState: 'full',
+                    oldestLedger: 100,
+                    newestLedger: 200,
+                    ledgerRanges: 1,
+                    ledgerCount: 101,
+                },
+            ],
+            [],
+        );
+        await store.crawl.recordNodeObservations(
+            [
+                {
+                    nodePublicKey: key,
+                    observedAt: new Date('2026-03-01T00:00:02.000Z'),
+                    direct: true,
+                    version: '2.0.0',
+                    serverState: 'full',
+                    oldestLedger: 100,
+                    newestLedger: 240,
+                    ledgerRanges: 1,
+                    ledgerCount: 141,
+                },
+            ],
+            [],
+        );
 
         expect(await h.db.select().from(node)).toHaveLength(1);
         expect(await h.db.select().from(nodeVersion)).toHaveLength(1);
         expect(await h.db.select().from(nodeState)).toHaveLength(1);
     });
 
+    it('crawl store loads every anchored node public key', async () => {
+        const key = nodeKeyBytes(4);
+        await store.crawl.recordNodeObservations(
+            [
+                {
+                    nodePublicKey: key,
+                    observedAt: new Date('2026-03-01T00:00:01.000Z'),
+                    direct: true,
+                    version: '2.0.0',
+                    serverState: 'full',
+                    oldestLedger: 100,
+                    newestLedger: 200,
+                    ledgerRanges: 1,
+                    ledgerCount: 101,
+                },
+            ],
+            [],
+        );
+
+        const loaded = await store.crawl.loadNodePublicKeys();
+
+        expect(Result.isOk(loaded)).toBe(true);
+        if (Result.isError(loaded)) {
+            throw new Error('expected node key load to succeed');
+        }
+        expect(loaded.value).toContain(nodePublicKeyToString(key));
+    });
+
+    it('crawl store wraps unexpected node-key load failures in a tagged error', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const loaded = await broken.crawl.loadNodePublicKeys();
+
+        expect(Result.isError(loaded)).toBe(true);
+        if (!Result.isError(loaded)) {
+            throw new Error('expected node key load to fail');
+        }
+        expect(loaded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'loadNodePublicKeys' });
+    });
+
     it('crawl store wraps unexpected node-observation failures in a tagged error', async () => {
         const broken = createPostgresStore(h.connectionString);
         await broken.close();
 
-        const recorded = await broken.crawl.recordNodeObservations([
-            {
-                publicKey: nodeKeyBytes(9),
-                observedAt: new Date('2026-03-01T00:00:01.000Z'),
-                direct: true,
-                version: '2.0.0',
-                serverState: 'full',
-                oldestLedger: 100,
-                newestLedger: 200,
-                ledgerRanges: 1,
-                ledgerCount: 101,
-            },
-        ]);
+        const recorded = await broken.crawl.recordNodeObservations(
+            [
+                {
+                    nodePublicKey: nodeKeyBytes(9),
+                    observedAt: new Date('2026-03-01T00:00:01.000Z'),
+                    direct: true,
+                    version: '2.0.0',
+                    serverState: 'full',
+                    oldestLedger: 100,
+                    newestLedger: 200,
+                    ledgerRanges: 1,
+                    ledgerCount: 101,
+                },
+            ],
+            [],
+        );
 
         expect(Result.isError(recorded)).toBe(true);
         if (!Result.isError(recorded)) {
             throw new Error('expected record to fail');
         }
         expect(recorded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'recordNodeObservations' });
+    });
+
+    it('crawl store preserves a divergent endpoint-change key as a tagged conflict and rolls back', async () => {
+        const key = nodeKeyBytes(30);
+        const obs = (over: { observedAt: Date }) => ({
+            nodePublicKey: key,
+            direct: true as const,
+            version: '2.0.0',
+            serverState: 'full',
+            oldestLedger: 100,
+            newestLedger: 200,
+            ledgerRanges: 1,
+            ledgerCount: 101,
+            ...over,
+        });
+        const t1 = new Date('2026-03-01T00:00:01.000Z');
+        const t2 = new Date('2026-03-01T00:00:02.000Z');
+
+        const first = await store.crawl.recordNodeObservations(
+            [obs({ observedAt: t1 })],
+            [{ nodePublicKey: key, ip: '1.1.1.1', peerPort: 2459 }],
+        );
+        if (Result.isError(first)) throw first.error;
+        // A real move to 2.2.2.2 appends the (node, t2) change row and updates the current endpoint.
+        const moved = await store.crawl.recordNodeObservations(
+            [obs({ observedAt: t2 })],
+            [{ nodePublicKey: key, ip: '2.2.2.2', peerPort: 2459 }],
+        );
+        if (Result.isError(moved)) throw moved.error;
+
+        // A different move (now to 3.3.3.3) at the SAME changed_at t2 is a genuine conflict, not a replay.
+        const conflict = await store.crawl.recordNodeObservations(
+            [obs({ observedAt: t2 })],
+            [{ nodePublicKey: key, ip: '3.3.3.3', peerPort: 2459 }],
+        );
+        expect(Result.isError(conflict)).toBe(true);
+        if (!Result.isError(conflict)) {
+            throw new Error('expected a node endpoint change conflict');
+        }
+        expect(conflict.error).toMatchObject({ _tag: 'NodeEndpointChangeConflict' });
+
+        // The conflicting write rolled back: current endpoint stays 2.2.2.2 and only the one change row exists.
+        const endpointRow = firstRow(await h.db.select().from(nodeEndpoint));
+        expect(endpointRow.ip).toBe('2.2.2.2');
+        const changeRows = await h.db.select().from(nodeEndpointChange);
+        expect(changeRows).toHaveLength(1);
+        expect(firstRow(changeRows)).toMatchObject({ previousIp: '1.1.1.1', newIp: '2.2.2.2' });
+    });
+
+    it('geo store wraps unexpected applyGeoLookupResult failures in a tagged error', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const recorded = await broken.geo.applyGeoLookupResult({
+            nodePublicKey: nodeKeyBytes(10),
+            expectedIp: '1.1.1.1',
+            checkedAt: new Date('2026-06-01T00:00:00.000Z'),
+            reading: null,
+        });
+
+        expect(Result.isError(recorded)).toBe(true);
+        if (!Result.isError(recorded)) {
+            throw new Error('expected geo record to fail');
+        }
+        expect(recorded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'applyGeoLookupResult' });
+    });
+
+    it('probe store wraps unexpected loadProbeTargets failures in a tagged error', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const loaded = await broken.probe.loadProbeTargets({ recencyCutoff: new Date('2026-06-01T00:00:00.000Z') });
+
+        expect(Result.isError(loaded)).toBe(true);
+        if (!Result.isError(loaded)) {
+            throw new Error('expected probe load to fail');
+        }
+        expect(loaded.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'loadProbeTargets' });
     });
 
     it('startCrawl closes an orphaned open run as interrupted then opens a new one; endCrawl closes it by id', async () => {
@@ -732,6 +956,49 @@ describeDb('observer store', () => {
         expect(rows.every((r) => r.closeReason === 'observer_shutdown')).toBe(true);
     });
 
+    it('stream store closes the row it opened when the attempt already aborted, in one workflow', async () => {
+        const key = nodeKeyBytes(24);
+        const aborted = new AbortController();
+        aborted.abort();
+
+        const opened = await store.streams.openConnectionSession(
+            {
+                nodePublicKey: key,
+                endpointUrl: 'wss://198.51.100.7:51233',
+                openedAt: new Date('2026-04-01T00:00:00.000Z'),
+            },
+            { signal: aborted.signal },
+        );
+        if (Result.isError(opened)) {
+            throw opened.error;
+        }
+
+        // The store observed the abort and compensated inline: the row exists but is already closed, so
+        // no detached close is left to race pool shutdown.
+        expect(opened.value.closedOnAbort).toBe(true);
+        const row = firstRow(await h.db.select().from(nodeConnectionSession));
+        expect(row.closeReason).toBe('close');
+        expect(row.closeCode).toBeNull();
+        expect(row.closedAt).not.toBeNull();
+    });
+
+    it('stream store refuses a session open once its pool has been closed', async () => {
+        const broken = createPostgresStore(h.connectionString);
+        await broken.close();
+
+        const opened = await broken.streams.openConnectionSession({
+            nodePublicKey: nodeKeyBytes(25),
+            endpointUrl: 'wss://198.51.100.7:51233',
+            openedAt: new Date('2026-04-01T00:00:00.000Z'),
+        });
+
+        expect(Result.isError(opened)).toBe(true);
+        if (!Result.isError(opened)) {
+            throw new Error('expected open to be refused');
+        }
+        expect(opened.error).toMatchObject({ _tag: 'PostgresOperationFailed', operation: 'openConnectionSession' });
+    });
+
     it('stream store wraps unexpected bulk-close failures in a tagged error', async () => {
         const broken = createPostgresStore(h.connectionString);
         await broken.close();
@@ -755,7 +1022,10 @@ describeDb('observer store', () => {
         const broken = createPostgresStore(h.connectionString);
         await broken.close();
 
-        const result = await broken.compaction.runValidationCompaction({ hotWindowLedgers: 512 });
+        const result = await broken.compaction.runValidationCompaction({
+            hotWindowLedgers: 512,
+            configuredPublisherMasterKeys: [publisherKey(publisherIdValue)],
+        });
 
         expect(Result.isError(result)).toBe(true);
         if (!Result.isError(result)) {
@@ -767,23 +1037,25 @@ describeDb('observer store', () => {
         });
     });
 
-    it('compaction store wraps a successful ops prune in a Result.ok summary', async () => {
-        const result = await store.compaction.pruneOps({
-            opsRetentionDays: 90,
-            hourlyRetentionDays: 90,
-            dailyRetentionDays: 90,
+    it('retention store wraps a successful prune pass in a Result.ok of per-table outcomes', async () => {
+        const result = await store.retention.pruneExpired({
+            retention: 90,
+            nodePeerListing: 90,
+            hourly: 90,
+            daily: 90,
         });
 
         expect(Result.isOk(result)).toBe(true);
         if (Result.isError(result)) {
             throw result.error;
         }
-        // Nothing to prune on the freshly truncated store, so every deletion count is zero.
-        expect(result.value).toEqual({
-            collectorEventsDeleted: 0,
-            observerStatusDeleted: 0,
-            hourlyRollupsDeleted: 0,
-            dailyRollupsDeleted: 0,
-        });
+        // Nothing to prune on the freshly truncated store, so every table reports zero deletions, and the
+        // registry covers the operational tables that previously grew unbounded. node_coverage is current
+        // state (not history) and no longer in the retention registry.
+        expect(result.value.every((outcome) => outcome.deleted === 0)).toBe(true);
+        expect(result.value.map((outcome) => outcome.label)).toEqual(
+            expect.arrayContaining(['ledger_branch', 'crawl_run', 'node_connection_session']),
+        );
+        expect(result.value.map((outcome) => outcome.label)).not.toContain('node_coverage');
     });
 });

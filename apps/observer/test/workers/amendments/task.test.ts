@@ -5,7 +5,12 @@ import {
     type AmendmentFeatureSnapshotObservation,
     type AmendmentId,
 } from '@vhs-plus/domain';
-import { AmendmentRefreshRejectedReason, makeAmendmentRefreshRejectedEvent, type Fact } from '@vhs-plus/facts';
+import {
+    AmendmentRefreshRejectedReason,
+    makeAmendmentRefreshRejectedEvent,
+    makeAmendmentRefreshSucceededEvent,
+    type Fact,
+} from '@vhs-plus/facts';
 import { FeatureRpcError } from '@vhs-plus/xrpl';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import { createAmendmentRefreshTask, type FetchFeatures } from '../../../src/workers/amendments/task.ts';
@@ -34,12 +39,9 @@ type FeatureFetchStep =
       };
 
 class StoreError extends Error {
-    readonly _tag: AmendmentStoreError['_tag'];
-
-    constructor(tag: AmendmentStoreError['_tag'] = 'PostgresOperationFailed') {
-        super(tag);
+    constructor(message = 'store failed') {
+        super(message);
         this.name = 'StoreError';
-        this._tag = tag;
     }
 }
 
@@ -151,7 +153,21 @@ function snapshot(amendments: readonly AmendmentFeatureObservation[]): Amendment
     };
 }
 
+function refreshSucceeded(amendments: readonly AmendmentFeatureObservation[], subject = primaryUrl): Fact {
+    return makeAmendmentRefreshSucceededEvent({
+        observedAt: now(),
+        subject,
+        count: amendments.length,
+    });
+}
+
 describe('createAmendmentRefreshTask', () => {
+    it('exposes a one-argument worker fetch seam', () => {
+        const argumentCount: 1 = 1 as Parameters<FetchFeatures>['length'];
+
+        expect(argumentCount).toBe(1);
+    });
+
     it('does not run on start or fetch when no rpc urls are configured', async () => {
         const r = recorder();
         const fetch = scriptedFetch([]);
@@ -191,11 +207,44 @@ describe('createAmendmentRefreshTask', () => {
         expect(logs.warns).toEqual([
             expect.objectContaining({
                 module: 'amendments',
-                data: { url: primaryUrl, reason: 'feature_rpc_failed' },
+                data: { endpoint: primaryUrl, reason: 'feature_rpc_failed' },
             }),
         ]);
-        expect(r.facts).toEqual([]);
+        expect(r.facts).toEqual([refreshSucceeded(amendments, secondaryUrl)]);
         expect(r.snapshots).toEqual([snapshot(amendments)]);
+    });
+
+    it('logs credentialed RPC URLs only as sanitized origins', async () => {
+        const failedUrl = 'https://user:password@rpc-one.example/private?token=failed-secret';
+        const successfulUrl = 'https://other:credential@rpc-two.example/private?token=success-secret';
+        const amendments = [feature()];
+        const logs = recordingLogger();
+        const successRecorder = recorder();
+        const successFetch = scriptedFetch([
+            { kind: 'error', reason: 'feature_rpc_failed' },
+            { kind: 'ok', amendments },
+        ]);
+        const successTask = createAmendmentRefreshTask({
+            ...baseDeps(successRecorder, successFetch.fetchFeatures, [failedUrl, successfulUrl]),
+            logger: logs.logger,
+        });
+
+        await successTask.run(taskContext());
+
+        const failureRecorder = recorder();
+        failureRecorder.failNextStore(new StoreError());
+        const failureFetch = scriptedFetch([{ kind: 'ok', amendments }]);
+        const failureTask = createAmendmentRefreshTask({
+            ...baseDeps(failureRecorder, failureFetch.fetchFeatures, [successfulUrl]),
+            logger: logs.logger,
+        });
+
+        await failureTask.run(taskContext());
+
+        expect(logs.warns[0]?.data).toMatchObject({ endpoint: 'https://rpc-one.example' });
+        expect(logs.infos[0]?.data).toMatchObject({ endpoint: 'https://rpc-two.example' });
+        expect(logs.errors[0]?.data).toMatchObject({ endpoint: 'https://rpc-two.example' });
+        expect(JSON.stringify(logs)).not.toMatch(/password|credential|failed-secret|success-secret/);
     });
 
     it('stores the first successful feature response without reading later urls', async () => {
@@ -212,7 +261,41 @@ describe('createAmendmentRefreshTask', () => {
 
         expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl]);
         expect(r.snapshots).toEqual([snapshot(first)]);
+        expect(r.facts).toEqual([refreshSucceeded(first)]);
+    });
+
+    it('does not emit success while the feature snapshot store write is still in flight', async () => {
+        const r = recorder();
+        const amendments = [feature()];
+        const fetch = scriptedFetch([{ kind: 'ok', amendments }]);
+        let markStarted: () => void = () => undefined;
+        const started = new Promise<void>((resolve) => {
+            markStarted = resolve;
+        });
+        let releaseStore: () => void = () => undefined;
+        const storeGate = new Promise<void>((resolve) => {
+            releaseStore = resolve;
+        });
+        const store: AmendmentStore = {
+            recordFeatureSnapshot: async (stored) => {
+                r.snapshots.push(stored);
+                markStarted();
+                await storeGate;
+                return Result.ok();
+            },
+        };
+        const task = createAmendmentRefreshTask({
+            ...baseDeps(r, fetch.fetchFeatures),
+            store,
+        });
+
+        const run = task.run(taskContext());
+        await started;
         expect(r.facts).toEqual([]);
+
+        releaseStore();
+        await run;
+        expect(r.facts).toEqual([refreshSucceeded(amendments)]);
     });
 
     it('emits one fetch_failed event when every url has a transport failure', async () => {
@@ -266,7 +349,34 @@ describe('createAmendmentRefreshTask', () => {
         await task.run(taskContext());
 
         expect(r.snapshots).toEqual([snapshot(amendments)]);
-        expect(r.facts).toEqual([]);
+        expect(r.facts).toEqual([refreshSucceeded(amendments)]);
+    });
+
+    it('emits success with zero amendments for an empty feature response', async () => {
+        const r = recorder();
+        const fetch = scriptedFetch([{ kind: 'ok', amendments: [] }]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures));
+
+        await task.run(taskContext());
+
+        expect(r.snapshots).toEqual([snapshot([])]);
+        expect(r.facts).toEqual([refreshSucceeded([])]);
+    });
+
+    it('emits success again when an unchanged feature response is durably replayed', async () => {
+        const r = recorder();
+        const amendments = [feature()];
+        const fetch = scriptedFetch([
+            { kind: 'ok', amendments },
+            { kind: 'ok', amendments },
+        ]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures));
+
+        await task.run(taskContext());
+        await task.run(taskContext());
+
+        expect(r.snapshots).toEqual([snapshot(amendments), snapshot(amendments)]);
+        expect(r.facts).toEqual([refreshSucceeded(amendments), refreshSucceeded(amendments)]);
     });
 
     it('emits store_failed when the feature snapshot cannot be recorded', async () => {
@@ -317,6 +427,29 @@ describe('createAmendmentRefreshTask', () => {
 
         expect(fetch.calls.map((call) => call.url)).toEqual([primaryUrl]);
         expect(r.snapshots).toEqual([]);
+        expect(r.facts).toEqual([]);
+    });
+
+    it('emits no success when cancellation arrives as the completed store returns', async () => {
+        const r = recorder();
+        const controller = new AbortController();
+        const amendments = [feature()];
+        const fetch = scriptedFetch([{ kind: 'ok', amendments }]);
+        const store: AmendmentStore = {
+            recordFeatureSnapshot: async (stored) => {
+                r.snapshots.push(stored);
+                controller.abort();
+                return Result.ok();
+            },
+        };
+        const task = createAmendmentRefreshTask({
+            ...baseDeps(r, fetch.fetchFeatures),
+            store,
+        });
+
+        await task.run(taskContext(controller.signal));
+
+        expect(r.snapshots).toEqual([snapshot(amendments)]);
         expect(r.facts).toEqual([]);
     });
 });

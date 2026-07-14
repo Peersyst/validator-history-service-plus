@@ -1,7 +1,6 @@
 import { parseValidatorMasterPublicKey, Result, type ValidatorMasterPublicKey } from '@vhs-plus/domain';
-import type { Fact } from '@vhs-plus/facts';
 import type { RawValidationMessage } from '@vhs-plus/xrpl';
-import type { ManifestBackfill, SigningKeyResolver, ValidationManifestEvidence } from './identity.ts';
+import type { ValidationManifestEvidence } from './identity.ts';
 
 /**
  * The validator identity attribution policy: maps a validation's transient signing key to the
@@ -10,42 +9,32 @@ import type { ManifestBackfill, SigningKeyResolver, ValidationManifestEvidence }
  *
  *   1. the signature-verified signing-key cache (a master learned from a verified manifest),
  *   2. a signature-verified manifest carried on this validation whose signing key matches it,
- *   3. the validation public key itself as a self-signed fallback when no distinct master claim exists,
- *   4. a distinct unverified wire `master_key`, used only as a fallback when no verified mapping exists yet;
- *      that fallback also warms a manifest backfill so later copies resolve from verified evidence.
+ *   3. the validation public key itself when `master_key` is absent or explicitly matches it.
  *
- * Pure and IO-free: it decides attribution and which diagnostics to emit, but never persists, never
- * mutates the cache, and never logs on its own. Reject facts are produced through an injected seam so
- * the converter keeps ownership of their shape and warn logging. This maps signing key to validator
- * master only; node identity is never involved.
+ * A distinct wire `master_key` without verified evidence remains unresolved. This function is pure and
+ * IO-free: the streams worker owns backfill, diagnostics, and dedup release for unresolved decisions.
+ * This maps signing key to validator master only. Node identity is never involved.
  */
-export type Attribution =
+export type AttributionDecision =
     | {
           readonly kind: 'accepted';
           readonly masterKey: ValidatorMasterPublicKey;
           readonly mismatch: { readonly claimedMasterKey: ValidatorMasterPublicKey } | null;
       }
-    | { readonly kind: 'rejected'; readonly facts: readonly Fact[] };
+    | { readonly kind: 'unresolved' }
+    | { readonly kind: 'rejected'; readonly reason: 'invalid_master_key' };
 
-export interface AttributionDeps {
-    readonly signingKeys?: SigningKeyResolver | undefined;
-    readonly manifestBackfill?: ManifestBackfill | undefined;
-    // Emit a validation-stream reject fact for a stable reason. Injected so this policy owns only WHEN
-    // and WHY to reject; the converter owns the reject fact shape and its warn log.
-    readonly rejectValidation: (reason: string) => Fact;
-}
-
+/** Decide the canonical master key using only signature-verified identity evidence or a self-signed key. */
 export function resolveValidatorMasterKey(
     raw: RawValidationMessage,
     validationManifest: ValidationManifestEvidence,
-    deps: AttributionDeps,
-): Attribution {
+    cachedMasterKey: ValidatorMasterPublicKey | null,
+): AttributionDecision {
     // Verified manifest evidence outranks relayed claims: when the signature-verified cache maps this
-    // signing key, attribution always uses the cached master. The wire master_key is an unverified
-    // relayer claim, used only as a fallback when no verified mapping exists yet.
-    const cached = deps.signingKeys?.resolve(raw.validationPublicKey) ?? null;
-    if (cached !== null) {
-        return acceptWithVerifiedMaster(raw, cached.masterKey);
+    // signing key, attribution always uses the cached master. The wire master_key is only an unverified
+    // relayer claim, so it cannot establish a distinct signing-key relationship on its own.
+    if (cachedMasterKey !== null) {
+        return acceptWithVerifiedMaster(raw, cachedMasterKey);
     }
 
     if (validationManifest.kind === 'verified' && validationManifest.manifest.signingKey === raw.validationPublicKey) {
@@ -55,22 +44,16 @@ export function resolveValidatorMasterKey(
     if (raw.masterKey !== null) {
         const masterKey = parseValidatorMasterPublicKey(raw.masterKey);
         if (Result.isError(masterKey)) {
-            return { kind: 'rejected', facts: [deps.rejectValidation('invalid_master_key')] };
+            return { kind: 'rejected', reason: 'invalid_master_key' };
         }
         const validationMasterKey = validationPublicKeyAsMasterKey(raw);
         if (validationMasterKey === masterKey.value) {
             return { kind: 'accepted', masterKey: masterKey.value, mismatch: null };
         }
 
-        // No verified mapping yet and the relayed claim is distinct from the validation key: attribute to
-        // the claim (best available evidence) and warm the verified mapping for future validations. The
-        // enqueue is silent, no diagnostic here.
-        deps.manifestBackfill?.enqueue(raw.validationPublicKey);
-        return { kind: 'accepted', masterKey: masterKey.value, mismatch: null };
+        return { kind: 'unresolved' };
     }
 
-    // With no verified mapping and no wire claim, treat the validation key as a self-signed master key.
-    // Public streams commonly omit master_key for this shape, so this stays accepted without a backfill.
     return { kind: 'accepted', masterKey: validationPublicKeyAsMasterKey(raw), mismatch: null };
 }
 
@@ -84,10 +67,13 @@ function validationPublicKeyAsMasterKey(raw: RawValidationMessage): ValidatorMas
 
 // Attribute to the master proven by verified evidence (the signing-key cache or a verified manifest).
 // A valid wire master_key that diverges from it only feeds the post-dedup mismatch diagnostic, never
-// the attribution; a null, invalid, or matching claim yields a clean accept. Shared by the cache and
-// manifest branches so the "verified evidence wins, the claim only annotates" invariant cannot diverge
+// the attribution. A null, invalid, or matching claim yields a clean accept. Shared by the cache and
+// manifest branches so the "verified evidence wins, the claim only annotates" rule cannot diverge
 // between them.
-function acceptWithVerifiedMaster(raw: RawValidationMessage, verifiedMasterKey: ValidatorMasterPublicKey): Attribution {
+function acceptWithVerifiedMaster(
+    raw: RawValidationMessage,
+    verifiedMasterKey: ValidatorMasterPublicKey,
+): AttributionDecision {
     if (raw.masterKey !== null) {
         const claimed = parseValidatorMasterPublicKey(raw.masterKey);
         if (!Result.isError(claimed) && claimed.value !== verifiedMasterKey) {

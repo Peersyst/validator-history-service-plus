@@ -1,34 +1,52 @@
-import { Result } from '@vhs-plus/domain';
+import type { Result, PublisherMasterPublicKey } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
-import type { ObserverStoreError } from '../errors.ts';
+import type { PostgresOperationFailedError } from '../errors.ts';
+import { runValidationCompaction, type ValidationCompactionSummary } from '../repositories/compaction/validation.ts';
 import {
-    pruneOps,
-    runValidationCompaction,
-    type OpsPruneSummary,
-    type ValidationCompactionSummary,
-} from '../repositories/compaction.ts';
+    runProbeCompaction,
+    type ProbeCompactionSummary,
+    type ProbeRollupRuntimeState,
+} from '../repositories/compaction/probe.ts';
 import { runOp } from './op.ts';
 
-/** The retention-facing Postgres write surface, driven directly from a scheduler tick. */
+/** The compaction-facing Postgres write surface: partition drops and rollup aggregation, driven from a scheduler tick. */
 export interface PostgresCompactionStore {
     runValidationCompaction(opts: {
         readonly hotWindowLedgers: number;
-    }): Promise<Result<ValidationCompactionSummary, ObserverStoreError>>;
-    pruneOps(opts: {
-        readonly opsRetentionDays: number;
-        readonly hourlyRetentionDays: number;
-        readonly dailyRetentionDays: number;
-    }): Promise<Result<OpsPruneSummary, ObserverStoreError>>;
+        readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
+    }): Promise<Result<ValidationCompactionSummary, PostgresOperationFailedError>>;
+    runProbeCompaction(opts: {
+        readonly hotWindowMs: number;
+    }): Promise<Result<ProbeCompactionSummary, PostgresOperationFailedError>>;
 }
 
-/** Build the concrete Postgres adapter for the compaction scheduler seam. */
-export function createPostgresCompactionStore(db: Db): PostgresCompactionStore {
+/**
+ * Build the concrete Postgres adapter for the compaction scheduler seam. The injected `now` feeds the
+ * probe drop boundary through the same shared function the admission guard reads.
+ */
+export function createPostgresCompactionStore(
+    db: Db,
+    now: () => Date,
+    runtime?: {
+        readonly confirmedPartitions: Set<string>;
+        readonly probeRollups: ProbeRollupRuntimeState;
+    },
+): PostgresCompactionStore {
     return {
         runValidationCompaction(opts) {
-            return runOp('runValidationCompaction', () => runValidationCompaction(db, opts));
+            return runOp('runValidationCompaction', () =>
+                runValidationCompaction(db, { ...opts, confirmedPartitions: runtime?.confirmedPartitions }),
+            );
         },
-        pruneOps(opts) {
-            return runOp('pruneOps', () => pruneOps(db, opts));
+        runProbeCompaction(opts) {
+            return runOp('runProbeCompaction', () =>
+                runProbeCompaction(db, {
+                    hotWindowMs: opts.hotWindowMs,
+                    now: now(),
+                    confirmedPartitions: runtime?.confirmedPartitions,
+                    runtimeState: runtime?.probeRollups,
+                }),
+            );
         },
     };
 }

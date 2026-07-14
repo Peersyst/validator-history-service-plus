@@ -1,20 +1,38 @@
-import { Result, type CrawlRunId, type CrawlRunResult, type NodeObservation } from '@vhs-plus/domain';
+import {
+    Result,
+    type CrawlRunId,
+    type CrawlRunResult,
+    type NodeObservation,
+    type NodePeerListingSnapshot,
+} from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
-import { PostgresOperationFailedError, type ObserverStoreError } from '../errors.ts';
+import { CrawlRunNotOpenError, PostgresOperationFailedError } from '../errors.ts';
 import { finishCrawlRun, startCrawlRun } from '../repositories/crawl.ts';
-import { recordNodeObservations as recordNodeObservationRows } from '../repositories/nodes.ts';
+import { NodeEndpointChangeConflictError, type DirectCrawlEndpoint } from '../repositories/endpoints.ts';
+import { loadNodePublicKeysSnapshot } from '../repositories/node-identities.ts';
+import { recordNodeObservations as recordNodeObservationRows } from '../repositories/node-observations.ts';
 import { runOp } from './op.ts';
 
 /** The crawl-facing Postgres write surface. */
 export interface PostgresCrawlStore {
-    startCrawl(args: { readonly startedAt: Date }): Promise<Result<CrawlRunId, ObserverStoreError>>;
+    startCrawl(args: { readonly startedAt: Date }): Promise<Result<CrawlRunId, PostgresOperationFailedError>>;
+    // finishCrawlRun returns a tagged CrawlRunNotOpen when the run is missing or already closed. Every
+    // other failure is a thrown exception wrapped as PostgresOperationFailed.
     endCrawl(args: {
         readonly crawlId: CrawlRunId;
         readonly finishedAt: Date;
         readonly nodesDiscovered: number;
         readonly result: CrawlRunResult;
-    }): Promise<Result<void, ObserverStoreError>>;
-    recordNodeObservations(observations: readonly NodeObservation[]): Promise<Result<void, ObserverStoreError>>;
+    }): Promise<Result<void, CrawlRunNotOpenError | PostgresOperationFailedError>>;
+    // A divergent endpoint-change at an existing (node, changed_at) key surfaces as the tagged
+    // NodeEndpointChangeConflict (not a generic PostgresOperationFailed) so the caller can recognize it.
+    recordNodeObservations(
+        observations: readonly NodeObservation[],
+        directEndpoints: readonly DirectCrawlEndpoint[],
+        peerListings?: readonly NodePeerListingSnapshot[],
+    ): Promise<Result<void, PostgresOperationFailedError | NodeEndpointChangeConflictError>>;
+    /** Boot-time seed for the listed-key admission gate: every anchored node public key. */
+    loadNodePublicKeys(): Promise<Result<readonly string[], PostgresOperationFailedError>>;
 }
 
 /** Build the concrete Postgres adapter for the crawl worker seam. */
@@ -35,10 +53,24 @@ export function createPostgresCrawlStore(db: Db): PostgresCrawlStore {
             }
         },
 
-        // One crawl's node observations: compare version/state with latest persisted values and
-        // apply coverage against its current epoch in the same node-coverage write path.
-        recordNodeObservations(observations) {
-            return runOp('recordNodeObservations', () => recordNodeObservationRows(db, observations));
+        // One crawl's node observations: compare version/state with latest persisted values, update the
+        // current coverage row (with prune history), and apply direct endpoints (with change history) in
+        // the same transaction. A divergent endpoint-change key rolls back with its tagged conflict
+        // preserved. Every other failure is wrapped as PostgresOperationFailed like the shared runOp.
+        async recordNodeObservations(observations, directEndpoints, peerListings = []) {
+            try {
+                await recordNodeObservationRows(db, observations, directEndpoints, peerListings);
+                return Result.ok(undefined);
+            } catch (cause: unknown) {
+                if (cause instanceof NodeEndpointChangeConflictError) {
+                    return Result.err(cause);
+                }
+                return Result.err(new PostgresOperationFailedError({ operation: 'recordNodeObservations', cause }));
+            }
+        },
+
+        loadNodePublicKeys() {
+            return runOp('loadNodePublicKeys', () => loadNodePublicKeysSnapshot(db));
         },
     };
 }

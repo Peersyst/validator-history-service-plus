@@ -33,4 +33,24 @@ describe('stream health', () => {
         expect(snapshot.validationsStreamLastMsg?.toISOString()).toBe('2026-07-01T00:00:03.000Z');
         expect(snapshot.manifestsStreamLastMsg).toBeNull();
     });
+
+    it('owns marked timestamps and returns fresh snapshot dates', () => {
+        const health = createStreamHealth();
+        const markedAt = new Date('2026-07-01T00:00:01.000Z');
+        health.markMessage('ledger', markedAt);
+
+        markedAt.setUTCFullYear(2030);
+        const first = health.snapshot({ observedAt: new Date('2026-07-01T00:00:02.000Z'), version: '1.2.3' });
+        expect(first.ledgerStreamLastMsg?.toISOString()).toBe('2026-07-01T00:00:01.000Z');
+
+        const exposedTimestamp = first.ledgerStreamLastMsg;
+        if (exposedTimestamp === null) {
+            throw new Error('expected ledger stream timestamp');
+        }
+        exposedTimestamp.setUTCFullYear(2040);
+
+        const second = health.snapshot({ observedAt: new Date('2026-07-01T00:00:03.000Z'), version: '1.2.3' });
+        expect(second.ledgerStreamLastMsg?.toISOString()).toBe('2026-07-01T00:00:01.000Z');
+        expect(second.ledgerStreamLastMsg).not.toBe(exposedTimestamp);
+    });
 });

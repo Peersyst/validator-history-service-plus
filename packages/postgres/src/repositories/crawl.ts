@@ -10,6 +10,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { CrawlRunNotOpenError } from '../errors.ts';
 import { crawlRun } from '../schema/index.ts';
+import { unwrapOrThrow } from './unwrap.ts';
 
 // Row and operation types
 //
@@ -26,12 +27,7 @@ export async function insertCrawlStart(db: Db, startedAt: Date): Promise<CrawlRu
         throw new Error('insertCrawlStart did not return a crawl id');
     }
 
-    const parsed = parseCrawlRunId(row.crawlId);
-    if (Result.isError(parsed)) {
-        throw parsed.error;
-    }
-
-    return parsed.value;
+    return unwrapOrThrow(parseCrawlRunId(row.crawlId));
 }
 
 // Write workflows and state transitions

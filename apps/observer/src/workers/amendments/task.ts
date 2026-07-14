@@ -1,12 +1,26 @@
-import { Result, type AmendmentFeatureSnapshotObservation } from '@vhs-plus/domain';
-import { AmendmentRefreshRejectedReason, makeAmendmentRefreshRejectedEvent } from '@vhs-plus/facts';
-import { collectPublicRpcResponses, fetchFeatureRpc } from '@vhs-plus/xrpl';
+import { Result, type AmendmentFeatureObservation, type AmendmentFeatureSnapshotObservation } from '@vhs-plus/domain';
+import {
+    AmendmentRefreshRejectedReason,
+    makeAmendmentRefreshRejectedEvent,
+    makeAmendmentRefreshSucceededEvent,
+} from '@vhs-plus/facts';
+import { fetchFeatureRpc, type FeatureRpcError } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
+import { httpUrlLogOrigin } from '../../runtime/url-log.ts';
 import type { FactWriter } from '../../writer/writer.ts';
+import { collectPublicRpcResponses, firstSuccessfulAttempt } from '../rpc-pool.ts';
 import type { AmendmentStore } from './store.ts';
 
-export type FetchFeatures = typeof fetchFeatureRpc;
+export interface FetchFeaturesArgs {
+    readonly url: string;
+    readonly timeoutMs: number;
+    readonly signal?: AbortSignal;
+}
+
+export type FetchFeatures = (
+    args: FetchFeaturesArgs,
+) => Promise<Result<readonly AmendmentFeatureObservation[], FeatureRpcError>>;
 
 export interface AmendmentRefreshTaskDeps {
     readonly rpcUrls: readonly string[];
@@ -44,33 +58,28 @@ async function runAmendmentRefresh(deps: AmendmentRefreshTaskDeps, ctx: TaskCont
         return;
     }
 
-    let lastInvalidUrl: string | null = null;
-    for (const attempt of attempts.attempts) {
-        if (Result.isError(attempt.result)) {
-            if (attempt.result.error.reason === 'feature_rpc_invalid') {
-                lastInvalidUrl = attempt.url;
-            }
-            deps.logger.warn(
-                {
-                    module: 'amendments',
-                    err: attempt.result.error,
-                    data: { url: attempt.url, reason: attempt.result.error.reason },
-                },
-                'amendment feature fetch failed',
-            );
-            continue;
-        }
-
-        await recordSnapshot(deps, attempt.url, { observedAt: deps.now(), amendments: attempt.result.value });
+    const outcome = firstSuccessfulAttempt(attempts.attempts, {
+        module: 'amendments',
+        invalidReason: 'feature_rpc_invalid',
+        logger: deps.logger,
+        failMessage: 'amendment feature fetch failed',
+    });
+    if (outcome.success !== null) {
+        await recordSnapshot(
+            deps,
+            outcome.success.url,
+            { observedAt: deps.now(), amendments: outcome.success.value },
+            ctx.signal,
+        );
         return;
     }
 
     deps.writer.enqueue(
         makeAmendmentRefreshRejectedEvent({
             observedAt: deps.now(),
-            subject: lastInvalidUrl,
+            subject: outcome.lastInvalidUrl,
             reason:
-                lastInvalidUrl === null
+                outcome.lastInvalidUrl === null
                     ? AmendmentRefreshRejectedReason.fetchFailed
                     : AmendmentRefreshRejectedReason.responseInvalid,
             count: attempts.attempts.length,
@@ -82,14 +91,21 @@ async function recordSnapshot(
     deps: AmendmentRefreshTaskDeps,
     url: string,
     snapshot: AmendmentFeatureSnapshotObservation,
+    signal: AbortSignal,
 ): Promise<void> {
+    if (signal.aborted) {
+        return;
+    }
     const written = await deps.store.recordFeatureSnapshot(snapshot);
+    if (signal.aborted) {
+        return;
+    }
     if (Result.isError(written)) {
         deps.logger.error(
             {
                 module: 'amendments',
                 err: written.error,
-                data: { url, reason: AmendmentRefreshRejectedReason.storeFailed },
+                data: { endpoint: httpUrlLogOrigin(url), reason: AmendmentRefreshRejectedReason.storeFailed },
             },
             'amendment feature snapshot store failed',
         );
@@ -104,7 +120,17 @@ async function recordSnapshot(
     }
 
     deps.logger.info(
-        { module: 'amendments', data: { url, amendmentCount: snapshot.amendments.length } },
+        {
+            module: 'amendments',
+            data: { endpoint: httpUrlLogOrigin(url), amendmentCount: snapshot.amendments.length },
+        },
         'amendment feature snapshot recorded',
+    );
+    deps.writer.enqueue(
+        makeAmendmentRefreshSucceededEvent({
+            observedAt: snapshot.observedAt,
+            subject: url,
+            count: snapshot.amendments.length,
+        }),
     );
 }

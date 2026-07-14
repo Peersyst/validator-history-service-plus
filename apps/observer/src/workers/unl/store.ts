@@ -1,14 +1,19 @@
-import type { Result, UnlSnapshotObservation } from '@vhs-plus/domain';
-import type { ObserverStoreError } from '@vhs-plus/postgres';
+import type { Result, UnlSnapshotObservation, VerifiedManifestObservation } from '@vhs-plus/domain';
 
 /**
- * Tagged UNL-store failure surfaced by the UNL refresh worker. The tag is narrowed to the store's own
- * error union (type-only, in the allowed dependency direction) so a tag rename in packages/postgres
- * fails compilation at the worker's classification instead of silently misrouting the diagnostic.
+ * UNL-store failure surfaced by the UNL refresh worker. Unlike the other worker seams, this one
+ * classifies the failure: the two conflict tags are permanent divergent-evidence rejections, while
+ * everything else is a retryable store failure. The tags are declared locally (not imported from the
+ * global postgres error registry) so the seam advertises only what the UNL workflow can produce. A tag
+ * rename in packages/postgres still fails compilation where the facade is wired into this store.
  */
-export type UnlStoreError = Error & { readonly _tag: ObserverStoreError['_tag'] };
+export type UnlStoreError = Error & {
+    readonly _tag: 'PostgresOperationFailed' | 'UnlSequenceConflict' | 'PublisherManifestConflict';
+};
 
 /** The store method the UNL worker uses: verified snapshots are transactional and not queued. */
 export interface UnlStore {
-    recordPublisherUnlSnapshot(snapshot: UnlSnapshotObservation): Promise<Result<void, UnlStoreError>>;
+    recordPublisherUnlSnapshot(
+        snapshot: UnlSnapshotObservation,
+    ): Promise<Result<readonly VerifiedManifestObservation[], UnlStoreError>>;
 }

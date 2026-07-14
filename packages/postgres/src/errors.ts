@@ -40,7 +40,12 @@ export class CrawlRunNotOpenError extends Error {
     }
 }
 
-/** Tagged persistence failure for store operations that classify dependency exceptions. */
+/**
+ * Tagged persistence failure for store operations that classify dependency exceptions. This is the
+ * only error the generic `runOp` helper produces. Store methods that also return a specialized
+ * conflict declare that conflict alongside this in their own return union, so an interface never
+ * advertises a conflict its workflow cannot raise.
+ */
 export class PostgresOperationFailedError extends Error {
     readonly _tag = 'PostgresOperationFailed' as const;
     readonly operation: string;
@@ -51,10 +56,3 @@ export class PostgresOperationFailedError extends Error {
         this.operation = args.operation;
     }
 }
-
-/** Tagged expected failures returned by ObserverStore lifecycle methods. */
-export type ObserverStoreError =
-    | CrawlRunNotOpenError
-    | UnlSequenceConflictError
-    | PublisherManifestConflictError
-    | PostgresOperationFailedError;

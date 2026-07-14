@@ -1,70 +1,79 @@
-import type { NodePublicKey } from '@vhs-plus/domain';
+import { ledgerHashToString, type LedgerHash, type LedgerIndex, type NodePublicKey } from '@vhs-plus/domain';
+import { ledgerBranchCorroborationThreshold, ledgerBranchKey } from '../ledger-branch-key.ts';
+import { isLedgerInValidationWindow } from './validation-window.ts';
 
-// The agreed ledger index is agreed by a quorum of connections, not trusted from one node. With `size`
-// reporting connections the agreement threshold is k = 1 when size is 1, otherwise
-// k = max(2, ceil(size * QUORUM_FRACTION)). k encodes how many colluding connections it takes to move
-// the agreed index: the 10% fraction scales the threshold with the active set (10 nodes at 100
-// connections), the floor of 2 preserves two-independent-sources at small scale, and a single
-// connection degenerates to trusting the only vantage the observer has.
-const QUORUM_FRACTION = 0.1;
+// The index and hash have deliberately different trust rules. The index keeps the existing progress
+// order statistic, including one-source startup progress. A complete retained ledger tuple always
+// needs the shared branch-corroboration threshold before persistence.
 
 // A lone node reporting a `ledgerClosed` this far past the agreed ledger index is worth signalling once
-// so a lying node stays visible. The report never persists and never moves the cutoff on its own, so
-// there is nothing to alert on; an honest new agreed index is at most a few ledgers ahead, so this never
-// fires normally.
+// so a lying node stays visible. One source can move the provisional agreed index, but cannot independently
+// corroborate a ledger branch for persistence or advance the clock-safe agreed state. An honest new agreed
+// index is at most a few ledgers ahead, so this never fires normally.
 const FAR_FUTURE_LEDGER_LOG_GAP = 1024;
 
-// A validation for the current agreed index can legitimately arrive a few ledgers ahead of it: the
-// k-th-highest quorum statistic lags the true latest ledger by the honest close-time skew between
-// connections, so an honest validation for ledger N can land while the agreed ledger index still reads
-// N-few. This slack is the ahead-of-quorum tolerance the admission gate adds on top of that quorum lag,
-// so honest current-index validations are admitted while an absurd far-future index is still dropped.
-// Exported so the converter pre-filter and the deduper eviction share this one bound with the admission
-// gate and cannot diverge.
-export const VALIDATION_AHEAD_SLACK_LEDGERS = 16;
+/** One parsed ledger branch report from a connected node. */
+export interface LedgerReport {
+    readonly ledgerIndex: LedgerIndex;
+    readonly ledgerHash: LedgerHash;
+    readonly closeTime: Date;
+    readonly txnCount: number;
+    readonly observedAt: Date;
+}
+
+/** Outcome of recording one ledger report. */
+export type LedgerQuorumReportOutcome =
+    | { readonly kind: 'not-corroborated' }
+    | {
+          readonly kind: 'corroborated';
+          readonly firstCorroboratedAt: Date;
+          /** Re-arm this branch after its fact was rejected before queue acceptance. */
+          readonly retryCorroboration: () => void;
+      };
 
 /**
- * The ledger quorum: the observer's chain-head trust policy. It agrees a ledger index across a quorum of
- * connected nodes (never trusting one), gates which ledger and validation facts are near enough to that
- * agreed index to persist, and flags a lone node reporting far past it. Observer-relative: this is the
- * index the observer's own connections agree on, not global network truth.
+ * The ledger quorum: the observer's chain-head trust policy. Index progress may initialize from one
+ * source and then self-heals through the active-set order statistic. Complete retained ledger tuples
+ * always require the independent-source threshold before persistence. It also gates validation facts around the agreed
+ * index and flags a lone node reporting far past it. Observer-relative: this is what this observer's
+ * connections reported, not global network truth.
  */
 export interface LedgerQuorum {
-    /** Record the node's latest reported ledger index and recompute the agreed ledger index. */
-    report(node: NodePublicKey, ledgerIndex: number): void;
+    /**
+     * Record one node vote for a complete ledger branch tuple and recompute index progress. A corroborated
+     * outcome carries the retained threshold-crossing time and the capability to re-arm only that branch
+     * if its fact is rejected before queue acceptance.
+     */
+    report(node: NodePublicKey, report: LedgerReport): LedgerQuorumReportOutcome;
     /** Drop a torn-down connection's report so a stale far-future value cannot keep corroborating. */
     evict(node: NodePublicKey): void;
     /** Full reset for stop(). */
     clear(): void;
     /** The agreed ledger index, or null before any quorum has formed. */
-    agreedLedgerIndex(): number | null;
+    agreedLedgerIndex(): LedgerIndex | null;
     /**
      * The agreed index for monotonic clocks. It requires two current reports at or above the agreed index,
      * so a one-node startup report cannot permanently poison a clock before the quorum self-heals.
      */
-    clockSafeAgreedLedgerIndex(): number | null;
-    /**
-     * True when a ledger fact's index is agreed, i.e. at or below the agreed index. False when there is
-     * no agreed index.
-     */
-    admitLedgerFact(ledgerIndex: number): boolean;
+    clockSafeAgreedLedgerIndex(): LedgerIndex | null;
     /**
      * Partition-protection backstop for validation admission, not the admission owner. The converter's
-     * stale and far-future pre-filters (see facts.ts) already decide admission in production, off the same
-     * agreed index this gate reads, so the gate exists as defense in depth: it guarantees no validation
-     * outside the hot window can ever reach the ledger-range partitioned table and target a partition the
-     * observer must not create. `'no_agreed_ledger_index'` before any quorum forms (reachable, brief at
-     * startup), `'outside_hot_window'` outside `[agreed - hotWindowLedgers, agreed + slack]` (reachable
-     * only if the converter pre-filter regresses or the config invariant lag <= hotWindow changes),
-     * `'admitted'` otherwise.
+     * pre-quorum, stale, and far-future pre-filters (see facts.ts) already decide admission in production,
+     * off the same agreed index this gate reads, so the gate exists as defense in depth: it guarantees no
+     * validation outside the hot window can ever reach the ledger-range partitioned table and target a
+     * partition the observer must not create. `'no_agreed_ledger_index'` before any quorum forms (now also
+     * dropped in the converter, which replaces the validation fact and retains its startup claim until the
+     * deduper releases all startup claims when quorum first forms, so unreachable here in production),
+     * `'outside_hot_window'` outside `[agreed - hotWindowLedgers, agreed + slack]` (reachable only if the
+     * converter pre-filter regresses or the config rule lag <= hotWindow changes), `'admitted'` otherwise.
      */
-    admitValidation(ledgerIndex: number): 'admitted' | 'no_agreed_ledger_index' | 'outside_hot_window';
+    admitValidation(ledgerIndex: LedgerIndex): 'admitted' | 'no_agreed_ledger_index' | 'outside_hot_window';
     /**
      * True exactly when the supervisor should signal that this node reported far past the agreed ledger
      * index. Transition-only: fires on the move into far-future territory and stays quiet while a node
      * repeats the same lie, so it does not flood. Call before `report`, which overwrites the node's entry.
      */
-    shouldWarnFarFuture(node: NodePublicKey, ledgerIndex: number): boolean;
+    shouldWarnFarFuture(node: NodePublicKey, ledgerIndex: LedgerIndex): boolean;
 }
 
 /**
@@ -77,8 +86,19 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
     // value here, recomputed after every update, so a value installed while a liar dominated a tiny
     // startup quorum self-heals as more connections report. Entries are evicted when a connection is torn
     // down so a stale report cannot keep corroborating.
-    const reportedLedgerIndexes = new Map<NodePublicKey, number>();
-    let agreedLedgerIndex: number | null = null;
+    const latestReportsByNode = new Map<
+        NodePublicKey,
+        { readonly ledgerIndex: LedgerIndex; readonly branchKey: string }
+    >();
+    const branchVotesByLedgerIndex = new Map<
+        LedgerIndex,
+        {
+            readonly byNode: Map<NodePublicKey, string>;
+            readonly emittedHashes: Set<string>;
+            readonly firstCorroboratedAtByBranch: Map<string, Date>;
+        }
+    >();
+    let agreedLedgerIndex: LedgerIndex | null = null;
 
     /**
      * Recompute the agreed ledger index as the k-th highest reported index. Deliberately not monotonic:
@@ -87,36 +107,112 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
      * the stale cutoff, which the deduper absorbs, so it is safe.
      */
     function recompute(): void {
-        const size = reportedLedgerIndexes.size;
+        const size = latestReportsByNode.size;
         if (size === 0) {
             return; // eviction leaves the last agreed index until the next report recomputes it
         }
-        const k = size === 1 ? 1 : Math.max(2, Math.ceil(size * QUORUM_FRACTION));
-        const descending = [...reportedLedgerIndexes.values()].sort((a, b) => b - a);
+        const k = size === 1 ? 1 : ledgerBranchCorroborationThreshold(size);
+        const descending = [...latestReportsByNode.values()].map((report) => report.ledgerIndex).sort((a, b) => b - a);
         agreedLedgerIndex = descending[k - 1] ?? null;
     }
 
-    function countReportsAtOrAbove(ledgerIndex: number): number {
+    function countReportsAtOrAbove(ledgerIndex: LedgerIndex): number {
         let count = 0;
-        for (const reportedLedgerIndex of reportedLedgerIndexes.values()) {
-            if (reportedLedgerIndex >= ledgerIndex) {
+        for (const report of latestReportsByNode.values()) {
+            if (report.ledgerIndex >= ledgerIndex) {
                 count += 1;
             }
         }
         return count;
     }
 
+    function pruneHashVotes(): void {
+        if (agreedLedgerIndex === null) {
+            return;
+        }
+        for (const ledgerIndex of branchVotesByLedgerIndex.keys()) {
+            if (!isLedgerInValidationWindow(ledgerIndex, agreedLedgerIndex, hotWindowLedgers)) {
+                branchVotesByLedgerIndex.delete(ledgerIndex);
+            }
+        }
+    }
+
+    function hashThreshold(): number {
+        return ledgerBranchCorroborationThreshold(latestReportsByNode.size);
+    }
+
     return {
-        report(node, ledgerIndex) {
-            reportedLedgerIndexes.set(node, ledgerIndex);
+        report(node, report) {
+            const ledgerIndex = report.ledgerIndex;
+            const ledgerHash = ledgerHashToString(report.ledgerHash);
+            const branchKey = ledgerBranchKey(report);
+            latestReportsByNode.set(node, { ledgerIndex, branchKey });
             recompute();
+            pruneHashVotes();
+            if (
+                agreedLedgerIndex === null ||
+                !isLedgerInValidationWindow(ledgerIndex, agreedLedgerIndex, hotWindowLedgers)
+            ) {
+                return { kind: 'not-corroborated' };
+            }
+            let votes = branchVotesByLedgerIndex.get(ledgerIndex);
+            if (votes === undefined) {
+                votes = { byNode: new Map(), emittedHashes: new Set(), firstCorroboratedAtByBranch: new Map() };
+                branchVotesByLedgerIndex.set(ledgerIndex, votes);
+            }
+            // A first far-ahead report is kept only as that node's latest report, not in the bounded
+            // per-index window. If corroboration later moves the agreed index to it, rebuild those current
+            // votes here so the first reporter still counts without retaining arbitrary far indexes.
+            for (const [reportingNode, latest] of latestReportsByNode) {
+                if (latest.ledgerIndex === ledgerIndex) {
+                    votes.byNode.set(reportingNode, latest.branchKey);
+                }
+            }
+            votes.byNode.set(node, branchKey);
+            if (votes.emittedHashes.has(ledgerHash)) {
+                return { kind: 'not-corroborated' };
+            }
+            let matchingVotes = 0;
+            for (const votedBranch of votes.byNode.values()) {
+                if (votedBranch === branchKey) {
+                    matchingVotes += 1;
+                }
+            }
+            if (matchingVotes < hashThreshold()) {
+                return { kind: 'not-corroborated' };
+            }
+            let firstCorroboratedAt = votes.firstCorroboratedAtByBranch.get(branchKey);
+            if (firstCorroboratedAt === undefined) {
+                firstCorroboratedAt = new Date(report.observedAt.getTime());
+                votes.firstCorroboratedAtByBranch.set(branchKey, firstCorroboratedAt);
+            }
+            votes.emittedHashes.add(ledgerHash);
+            return {
+                kind: 'corroborated',
+                firstCorroboratedAt: new Date(firstCorroboratedAt.getTime()),
+                retryCorroboration: () => {
+                    votes.emittedHashes.delete(ledgerHash);
+                },
+            };
         },
         evict(node) {
-            reportedLedgerIndexes.delete(node);
+            latestReportsByNode.delete(node);
+            for (const [ledgerIndex, votes] of branchVotesByLedgerIndex) {
+                votes.byNode.delete(node);
+                if (
+                    votes.byNode.size === 0 &&
+                    votes.emittedHashes.size === 0 &&
+                    votes.firstCorroboratedAtByBranch.size === 0
+                ) {
+                    branchVotesByLedgerIndex.delete(ledgerIndex);
+                }
+            }
             recompute();
+            pruneHashVotes();
         },
         clear() {
-            reportedLedgerIndexes.clear();
+            latestReportsByNode.clear();
+            branchVotesByLedgerIndex.clear();
             agreedLedgerIndex = null;
         },
         agreedLedgerIndex() {
@@ -128,22 +224,16 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
             }
             return countReportsAtOrAbove(agreedLedgerIndex) >= 2 ? agreedLedgerIndex : null;
         },
-        admitLedgerFact(ledgerIndex) {
-            return agreedLedgerIndex !== null && ledgerIndex <= agreedLedgerIndex;
-        },
         admitValidation(ledgerIndex) {
             if (agreedLedgerIndex === null) {
                 // Startup only, and brief: no ledger stream has agreed an index yet, so there is no
                 // window to place the write in. Dropping here is what keeps an absurd early index out.
                 return 'no_agreed_ledger_index';
             }
-            if (
-                ledgerIndex < agreedLedgerIndex - hotWindowLedgers ||
-                ledgerIndex > agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS
-            ) {
+            if (!isLedgerInValidationWindow(ledgerIndex, agreedLedgerIndex, hotWindowLedgers)) {
                 // Backstop verdict: unreachable under any legal config. The converter pre-filter already
                 // dropped anything below agreed - lag (config pins lag <= hotWindow) or above agreed +
-                // slack, so this fires only if that pre-filter regresses or the config invariant changes.
+                // slack, so this fires only if that pre-filter regresses or the config rule changes.
                 return 'outside_hot_window';
             }
             return 'admitted';
@@ -155,8 +245,8 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
             if (ledgerIndex - agreedLedgerIndex <= FAR_FUTURE_LEDGER_LOG_GAP) {
                 return false;
             }
-            const previous = reportedLedgerIndexes.get(node);
-            if (previous !== undefined && previous - agreedLedgerIndex > FAR_FUTURE_LEDGER_LOG_GAP) {
+            const previous = latestReportsByNode.get(node);
+            if (previous !== undefined && previous.ledgerIndex - agreedLedgerIndex > FAR_FUTURE_LEDGER_LOG_GAP) {
                 return false; // this node was already far-future last time: do not re-signal the same liar
             }
             return true;

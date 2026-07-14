@@ -140,27 +140,32 @@ Do not:
 
 Owns the queued fact contract:
 
-- table to payload typing
-- table to `sample` or `changelog` retention shape
+- semantic fact type constants and payload typing
+- fact type to `sample` or `changelog` retention shape
+- typed queue-envelope construction
 - collector diagnostic events
 - `PersistFactBatch`, the writer to persistence seam
 
 Patterns to follow:
 
-- `FactPayloadByTable` is the closed map of queued fact families.
-- `shapeByTable` is the single source for sample vs changelog behavior.
+- `FactType` is the closed runtime vocabulary of queued fact families, not physical table names.
+- `FactPayloadByType` correlates each fact type with its payload.
+- `shapeByFactType` is the single source for sample vs changelog behavior.
+- `queuedFact` constructs envelopes so producers do not supply routing identifiers by hand.
 - Facts do not carry a caller-provided shape field.
 - Collector event factories are small, deterministic, and groupable.
 - Diagnostic event `kind` can stay open when DB/reporting flexibility matters.
 
 Do:
 
-- Add a new queued fact table by updating payload typing and `shapeByTable` together.
+- Add a new queued fact family by updating `FactType`, payload typing, `shapeByFactType`, and `queuedFact` together.
 - Reuse domain observation types for product facts.
-- Test envelope narrowing, retention shape, and event factory output.
+- Test constructor output, envelope narrowing, retention shape, and event factory output.
 
 Do not:
 
+- Treat a fact type as a physical table name. One fact family may persist through a multi-table workflow.
+- Hand-construct fact envelopes in observer producers.
 - Add SQL, env reads, logging, network calls, or XRPL parsing.
 - Put stateful lifecycle writes into the queued fact model.
 - Store derived counters or synthetic miss rows as source facts.
@@ -187,6 +192,8 @@ Patterns to follow:
 - Empty batches return early.
 - Idempotent replay is preferred through primary keys and `onConflictDoNothing` or narrow conflict updates.
 - Use transactions when anchors and dependent facts must commit together.
+- The `PersistFactBatch` adapter switches on shared `FactType` constants and maps each type to a repository workflow.
+- Physical table names stay in Postgres schema and repository modules, never in the facts contract.
 
 Do:
 
@@ -233,10 +240,10 @@ Lifecycle rule:
 
 Writer rule:
 
-- The writer accepts typed facts and flushes same-table batches through `PersistFactBatch`.
+- The writer accepts typed facts and flushes same-type batches through `PersistFactBatch`.
 - It may drop oldest `sample` facts under pressure and record a backpressure event.
 - It must not drop `changelog` facts silently.
-- Do not teach the writer table-specific repository behavior.
+- Do not teach the writer fact-specific repository behavior.
 
 Worker rules:
 
@@ -251,7 +258,7 @@ Start by deciding which kind of path the task needs.
 
 ### Queued fact path
 
-Use this for appendable observations that can be batched by table:
+Use this for appendable observations that can be batched by semantic fact type:
 
 ```text
 domain type or parser, if needed
@@ -262,7 +269,7 @@ domain type or parser, if needed
     -> focused tests at each touched boundary
 ```
 
-Keep the writer generic. A new fact table should not require new writer grouping or retry logic.
+Keep the writer generic. A new fact type should not require new writer grouping or retry logic.
 
 ### Stateful store path
 
@@ -310,6 +317,7 @@ Clean code in this repo means clear ownership and small seams, not lots of abstr
 - Use branded primitives for domain values, not wrapper classes, unless existing code shows otherwise.
 - Use `readonly` for public data shapes and option objects.
 - Use explicit names that say what layer you are in, for example `parseX`, `normalizeX`, `toXRow`, `recordX`, `createX`.
+- Use simple, direct, real names. Do not use clever names, metaphors, jokes, puns, or cute abstractions. Prefer names that describe the actual product concept, data, action, or layer behavior.
 - Keep pure projections separate from writes.
 - Keep boundary parsing separate from domain decisions.
 - Throw for programmer errors and startup invariants. Return `Result` or stable rejection values for expected invalid input.
@@ -380,7 +388,7 @@ Avoid these unless the user explicitly approves an architecture change:
 - Network or DB access in `packages/domain`.
 - Derived counters, synthetic misses, rolling scores, or current-state cache rows as source facts.
 - Changelog facts dropped under backpressure.
-- New generic writer behavior for one table family.
+- New generic writer behavior for one fact family.
 - Future-looking modules, store methods, parsers, or config that no current path uses.
 - Comments that narrate obvious code.
 - Tests that only assert the happy path when the feature has branch behavior.

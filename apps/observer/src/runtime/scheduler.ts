@@ -1,5 +1,6 @@
-import type { Component } from './lifecycle.ts';
+import type { Component, ShutdownContext } from './lifecycle.ts';
 import type { Logger } from './logger.ts';
+import { awaitOwnedWorkWithinShutdown, PRODUCER_SHUTDOWN_SETTLE_CAP_MS } from './shutdown.ts';
 
 export interface TaskContext {
     readonly task: string;
@@ -8,14 +9,21 @@ export interface TaskContext {
 }
 
 export interface ScheduledTask {
-    name: string;
-    intervalMs: number;
-    run: (ctx: TaskContext) => void | Promise<void>;
-    runOnStart?: boolean;
+    readonly name: string;
+    readonly intervalMs: number;
+    readonly run: (ctx: TaskContext) => void | Promise<void>;
+    readonly runOnStart?: boolean;
+}
+
+interface RegisteredTask {
+    readonly name: string;
+    readonly intervalMs: number;
+    readonly run: ScheduledTask['run'];
+    readonly runOnStart: boolean | undefined;
 }
 
 interface TaskState {
-    task: ScheduledTask;
+    readonly task: RegisteredTask;
     timer?: NodeJS.Timeout | undefined;
     abortController?: AbortController | undefined;
     inFlight?: Promise<void> | undefined;
@@ -37,7 +45,14 @@ export class Scheduler implements Component {
         if (this.running) {
             throw new Error(`scheduler task '${task.name}' registered after start`);
         }
-        this.tasks.push({ task });
+        this.tasks.push({
+            task: {
+                name: task.name,
+                intervalMs: task.intervalMs,
+                run: task.run,
+                runOnStart: task.runOnStart,
+            },
+        });
     }
 
     async start(): Promise<void> {
@@ -55,7 +70,7 @@ export class Scheduler implements Component {
         }
     }
 
-    async stop(): Promise<void> {
+    async stop(ctx?: ShutdownContext): Promise<void> {
         if (!this.running) {
             return;
         }
@@ -67,7 +82,21 @@ export class Scheduler implements Component {
             }
             state.abortController?.abort();
         }
-        await Promise.all(this.tasks.map((state) => state.inFlight ?? Promise.resolve()));
+        // A task that ignores its abort signal must not block reverse-order teardown or the writer
+        // drain that follows this component. Await the in-flight runs only up to a short local settling
+        // cap so the shared grace period stays available for the writer drain and datastore close. A run
+        // that settles afterward keeps its rejection observer so it cannot crash late.
+        const inFlight = this.tasks
+            .map((state) => state.inFlight)
+            .filter((run): run is Promise<void> => run !== undefined);
+        await awaitOwnedWorkWithinShutdown({
+            tasks: inFlight,
+            signal: ctx?.signal,
+            settleCapMs: PRODUCER_SHUTDOWN_SETTLE_CAP_MS,
+            logger: this.logger,
+            module: 'scheduler',
+            message: 'scheduled task rejected after shutdown deadline',
+        });
     }
 
     private trigger(state: TaskState): void {
@@ -80,14 +109,15 @@ export class Scheduler implements Component {
         }
         const abortController = new AbortController();
         state.abortController = abortController;
-        const run = (async () => {
-            try {
-                await state.task.run({
+        const run = Promise.resolve()
+            .then(() =>
+                state.task.run({
                     task: state.task.name,
                     signal: abortController.signal,
                     logger: this.logger,
-                });
-            } catch (error) {
+                }),
+            )
+            .catch((error: unknown) => {
                 if (abortController.signal.aborted) {
                     this.logger.debug(
                         { module: 'scheduler', data: { task: state.task.name, errorTag: 'TaskCancelled' } },
@@ -99,13 +129,15 @@ export class Scheduler implements Component {
                     { module: 'scheduler', err: error, data: { task: state.task.name } },
                     'scheduled task failed',
                 );
-            } finally {
+            })
+            .finally(() => {
                 if (state.abortController === abortController) {
                     state.abortController = undefined;
                 }
-                state.inFlight = undefined;
-            }
-        })();
+                if (state.inFlight === run) {
+                    state.inFlight = undefined;
+                }
+            });
         state.inFlight = run;
     }
 }

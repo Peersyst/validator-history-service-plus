@@ -1,11 +1,33 @@
 import { describe, expect, it } from '@jest/globals';
-import { MockAgent } from 'undici';
+import { MockAgent, type Dispatcher } from 'undici';
 import { createCrawlFetcher, createCrawlFetcherHandle, type HttpGet } from '../../src/crawl/fetch-crawl.ts';
 
 const validBody = {
     server: { pubkey_node: 'nX', complete_ledgers: '1-2' },
     overlay: { active: [] },
 };
+
+function streamingDispatcher(args: { readonly chunks?: readonly Buffer[]; readonly error?: Error }): Dispatcher {
+    return {
+        dispatch(_options: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler) {
+            queueMicrotask(() => {
+                handler.onConnect?.(() => undefined);
+                handler.onHeaders?.(200, [], () => undefined, 'OK');
+                for (const chunk of args.chunks ?? []) {
+                    handler.onData?.(chunk);
+                }
+                if (args.error === undefined) {
+                    handler.onComplete?.([]);
+                } else {
+                    handler.onError?.(args.error);
+                }
+            });
+            return true;
+        },
+        close: async () => undefined,
+        destroy: async () => undefined,
+    } as unknown as Dispatcher;
+}
 
 describe('createCrawlFetcher', () => {
     it('uses the advertised port directly without guessing', async () => {
@@ -47,6 +69,19 @@ describe('createCrawlFetcher', () => {
         expect(calls).toEqual(['https://host:2459/crawl', 'https://host:51235/crawl']);
     });
 
+    it('surfaces the candidate port that answered', async () => {
+        const httpGet: HttpGet = async (url) => {
+            // 2459 refuses, so the answering port is the 51235 fallback.
+            if (url.includes(':2459')) {
+                throw new Error('refused');
+            }
+            return validBody;
+        };
+        const fetcher = createCrawlFetcher({ httpGet });
+        const res = await fetcher('host', undefined, new AbortController().signal);
+        expect(res).toMatchObject({ ok: true, peerPort: 51235 });
+    });
+
     it('falls through to the next default port when a 2xx body is not a usable crawl', async () => {
         // A 2459 response that parses to null (unusable crawl body) must not short-circuit the loop:
         // the fetcher keeps guessing and succeeds on 51235, in that order.
@@ -83,7 +118,7 @@ describe('createCrawlFetcher', () => {
     });
 
     it('reports a timeout when the per-request timeout fires and the caller signal stays clear', async () => {
-        // The GET never resolves on its own; it rejects only when the composite (timeout) signal fires.
+        // The GET never resolves on its own. It rejects only when the composite (timeout) signal fires.
         const httpGet: HttpGet = (_url, signal) =>
             new Promise((_resolve, reject) => {
                 signal.addEventListener('abort', () => reject(new Error('composite aborted')), { once: true });
@@ -96,7 +131,7 @@ describe('createCrawlFetcher', () => {
 });
 
 describe('createCrawlFetcherHandle default HTTP GET', () => {
-    // The default implementation reads over an undici dispatcher; a MockAgent stands in for the peer
+    // The default implementation reads over an undici dispatcher. A MockAgent stands in for the peer
     // so status and body-bound handling can be exercised without a real socket. Bounded-read behavior
     // itself is pinned in response-body.test.ts.
     it('fails the attempt instead of following a redirect response', async () => {
@@ -133,6 +168,19 @@ describe('createCrawlFetcherHandle default HTTP GET', () => {
         }
     });
 
+    it('fails the attempt when a bounded 2xx body is malformed JSON', async () => {
+        const mockAgent = new MockAgent();
+        mockAgent.disableNetConnect();
+        mockAgent.get('https://host:51235').intercept({ path: '/crawl', method: 'GET' }).reply(200, '{');
+        const handle = createCrawlFetcherHandle({ dispatcher: mockAgent });
+        try {
+            const res = await handle.fetchCrawl('host', 51235, new AbortController().signal);
+            expect(res).toEqual({ ok: false, reason: 'error' });
+        } finally {
+            await handle.close();
+        }
+    });
+
     it('fails the attempt when content-length exceeds the byte cap', async () => {
         const mockAgent = new MockAgent();
         mockAgent.disableNetConnect();
@@ -146,6 +194,34 @@ describe('createCrawlFetcherHandle default HTTP GET', () => {
         try {
             const res = await handle.fetchCrawl('host', 51235, new AbortController().signal);
             expect(res).toEqual({ ok: false, reason: 'error' });
+        } finally {
+            await handle.close();
+        }
+    });
+
+    it('fails the attempt when a chunked body exceeds the byte cap without content-length', async () => {
+        const handle = createCrawlFetcherHandle({
+            dispatcher: streamingDispatcher({ chunks: [Buffer.alloc(10 * 1024 * 1024 + 1)] }),
+        });
+        try {
+            await expect(handle.fetchCrawl('host', 51235, new AbortController().signal)).resolves.toEqual({
+                ok: false,
+                reason: 'error',
+            });
+        } finally {
+            await handle.close();
+        }
+    });
+
+    it('maps a response stream failure to a failed crawl attempt', async () => {
+        const handle = createCrawlFetcherHandle({
+            dispatcher: streamingDispatcher({ error: new Error('response stream failed') }),
+        });
+        try {
+            await expect(handle.fetchCrawl('host', 51235, new AbortController().signal)).resolves.toEqual({
+                ok: false,
+                reason: 'error',
+            });
         } finally {
             await handle.close();
         }

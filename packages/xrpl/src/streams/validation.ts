@@ -1,6 +1,8 @@
 import { Result, type ValidatorSigningPublicKey } from '@vhs-plus/domain';
-import { decode, encode } from 'ripple-binary-codec';
+import { decode } from 'ripple-binary-codec';
 import { validatorSigningKeyFromHex, verifySafely } from '../keys.ts';
+import { XrplReasonError } from '../reason-error.ts';
+import { signingDataHex } from '../signing-data.ts';
 import { readHexField, toStringArrayOrNull } from '../value-parsers.ts';
 import type { RawValidationMessage } from './types.ts';
 
@@ -14,15 +16,7 @@ const FULL_VALIDATION_FLAG = 0x00000001;
 
 export type ValidationVerifyReason = 'missing_signed_data' | 'undecodable' | 'signature_invalid' | 'field_mismatch';
 
-export class XrplValidationVerifyError extends Error {
-    readonly reason: ValidationVerifyReason;
-
-    constructor(reason: ValidationVerifyReason, message: string) {
-        super(message);
-        this.name = 'XrplValidationVerifyError';
-        this.reason = reason;
-    }
-}
+export class XrplValidationVerifyError extends XrplReasonError<ValidationVerifyReason> {}
 
 /**
  * The authenticated fields recovered from a signature-verified STValidation blob. The pipeline
@@ -86,7 +80,7 @@ export function verifyValidationSignature(
         return Result.err(new XrplValidationVerifyError('undecodable', 'validation blob is missing required fields'));
     }
 
-    const signingPayloadHex = validationSigningDataHex(decoded);
+    const signingPayloadHex = signingDataHex(decoded, VALIDATION_SIGNING_PREFIX_HEX, ['Signature']);
     if (signingPayloadHex === null) {
         return Result.err(new XrplValidationVerifyError('undecodable', 'failed to re-encode validation signing data'));
     }
@@ -117,7 +111,7 @@ export function verifyValidationSignature(
         ledgerHash,
         full,
         signingTime: readUInt32Field(decoded, 'SigningTime'),
-        // STValidation carries the amendment vote set as an optional STVector256; the codec renders each
+        // STValidation carries the amendment vote set as an optional STVector256. The codec renders each
         // entry as a 64-char upper-hex hash. rippled omits the whole field when the vote set is empty, so
         // an absent field decodes to null. A malformed decode (non-array, or non-string entries) is treated
         // as absent rather than throwing, matching the boundary-tolerant style of the other field readers.
@@ -126,17 +120,7 @@ export function verifyValidationSignature(
     });
 }
 
-function validationSigningDataHex(decoded: Record<string, unknown>): string | null {
-    const unsigned = { ...decoded };
-    delete unsigned.Signature;
-    try {
-        return `${VALIDATION_SIGNING_PREFIX_HEX}${encode(unsigned)}`;
-    } catch {
-        return null;
-    }
-}
-
-// STValidation carries ServerVersion as an optional UInt64; the codec renders it as a 1..16 char
+// STValidation carries ServerVersion as an optional UInt64. The codec renders it as a 1..16 char
 // upper-hex string. rippled omits the whole field when the validator signs no version, so an absent
 // field is reported as null. A malformed value (non-string, or not 1..16 hex chars) is treated as
 // absent rather than throwing, matching the boundary-tolerant style of the other field readers. The

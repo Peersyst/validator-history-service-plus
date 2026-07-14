@@ -1,70 +1,72 @@
-import { ledgerHashToString, ledgerIndexToNumber, type LedgerClose } from '@vhs-plus/domain';
+import { ledgerHashToString, ledgerIndexToNumber, type CorroboratedLedgerBranch } from '@vhs-plus/domain';
 import { sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { ledger } from '../schema/index.ts';
+import { ledgerBranch } from '../schema/index.ts';
 
 // Row and operation types
 //
-export type LedgerInsert = typeof ledger.$inferInsert;
+/** Insert shape for the physical corroborated ledger branch table. */
+export type LedgerBranchInsert = typeof ledgerBranch.$inferInsert;
 
 // Persistence projections
 //
-/** Persistence projection: a domain ledger close to its `ledger` insert row. */
-export function toLedgerRow(c: LedgerClose): LedgerInsert {
+/** Persistence projection from a corroborated branch to its immutable branch-history row. */
+export function toLedgerBranchRow(branch: CorroboratedLedgerBranch): LedgerBranchInsert {
     return {
-        ledgerIndex: ledgerIndexToNumber(c.ledgerIndex),
-        ledgerHash: ledgerHashToString(c.ledgerHash),
-        closeTime: c.closeTime,
-        txnCount: c.txnCount,
+        ledgerIndex: ledgerIndexToNumber(branch.ledgerIndex),
+        ledgerHash: ledgerHashToString(branch.ledgerHash),
+        closeTime: branch.closeTime,
+        txnCount: branch.txnCount,
+        firstCorroboratedAt: branch.firstCorroboratedAt,
     };
-}
-
-// Primitive writes
-//
-export async function insertLedgers(db: Db, rows: LedgerInsert[]): Promise<void> {
-    const deduped = mergeLedgers(rows);
-    if (deduped.length === 0) return;
-    await db
-        .insert(ledger)
-        .values(deduped)
-        // Persisted-row half of the fork rule (mergeLedgers is the in-batch half): re-OR
-        // fork_detected and flag a hash mismatch against the already-stored row.
-        .onConflictDoUpdate({
-            target: ledger.ledgerIndex,
-            set: {
-                forkDetected: sql`${ledger.forkDetected} or excluded.fork_detected or ${ledger.ledgerHash} is distinct from excluded.ledger_hash`,
-            },
-        });
 }
 
 // Write workflows and state transitions
 //
-export async function recordLedgerCloses(db: Db, closes: readonly LedgerClose[]): Promise<void> {
-    await insertLedgers(db, closes.map(toLedgerRow));
+/**
+ * Retain each independently corroborated ledger branch once. Branch metadata is immutable after the
+ * first insert, while replay may move `first_corroborated_at` earlier when older evidence arrives later.
+ */
+export async function recordCorroboratedLedgerBranches(
+    db: Db,
+    branches: readonly CorroboratedLedgerBranch[],
+): Promise<void> {
+    const projected = branches.map(toLedgerBranchRow);
+    const rows = mergeLedgerBranches(projected);
+    if (rows.length === 0) return;
+    await db
+        .insert(ledgerBranch)
+        .values(rows)
+        .onConflictDoUpdate({
+            target: [ledgerBranch.ledgerIndex, ledgerBranch.ledgerHash],
+            set: {
+                firstCorroboratedAt: sql`least(${ledgerBranch.firstCorroboratedAt}, excluded.first_corroborated_at)`,
+            },
+        });
 }
 
 // Private row builders and merge rules
 //
-// In-batch half of the fork rule (the onConflictDoUpdate in insertLedgers is the persisted-row half).
-// TS is the source of truth: a fork is the same ledger_index with a different ledger_hash. In-batch
-// fold and persisted-row merge are two scopes of one rule. The rule must remain a commutative,
-// idempotent fold so two-stage application is order-independent. The generated SQL migration is not
-// hand-edited. Pinned by the "in-batch conflicting hash" and "preserves the first canonical hash"
-// repository tests.
-function mergeLedgers(rows: LedgerInsert[]): LedgerInsert[] {
-    const merged = new Map<number, LedgerInsert>();
+function ledgerBranchKey(ledgerIndex: number, ledgerHash: string): string {
+    return `${ledgerIndex}\0${ledgerHash}`;
+}
+
+function mergeLedgerBranches(rows: readonly LedgerBranchInsert[]): LedgerBranchInsert[] {
+    const merged = new Map<string, LedgerBranchInsert>();
     for (const row of rows) {
-        const existing = merged.get(row.ledgerIndex);
+        const key = ledgerBranchKey(row.ledgerIndex, row.ledgerHash);
+        const existing = merged.get(key);
         if (existing === undefined) {
-            merged.set(row.ledgerIndex, { ...row });
+            merged.set(key, row);
             continue;
         }
-        if (existing.ledgerHash !== row.ledgerHash) {
-            existing.forkDetected = true;
-        }
-        if (row.forkDetected === true) {
-            existing.forkDetected = true;
-        }
+        merged.set(key, {
+            ...existing,
+            firstCorroboratedAt:
+                row.firstCorroboratedAt < existing.firstCorroboratedAt
+                    ? row.firstCorroboratedAt
+                    : existing.firstCorroboratedAt,
+        });
     }
     return Array.from(merged.values());
 }

@@ -26,9 +26,10 @@ function reencode(dataHex: string, mutate: (fields: Record<string, unknown>) => 
 
 // Build a real ed25519-signed validation (the captured fixtures are all secp256k1) with a matching
 // JSON envelope, exercising the second key algorithm end to end.
-function ed25519Validation(
-    opts: { readonly amendments?: readonly string[]; readonly serverVersion?: string } = {},
-): { readonly envelope: Record<string, unknown>; readonly signingKey: string } {
+function ed25519Validation(opts: { readonly amendments?: readonly string[]; readonly serverVersion?: string } = {}): {
+    readonly envelope: Record<string, unknown>;
+    readonly signingKey: string;
+} {
     const keypair = deriveKeypair(generateSeed({ algorithm: 'ed25519' }));
     const ledgerHash = 'A'.repeat(64);
     const signingFields: Record<string, unknown> = {
@@ -90,7 +91,7 @@ describe('verifyValidationSignature', () => {
         if (Result.isError(verified)) {
             throw verified.error;
         }
-        // The codec renders the UInt64 as upper-hex; the reader canonicalizes it back to decimal text.
+        // The codec renders the UInt64 as upper-hex. The reader canonicalizes it back to decimal text.
         expect(verified.value.serverVersion).toBe('1745990418282389504');
     });
 

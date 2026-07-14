@@ -71,14 +71,22 @@ describe('validator public key parsers', () => {
         expectInvalidValidatorPublicKey(parseValidatorMasterPublicKey, 123, 'not_string');
         expectInvalidValidatorPublicKey(parseValidatorMasterPublicKey, 'not-a-key', 'undecodable');
         expectInvalidValidatorPublicKey(parseValidatorMasterPublicKey, invalidPrefixKey, 'invalid_key_prefix');
-        expectInvalidValidatorPublicKey(parseValidatorMasterPublicKey, 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh', 'undecodable');
+        expectInvalidValidatorPublicKey(
+            parseValidatorMasterPublicKey,
+            'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh',
+            'undecodable',
+        );
     });
 
     it('rejects invalid validator signing keys with stable reasons', () => {
         expectInvalidValidatorPublicKey(parseValidatorSigningPublicKey, 123, 'not_string');
         expectInvalidValidatorPublicKey(parseValidatorSigningPublicKey, 'not-a-key', 'undecodable');
         expectInvalidValidatorPublicKey(parseValidatorSigningPublicKey, invalidPrefixKey, 'invalid_key_prefix');
-        expectInvalidValidatorPublicKey(parseValidatorSigningPublicKey, 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh', 'undecodable');
+        expectInvalidValidatorPublicKey(
+            parseValidatorSigningPublicKey,
+            'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh',
+            'undecodable',
+        );
     });
 
     it('keeps validator and node key brands apart at compile time', () => {

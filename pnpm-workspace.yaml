@@ -7,3 +7,5 @@ allowBuilds:
     protobufjs: false
     ssh2: false
     unrs-resolver: true
+
+injectWorkspacePackages: true

@@ -10,17 +10,24 @@ import { crawl, type CrawlData, type CrawlFetcher, type CrawlSeed, type Normaliz
 import type { Logger } from '../../runtime/logger.ts';
 import type { TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
+import type { NodeAdmission } from './node-admission.ts';
 import type { CrawlStore } from './store.ts';
 
 export type SuccessfulCrawlHandler = (data: CrawlData) => void | Promise<void>;
 
+/**
+ * Dependencies for one crawl execution. Composition supplies the configured expected network ID. A null value
+ * disables the chain comparison.
+ */
 export interface RunCrawlDeps {
     readonly writer: FactWriter;
     readonly store: CrawlStore;
+    readonly nodeAdmission: NodeAdmission;
     readonly fetchCrawl: CrawlFetcher;
     readonly seeds: readonly CrawlSeed[];
     readonly concurrency: number;
     readonly ledgerRangeThreshold: number;
+    readonly expectedNetworkId: number | null;
     readonly logger: Logger;
     readonly normalizeKey: NormalizeKey;
     readonly now: () => Date;
@@ -88,16 +95,31 @@ export async function runCrawl(deps: RunCrawlDeps, ctx: TaskContext): Promise<vo
 
 async function runCrawlWork(deps: RunCrawlDeps, ctx: TaskContext, crawlId: CrawlRunId): Promise<CrawlData> {
     try {
-        const data = await crawl(deps.seeds, {
+        const walked = await crawl(deps.seeds, {
             fetchCrawl: deps.fetchCrawl,
             normalizeKey: deps.normalizeKey,
             now: deps.now,
             signal: ctx.signal,
             concurrency: deps.concurrency,
             ledgerRangeThreshold: deps.ledgerRangeThreshold,
+            expectedNetworkId: deps.expectedNetworkId,
         });
 
-        const recorded = await deps.store.recordNodeObservations(data.observations);
+        // Admission-filter listed-only keys before anything downstream (persistence and the
+        // stream-candidate snapshot) can anchor a one-shot identity or the observer's own probe key.
+        const { data, deferredKeys, droppedOwnKeys } = await deps.nodeAdmission.filterCrawlData(walked);
+        if (deferredKeys > 0 || droppedOwnKeys > 0) {
+            deps.logger.debug(
+                { module: 'crawler', data: { crawlId, deferredKeys, droppedOwnKeys } },
+                'deferred unconfirmed listed keys',
+            );
+        }
+
+        const recorded = await deps.store.recordNodeObservations(
+            data.observations,
+            data.directEndpoints,
+            data.peerListings,
+        );
         if (Result.isError(recorded)) {
             throw recorded.error;
         }

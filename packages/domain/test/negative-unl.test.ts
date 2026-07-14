@@ -36,7 +36,10 @@ function snapshot(
 }
 
 function open(validatorMasterKey: string, disabledFromIndex: number): NegativeUnlOpenInterval {
-    return { validatorMasterKey, disabledFromIndex };
+    return {
+        validatorMasterKey: validatorMasterKey as ValidatorMasterPublicKey,
+        disabledFromIndex: disabledFromIndex as LedgerIndex,
+    };
 }
 
 function applyDecision(
@@ -161,12 +164,7 @@ describe('decideNegativeUnlTransitions', () => {
 
     it('handles a mixed batch with closing, opening, no-op, gap re-entry, and conflict validators', () => {
         const d = decideNegativeUnlTransitions(
-            snapshot([
-                entry(validatorB, 210),
-                entry(validatorC, 300),
-                entry(validatorD, 450),
-                entry(validatorE, 480),
-            ]),
+            snapshot([entry(validatorB, 210), entry(validatorC, 300), entry(validatorD, 450), entry(validatorE, 480)]),
             [open('VA', 100), open('VC', 300), open('VD', 400), open('VE', 500)],
         );
         expect(d).toEqual({

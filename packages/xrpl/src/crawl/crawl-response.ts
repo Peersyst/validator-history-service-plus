@@ -1,11 +1,18 @@
-import { asRecord, toPortOrNull, toStringOrNull } from '../value-parsers.ts';
-import type { CrawlPeer, CrawlServer, RawCrawl } from './types.ts';
+import {
+    asRecord,
+    toNonNegativeSafeIntegerNumberOrNull,
+    toPortOrNull,
+    toStringArrayOrNull,
+    toStringOrNull,
+} from '../value-parsers.ts';
+import type { CrawlPeer, CrawlServer, RawCrawl, StreamEndpointAdvertisement } from './types.ts';
 import { normalizeVersion } from './version.ts';
 
 /**
  * Parse the `server` block of a `/crawl` body into this observer's own node facts. Returns null when
  * `pubkey_node` is absent or not a string, which the caller treats as "no usable crawl". The build
  * version is stripped of its software-name prefix (rippled-/xrpld-) onto the bare version number.
+ * Network ID and directly advertised WebSocket ports are parsed without affecting crawl usability.
  */
 export function parseCrawlServer(server: Record<string, unknown>): CrawlServer | null {
     const publicKey = toStringOrNull(server.pubkey_node);
@@ -17,7 +24,48 @@ export function parseCrawlServer(server: Record<string, unknown>): CrawlServer |
         completeLedgers: toStringOrNull(server.complete_ledgers),
         serverState: toStringOrNull(server.server_state),
         version: normalizeVersion(toStringOrNull(server.build_version)),
+        networkId: toNonNegativeSafeIntegerNumberOrNull(server.network_id),
+        advertisedEndpoints: parseStreamEndpointAdvertisements(server.ports),
     };
+}
+
+function parseStreamEndpointAdvertisements(value: unknown): readonly StreamEndpointAdvertisement[] {
+    if (!Array.isArray(value)) {
+        return [];
+    }
+
+    const advertisements = new Map<string, StreamEndpointAdvertisement>();
+    for (const entry of value) {
+        const descriptor = asRecord(entry);
+        if (descriptor === null) {
+            continue;
+        }
+        const port = toPortOrNull(descriptor.port);
+        const protocols = toStringArrayOrNull(descriptor.protocol);
+        if (port === null || protocols === null) {
+            continue;
+        }
+        for (const protocol of protocols) {
+            const scheme = streamScheme(protocol);
+            if (scheme !== null) {
+                advertisements.set(`${scheme}:${port}`, { scheme, port });
+            }
+        }
+    }
+    return [...advertisements.values()];
+}
+
+function streamScheme(protocol: string): StreamEndpointAdvertisement['scheme'] | null {
+    switch (protocol) {
+        case 'ws':
+        case 'ws2':
+            return 'ws';
+        case 'wss':
+        case 'wss2':
+            return 'wss';
+        default:
+            return null;
+    }
 }
 
 /**

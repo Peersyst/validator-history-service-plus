@@ -1,8 +1,13 @@
 import { Result, type UnlSnapshotObservation } from '@vhs-plus/domain';
-import { IdentityIngestionEventReason, makeIdentityIngestionRejectedEvent } from '@vhs-plus/facts';
+import {
+    IdentityIngestionEventReason,
+    makeIdentityIngestionRejectedEvent,
+    makeUnlRefreshSucceededEvent,
+} from '@vhs-plus/facts';
 import { fetchAndParseValidatorList, type ParsedUnlSnapshot, type ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
+import { httpUrlLogOrigin } from '../../runtime/url-log.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import type { ManifestCacheSink } from '../identity/accepted-manifest.ts';
 import type { UnlStore, UnlStoreError } from './store.ts';
@@ -12,6 +17,7 @@ export type UnlFetchError = Error & { readonly reason: string };
 export interface FetchUnlSnapshotsOptions extends ValidatorListPublisherConfig {
     readonly timeoutMs: number;
     readonly acceptedAt: Date;
+    readonly signal: AbortSignal;
 }
 
 export type FetchUnlSnapshots = (
@@ -31,6 +37,8 @@ export interface UnlTaskDeps {
     readonly fetchUnlSnapshots?: FetchUnlSnapshots;
 }
 
+type SnapshotWriteOutcome = 'recorded' | 'rejected' | 'aborted';
+
 export function createUnlTask(opts: UnlTaskDeps): ScheduledTask {
     return {
         name: 'unl-refresh',
@@ -45,18 +53,44 @@ async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void>
         return;
     }
     const fetchUnlSnapshots = opts.fetchUnlSnapshots ?? fetchAndParseValidatorList;
-    const workers = opts.publishers.map((publisher) => async () => {
+    const failures: unknown[] = [];
+    const workers = opts.publishers.map(
+        (publisher) => () => refreshPublisher(opts, ctx, publisher, fetchUnlSnapshots, failures),
+    );
+    await runLimited(workers, opts.concurrency);
+    if (failures.length > 0) {
+        throw new AggregateError(failures, 'unl refresh branches failed');
+    }
+}
+
+async function refreshPublisher(
+    opts: UnlTaskDeps,
+    ctx: TaskContext,
+    publisher: ValidatorListPublisherConfig,
+    fetchUnlSnapshots: FetchUnlSnapshots,
+    failures: unknown[],
+): Promise<void> {
+    const publisherLogId = publisher.name ?? httpUrlLogOrigin(publisher.uri);
+    try {
         if (ctx.signal.aborted) {
             return;
         }
         const acceptedAt = opts.now();
-        const parsed = await fetchUnlSnapshots({ ...publisher, timeoutMs: opts.timeoutMs, acceptedAt });
+        const parsed = await fetchUnlSnapshots({
+            ...publisher,
+            timeoutMs: opts.timeoutMs,
+            acceptedAt,
+            signal: ctx.signal,
+        });
+        if (ctx.signal.aborted) {
+            return;
+        }
         if (Result.isError(parsed)) {
             opts.logger.warn(
                 {
                     module: 'unl',
                     err: parsed.error,
-                    data: { publisher: publisher.uri, reason: parsed.error.reason },
+                    data: { publisher: publisherLogId, reason: parsed.error.reason },
                 },
                 'unl fetch failed',
             );
@@ -69,14 +103,20 @@ async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void>
             );
             return;
         }
+        let recordedSnapshots = 0;
+        let acceptedEntryCount = 0;
+        let storeRejected = false;
         for (const { snapshot, expired } of parsed.value) {
+            if (ctx.signal.aborted) {
+                return;
+            }
             if (expired) {
                 // An expired list is stale evidence, so it is a rejected fetch, not a flagged write: emit
                 // the rejection event and skip both the store write and cache warming for this blob. Other
                 // publishers, and fresh blobs in the same list, are unaffected.
                 const reason = IdentityIngestionEventReason.unlExpiredWhenFetched;
                 opts.logger.warn(
-                    { module: 'unl', data: { publisher: publisher.uri, reason } },
+                    { module: 'unl', data: { publisher: publisherLogId, reason } },
                     'unl snapshot expired when fetched',
                 );
                 opts.writer.enqueue(
@@ -84,44 +124,84 @@ async function runUnlRefresh(opts: UnlTaskDeps, ctx: TaskContext): Promise<void>
                 );
                 continue;
             }
-            await writeSnapshot(opts, snapshot, publisher.uri, acceptedAt);
+            const outcome = await writeSnapshot(opts, snapshot, publisher.uri, publisherLogId, acceptedAt, ctx.signal);
+            if (outcome === 'aborted') {
+                return;
+            }
+            if (outcome === 'rejected') {
+                storeRejected = true;
+                continue;
+            }
+            recordedSnapshots++;
+            acceptedEntryCount += snapshot.entries.length;
         }
-    });
-    await runLimited(workers, opts.concurrency);
+        if (ctx.signal.aborted || storeRejected) {
+            return;
+        }
+        if (parsed.value.length > 0 && recordedSnapshots === 0) {
+            return;
+        }
+        opts.writer.enqueue(
+            makeUnlRefreshSucceededEvent({
+                observedAt: acceptedAt,
+                subject: publisher.uri,
+                count: acceptedEntryCount,
+            }),
+        );
+    } catch (error) {
+        if (ctx.signal.aborted) {
+            return;
+        }
+        failures.push(error);
+        opts.logger.error(
+            { module: 'unl', err: error, data: { publisher: publisherLogId } },
+            'unl publisher processing failed unexpectedly',
+        );
+    }
 }
 
 async function writeSnapshot(
     opts: UnlTaskDeps,
     snapshot: UnlSnapshotObservation,
     subject: string,
+    publisherName: string,
     observedAt: Date,
-): Promise<void> {
+    signal: AbortSignal,
+): Promise<SnapshotWriteOutcome> {
+    if (signal.aborted) {
+        return 'aborted';
+    }
     const written = await opts.store.recordPublisherUnlSnapshot(snapshot);
+    if (signal.aborted) {
+        return 'aborted';
+    }
     if (Result.isError(written)) {
         const reason = storeFailureReason(written.error);
         opts.logger.error(
-            { module: 'unl', err: written.error, data: { publisher: subject, reason } },
+            { module: 'unl', err: written.error, data: { publisher: publisherName, reason } },
             'unl snapshot store failed',
         );
         opts.writer.enqueue(makeIdentityIngestionRejectedEvent({ observedAt, subject, reason }));
-        return;
+        return 'rejected';
     }
     opts.logger.info(
         {
             module: 'unl',
-            data: { publisher: subject, snapshotSequence: snapshot.listSequence, entryCount: snapshot.entries.length },
+            data: {
+                publisher: publisherName,
+                snapshotSequence: snapshot.listSequence,
+                entryCount: snapshot.entries.length,
+            },
         },
         'unl snapshot recorded',
     );
-    // Accept-then-warm, transactional flavor: the cache warms only after the snapshot write above
-    // returned ok, and the early return on error skips it. Same invariant as enqueueFactThenWarmCache
-    // in workers/identity/accepted-manifest.ts, which owns it for the queued-fact paths.
-    for (const entry of snapshot.entries) {
-        if (entry.manifest === null) {
-            continue;
-        }
-        opts.signingKeys.applyManifest({ ...entry.manifest, observedAt: snapshot.acceptedAt });
+    // Accept-then-warm, transactional flavor: Postgres returns only embedded manifests it accepted
+    // or confirmed as exact replays. Rejected evidence can still leave membership persisted, but it
+    // never reaches identity attribution.
+    for (const manifest of written.value) {
+        opts.signingKeys.applyManifest(manifest);
     }
+    return 'recorded';
 }
 
 async function runLimited(tasks: readonly (() => Promise<void>)[], concurrency: number): Promise<void> {
@@ -139,11 +219,10 @@ async function runLimited(tasks: readonly (() => Promise<void>)[], concurrency: 
 }
 
 function storeFailureReason(error: UnlStoreError): string {
-    // Both tags are permanent divergent-evidence conflicts for one publisher sequence; they must
+    // Both tags are permanent divergent-evidence conflicts for one publisher sequence. They must
     // not be reported as the transient unlStoreFailed, which reads as a retryable DB failure.
     if (error._tag === 'UnlSequenceConflict' || error._tag === 'PublisherManifestConflict') {
         return IdentityIngestionEventReason.unlSequenceConflict;
     }
     return IdentityIngestionEventReason.unlStoreFailed;
 }
-

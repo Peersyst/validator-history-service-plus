@@ -6,15 +6,17 @@ import {
     type PublisherMasterPublicKey,
     type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
-import { asRecord, toNonEmptyStringOrNull } from './value-parsers.ts';
-import { composeAbortSignal, defaultRequester, fetchBoundedBody, type HttpRequester } from './response-body.ts';
+import { asRecord, parseJsonRecord, toNonEmptyStringOrNull } from './value-parsers.ts';
+import {
+    composeAbortSignal,
+    defaultRequester,
+    validateAndReadBoundedResponseBody,
+    type HttpRequester,
+} from './response-body.ts';
 import { rippleTimeToDate } from './time.ts';
 import { validatorMasterKeyFromHex, verifySafely } from './keys.ts';
-import {
-    decodeValidatorManifest,
-    decodeVerifiedPublisherManifest,
-    type ManifestDecodeReason,
-} from './manifest.ts';
+import { decodeValidatorManifest, decodeVerifiedPublisherManifest, type ManifestDecodeReason } from './manifest.ts';
+import { XrplReasonError } from './reason-error.ts';
 
 export type ValidatorListParseReason =
     | 'unl_fetch_failed'
@@ -26,15 +28,7 @@ export type ValidatorListParseReason =
     | 'manifest_master_mismatch'
     | ManifestDecodeReason;
 
-export class ValidatorListError extends Error {
-    readonly reason: ValidatorListParseReason;
-
-    constructor(reason: ValidatorListParseReason, message: string) {
-        super(message);
-        this.name = 'ValidatorListError';
-        this.reason = reason;
-    }
-}
+export class ValidatorListError extends XrplReasonError<ValidatorListParseReason> {}
 
 export interface ValidatorListPublisherConfig {
     readonly name: string | null;
@@ -57,7 +51,6 @@ export interface FetchValidatorListOptions extends ValidatorListPublisherConfig 
     readonly timeoutMs: number;
     readonly maxBytes?: number;
     readonly acceptedAt: Date;
-    // Optional caller signal (observer shutdown) composed with the per-fetch timeout.
     readonly signal?: AbortSignal;
 }
 
@@ -71,7 +64,7 @@ export async function fetchAndParseValidatorList(
     try {
         const signal = composeAbortSignal(opts.timeoutMs, opts.signal);
         const response = await requester(opts.uri, { method: 'GET', signal });
-        const body = await fetchBoundedBody(response, opts.maxBytes ?? DEFAULT_MAX_BYTES);
+        const body = await validateAndReadBoundedResponseBody(response, opts.maxBytes ?? DEFAULT_MAX_BYTES);
         if (body.kind === 'http_error') {
             return Result.err(new ValidatorListError('unl_fetch_failed', `HTTP ${body.statusCode}`));
         }
@@ -241,7 +234,6 @@ function parseSignedBlob(opts: {
         effectiveTime = rippleTimeToDate(decodedBlob.value.effective);
     }
     const expirationTime = rippleTimeToDate(decodedBlob.value.expiration);
-    // Structural check: a list whose window is inverted is malformed and rejected outright.
     if (effectiveTime !== null && expirationTime <= effectiveTime) {
         return Result.err(
             new ValidatorListError('unl_json_invalid', 'validator-list expiration must be after effective'),
@@ -250,45 +242,9 @@ function parseSignedBlob(opts: {
     // Freshness outcome (not an error): compared against the observer-supplied clock so the caller can
     // reject an already-expired list rather than persist stale membership.
     const expired = expirationTime.getTime() <= opts.args.acceptedAt.getTime();
-    if (!Array.isArray(decodedBlob.value.validators)) {
-        return Result.err(new ValidatorListError('unl_json_invalid', 'validator-list validators must be an array'));
-    }
-
-    const entries = [];
-    for (const validatorEntry of decodedBlob.value.validators) {
-        const record = asRecord(validatorEntry);
-        if (record === null) {
-            return Result.err(new ValidatorListError('unl_json_invalid', 'validator entry must be an object'));
-        }
-        const validationPublicKey = toNonEmptyStringOrNull(record.validation_public_key);
-        if (validationPublicKey === null) {
-            return Result.err(new ValidatorListError('unl_json_invalid', 'validator entry requires a public key'));
-        }
-        const masterKey = validatorMasterKeyFromHex(validationPublicKey);
-        if (Result.isError(masterKey)) {
-            return Result.err(new ValidatorListError(masterKey.error.reason, masterKey.error.message));
-        }
-        // The entry manifest is optional on the wire (rippled requires only validation_public_key).
-        // When present it must decode, verify its own signatures, and match the entry's master key.
-        const manifest = toNonEmptyStringOrNull(record.manifest);
-        if (manifest === null) {
-            entries.push({ validatorMasterKey: masterKey.value, validatorManifestSeq: null, manifest: null });
-            continue;
-        }
-        const decodedManifest = decodeValidatorManifest(manifest, { verifySignatures: true });
-        if (Result.isError(decodedManifest)) {
-            return Result.err(new ValidatorListError(decodedManifest.error.reason, decodedManifest.error.message));
-        }
-        if (decodedManifest.value.masterKey !== masterKey.value) {
-            return Result.err(
-                new ValidatorListError('manifest_master_mismatch', 'validator manifest PublicKey does not match entry'),
-            );
-        }
-        entries.push({
-            validatorMasterKey: masterKey.value,
-            validatorManifestSeq: decodedManifest.value.seq,
-            manifest: decodedManifest.value,
-        });
+    const entries = parseValidatorEntries(decodedBlob.value.validators);
+    if (Result.isError(entries)) {
+        return Result.err(entries.error);
     }
 
     return Result.ok({
@@ -305,21 +261,63 @@ function parseSignedBlob(opts: {
             blobSha256: createHash('sha256').update(blobBytes).digest('hex').toUpperCase(),
             signature: signatureHex,
             publisherManifest: publisherManifest.value,
-            entries,
+            entries: entries.value,
         },
         expired,
     });
 }
 
-function parseJsonObject(json: string): Result<Record<string, unknown>, ValidatorListError> {
-    try {
-        const parsed: unknown = JSON.parse(json);
-        const record = asRecord(parsed);
+function parseValidatorEntries(validators: unknown): Result<UnlSnapshotObservation['entries'], ValidatorListError> {
+    if (!Array.isArray(validators)) {
+        return Result.err(new ValidatorListError('unl_json_invalid', 'validator-list validators must be an array'));
+    }
+
+    const entries: Array<UnlSnapshotObservation['entries'][number]> = [];
+    for (const validatorEntry of validators) {
+        const record = asRecord(validatorEntry);
         if (record === null) {
-            return Result.err(new ValidatorListError('unl_json_invalid', 'JSON value must be an object'));
+            return Result.err(new ValidatorListError('unl_json_invalid', 'validator entry must be an object'));
         }
-        return Result.ok(record);
-    } catch (cause: unknown) {
-        return Result.err(new ValidatorListError('unl_json_invalid', String(cause)));
+        const validationPublicKey = toNonEmptyStringOrNull(record.validation_public_key);
+        if (validationPublicKey === null) {
+            return Result.err(new ValidatorListError('unl_json_invalid', 'validator entry requires a public key'));
+        }
+        const masterKey = validatorMasterKeyFromHex(validationPublicKey);
+        if (Result.isError(masterKey)) {
+            return Result.err(new ValidatorListError(masterKey.error.reason, masterKey.error.message));
+        }
+        // The entry manifest is optional on the wire (rippled requires only validation_public_key).
+        // When present it must decode, verify its own signatures, and match the entry's master key.
+        const manifest = toNonEmptyStringOrNull(record.manifest);
+        if (manifest === null) {
+            entries.push({ validatorMasterKey: masterKey.value, manifest: null });
+            continue;
+        }
+        const decodedManifest = decodeValidatorManifest(manifest);
+        if (Result.isError(decodedManifest)) {
+            return Result.err(new ValidatorListError(decodedManifest.error.reason, decodedManifest.error.message));
+        }
+        if (decodedManifest.value.masterKey !== masterKey.value) {
+            return Result.err(
+                new ValidatorListError('manifest_master_mismatch', 'validator manifest PublicKey does not match entry'),
+            );
+        }
+        entries.push({
+            validatorMasterKey: masterKey.value,
+            manifest: decodedManifest.value,
+        });
+    }
+    return Result.ok(entries);
+}
+
+function parseJsonObject(json: string): Result<Record<string, unknown>, ValidatorListError> {
+    const parsed = parseJsonRecord(json);
+    switch (parsed.kind) {
+        case 'ok':
+            return Result.ok(parsed.record);
+        case 'invalid_json':
+            return Result.err(new ValidatorListError('unl_json_invalid', String(parsed.cause)));
+        case 'non_object':
+            return Result.err(new ValidatorListError('unl_json_invalid', 'JSON value must be an object'));
     }
 }

@@ -1,13 +1,18 @@
-import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from '@jest/globals';
-import { Result, ledgerIndexToNumber } from '@vhs-plus/domain';
+import { Result, ledgerIndexToNumber, parseLedgerIndex, type LedgerIndex } from '@vhs-plus/domain';
 import { validatorMasterKeyFromHex } from '../src/keys.ts';
 import { fetchNegativeUnlRpc, NEGATIVE_UNL_KEYLET_INDEX } from '../src/rpc/negative-unl.ts';
-import type { BoundedHttpResponse, HttpRequester, HttpResponseBody } from '../src/response-body.ts';
+import type { BoundedHttpResponse } from '../src/response-body.ts';
 import { asRecord } from '../src/value-parsers.ts';
+import {
+    jsonHttpResponse as responseFor,
+    rawHttpResponse,
+    requesterRouting,
+    type HttpRoute as Route,
+} from './support/http.ts';
 
 // Fixture provenance: ledger-validated.json was captured 2026-07-07 with curl against
 // https://s1.ripple.com:51234, method ledger, ledger_index validated, transactions false,
@@ -31,93 +36,10 @@ const negativeUnlEntry = JSON.parse(readFileSync(join(here, 'fixtures/negative-u
     unknown
 >;
 
-interface RecordedCall {
-    readonly url: string;
-    readonly body: Record<string, unknown>;
-    readonly signal: AbortSignal;
-}
-
-type Route = BoundedHttpResponse | ((body: Record<string, unknown>) => BoundedHttpResponse);
-
 interface FailureCase {
     readonly name: string;
     readonly ledgerResponse?: () => BoundedHttpResponse;
     readonly ledgerEntryResponse?: () => BoundedHttpResponse;
-}
-
-// Minimal stand-in for an undici response body, matching the manifest RPC test style.
-class FakeBody extends EventEmitter {
-    dumpCalls = 0;
-    private emitted = false;
-    private paused = true;
-
-    constructor(private readonly chunk: Buffer | null) {
-        super();
-    }
-
-    resume(): this {
-        this.paused = false;
-        void this.pump();
-        return this;
-    }
-
-    pause(): this {
-        this.paused = true;
-        return this;
-    }
-
-    async dump(): Promise<void> {
-        this.dumpCalls += 1;
-    }
-
-    private async pump(): Promise<void> {
-        if (this.emitted || this.paused) {
-            return;
-        }
-        this.emitted = true;
-        if (this.chunk !== null) {
-            this.emit('data', this.chunk);
-            await Promise.resolve();
-        }
-        this.emit('end');
-    }
-}
-
-function responseFor(args: {
-    readonly body: unknown;
-    readonly statusCode?: number;
-    readonly contentLength?: string;
-}): BoundedHttpResponse {
-    return rawResponse(Buffer.from(JSON.stringify(args.body), 'utf8'), args.statusCode, args.contentLength);
-}
-
-function rawResponse(body: string | Buffer, statusCode = 200, contentLength?: string): BoundedHttpResponse {
-    const chunk = typeof body === 'string' ? Buffer.from(body, 'utf8') : body;
-    return {
-        statusCode,
-        headers: contentLength === undefined ? {} : { 'content-length': contentLength },
-        body: new FakeBody(chunk) as unknown as HttpResponseBody,
-    };
-}
-
-function requesterRouting(routes: Readonly<Record<string, Route>>): {
-    readonly requester: HttpRequester;
-    readonly calls: RecordedCall[];
-} {
-    const calls: RecordedCall[] = [];
-    const requester: HttpRequester = async (url, options) => {
-        const parsed = asRecord(JSON.parse(options.body ?? '{}'));
-        if (parsed === null || typeof parsed.method !== 'string') {
-            throw new Error('request body must carry a method');
-        }
-        calls.push({ url, body: parsed, signal: options.signal });
-        const route = routes[parsed.method];
-        if (route === undefined) {
-            throw new Error(`unexpected method ${parsed.method}`);
-        }
-        return typeof route === 'function' ? route(parsed) : route;
-    };
-    return { requester, calls };
 }
 
 function cloneJson<T>(value: T): T {
@@ -134,7 +56,7 @@ function okNegativeUnlResponse(mutator?: (body: Record<string, unknown>) => void
     const body = cloneJson(negativeUnlEntry);
     // A compliant server echoes the pinned index. The two fixtures were captured at different
     // ledgers (the populated NegativeUNL episode predates the validated-ledger capture), so align
-    // the echo with the step 1 pin here; the mismatch rejection has its own case below.
+    // the echo with the step 1 pin here. The mismatch rejection has its own case below.
     ledgerResult(body).ledger_index = ledgerResult(cloneJson(ledgerValidated)).ledger_index;
     mutator?.(body);
     return responseFor({ body });
@@ -142,8 +64,27 @@ function okNegativeUnlResponse(mutator?: (body: Record<string, unknown>) => void
 
 function fetchWithRoutes(routes: Readonly<Record<string, Route>>) {
     const routed = requesterRouting(routes);
-    const result = fetchNegativeUnlRpc({ url: 'http://rpc.test', timeoutMs: 5000 }, routed.requester);
+    const result = fetchNegativeUnlRpc(
+        { url: 'http://rpc.test', timeoutMs: 5000, ledgerIndex: fixtureLedgerIndex() },
+        routed.requester,
+    );
     return { ...routed, result };
+}
+
+function fixtureLedgerIndex(): LedgerIndex {
+    return ledgerIndex(105433827);
+}
+
+function indexBeforeFixture(): LedgerIndex {
+    return ledgerIndex(105433826);
+}
+
+function ledgerIndex(value: number): LedgerIndex {
+    const parsed = parseLedgerIndex(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
 }
 
 function ledgerResult(body: Record<string, unknown>): Record<string, unknown> {
@@ -242,11 +183,33 @@ describe('fetchNegativeUnlRpc', () => {
         expect(calls.map((call) => call.url)).toEqual(['http://rpc.test', 'http://rpc.test']);
         expect(calls[0]?.body).toEqual({
             method: 'ledger',
-            params: [{ ledger_index: 'validated', transactions: false, expand: false, accounts: false }],
+            params: [{ ledger_index: 105433827, transactions: false, expand: false, accounts: false }],
         });
         expect(calls[1]?.body).toEqual({
             method: 'ledger_entry',
             params: [{ index: NEGATIVE_UNL_KEYLET_INDEX, ledger_index: 105433827 }],
+        });
+    });
+
+    it('rejects a ledger response that does not match the requested exact index before reading the entry', async () => {
+        const routed = requesterRouting({
+            ledger: okLedgerResponse(),
+            ledger_entry: okNegativeUnlResponse(),
+        });
+
+        const result = await fetchNegativeUnlRpc(
+            { url: 'http://rpc.test', timeoutMs: 5_000, ledgerIndex: indexBeforeFixture() },
+            routed.requester,
+        );
+
+        expect(Result.isError(result)).toBe(true);
+        if (Result.isError(result)) {
+            expect(result.error.reason).toBe('negative_unl_rpc_invalid');
+        }
+        expect(routed.calls).toHaveLength(1);
+        expect(routed.calls[0]?.body).toEqual({
+            method: 'ledger',
+            params: [{ ledger_index: 105433826, transactions: false, expand: false, accounts: false }],
         });
     });
 
@@ -262,6 +225,30 @@ describe('fetchNegativeUnlRpc', () => {
         if (!Result.isError(resolved)) {
             expect(resolved.value.entries).toEqual([]);
         }
+    });
+
+    it('accepts entryNotFound with validated=true', async () => {
+        const body = cloneJson(negativeUnlEntryNotFound);
+        ledgerResult(body).validated = true;
+        const { result } = fetchWithRoutes({
+            ledger: okLedgerResponse(),
+            ledger_entry: responseFor({ body }),
+        });
+
+        const resolved = await result;
+        expect(Result.isError(resolved)).toBe(false);
+    });
+
+    it('accepts entryNotFound with a matching ledger_index echo', async () => {
+        const body = cloneJson(negativeUnlEntryNotFound);
+        ledgerResult(body).ledger_index = 105433827;
+        const { result } = fetchWithRoutes({
+            ledger: okLedgerResponse(),
+            ledger_entry: responseFor({ body }),
+        });
+
+        const resolved = await result;
+        expect(Result.isError(resolved)).toBe(false);
     });
 
     it.each([
@@ -310,6 +297,36 @@ describe('fetchNegativeUnlRpc', () => {
         }
     });
 
+    it('rejects a malformed present ledger.ledger_index on the validated ledger response', async () => {
+        const { result } = fetchWithRoutes({
+            ledger: okLedgerResponse((body) => {
+                ledgerObject(body).ledger_index = '1e8';
+            }),
+            ledger_entry: okNegativeUnlResponse(),
+        });
+
+        const resolved = await result;
+        expect(Result.isError(resolved)).toBe(true);
+        if (Result.isError(resolved)) {
+            expect(resolved.error.reason).toBe('negative_unl_rpc_invalid');
+        }
+    });
+
+    it.each(['true', 1, null, [], {}])('rejects validated ledger metadata validated=%p', async (validated) => {
+        const { result } = fetchWithRoutes({
+            ledger: okLedgerResponse((body) => {
+                ledgerResult(body).validated = validated;
+            }),
+            ledger_entry: okNegativeUnlResponse(),
+        });
+
+        const resolved = await result;
+        expect(Result.isError(resolved)).toBe(true);
+        if (Result.isError(resolved)) {
+            expect(resolved.error.reason).toBe('negative_unl_rpc_invalid');
+        }
+    });
+
     it('treats result errors on the validated ledger read as a failure', async () => {
         await expectNegativeUnlFailed({
             ledgerResponse: responseFor({ body: { result: { error: 'noNetwork', status: 'error' } } }),
@@ -355,10 +372,10 @@ describe('fetchNegativeUnlRpc', () => {
     });
 
     it.each([
-        { name: 'malformed JSON on step 1', ledgerResponse: () => rawResponse('{') },
-        { name: 'non-object root on step 1', ledgerResponse: () => rawResponse('[]') },
-        { name: 'malformed JSON on step 2', ledgerEntryResponse: () => rawResponse('{') },
-        { name: 'non-object root on step 2', ledgerEntryResponse: () => rawResponse('[]') },
+        { name: 'malformed JSON on step 1', ledgerResponse: () => rawHttpResponse({ body: '{' }) },
+        { name: 'non-object root on step 1', ledgerResponse: () => rawHttpResponse({ body: '[]' }) },
+        { name: 'malformed JSON on step 2', ledgerEntryResponse: () => rawHttpResponse({ body: '{' }) },
+        { name: 'non-object root on step 2', ledgerEntryResponse: () => rawHttpResponse({ body: '[]' }) },
     ] satisfies readonly FailureCase[])('maps $name to invalid', async ({ ledgerResponse, ledgerEntryResponse }) => {
         const { result } = fetchWithRoutes({
             ledger: ledgerResponse?.() ?? okLedgerResponse(),
@@ -411,6 +428,55 @@ describe('fetchNegativeUnlRpc', () => {
         expect(Result.isError(resolved)).toBe(true);
         if (Result.isError(resolved)) {
             expect(resolved.error.reason).toBe('negative_unl_rpc_invalid');
+        }
+    });
+
+    it.each([
+        { name: 'populated response', body: () => cloneJson(negativeUnlEntry) },
+        { name: 'entryNotFound response', body: () => cloneJson(negativeUnlEntryNotFound) },
+    ])('accepts omitted optional pinned metadata on the $name', async ({ body: makeBody }) => {
+        const body = makeBody();
+        delete ledgerResult(body).validated;
+        delete ledgerResult(body).ledger_index;
+        const { result } = fetchWithRoutes({
+            ledger: okLedgerResponse(),
+            ledger_entry: responseFor({ body }),
+        });
+
+        const resolved = await result;
+        expect(Result.isError(resolved)).toBe(false);
+    });
+
+    it.each([
+        { name: 'populated response', body: () => cloneJson(negativeUnlEntry) },
+        { name: 'entryNotFound response', body: () => cloneJson(negativeUnlEntryNotFound) },
+    ])('rejects malformed present pinned metadata on the $name', async ({ body: makeBody }) => {
+        for (const validated of ['true', 1, null, [], {}]) {
+            const body = makeBody();
+            ledgerResult(body).validated = validated;
+            const { result } = fetchWithRoutes({
+                ledger: okLedgerResponse(),
+                ledger_entry: responseFor({ body }),
+            });
+            const resolved = await result;
+            expect(Result.isError(resolved)).toBe(true);
+            if (Result.isError(resolved)) {
+                expect(resolved.error.reason).toBe('negative_unl_rpc_invalid');
+            }
+        }
+
+        for (const ledgerIndex of ['1e8', ' 105433827', 1.5, -1, Number.MAX_SAFE_INTEGER + 1, null, [], {}]) {
+            const body = makeBody();
+            ledgerResult(body).ledger_index = ledgerIndex;
+            const { result } = fetchWithRoutes({
+                ledger: okLedgerResponse(),
+                ledger_entry: responseFor({ body }),
+            });
+            const resolved = await result;
+            expect(Result.isError(resolved)).toBe(true);
+            if (Result.isError(resolved)) {
+                expect(resolved.error.reason).toBe('negative_unl_rpc_invalid');
+            }
         }
     });
 
@@ -484,7 +550,12 @@ describe('fetchNegativeUnlRpc', () => {
         });
 
         const result = await fetchNegativeUnlRpc(
-            { url: 'http://rpc.test', timeoutMs: 5000, signal: controller.signal },
+            {
+                url: 'http://rpc.test',
+                timeoutMs: 5000,
+                ledgerIndex: fixtureLedgerIndex(),
+                signal: controller.signal,
+            },
             routed.requester,
         );
 

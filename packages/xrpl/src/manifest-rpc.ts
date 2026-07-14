@@ -5,9 +5,10 @@ import {
     type ValidatorSigningPublicKey,
 } from '@vhs-plus/domain';
 import { decodeValidatorManifest, type ManifestDecodeReason } from './manifest.ts';
+import { XrplReasonError } from './reason-error.ts';
 import { asRecord } from './value-parsers.ts';
 import {
-    classifyJsonRpcRootError,
+    mapRpcTransportError,
     postJsonRpcRoot,
     type HttpRequester,
     type JsonRpcRequestBody,
@@ -21,15 +22,7 @@ export type ManifestRpcReason =
     | 'manifest_rpc_key_mismatch'
     | ManifestDecodeReason;
 
-export class ManifestRpcError extends Error {
-    readonly reason: ManifestRpcReason;
-
-    constructor(reason: ManifestRpcReason, message: string) {
-        super(message);
-        this.name = 'ManifestRpcError';
-        this.reason = reason;
-    }
-}
+export class ManifestRpcError extends XrplReasonError<ManifestRpcReason> {}
 
 /** Fetch and decode a public `manifest` RPC response for a master or signing key. */
 export async function fetchManifestRpc(
@@ -37,7 +30,6 @@ export async function fetchManifestRpc(
         readonly url: string;
         readonly publicKey: ValidatorMasterPublicKey | ValidatorSigningPublicKey;
         readonly timeoutMs: number;
-        // Optional caller signal (observer shutdown) composed with the per-fetch timeout by the seam.
         readonly signal?: AbortSignal;
     },
     requester?: HttpRequester,
@@ -53,7 +45,7 @@ export async function fetchManifestRpc(
         return Result.err(new ManifestRpcError('manifest_rpc_not_found', 'manifest RPC returned no manifest'));
     }
 
-    const decoded = decodeValidatorManifest(manifest, { verifySignatures: true });
+    const decoded = decodeValidatorManifest(manifest);
     if (Result.isError(decoded)) {
         return Result.err(new ManifestRpcError(decoded.error.reason, decoded.error.message));
     }
@@ -70,8 +62,12 @@ function manifestRequestBody(publicKey: ValidatorMasterPublicKey | ValidatorSign
 }
 
 function mapManifestTransportError(error: JsonRpcRootError): ManifestRpcError {
-    const { severity, message } = classifyJsonRpcRootError(error, 'manifest RPC response is too large');
-    return new ManifestRpcError(severity === 'failed' ? 'manifest_rpc_failed' : 'manifest_rpc_invalid', message);
+    return mapRpcTransportError(
+        error,
+        'manifest RPC response is too large',
+        { failed: 'manifest_rpc_failed', invalid: 'manifest_rpc_invalid' },
+        ManifestRpcError,
+    );
 }
 
 function manifestMatchesRequestedKey(

@@ -8,8 +8,8 @@
 // two already diverged once, do not let it happen silently again.
 import { firstObservationOrChanged } from './changelog.ts';
 import { ledgerIndexToNumber, type LedgerIndex } from './values/ledger-index.ts';
-import { validatorMasterPublicKeyToString, type ValidatorMasterPublicKey } from './values/validator-public-key.ts';
-import { xrplServerVersionToString, type XrplServerVersion } from './values/xrpl-server-version.ts';
+import { type ValidatorMasterPublicKey } from './values/validator-public-key.ts';
+import { type XrplServerVersion } from './values/xrpl-server-version.ts';
 
 /** One validator server version signal observed at a flag ledger cadence. */
 export interface ValidatorStatusObservation {
@@ -21,19 +21,19 @@ export interface ValidatorStatusObservation {
 
 /** The latest known status for one validator, as previously recorded evidence. */
 export interface ValidatorStatusCurrent {
-    readonly version: string;
-    readonly flagLedgerIndex: number;
+    readonly version: XrplServerVersion;
+    readonly flagLedgerIndex: LedgerIndex;
 }
 
 /**
- * One derived status transition or contradiction. The key is the canonical string form because prior
- * state comes back from persistence in string form; the key is validator identity, never node.
+ * One derived status transition or contradiction, carried in branded domain values. The map is keyed
+ * by validator master key: the key is validator identity, never node.
  */
 export interface ValidatorStatusTransition {
-    readonly validatorMasterKey: string;
+    readonly validatorMasterKey: ValidatorMasterPublicKey;
     readonly changedAt: Date;
-    readonly version: string;
-    readonly flagLedgerIndex: number;
+    readonly version: XrplServerVersion;
+    readonly flagLedgerIndex: LedgerIndex;
 }
 
 /** Changed-only transitions to append, and same-flag contradictions the caller should handle as conflicts. */
@@ -53,12 +53,12 @@ export interface ValidatorStatusDecision {
  */
 export function decideValidatorStatusTransitions(
     observations: readonly ValidatorStatusObservation[],
-    latestStatuses: ReadonlyMap<string, ValidatorStatusCurrent>,
+    latestStatuses: ReadonlyMap<ValidatorMasterPublicKey, ValidatorStatusCurrent>,
 ): ValidatorStatusDecision {
     const memory = new Map(latestStatuses);
     const transitions: ValidatorStatusTransition[] = [];
     const conflicts: ValidatorStatusTransition[] = [];
-    const pending = new Map<string, string>();
+    const pending = new Map<string, XrplServerVersion>();
 
     const push = (transition: ValidatorStatusTransition): boolean => {
         const flagKey = transitionFlagKey(transition);
@@ -80,9 +80,9 @@ export function decideValidatorStatusTransitions(
         (a, b) => ledgerIndexToNumber(a.flagLedgerIndex) - ledgerIndexToNumber(b.flagLedgerIndex),
     );
     for (const obs of ordered) {
-        const validatorKey = validatorMasterPublicKeyToString(obs.validatorMasterKey);
-        const version = xrplServerVersionToString(obs.version);
-        const flagLedgerIndex = ledgerIndexToNumber(obs.flagLedgerIndex);
+        const validatorKey = obs.validatorMasterKey;
+        const version = obs.version;
+        const flagLedgerIndex = obs.flagLedgerIndex;
         const previous = memory.get(validatorKey);
         if (previous !== undefined && flagLedgerIndex < previous.flagLedgerIndex) {
             continue;

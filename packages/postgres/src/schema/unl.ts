@@ -15,6 +15,8 @@ import { sql } from 'drizzle-orm';
 import { manifest } from './manifests.ts';
 import { validator } from './validators.ts';
 
+const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
+
 export const publisher = pgTable(
     'publisher',
     {
@@ -104,7 +106,7 @@ export const unlListEntry = pgTable(
 );
 
 // A validator appears at most once in the on-ledger NegativeUNL object, so at most one interval
-// may be open at a time. The partial unique index enforces that invariant and lets the writer
+// may be open at a time. The partial unique index enforces that rule and lets the writer
 // close the open interval by (validator) alone.
 export const negativeUnl = pgTable(
     'negative_unl',
@@ -113,7 +115,6 @@ export const negativeUnl = pgTable(
             .notNull()
             .references(() => validator.masterKey),
         disabledFromIndex: bigint('disabled_from_index', { mode: 'number' }).notNull(),
-        disabledFromTime: timestamp('disabled_from_time', { withTimezone: true }),
         disabledToIndex: bigint('disabled_to_index', { mode: 'number' }), // null = still disabled
         disabledToTime: timestamp('disabled_to_time', { withTimezone: true }),
     },
@@ -124,8 +125,20 @@ export const negativeUnl = pgTable(
             .where(sql`${t.disabledToIndex} is null`),
         // A close must not run backwards. A stale or duplicate close fails loudly here.
         check(
+            'negative_unl_disabled_from_index_safe_positive',
+            sql`${t.disabledFromIndex} > 0 and ${t.disabledFromIndex} <= ${maxSafeIntegerSql}`,
+        ),
+        check(
+            'negative_unl_disabled_to_index_safe_positive',
+            sql`${t.disabledToIndex} is null or (${t.disabledToIndex} > 0 and ${t.disabledToIndex} <= ${maxSafeIntegerSql})`,
+        ),
+        check(
             'negative_unl_interval_order',
             sql`${t.disabledToIndex} is null or ${t.disabledToIndex} >= ${t.disabledFromIndex}`,
+        ),
+        check(
+            'negative_unl_close_time_lifecycle',
+            sql`${t.disabledToIndex} is not null or ${t.disabledToTime} is null`,
         ),
     ],
 );

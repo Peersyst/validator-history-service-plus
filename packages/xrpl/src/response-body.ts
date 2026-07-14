@@ -42,7 +42,7 @@ export function composeAbortSignal(timeoutMs: number, signal?: AbortSignal): Abo
     return signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
 }
 
-/** Outcome of a bounded fetch: the buffered body, or a reason each caller maps to its own error. */
+/** Outcome of bounded response validation and reading, or a reason each caller maps to its own error. */
 export type BoundedBodyResult =
     | { readonly kind: 'ok'; readonly body: Buffer }
     | { readonly kind: 'http_error'; readonly statusCode: number }
@@ -50,12 +50,15 @@ export type BoundedBodyResult =
     | { readonly kind: 'stream_error'; readonly cause: unknown };
 
 /**
- * The untrusted-fetch envelope shared by every public XRPL surface: reject a non-2xx status, reject
+ * The untrusted-response envelope shared by every public XRPL surface: reject a non-2xx status, reject
  * an over-cap body announced by content-length before buffering it, then buffer within the byte
  * bound. On every rejection the socket is drained so the connection can be reused. The reason is
- * returned as data; each caller maps it to its own module error.
+ * returned as data. Each caller maps it to its own module error.
  */
-export async function fetchBoundedBody(response: BoundedHttpResponse, maxBytes: number): Promise<BoundedBodyResult> {
+export async function validateAndReadBoundedResponseBody(
+    response: BoundedHttpResponse,
+    maxBytes: number,
+): Promise<BoundedBodyResult> {
     if (response.statusCode < 200 || response.statusCode >= 300) {
         await dumpResponseBody(response.body);
         return { kind: 'http_error', statusCode: response.statusCode };

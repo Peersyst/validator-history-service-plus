@@ -1,14 +1,15 @@
 import { describe, it, expect, jest } from '@jest/globals';
 import {
+    classifyManifestSequence,
     parseLedgerHash,
     parseLedgerIndex,
     parseManifestSequence,
     parseValidatorMasterPublicKey,
     Result,
 } from '@vhs-plus/domain';
-import type { Fact, FactBatch, FactForTable, PersistFactBatch } from '@vhs-plus/facts';
-import type { Logger } from '../../src/runtime/logger.ts';
-import { Writer, WriterQueueFullError } from '../../src/writer/writer.ts';
+import type { Fact, FactBatch, FactForType, PersistFactBatch } from '@vhs-plus/facts';
+import type { ErrorLogFields, LogFields, Logger } from '../../src/runtime/logger.ts';
+import { Writer, WriterDrainError, WriterNotAcceptingError, WriterQueueFullError } from '../../src/writer/writer.ts';
 import { silentLogger } from '../support/logger.ts';
 
 const flush = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
@@ -37,7 +38,11 @@ function manifestSeq(value: number) {
     if (Result.isError(result)) {
         throw result.error;
     }
-    return result.value;
+    const classified = classifyManifestSequence(result.value);
+    if (classified.revoked) {
+        throw new Error('writer manifest fact fixture must use an active sequence');
+    }
+    return classified.seq;
 }
 
 // Captured from the public validations stream of a real node.
@@ -50,33 +55,36 @@ const validatorMasterKey = (() => {
 })();
 
 type RecordedCall = {
-    readonly [Table in Fact['table']]: { readonly table: Table; readonly facts: FactForTable<Table>[] };
-}[Fact['table']];
+    readonly [Table in Fact['factType']]: { readonly factType: Table; readonly facts: FactForType<Table>[] };
+}[Fact['factType']];
 
-type RecordedCallFor<Table extends Fact['table']> = Extract<RecordedCall, { readonly table: Table }>;
+type RecordedCallFor<Table extends Fact['factType']> = Extract<RecordedCall, { readonly factType: Table }>;
 
 function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
-    switch (batch.table) {
-        case 'ledger':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+    switch (batch.factType) {
+        case 'ledger_branch':
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'validation':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'collector_event':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'manifest':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'validator_status':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'amendment_vote':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
+            break;
+        case 'node_probe':
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'observer_status':
-            calls.push({ table: batch.table, facts: [...batch.facts] });
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         default: {
             const unhandledBatch: never = batch;
@@ -85,55 +93,61 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
     }
 }
 
-function findCall<Table extends Fact['table']>(
+function findCall<Type extends Fact['factType']>(
     calls: readonly RecordedCall[],
-    table: Table,
-): RecordedCallFor<Table> | undefined {
-    return calls.find((call): call is RecordedCallFor<Table> => call.table === table);
+    factType: Type,
+): RecordedCallFor<Type> | undefined {
+    return calls.find((call): call is RecordedCallFor<Type> => call.factType === factType);
 }
 
 // Records every (table, facts) the writer hands to persistence, optionally failing one table.
-function recordingPersistFactBatch(failTable?: Fact['table']): {
+function recordingPersistFactBatch(failTable?: Fact['factType']): {
     persistFactBatch: PersistFactBatch;
     calls: RecordedCall[];
 } {
     const calls: RecordedCall[] = [];
     const persistFactBatch: PersistFactBatch = async (batch) => {
         recordBatch(calls, batch);
-        if (batch.table === failTable) {
-            throw new Error(`persist failed for ${batch.table}`);
+        if (batch.factType === failTable) {
+            throw new Error(`persist failed for ${batch.factType}`);
         }
     };
     return { persistFactBatch, calls };
 }
 
-function recordingLogger(): { logger: Logger; errorCount: () => number } {
-    let errors = 0;
+interface CapturedLog {
+    readonly level: 'debug' | 'info' | 'warn' | 'error';
+    readonly fields: ErrorLogFields;
+    readonly message: string;
+}
+
+function recordingLogger(): { logger: Logger; logs: CapturedLog[]; errorCount: () => number } {
+    const logs: CapturedLog[] = [];
+    const capture =
+        (level: CapturedLog['level']) =>
+        (fields: LogFields | ErrorLogFields, message: string): void => {
+            logs.push({ level, fields, message });
+        };
     return {
-        logger: {
-            debug() {},
-            info() {},
-            warn() {},
-            error() {
-                errors++;
-            },
-        },
-        errorCount: () => errors,
+        logger: { debug: capture('debug'), info: capture('info'), warn: capture('warn'), error: capture('error') },
+        logs,
+        errorCount: () => logs.filter((log) => log.level === 'error').length,
     };
 }
 
-const ledgerFact = (id: number): FactForTable<'ledger'> => ({
-    table: 'ledger',
+const ledgerBranchFact = (id: number): FactForType<'ledger_branch'> => ({
+    factType: 'ledger_branch',
     payload: {
         ledgerIndex: ledgerIndex(id),
         closeTime: observedAt,
         ledgerHash: ledgerHash(id),
         txnCount: id,
+        firstCorroboratedAt: observedAt,
     },
 });
 
-const validationFact = (id: number): FactForTable<'validation'> => ({
-    table: 'validation',
+const validationFact = (id: number): FactForType<'validation'> => ({
+    factType: 'validation',
     payload: {
         validatorMasterKey,
         ledgerIndex: ledgerIndex(id),
@@ -144,17 +158,17 @@ const validationFact = (id: number): FactForTable<'validation'> => ({
     },
 });
 
-// Manifest is a changelog table in shapeByTable, so these facts exercise the never-drop path.
-const manifestFact = (seq: number): FactForTable<'manifest'> => ({
-    table: 'manifest',
+// Manifest is a changelog table in shapeByFactType, so these facts exercise the never-drop path.
+const manifestFact = (seq: number): FactForType<'manifest'> => ({
+    factType: 'manifest',
     payload: {
+        evidence: 'claim',
         masterKey: validatorMasterKey,
         seq: manifestSeq(seq),
         observedAt,
         signingKey: null,
         domain: null,
         revoked: false,
-        manifestHex: null,
     },
 });
 
@@ -170,15 +184,15 @@ describe('writer', () => {
         });
 
         writer.enqueue(validationFact(1));
-        writer.enqueue(ledgerFact(2));
+        writer.enqueue(ledgerBranchFact(2));
         writer.enqueue(validationFact(3));
         await writer.flush();
 
         const validations = findCall(calls, 'validation');
-        const ledgers = findCall(calls, 'ledger');
+        const ledgerBranches = findCall(calls, 'ledger_branch');
         expect(calls).toHaveLength(2);
         expect(validations?.facts.map((f) => f.payload.ledgerIndex)).toEqual([1, 3]);
-        expect(ledgers?.facts.map((f) => f.payload.ledgerIndex)).toEqual([2]);
+        expect(ledgerBranches?.facts.map((f) => f.payload.ledgerIndex)).toEqual([2]);
     });
 
     it('does nothing when the queue is empty', async () => {
@@ -229,7 +243,7 @@ describe('writer', () => {
             });
             await writer.start();
 
-            writer.enqueue(ledgerFact(1));
+            writer.enqueue(ledgerBranchFact(1));
             jest.advanceTimersByTime(100);
             await flush();
 
@@ -252,7 +266,7 @@ describe('writer', () => {
         });
 
         writer.enqueue(validationFact(1)); // oldest sample, dropped
-        writer.enqueue(manifestFact(2)); // changelog table, never dropped
+        writer.enqueue(ledgerBranchFact(2)); // corroborated branch, never dropped
         writer.enqueue(validationFact(3)); // dropped
         writer.enqueue(validationFact(4));
         writer.enqueue(validationFact(5)); // pushes length to 5 over capacity 3
@@ -260,7 +274,7 @@ describe('writer', () => {
 
         const validations = findCall(calls, 'validation')?.facts.map((f) => f.payload.ledgerIndex);
         expect(validations).toEqual([4, 5]);
-        expect(findCall(calls, 'manifest')?.facts.map((f) => f.payload.seq)).toEqual([2]);
+        expect(findCall(calls, 'ledger_branch')?.facts.map((f) => f.payload.ledgerIndex)).toEqual([2]);
     });
 
     it('records dropped sample facts as a collector_event', async () => {
@@ -280,7 +294,7 @@ describe('writer', () => {
         await writer.flush();
 
         const event = findCall(calls, 'collector_event')?.facts[0];
-        if (event?.table !== 'collector_event') {
+        if (event?.factType !== 'collector_event') {
             throw new Error('expected a collector_event fact');
         }
         expect(event.payload.kind).toBe('writer_backpressure');
@@ -309,7 +323,7 @@ describe('writer', () => {
         await writer.flush();
 
         const eventCalls = calls.filter(
-            (call): call is RecordedCallFor<'collector_event'> => call.table === 'collector_event',
+            (call): call is RecordedCallFor<'collector_event'> => call.factType === 'collector_event',
         );
         expect(eventCalls).toHaveLength(2);
         expect(eventCalls.map((c) => c.facts.length)).toEqual([1, 1]);
@@ -335,7 +349,7 @@ describe('writer', () => {
         const manifests = findCall(calls, 'manifest')?.facts.map((f) => f.payload.seq);
         expect(manifests).toEqual([1, 2]);
         expect(errorCount()).toBe(1);
-        expect(calls.some((c) => c.table === 'collector_event')).toBe(false);
+        expect(calls.some((c) => c.factType === 'collector_event')).toBe(false);
     });
 
     it('drains remaining facts on stop', async () => {
@@ -349,12 +363,169 @@ describe('writer', () => {
         });
         await writer.start();
 
-        writer.enqueue(ledgerFact(1));
+        writer.enqueue(ledgerBranchFact(1));
         await writer.stop();
 
         expect(calls).toHaveLength(1);
         const [call] = calls;
         expect(call?.facts).toHaveLength(1);
+    });
+
+    it('retries requeued facts during stop until the queue is empty', async () => {
+        let attempts = 0;
+        const persistFactBatch: PersistFactBatch = async () => {
+            attempts++;
+            if (attempts === 1) {
+                throw new Error('transient database failure');
+            }
+        };
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            drainRetryDelayMs: 1,
+        });
+        await writer.start();
+        writer.enqueue(ledgerBranchFact(1));
+
+        await writer.stop();
+
+        expect(attempts).toBe(2);
+    });
+
+    it('retries the original fact after stalled-flush escalation during shutdown', async () => {
+        let attempts = 0;
+        const calls: RecordedCall[] = [];
+        const writer = new Writer({
+            persistFactBatch: async (batch) => {
+                recordBatch(calls, batch);
+                attempts++;
+                if (attempts <= 5) {
+                    throw new Error('database unavailable');
+                }
+            },
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            drainRetryDelayMs: 1,
+            now: fixedClock(),
+        });
+        await writer.start();
+        writer.enqueue(ledgerBranchFact(1));
+
+        await writer.stop();
+
+        expect(attempts).toBe(6);
+        expect(calls).toHaveLength(6);
+        expect(calls.every((call) => call.factType === 'ledger_branch' && call.facts.length === 1)).toBe(true);
+    });
+
+    it('reports the retained fact count when cancellation follows shutdown stall escalation', async () => {
+        const controller = new AbortController();
+        let attempts = 0;
+        const writer = new Writer({
+            persistFactBatch: async () => {
+                attempts++;
+                if (attempts === 5) {
+                    controller.abort(new Error('shutdown budget exhausted'));
+                }
+                throw new Error('database unavailable');
+            },
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            drainRetryDelayMs: 1,
+            now: fixedClock(),
+        });
+        await writer.start();
+        writer.enqueue(ledgerBranchFact(1));
+
+        await expect(writer.stop({ signal: controller.signal })).rejects.toEqual(
+            expect.objectContaining({
+                _tag: 'WriterDrainFailed',
+                queuedFacts: 1,
+                attempts: 5,
+                lastErrorTag: 'Error',
+            }),
+        );
+    });
+
+    it('rejects shutdown with the pending fact count when cancellation expires', async () => {
+        const controller = new AbortController();
+        let attempted = false;
+        const writer = new Writer({
+            persistFactBatch: async () => {
+                attempted = true;
+                throw new Error('database unavailable');
+            },
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            drainRetryDelayMs: 60_000,
+        });
+        await writer.start();
+        writer.enqueue(ledgerBranchFact(1));
+
+        const stopped = writer.stop({ signal: controller.signal });
+        await flush();
+        expect(attempted).toBe(true);
+        controller.abort(new Error('shutdown budget exhausted'));
+
+        await expect(stopped).rejects.toEqual(
+            expect.objectContaining({
+                _tag: 'WriterDrainFailed',
+                queuedFacts: 1,
+                attempts: 1,
+                lastErrorTag: 'Error',
+            }),
+        );
+        expect(() => writer.enqueue(ledgerBranchFact(2))).toThrow(WriterNotAcceptingError);
+        const error = await stopped.catch((cause: unknown) => cause);
+        expect(error).toBeInstanceOf(WriterDrainError);
+        expect(error).not.toHaveProperty('cause');
+    });
+
+    it('shares concurrent stop calls and drains a fact accepted during an active flush', async () => {
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let first = true;
+        const persisted: number[] = [];
+        const writer = new Writer({
+            persistFactBatch: async (batch) => {
+                if (first) {
+                    first = false;
+                    await gate;
+                }
+                if (batch.factType === 'ledger_branch') {
+                    persisted.push(...batch.facts.map((fact) => Number(fact.payload.ledgerIndex)));
+                }
+            },
+            logger: silentLogger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            drainRetryDelayMs: 1,
+        });
+        await writer.start();
+        writer.enqueue(ledgerBranchFact(1));
+        const activeFlush = writer.flush();
+        writer.enqueue(ledgerBranchFact(2));
+
+        const firstStop = writer.stop();
+        const secondStop = writer.stop();
+        expect(secondStop).toBe(firstStop);
+        release();
+
+        await activeFlush;
+        await firstStop;
+        expect(persisted).toEqual([1, 2]);
     });
 
     it('isolates persistence failures per table', async () => {
@@ -369,11 +540,11 @@ describe('writer', () => {
         });
 
         writer.enqueue(validationFact(1));
-        writer.enqueue(ledgerFact(2));
+        writer.enqueue(ledgerBranchFact(2));
         await writer.flush();
 
         expect(errorCount()).toBe(1);
-        expect(calls.some((c) => c.table === 'ledger')).toBe(true);
+        expect(calls.some((c) => c.factType === 'ledger_branch')).toBe(true);
     });
 
     it('retries failed batches on a later flush', async () => {
@@ -382,7 +553,7 @@ describe('writer', () => {
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
             recordBatch(calls, batch);
-            if (batch.table === 'validation' && failValidation) {
+            if (batch.factType === 'validation' && failValidation) {
                 failValidation = false;
                 throw new Error('persist failed for validation');
             }
@@ -396,17 +567,85 @@ describe('writer', () => {
         });
 
         writer.enqueue(validationFact(1));
-        writer.enqueue(ledgerFact(2));
+        writer.enqueue(ledgerBranchFact(2));
         await writer.flush();
         await writer.flush();
 
         expect(errorCount()).toBe(1);
-        expect(calls.map((c) => c.table)).toEqual(['validation', 'ledger', 'validation']);
+        expect(calls.map((c) => c.factType)).toEqual(['validation', 'ledger_branch', 'validation']);
         const retried = calls[2];
-        if (retried?.table !== 'validation') {
+        if (retried?.factType !== 'validation') {
             throw new Error('expected retried validation facts');
         }
         expect(retried.facts.map((f) => f.payload.ledgerIndex)).toEqual([1]);
+    });
+
+    it('rate-limits repeated flush errors by table and tag and logs recovery', async () => {
+        let nowMs = Date.parse('2026-06-26T00:00:00.000Z');
+        let errorTag = 'PostgresUnavailable';
+        let shouldFail = true;
+        const { logger, logs } = recordingLogger();
+        const writer = new Writer({
+            persistFactBatch: async () => {
+                if (shouldFail) {
+                    throw Object.assign(new Error('database failure details'), { _tag: errorTag });
+                }
+            },
+            logger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            now: () => new Date(nowMs),
+        });
+
+        writer.enqueue(validationFact(1));
+        await writer.flush();
+        await writer.flush();
+
+        expect(logs.filter((log) => log.level === 'error')).toHaveLength(1);
+        expect(logs[0]).toEqual(
+            expect.objectContaining({
+                level: 'error',
+                message: 'writer flush failed',
+                fields: expect.objectContaining({
+                    data: expect.objectContaining({ factType: 'validation', errorTag: 'PostgresUnavailable' }),
+                }),
+            }),
+        );
+
+        nowMs += 60_000;
+        await writer.flush();
+        const summary = logs.find((log) => log.message === 'writer flush still failing');
+        expect(summary).toEqual(
+            expect.objectContaining({
+                level: 'error',
+                fields: {
+                    module: 'writer',
+                    data: {
+                        factType: 'validation',
+                        count: 1,
+                        errorTag: 'PostgresUnavailable',
+                        failures: 3,
+                        suppressedCount: 1,
+                    },
+                },
+            }),
+        );
+
+        errorTag = 'PostgresTimeout';
+        await writer.flush();
+        expect(logs.filter((log) => log.message === 'writer flush failed')).toHaveLength(2);
+
+        shouldFail = false;
+        await writer.flush();
+        const recoveries = logs.filter((log) => log.message === 'writer flush recovered');
+        expect(recoveries).toHaveLength(2);
+        expect(recoveries.map((log) => log.fields.data?.errorTag)).toEqual(['PostgresUnavailable', 'PostgresTimeout']);
+
+        shouldFail = true;
+        writer.enqueue(validationFact(2));
+        await writer.flush();
+        expect(logs.filter((log) => log.message === 'writer flush failed')).toHaveLength(3);
     });
 
     it('drops (never throws) a sample enqueued while the queue is saturated over capacity by changelog facts', async () => {
@@ -420,7 +659,7 @@ describe('writer', () => {
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
             recordBatch(calls, batch);
-            if (batch.table === 'manifest') {
+            if (batch.factType === 'manifest') {
                 if (firstManifest) {
                     firstManifest = false;
                     await gate;
@@ -450,7 +689,7 @@ describe('writer', () => {
         await writer.flush();
 
         const backpressure = findCall(calls, 'collector_event')?.facts[0];
-        if (backpressure?.table !== 'collector_event') {
+        if (backpressure?.factType !== 'collector_event') {
             throw new Error('expected a backpressure collector_event fact');
         }
         expect(backpressure.payload.kind).toBe('writer_backpressure');
@@ -462,7 +701,7 @@ describe('writer', () => {
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
             recordBatch(calls, batch);
-            if (batch.table === 'validation' && validationShouldFail) {
+            if (batch.factType === 'validation' && validationShouldFail) {
                 throw new Error('persist failed for validation');
             }
         };
@@ -477,12 +716,13 @@ describe('writer', () => {
 
         const stalledEvents = () =>
             calls
-                .filter((c): c is RecordedCallFor<'collector_event'> => c.table === 'collector_event')
+                .filter((c): c is RecordedCallFor<'collector_event'> => c.factType === 'collector_event')
                 .flatMap((c) => c.facts)
                 .filter((f) => f.payload.kind === 'writer_flush_stalled');
 
+        await writer.start();
         writer.enqueue(validationFact(1));
-        // Five failing flushes reach the escalation threshold; a sixth delivers the queued diagnostic.
+        // Five failing flushes reach the escalation threshold. A sixth delivers the queued diagnostic.
         for (let i = 0; i < 6; i++) {
             await writer.flush();
         }
@@ -501,6 +741,8 @@ describe('writer', () => {
         }
 
         expect(stalledEvents()).toHaveLength(2);
+        validationShouldFail = false;
+        await writer.stop();
     });
 
     it('reapplies sample capacity when a failed in-flight batch is requeued', async () => {
@@ -511,7 +753,7 @@ describe('writer', () => {
         let failValidation = true;
         const validationBatchSizes: number[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
-            if (batch.table !== 'validation') {
+            if (batch.factType !== 'validation') {
                 return;
             }
             validationBatchSizes.push(batch.facts.length);
@@ -556,14 +798,12 @@ describe('writer', () => {
         for (let i = 1; i <= 5; i++) {
             writer.enqueue(validationFact(i));
         }
-        // batchSize 2 auto-flushes mid-enqueue and grabs the first pair; drain the rest with repeated flushes.
+        // batchSize 2 auto-flushes mid-enqueue and grabs the first pair. Drain the rest with repeated flushes.
         for (let i = 0; i < 4; i++) {
             await writer.flush();
         }
 
-        const validationCalls = calls.filter(
-            (c): c is RecordedCallFor<'validation'> => c.table === 'validation',
-        );
+        const validationCalls = calls.filter((c): c is RecordedCallFor<'validation'> => c.factType === 'validation');
         // Every persisted chunk respects the batchSize bound.
         expect(validationCalls.every((c) => c.facts.length <= 2)).toBe(true);
         // At least one chunk carries more than one fact, proving real chunking rather than one-fact-at-a-time.
@@ -576,11 +816,11 @@ describe('writer', () => {
         let failSecondChunk = true;
         const validationChunks: number[][] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
-            if (batch.table !== 'validation') {
+            if (batch.factType !== 'validation') {
                 return;
             }
             const ids = batch.facts.map((f) => Number(f.payload.ledgerIndex));
-            // Fail only the first attempt of the second chunk ([3, 4]); the committed first chunk must not resend.
+            // Fail only the first attempt of the second chunk ([3, 4]). The committed first chunk must not resend.
             if (failSecondChunk && ids.includes(3)) {
                 failSecondChunk = false;
                 throw new Error('persist failed for validation');
@@ -602,7 +842,7 @@ describe('writer', () => {
             await writer.flush();
         }
 
-        // [1, 2] committed once, [3, 4] re-attempted after its failure, [5] last; nothing lost or duplicated.
+        // [1, 2] committed once, [3, 4] re-attempted after its failure, [5] last. Nothing lost or duplicated.
         expect(validationChunks).toEqual([[1, 2], [3, 4], [5]]);
     });
 
@@ -616,11 +856,11 @@ describe('writer', () => {
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
             recordBatch(calls, batch);
-            if (batch.table === 'validation' && gated) {
+            if (batch.factType === 'validation' && gated) {
                 gated = false;
                 await gate; // pin the first auto-flush so all four facts land in one requeued group
             }
-            if (batch.table === 'validation' && failValidation) {
+            if (batch.factType === 'validation' && failValidation) {
                 throw new Error('persist failed for validation');
             }
         };
@@ -635,7 +875,7 @@ describe('writer', () => {
 
         const stalledEvents = () =>
             calls
-                .filter((c): c is RecordedCallFor<'collector_event'> => c.table === 'collector_event')
+                .filter((c): c is RecordedCallFor<'collector_event'> => c.factType === 'collector_event')
                 .flatMap((c) => c.facts)
                 .filter((f) => f.payload.kind === 'writer_flush_stalled');
 
@@ -645,7 +885,7 @@ describe('writer', () => {
         hold();
         await writer.flush(); // settle the gated flush: [1, 2] fails, requeues, queue = [1, 2, 3, 4], streak = 1
 
-        // Group of 4 splits into two chunks per flush; each failing flush increments the streak by exactly one.
+        // Group of 4 splits into two chunks per flush. Each failing flush increments the streak by exactly one.
         await writer.flush(); // streak 2
         await writer.flush(); // streak 3
         await writer.flush(); // streak 4
@@ -683,11 +923,11 @@ describe('writer', () => {
         } => {
             const recorded: RecordedCall[] = [];
             const fn: PersistFactBatch = async (batch) => {
-                if (batch.table === 'validation' && gated) {
+                if (batch.factType === 'validation' && gated) {
                     gated = false;
                     await gate; // hold the in-flight flush so the meanwhile-enqueued batch is present at requeue
                 }
-                if (batch.table === 'validation' && failValidation) {
+                if (batch.factType === 'validation' && failValidation) {
                     throw new Error('persist failed for validation');
                 }
                 recordBatch(recorded, batch); // record only committed batches, so calls reflect what survived
@@ -725,23 +965,23 @@ describe('writer', () => {
         await writer.flush();
 
         const backpressure = calls
-            .filter((c): c is RecordedCallFor<'collector_event'> => c.table === 'collector_event')
+            .filter((c): c is RecordedCallFor<'collector_event'> => c.factType === 'collector_event')
             .flatMap((c) => c.facts)
             .find((f) => f.payload.kind === 'writer_backpressure');
         // Exactly the 1000 overflow facts were dropped, all oldest samples.
         expect(backpressure?.payload.count).toBe(cap);
 
         const persistedValidations = calls
-            .filter((c): c is RecordedCallFor<'validation'> => c.table === 'validation')
+            .filter((c): c is RecordedCallFor<'validation'> => c.factType === 'validation')
             .flatMap((c) => c.facts.map((f) => Number(f.payload.ledgerIndex)));
-        // The 1000 oldest samples (indices 1..1000) were dropped; the newer batch survives.
+        // The 1000 oldest samples (indices 1..1000) were dropped. The newer batch survives.
         expect(persistedValidations).not.toContain(1);
         expect(persistedValidations).not.toContain(cap);
         expect(persistedValidations).toContain(cap + 1);
         expect(persistedValidations.length).toBe(cap - 5);
 
         const persistedManifests = calls
-            .filter((c): c is RecordedCallFor<'manifest'> => c.table === 'manifest')
+            .filter((c): c is RecordedCallFor<'manifest'> => c.factType === 'manifest')
             .flatMap((c) => c.facts.map((f) => f.payload.seq));
         // Every changelog fact is preserved through compaction.
         expect(persistedManifests).toEqual([1, 2, 3, 4, 5]);
@@ -755,7 +995,7 @@ describe('writer', () => {
         let gated = true;
         const calls: RecordedCall[] = [];
         const persistFactBatch: PersistFactBatch = async (batch) => {
-            if (batch.table === 'validation' && gated) {
+            if (batch.factType === 'validation' && gated) {
                 gated = false;
                 await gate; // pin the first drain in flight so concurrent flush() calls must coalesce
             }
@@ -784,10 +1024,10 @@ describe('writer', () => {
 
         const persistedIndices = () =>
             calls
-                .filter((c): c is RecordedCallFor<'validation'> => c.table === 'validation')
+                .filter((c): c is RecordedCallFor<'validation'> => c.factType === 'validation')
                 .flatMap((c) => c.facts.map((f) => f.payload.ledgerIndex));
 
-        // Coalescing means fact 1 was persisted exactly once; fact 2 was not part of that drain.
+        // Coalescing means fact 1 was persisted exactly once. Fact 2 was not part of that drain.
         expect(persistedIndices()).toEqual([1]);
 
         // A subsequent flush drains what was enqueued while the single in-flight drain was running.

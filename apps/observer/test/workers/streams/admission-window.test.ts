@@ -1,24 +1,31 @@
 import { describe, expect, it } from '@jest/globals';
-import { Result, type NodePublicKey } from '@vhs-plus/domain';
+import { parseLedgerHash, parseLedgerIndex, Result, type LedgerIndex, type NodePublicKey } from '@vhs-plus/domain';
 import { parseStreamMessage } from '@vhs-plus/xrpl';
 import { streamMessageToFacts, type ValidationVerifier } from '../../../src/workers/streams/facts.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
-import { createLedgerQuorum, VALIDATION_AHEAD_SLACK_LEDGERS } from '../../../src/workers/streams/ledger-quorum.ts';
-import type { ManifestBackfill, SigningKeyResolver } from '../../../src/workers/streams/identity.ts';
+import { createLedgerQuorum } from '../../../src/workers/streams/ledger-quorum.ts';
+import { VALIDATION_AHEAD_SLACK_LEDGERS } from '../../../src/workers/streams/validation-window.ts';
+import type { ManifestBackfill } from '../../../src/workers/streams/identity.ts';
+import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
 import { silentLogger } from '../../support/logger.ts';
 
-// The validation admission decision has two deliberate implementations: the converter pre-filter in
-// facts.ts (isStaleValidationLedger / isFarFutureValidationLedger, using validationMaxLedgerLag and
-// VALIDATION_AHEAD_SLACK_LEDGERS) and the partition-protection backstop admitValidation in
-// ledger-quorum.ts (using hotWindowLedgers and the same slack constant). A boot-time config invariant
-// (validationMaxLedgerLag <= hotWindowLedgers) keeps them consistent. This test sweeps ledger indexes
-// across both boundaries and asserts the converter admits a SUBSET of what the gate admits, so the gate
-// can never reject something the converter already let through.
+// The converter pre-filter and partition-protection backstop use the shared validation-window policy with
+// distinct trailing windows. A boot-time config rule (validationMaxLedgerLag <= hotWindowLedgers) makes
+// the converter's window a subset of the backstop's. This sweep verifies that relationship through both
+// caller-facing interfaces.
 
 const arrivalTime = new Date('2026-07-01T21:00:00.000Z');
 
+function index(value: number): LedgerIndex {
+    const parsed = parseLedgerIndex(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
+
 // A captured validation reused from a real public node, with the ledger index rewritten per sweep step.
-// Its master_key attributes cleanly, so an admitted index always yields a validation fact.
+// Its signing mapping is seeded below as verified evidence, so an admitted index yields a validation fact.
 const capturedValidation = {
     cookie: '0',
     flags: 2147483648,
@@ -45,41 +52,66 @@ const acceptingVerifier: ValidationVerifier = (raw) =>
         serverVersion: null,
     });
 
-const nullSigningKeys: SigningKeyResolver = { resolve: () => null };
+const signingKeys = new SigningKeyResolverCache();
+signingKeys.seed([
+    {
+        signingKey: capturedValidation.validation_public_key,
+        masterKey: capturedValidation.master_key,
+        seq: 2,
+        domain: null,
+        revoked: false,
+        manifestHex: 'AA',
+    },
+]);
 const acceptingBackfill: ManifestBackfill = { enqueue: () => true };
 
-// Admission per the real converter: an admitted index produces a validation fact; a stale or far-future
+// Admission per the real converter: an admitted index produces a validation fact. A stale or far-future
 // index is pre-filtered to no facts.
 function converterAdmits(ledgerIndex: number, agreedLedgerIndex: number, validationMaxLedgerLag: number): boolean {
     const result = parseStreamMessage({ ...capturedValidation, ledger_index: String(ledgerIndex) });
-    if (result.kind !== 'message') {
+    if (result.kind !== 'message' || result.message.type === 'ledger') {
         throw new Error(`expected a stream message, got ${result.kind}`);
     }
     const facts = streamMessageToFacts({
         message: result.message,
+        node: 'N1' as NodePublicKey,
         arrivalTime,
         deduper: createValidationDeduper(),
         logger: silentLogger,
         expectedNetworkId: 0,
-        agreedLedgerIndex,
+        agreedLedgerIndex: index(agreedLedgerIndex),
         validationMaxLedgerLag,
-        signingKeys: nullSigningKeys,
+        signingKeys,
         manifestBackfill: acceptingBackfill,
         verifyValidation: acceptingVerifier,
     });
-    return facts.some((fact) => fact.table === 'validation');
+    return facts.some((fact) => fact.factType === 'validation');
 }
 
 // Admission per the real partition-protection gate. One report pins the agreed index (k = 1).
 function gateAdmits(ledgerIndex: number, agreedLedgerIndex: number, hotWindowLedgers: number): boolean {
     const quorum = createLedgerQuorum({ hotWindowLedgers });
-    quorum.report('N1' as NodePublicKey, agreedLedgerIndex);
-    return quorum.admitValidation(ledgerIndex) === 'admitted';
+    const parsedIndex = parseLedgerIndex(agreedLedgerIndex);
+    const parsedHash = parseLedgerHash(capturedValidation.ledger_hash);
+    if (Result.isError(parsedIndex)) {
+        throw parsedIndex.error;
+    }
+    if (Result.isError(parsedHash)) {
+        throw parsedHash.error;
+    }
+    quorum.report('N1' as NodePublicKey, {
+        ledgerIndex: parsedIndex.value,
+        ledgerHash: parsedHash.value,
+        closeTime: new Date('2026-07-01T00:00:00.000Z'),
+        txnCount: 1,
+        observedAt: new Date('2026-07-01T00:00:00.000Z'),
+    });
+    return quorum.admitValidation(index(ledgerIndex)) === 'admitted';
 }
 
 const AGREED = 100_000;
 
-// Legal pairs under the config invariant validationMaxLedgerLag <= hotWindowLedgers, including the
+// Legal pairs under the config rule validationMaxLedgerLag <= hotWindowLedgers, including the
 // equal boundary where the two admission windows coincide.
 const legalPairs: ReadonlyArray<{ readonly lag: number; readonly hotWindow: number }> = [
     { lag: 1, hotWindow: 1 },
@@ -94,7 +126,7 @@ describe('validation admission window', () => {
     it.each(legalPairs)(
         'converter pre-filter admits a subset of admitValidation (lag=$lag, hotWindow=$hotWindow)',
         ({ lag, hotWindow }) => {
-            expect(lag).toBeLessThanOrEqual(hotWindow); // the config invariant this sweep assumes
+            expect(lag).toBeLessThanOrEqual(hotWindow); // the config rule this sweep assumes
 
             // Sweep well past both lower boundaries (agreed - hotWindow, agreed - lag) and the shared
             // upper boundary (agreed + slack).

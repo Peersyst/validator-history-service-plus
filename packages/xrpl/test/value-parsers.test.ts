@@ -3,7 +3,10 @@ import {
     asRecord,
     readHexField,
     toNonEmptyStringOrNull,
+    toNonNegativeSafeIntegerDecimalOrNull,
+    toNonNegativeSafeIntegerNumberOrNull,
     toNumberOrNull,
+    toPortOrNull,
     toStringArrayOrNull,
 } from '../src/value-parsers.ts';
 
@@ -87,6 +90,28 @@ describe('toStringArrayOrNull', () => {
     });
 });
 
+describe('strict non-negative safe-integer parsers', () => {
+    it('accepts only canonical decimal integer text on decimal-string fields', () => {
+        expect(toNonNegativeSafeIntegerDecimalOrNull('0')).toBe(0);
+        expect(toNonNegativeSafeIntegerDecimalOrNull('105308228')).toBe(105308228);
+        expect(toNonNegativeSafeIntegerDecimalOrNull(String(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
+
+        for (const value of ['0x10', '1e3', ' 1', '1 ', '', '1.5', '-1', '9007199254740992', 1]) {
+            expect(toNonNegativeSafeIntegerDecimalOrNull(value)).toBeNull();
+        }
+    });
+
+    it('accepts only non-negative safe integer numbers on numeric fields', () => {
+        expect(toNonNegativeSafeIntegerNumberOrNull(0)).toBe(0);
+        expect(toNonNegativeSafeIntegerNumberOrNull(105308231)).toBe(105308231);
+        expect(toNonNegativeSafeIntegerNumberOrNull(Number.MAX_SAFE_INTEGER)).toBe(Number.MAX_SAFE_INTEGER);
+
+        for (const value of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, -Infinity, '1']) {
+            expect(toNonNegativeSafeIntegerNumberOrNull(value)).toBeNull();
+        }
+    });
+});
+
 describe('toNumberOrNull', () => {
     it('passes a finite number through, including zero', () => {
         expect(toNumberOrNull(3.5)).toBe(3.5);
@@ -117,5 +142,42 @@ describe('toNumberOrNull', () => {
         expect(toNumberOrNull(undefined)).toBeNull();
         expect(toNumberOrNull({})).toBeNull();
         expect(toNumberOrNull(['1'])).toBeNull();
+    });
+});
+
+describe('toPortOrNull', () => {
+    it('accepts integer numbers and decimal digit strings in the TCP port range', () => {
+        for (const value of [1, 80, 65535, '1', '80', '65535', '00080']) {
+            expect(toPortOrNull(value)).toBe(Number(value));
+        }
+    });
+
+    it('rejects malformed strings and values outside the TCP port range', () => {
+        for (const value of [
+            '',
+            ' ',
+            ' 80',
+            '80 ',
+            '+80',
+            '-80',
+            '80.5',
+            '8e1',
+            '0x50',
+            '80x',
+            '0',
+            '65536',
+            '9007199254740992',
+            0,
+            -1,
+            80.5,
+            65536,
+            Number.MAX_SAFE_INTEGER + 1,
+            Number.NaN,
+            Number.POSITIVE_INFINITY,
+            null,
+            undefined,
+        ]) {
+            expect(toPortOrNull(value)).toBeNull();
+        }
     });
 });

@@ -1,11 +1,18 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import { parseNodeConnectionSessionId, Result, type ManifestObservation, type NodePublicKey } from '@vhs-plus/domain';
-import type { Fact } from '@vhs-plus/facts';
 import {
-    StreamSubscribeError,
-    type ConnectedXrplStream,
-    type StreamEndpointCandidate,
-    type XrplStreamClient,
+    parseNodeConnectionSessionId,
+    parseNodePublicKey,
+    Result,
+    type ManifestObservation,
+    type NodePublicKey,
+} from '@vhs-plus/domain';
+import { FactType, type Fact } from '@vhs-plus/facts';
+import type {
+    StreamEndpointAdvertisement,
+    StreamEndpointCandidate,
+    StreamIdentityFailureReason,
+    XrplStreamClient,
+    XrplStreamConnectOutcome,
 } from '@vhs-plus/xrpl';
 import type { AgreedLedgerSnapshot } from '../../../src/runtime/agreed-ledger.ts';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
@@ -14,18 +21,19 @@ import { createStreamHealth } from '../../../src/workers/streams/health.ts';
 import { connectedNodesOf } from '../../support/stream-health.ts';
 import { WriterQueueFullError } from '../../../src/writer/writer.ts';
 import { createMessageDispatch } from '../../../src/workers/streams/dispatch.ts';
-import { StreamSupervisor } from '../../../src/workers/streams/supervisor.ts';
+import { StreamSupervisor } from '../../../src/workers/streams/supervisor/supervisor.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
 import { createLedgerQuorum } from '../../../src/workers/streams/ledger-quorum.ts';
 import type { ValidationVerifier } from '../../../src/workers/streams/facts.ts';
 import type { ManifestBackfill, SigningKeyResolver } from '../../../src/workers/streams/identity.ts';
 import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-manifest.ts';
+import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
 import type { StreamStore } from '../../../src/workers/streams/store.ts';
 
 // These supervisor tests craft synthetic validations with edited keys and ledger indices, which have
 // no matching signed blob, so they stub verification. A real verifier decodes signingTime, amendments,
-// and serverVersion from the signed blob; the raw envelope no longer carries those echoes, so the stub
-// synthesizes the decoded values directly. signingTime is the captured fixture's signing time; the flag
+// and serverVersion from the signed blob. The raw envelope no longer carries those echoes, so the stub
+// synthesizes the decoded values directly. signingTime is the captured fixture's signing time. The flag
 // signals default to an omitted (null) signed set and are overridden per test. Real crypto is exercised
 // in packages/xrpl.
 const CAPTURED_SIGNING_TIME = 836253972;
@@ -92,12 +100,36 @@ const signedManifest = {
     type: 'manifestReceived',
 } as const;
 
+function capturedSigningKeys(): SigningKeyResolverCache {
+    const cache = new SigningKeyResolverCache();
+    cache.seed([
+        {
+            signingKey: capturedValidation.validation_public_key,
+            masterKey: capturedValidation.master_key,
+            seq: 2,
+            domain: null,
+            revoked: false,
+            manifestHex: 'AA',
+        },
+    ]);
+    return cache;
+}
+
 function candidate(
     node: string,
     ip: string,
     source: StreamEndpointCandidate['source'] = 'listed',
+    advertisedEndpoints?: readonly StreamEndpointAdvertisement[],
 ): StreamEndpointCandidate {
-    return { nodePublicKey: node as NodePublicKey, ip, source };
+    return { nodePublicKey: node as NodePublicKey, ip, source, advertisedEndpoints };
+}
+
+function canonicalNodeKey(fill: number): NodePublicKey {
+    const result = parseNodePublicKey(Buffer.from(new Uint8Array(33).fill(fill)).toString('base64'));
+    if (Result.isError(result)) {
+        throw result.error;
+    }
+    return result.value;
 }
 
 function fleetCandidates(count: number): StreamEndpointCandidate[] {
@@ -108,6 +140,14 @@ function fleetCandidates(count: number): StreamEndpointCandidate[] {
     return candidates;
 }
 
+function retryHistoryCandidates(count: number): StreamEndpointCandidate[] {
+    return Array.from({ length: count }, (_, index) => {
+        const thirdOctet = Math.floor(index / 250);
+        const fourthOctet = (index % 250) + 1;
+        return candidate(`NRETRY${index}`, `45.55.${thirdOctet}.${fourthOctet}`);
+    });
+}
+
 function sid(value: number) {
     const result = parseNodeConnectionSessionId(value);
     if (Result.isError(result)) {
@@ -116,7 +156,7 @@ function sid(value: number) {
     return result.value;
 }
 
-type Behavior = 'ok' | 'connect-failed' | 'subscribe-failed' | 'hang';
+type Behavior = 'ok' | 'connect-failed' | 'subscribe-failed' | 'hang' | StreamIdentityFailureReason;
 
 interface FakeConnection {
     readonly url: string;
@@ -128,12 +168,17 @@ class FakeStreamClient implements XrplStreamClient {
     readonly connectCalls: string[] = [];
     readonly connections: FakeConnection[] = [];
     private readonly scripts = new Map<string, Behavior[]>();
+    private readonly actualNodeKeys = new Map<string, NodePublicKey>();
 
     script(url: string, ...behaviors: Behavior[]): void {
         this.scripts.set(url, [...behaviors]);
     }
 
-    connect(args: Parameters<XrplStreamClient['connect']>[0]): Promise<ConnectedXrplStream> {
+    identify(url: string, actualNodeKey: NodePublicKey): void {
+        this.actualNodeKeys.set(url, actualNodeKey);
+    }
+
+    connect(args: Parameters<XrplStreamClient['connect']>[0]): Promise<XrplStreamConnectOutcome> {
         this.connectCalls.push(args.url);
         const script = this.scripts.get(args.url);
         let behavior: Behavior = 'connect-failed';
@@ -141,25 +186,44 @@ class FakeStreamClient implements XrplStreamClient {
             behavior = (script.length > 1 ? script.shift() : script[0]) ?? 'connect-failed';
         }
         if (behavior === 'connect-failed') {
-            return Promise.reject(new Error('connect refused'));
+            return Promise.resolve({ kind: 'connect-failed', error: new Error('connect refused') });
         }
         if (behavior === 'subscribe-failed') {
-            return Promise.reject(new StreamSubscribeError('rejected'));
-        }
-        if (behavior === 'hang') {
-            return new Promise((_resolve, reject) => {
-                args.signal.addEventListener('abort', () => reject(new Error('stream connect aborted')), {
-                    once: true,
-                });
+            return Promise.resolve({
+                kind: 'subscribe-failed',
+                reason: 'rejected',
+                error: new Error('subscribe rejected'),
             });
         }
-        args.onSubscribed();
+        if (behavior === 'hang') {
+            return new Promise((resolve) => {
+                args.signal.addEventListener(
+                    'abort',
+                    () => resolve({ kind: 'connect-failed', error: new Error('stream connect aborted') }),
+                    { once: true },
+                );
+            });
+        }
+        if (behavior !== 'ok') {
+            return Promise.resolve({ kind: 'identity-failed', reason: behavior, error: new Error(behavior) });
+        }
+        const actualNodeKey = this.actualNodeKeys.get(args.url);
+        if (actualNodeKey !== undefined && actualNodeKey !== args.expectedNodeKey) {
+            return Promise.resolve({
+                kind: 'identity-failed',
+                reason: 'node_identity_mismatch',
+                error: new Error('node identity mismatch'),
+            });
+        }
         const connection: FakeConnection = { url: args.url, closeCount: 0, callbacks: args };
         this.connections.push(connection);
         return Promise.resolve({
-            url: args.url,
-            close: () => {
-                connection.closeCount++;
+            kind: 'connected',
+            stream: {
+                url: args.url,
+                close: () => {
+                    connection.closeCount++;
+                },
             },
         });
     }
@@ -180,11 +244,16 @@ class FakeStoreError extends Error {
 function makeFakeStore() {
     let nextId = 1;
     let failOpens = 0;
+    let throwOpens = 0;
     let failCloses = 0;
     let failBulkCloses = 0;
+    let failAbortCloses = 0;
     let supersedeNext = false;
     let holdOpens = false;
+    let holdCloses = false;
+    let rejectClosesAfterHold = false;
     const pendingOpens: Array<() => void> = [];
+    const pendingCloses: Array<() => void> = [];
     const opens: Array<{ endpointUrl: string }> = [];
     const closes: Array<{ sessionId: number; reason: string; closeCode: number | null | undefined }> = [];
     const bulkCloses: Array<{ closedAt: Date; reason: string }> = [];
@@ -198,8 +267,12 @@ function makeFakeStore() {
             bulkCloses.push(args);
             return Result.ok();
         },
-        async openConnectionSession(start) {
+        async openConnectionSession(start, opts) {
             opens.push({ endpointUrl: start.endpointUrl });
+            if (throwOpens > 0) {
+                throwOpens--;
+                throw new FakeStoreError('open threw');
+            }
             if (holdOpens) {
                 await new Promise<void>((resolve) => pendingOpens.push(resolve));
             }
@@ -207,11 +280,29 @@ function makeFakeStore() {
                 failOpens--;
                 return Result.err(new FakeStoreError('open failed'));
             }
+            const sessionId = sid(nextId++);
             const superseded = supersedeNext ? sid(999) : null;
             supersedeNext = false;
-            return Result.ok({ sessionId: sid(nextId++), supersededSessionId: superseded });
+            // Model the store's close-on-abort workflow: an attempt aborted by the time the row is
+            // inserted has that row closed here, as one operation, so a late abort never leaks an open
+            // row for the supervisor to chase down with a detached close.
+            if (opts?.signal?.aborted) {
+                if (failAbortCloses > 0) {
+                    failAbortCloses--;
+                    return Result.err(new FakeStoreError('abort-compensating close failed'));
+                }
+                closes.push({ sessionId, reason: 'close', closeCode: null });
+                return Result.ok({ sessionId, supersededSessionId: superseded, closedOnAbort: true });
+            }
+            return Result.ok({ sessionId, supersededSessionId: superseded, closedOnAbort: false });
         },
         async closeConnectionSession(close) {
+            if (holdCloses) {
+                await new Promise<void>((resolve) => pendingCloses.push(resolve));
+                if (rejectClosesAfterHold) {
+                    throw new FakeStoreError('close threw after release');
+                }
+            }
             if (failCloses > 0) {
                 failCloses--;
                 return Result.err(new FakeStoreError('close failed'));
@@ -229,11 +320,17 @@ function makeFakeStore() {
         failNextOpen: () => {
             failOpens++;
         },
+        throwNextOpen: () => {
+            throwOpens++;
+        },
         failCloses: (count: number) => {
             failCloses = count;
         },
         failNextBulkClose: () => {
             failBulkCloses++;
+        },
+        failNextAbortClose: () => {
+            failAbortCloses++;
         },
         supersedeOnNextOpen: () => {
             supersedeNext = true;
@@ -247,12 +344,23 @@ function makeFakeStore() {
                 release();
             }
         },
+        holdCloses: (opts: { readonly thenReject?: boolean } = {}) => {
+            holdCloses = true;
+            rejectClosesAfterHold = opts.thenReject ?? false;
+        },
+        releaseCloses: () => {
+            holdCloses = false;
+            for (const release of pendingCloses.splice(0)) {
+                release();
+            }
+        },
     };
 }
 
 function harness(
     options: {
         readonly ports?: readonly number[];
+        readonly protocols?: readonly ('wss' | 'ws')[];
         readonly backoffBaseMs?: number;
         readonly reconcileIntervalMs?: number;
         readonly connectConcurrency?: number;
@@ -277,7 +385,7 @@ function harness(
     const warns: LogFields[] = [];
     const errors: ErrorLogFields[] = [];
     let enqueueError: Error | null = null;
-    let enqueueErrorForTable: { readonly table: Fact['table']; readonly error: Error } | null = null;
+    let enqueueErrorForTable: { readonly factType: Fact['factType']; readonly error: Error } | null = null;
     const logger: Logger = {
         debug() {},
         info() {},
@@ -290,7 +398,7 @@ function harness(
     };
     const writer = {
         enqueue: (fact: Fact) => {
-            if (enqueueErrorForTable !== null && enqueueErrorForTable.table === fact.table) {
+            if (enqueueErrorForTable !== null && enqueueErrorForTable.factType === fact.factType) {
                 const error = enqueueErrorForTable.error;
                 enqueueErrorForTable = null;
                 options.onRejectedFact?.(fact);
@@ -323,7 +431,7 @@ function harness(
         logger,
         expectedNetworkId: options.expectedNetworkId ?? 0,
         validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
-        signingKeys: options.signingKeys ?? { resolve: () => null, applyManifest: () => {} },
+        signingKeys: options.signingKeys ?? capturedSigningKeys(),
         manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
         verifyValidation: options.verifyValidation ?? acceptingVerifier,
     });
@@ -339,7 +447,7 @@ function harness(
         agreedLedger,
         logger,
         now: () => new Date(clock.ms),
-        endpointDefaults: { protocols: ['wss'], ports: options.ports ?? [443] },
+        endpointDefaults: { protocols: options.protocols ?? ['wss'], ports: options.ports ?? [443] },
         attemptBackoffBaseMs: options.backoffBaseMs ?? 1000,
         attemptBackoffMaxMs: 4000,
         reconcileIntervalMs,
@@ -364,7 +472,20 @@ function harness(
         }
     };
 
-    const eventsOf = (kind: string) => facts.filter((f) => f.table === 'collector_event' && f.payload.kind === kind);
+    // Advance time while pumping a periodic stream message into the given connection, so a
+    // session the test needs to stay healthy is not torn down by the stale-liveness sweep.
+    const tickAlive = async (ms: number, connection: FakeConnection | undefined): Promise<void> => {
+        let remaining = ms;
+        while (remaining > 0) {
+            const step = Math.min(remaining, 20_000);
+            await tick(step);
+            connection?.callbacks.onMessage(capturedLedgerClosed);
+            await settle();
+            remaining -= step;
+        }
+    };
+
+    const eventsOf = (kind: string) => facts.filter((f) => f.factType === 'collector_event' && f.payload.kind === kind);
 
     return {
         supervisor,
@@ -379,18 +500,24 @@ function harness(
         errors,
         settle,
         tick,
+        tickAlive,
         eventsOf,
         throwOnNextEnqueue: (error: Error) => {
             enqueueError = error;
         },
-        throwOnTableEnqueue: (table: Fact['table'], error: Error) => {
-            enqueueErrorForTable = { table, error };
+        throwOnTableEnqueue: (factType: Fact['factType'], error: Error) => {
+            enqueueErrorForTable = { factType, error };
         },
     };
 }
 
 function manifestQueueFullError(): WriterQueueFullError {
-    return new WriterQueueFullError({ table: 'manifest', shape: 'changelog', queuedFacts: 1, maxBufferedFacts: 1 });
+    return new WriterQueueFullError({
+        factType: FactType.manifest,
+        shape: 'changelog',
+        queuedFacts: 1,
+        maxBufferedFacts: 1,
+    });
 }
 
 describe('stream supervisor', () => {
@@ -456,10 +583,48 @@ describe('stream supervisor', () => {
             await h.settle();
 
             expect(h.store.opens).toEqual([{ endpointUrl: 'wss://45.55.10.1:443' }]);
+            expect(h.client.connections[0]?.callbacks.expectedNodeKey).toBe('N1');
             expect(connectedNodesOf(h.health)).toBe(1);
             expect(h.eventsOf('stream_subscribed')).toHaveLength(1);
             // The attempt succeeded, so no failure diagnostics were written.
             expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('allows only the crawl claim matching one actual server identity to become active', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            const actualNodeKey = canonicalNodeKey(2);
+            const falseClaim = canonicalNodeKey(3);
+            const url = 'wss://45.55.10.1:443';
+            h.client.script(url, 'ok');
+            h.client.identify(url, actualNodeKey);
+            h.registry.applyCrawlSnapshot([
+                { nodePublicKey: actualNodeKey, ip: '45.55.10.1', source: 'direct' },
+                { nodePublicKey: falseClaim, ip: '45.55.10.1', source: 'listed' },
+            ]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.client.connectCalls).toEqual([url, url]);
+            expect(h.store.opens).toEqual([{ endpointUrl: url }]);
+            expect(connectedNodesOf(h.health)).toBe(1);
+            expect(h.eventsOf('stream_subscribed')).toHaveLength(1);
+            expect(h.eventsOf('stream_connect_failed')).toEqual([
+                expect.objectContaining({
+                    payload: expect.objectContaining({
+                        subject: falseClaim,
+                        reason: 'node_identity_mismatch',
+                        count: 1,
+                    }),
+                }),
+            ]);
 
             await h.supervisor.stop();
         } finally {
@@ -485,6 +650,30 @@ describe('stream supervisor', () => {
             });
 
             // The failed attempt backs off, then reconnects and succeeds.
+            await h.tick(1100);
+            expect(h.store.opens).toHaveLength(2);
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('retries after an attempt escapes its error handling while still connecting', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+            h.store.throwNextOpen();
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.store.opens).toHaveLength(1);
+            expect(h.errors).toEqual([expect.objectContaining({ module: 'streams', data: { node: 'N1' } })]);
+
             await h.tick(1100);
             expect(h.store.opens).toHaveLength(2);
             expect(connectedNodesOf(h.health)).toBe(1);
@@ -537,12 +726,12 @@ describe('stream supervisor', () => {
 
             h.store.releaseOpens();
             await h.settle();
-            connection.callbacks.onMessage(capturedLedgerClosed);
+            connection.callbacks.onMessage(signedManifest);
 
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'manifest')).toHaveLength(1);
             expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
-            // The health tracker saw the dispatched ledger message.
-            expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg).not.toBeNull();
+            // The health tracker saw the dispatched manifest message.
+            expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).manifestsStreamLastMsg).not.toBeNull();
 
             await h.supervisor.stop();
         } finally {
@@ -627,8 +816,8 @@ describe('stream supervisor', () => {
             for (const c of candidates) {
                 connectionFor(h.client, c.ip).callbacks.onMessage(capturedLedgerClosed);
             }
-            const honestLedgerFacts = h.facts.filter((f) => f.table === 'ledger').length;
-            expect(honestLedgerFacts).toBe(11);
+            const honestLedgerFacts = h.facts.filter((f) => f.factType === 'ledger_branch').length;
+            expect(honestLedgerFacts).toBe(1);
 
             // One node lies ten million ledgers ahead. A single far value is never the second highest, so
             // the watermark stays at the agreed index and no ledger fact carries the fake index.
@@ -638,12 +827,14 @@ describe('stream supervisor', () => {
                 ledger_index: fakeIndex,
             });
 
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(honestLedgerFacts);
-            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === fakeIndex)).toHaveLength(0);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(honestLedgerFacts);
+            expect(
+                h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === fakeIndex),
+            ).toHaveLength(0);
 
             // The watermark was never poisoned, so a validation at the real index still clears the cutoff.
             connectionFor(h.client, '45.55.10.2').callbacks.onMessage(capturedValidation);
-            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
 
             await h.supervisor.stop();
         } finally {
@@ -667,23 +858,27 @@ describe('stream supervisor', () => {
             // Both nodes report the index: with two reporters k = 2 and the watermark settles at the agreed index.
             first.callbacks.onMessage(capturedLedgerClosed);
             second.callbacks.onMessage(capturedLedgerClosed);
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(2);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(1);
 
             // A real stall then jump. The first far-future report is uncorroborated: no ledger fact, and
             // the watermark stays at the agreed index because the far value is only the single highest.
             const gap = capturedLedgerClosed.ledger_index + 5_000;
             first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: gap });
-            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === gap)).toHaveLength(0);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(
+                0,
+            );
 
             // The second node corroborates the same far index: k = 2 is met, the far index becomes the
             // second highest, so the watermark advances and the ledger fact is written. No gap-specific
             // logic, just the order statistic moving.
             second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: gap });
-            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === gap)).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === gap)).toHaveLength(
+                1,
+            );
 
             // The watermark advanced past the old index, so a validation back at the old index is now stale.
             first.callbacks.onMessage(capturedValidation);
-            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(0);
+            expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(0);
 
             await h.supervisor.stop();
         } finally {
@@ -708,7 +903,7 @@ describe('stream supervisor', () => {
             const base = capturedLedgerClosed.ledger_index;
             first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: base });
             second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: base });
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(2);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(1);
             const freshAtBase = h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg;
             expect(freshAtBase).not.toBeNull();
 
@@ -718,14 +913,18 @@ describe('stream supervisor', () => {
             const next = base + 1;
             // First copy of the new index: k = 2 not yet met, so no ledger fact and freshness does not move.
             first.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: next });
-            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === next)).toHaveLength(0);
+            expect(
+                h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === next),
+            ).toHaveLength(0);
             expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg?.getTime()).toBe(
                 freshAtBase?.getTime(),
             );
 
             // Second copy corroborates: the ledger fact is written and freshness advances to now.
             second.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: next });
-            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === next)).toHaveLength(1);
+            expect(
+                h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === next),
+            ).toHaveLength(1);
             const freshAtNext = h.health.snapshot({ observedAt: new Date(), version: 'v' }).ledgerStreamLastMsg;
             expect(freshAtNext?.getTime() ?? 0).toBeGreaterThan(freshAtBase?.getTime() ?? 0);
 
@@ -751,13 +950,15 @@ describe('stream supervisor', () => {
             const liar = connectionFor(h.client, '45.55.10.2');
             const fresh = connectionFor(h.client, '45.55.10.3');
 
-            honest.callbacks.onMessage(capturedLedgerClosed); // initializes the watermark at the agreed index
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+            honest.callbacks.onMessage(capturedLedgerClosed); // initializes index progress without hash confirmation
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(0);
 
             // The liar reports far future. With two reporters k = 2 keeps the watermark at the agreed index.
             const fakeIndex = capturedLedgerClosed.ledger_index + 10_000_000;
             liar.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: fakeIndex });
-            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === fakeIndex)).toHaveLength(0);
+            expect(
+                h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === fakeIndex),
+            ).toHaveLength(0);
 
             // The liar disconnects: its far report is evicted from the quorum.
             liar.callbacks.onClose({ code: 1006, reason: 'abnormal' });
@@ -767,11 +968,13 @@ describe('stream supervisor', () => {
             // two far reports would corroborate and move the watermark. Because it was evicted, k = 2
             // still resolves to the honest agreed index and the far index is never written.
             fresh.callbacks.onMessage({ ...capturedLedgerClosed, ledger_index: fakeIndex });
-            expect(h.facts.filter((f) => f.table === 'ledger' && f.payload.ledgerIndex === fakeIndex)).toHaveLength(0);
+            expect(
+                h.facts.filter((f) => f.factType === 'ledger_branch' && f.payload.ledgerIndex === fakeIndex),
+            ).toHaveLength(0);
 
             // The watermark is still the honest agreed index, so a validation at the agreed index ingests.
             honest.callbacks.onMessage(capturedValidation);
-            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
 
             await h.supervisor.stop();
         } finally {
@@ -794,14 +997,12 @@ describe('stream supervisor', () => {
             }
 
             h.throwOnNextEnqueue(new Error('writer queue is full'));
-            expect(() => connection.callbacks.onMessage(capturedLedgerClosed)).not.toThrow();
+            expect(() => connection.callbacks.onMessage('not json {')).not.toThrow();
             expect(h.errors.length).toBeGreaterThan(0);
             expect(connectedNodesOf(h.health)).toBe(1);
 
-            connection.callbacks.onMessage(capturedLedgerClosed);
-            // The first ledger fact was dropped with its message. The ledger dedup lives in
-            // Postgres, so the retry enqueues normally.
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+            connection.callbacks.onMessage('not json {');
+            expect(h.eventsOf('stream_message_rejected')).toHaveLength(1);
 
             await h.supervisor.stop();
         } finally {
@@ -825,7 +1026,7 @@ describe('stream supervisor', () => {
             const h = harness({
                 signingKeys,
                 onRejectedFact: (fact) => {
-                    if (fact.table === 'manifest') {
+                    if (fact.factType === 'manifest') {
                         rejectedManifestEnqueue = true;
                     }
                 },
@@ -848,7 +1049,7 @@ describe('stream supervisor', () => {
             expect(connectedNodesOf(h.health)).toBe(1);
 
             connection.callbacks.onMessage(capturedLedgerClosed);
-            expect(h.facts.filter((f) => f.table === 'ledger')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'ledger_branch')).toHaveLength(0);
 
             await h.supervisor.stop();
         } finally {
@@ -897,9 +1098,9 @@ describe('stream supervisor', () => {
                 server_version: '1745990418282389504',
             };
             h.throwOnTableEnqueue(
-                'validator_status',
+                FactType.validatorStatus,
                 new WriterQueueFullError({
-                    table: 'validator_status',
+                    factType: FactType.validatorStatus,
                     shape: 'changelog',
                     queuedFacts: 1,
                     maxBufferedFacts: 1,
@@ -908,9 +1109,9 @@ describe('stream supervisor', () => {
             expect(() => connection.callbacks.onMessage(preFlagValidationWithManifest)).not.toThrow();
 
             // The writer accepted the manifest fact before the later throw, so the cache is warmed.
-            expect(h.facts.filter((f) => f.table === 'validation')).toHaveLength(1);
-            expect(h.facts.filter((f) => f.table === 'manifest')).toHaveLength(1);
-            expect(h.facts.filter((f) => f.table === 'validator_status')).toHaveLength(0);
+            expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'manifest')).toHaveLength(1);
+            expect(h.facts.filter((f) => f.factType === 'validator_status')).toHaveLength(0);
             expect(applied).toHaveLength(1);
             expect(applied[0]).toMatchObject({
                 masterKey: signedManifestFixture.masterKey,
@@ -958,13 +1159,151 @@ describe('stream supervisor', () => {
             await h2.tick(200);
             expect(h2.client.connectCalls).toHaveLength(4);
 
-            // One aggregate failure event per completed attempt, decaying with the backoff.
-            expect(h2.eventsOf('stream_connect_failed')).toHaveLength(4);
+            // Failure events record only the backoff ramp (failures 1 and 2 here). Attempts 3 and 4
+            // run at the 4000ms cap: they still dial (connectCalls reached 4) but write no event,
+            // so a candidate with no public WebSocket cannot restate the same failure forever.
+            expect(h2.eventsOf('stream_connect_failed')).toHaveLength(2);
             expect(h2.eventsOf('stream_connect_failed')[0]).toMatchObject({
                 payload: { subject: 'NDOWN', reason: 'all_endpoints_failed', count: 1 },
             });
 
             await h2.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('races two prioritized endpoints, cancels the loser, and opens only one session per node', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ protocols: ['wss', 'ws'], ports: [443, 6006, 51233] });
+            h.client.script('wss://45.55.10.9:51233', 'ok');
+            h.client.script('wss://45.55.10.9:6006', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('NRACE', '45.55.10.9')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.9:51233', 'wss://45.55.10.9:6006']);
+            expect(h.store.opens).toHaveLength(1);
+            expect(h.store.opens[0]).toEqual({ endpointUrl: 'wss://45.55.10.9:51233' });
+            expect(h.client.connections).toHaveLength(2);
+            expect(h.client.connections.find((connection) => connection.url.endsWith(':6006'))?.closeCount).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(1);
+            expect(h.eventsOf('stream_subscribed')).toHaveLength(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('surveys secure fast endpoints before plaintext fallbacks', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ protocols: ['wss', 'ws'], ports: [443, 6005, 6006, 51233] });
+            h.client.script('wss://45.55.10.9:51233', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('NFALLBACK', '45.55.10.9')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.9:51233', 'wss://45.55.10.9:6006']);
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('ignores a plaintext direct advertisement when only wss is enabled', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ protocols: ['wss'], ports: [443] });
+            h.client.script('wss://45.55.10.9:443', 'ok');
+            h.registry.applyCrawlSnapshot([
+                candidate('NADVERTISED', '45.55.10.9', 'direct', [
+                    { scheme: 'wss', port: 8443 },
+                    { scheme: 'ws', port: 6006 },
+                ]),
+            ]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.9:8443', 'wss://45.55.10.9:443']);
+            expect(h.store.opens).toEqual([{ endpointUrl: 'wss://45.55.10.9:443' }]);
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('prioritizes a secure direct advertisement over an earlier plaintext advertisement', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ protocols: ['wss', 'ws'], ports: [443] });
+            h.client.script('wss://45.55.10.9:8443', 'ok');
+            h.registry.applyCrawlSnapshot([
+                candidate('NADVERTISED', '45.55.10.9', 'direct', [
+                    { scheme: 'ws', port: 6006 },
+                    { scheme: 'wss', port: 8443 },
+                ]),
+            ]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.9:8443']);
+            expect(h.store.opens).toEqual([{ endpointUrl: 'wss://45.55.10.9:8443' }]);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('uses a successful direct advertisement before any configured fallback', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ protocols: ['wss', 'ws'], ports: [443, 51233] });
+            h.client.script('wss://45.55.10.9:8443', 'ok');
+            h.registry.applyCrawlSnapshot([
+                candidate('NADVERTISED', '45.55.10.9', 'direct', [{ scheme: 'wss', port: 8443 }]),
+            ]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.9:8443']);
+            expect(h.store.opens).toEqual([{ endpointUrl: 'wss://45.55.10.9:8443' }]);
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('ignores advertisements carried by a listed candidate', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ protocols: ['wss'], ports: [443] });
+            h.client.script('wss://45.55.10.9:443', 'ok');
+            h.registry.applyCrawlSnapshot([
+                candidate('NLISTED', '45.55.10.9', 'listed', [{ scheme: 'wss', port: 8443 }]),
+            ]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.9:443']);
+            expect(h.store.opens).toEqual([{ endpointUrl: 'wss://45.55.10.9:443' }]);
+
+            await h.supervisor.stop();
         } finally {
             jest.useRealTimers();
         }
@@ -1000,11 +1339,9 @@ describe('stream supervisor', () => {
         }
     });
 
-    it('picks up the deferred candidates in later reconcile rounds, attempting each exactly once', async () => {
+    it('immediately refills freed connect slots and attempts each deferred candidate exactly once', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
-            // Five candidates, a cap of two, and every dial subscribes: each subscribed attempt leaves the
-            // connecting state and frees its slot, so the deferred candidates are admitted a cap at a time.
             const h = harness({ connectConcurrency: 2 });
             const candidates = fleetCandidates(5);
             for (const c of candidates) {
@@ -1014,26 +1351,102 @@ describe('stream supervisor', () => {
 
             await h.supervisor.start();
             await h.settle();
-            // First round: only the cap connects, the other three are deferred behind it.
-            expect(h.client.connectCalls).toHaveLength(2);
-            expect(connectedNodesOf(h.health)).toBe(2);
 
-            // Each later round admits up to the cap more of the deferred candidates: connect calls grow
-            // round by round until every candidate has been attempted.
-            await h.tick(100);
-            expect(h.client.connectCalls).toHaveLength(4);
-            expect(connectedNodesOf(h.health)).toBe(4);
-
-            await h.tick(100);
+            // Successful attempts free their two bounded slots and immediately admit the deferred fleet,
+            // without waiting for the next periodic reconcile tick.
             expect(h.client.connectCalls).toHaveLength(5);
             expect(connectedNodesOf(h.health)).toBe(5);
-
-            // Every due candidate was attempted exactly once: no starvation, no double-connect, even after
-            // further idle rounds.
-            await h.tick(300);
-            expect(h.client.connectCalls).toHaveLength(5);
             expect(new Set(h.client.connectCalls).size).toBe(5);
             expect([...h.client.connectCalls].sort()).toEqual(candidates.map((c) => `wss://${c.ip}:443`).sort());
+
+            await h.tick(300);
+            expect(h.client.connectCalls).toHaveLength(5);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('reconnects a proven due endpoint before surveying an idle backlog', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ connectConcurrency: 1, reconcileIntervalMs: 2000 });
+            const proven = candidate('NPROVEN', '45.55.10.1');
+            const idle = candidate('NIDLE', '45.55.10.2');
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.client.script('wss://45.55.10.2:443', 'hang');
+            h.registry.applyCrawlSnapshot([proven]);
+
+            await h.supervisor.start();
+            await h.settle();
+            await h.tick(61000);
+
+            h.client.connections[0]?.callbacks.onClose({ code: 1008, reason: 'policy' });
+            h.registry.applyCrawlSnapshot([proven, idle]);
+            await h.tick(1000);
+
+            expect(h.client.connectCalls).toEqual([
+                'wss://45.55.10.1:443',
+                'wss://45.55.10.1:443',
+                'wss://45.55.10.2:443',
+            ]);
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('surveys an idle candidate before retrying an unproven due endpoint', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ connectConcurrency: 1, reconcileIntervalMs: 2000 });
+            const unproven = candidate('NUNPROVEN', '45.55.10.1');
+            const idle = candidate('NIDLE', '45.55.10.2');
+            h.client.script('wss://45.55.10.2:443', 'hang');
+            h.registry.applyCrawlSnapshot([unproven]);
+
+            await h.supervisor.start();
+            await h.settle();
+            h.registry.applyCrawlSnapshot([unproven, idle]);
+            await h.tick(2000);
+
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443', 'wss://45.55.10.2:443']);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('demotes stale same-IP endpoint proof without closing the active session', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ ports: [443], connectConcurrency: 1, reconcileIntervalMs: 2000 });
+            const proven = candidate('NPROVEN', '45.55.10.1', 'direct', [{ scheme: 'wss', port: 8443 }]);
+            const changed = candidate('NPROVEN', '45.55.10.1', 'direct', [{ scheme: 'wss', port: 9443 }]);
+            const idle = candidate('NIDLE', '45.55.10.2');
+            h.client.script('wss://45.55.10.1:8443', 'ok');
+            h.client.script('wss://45.55.10.2:443', 'hang');
+            h.registry.applyCrawlSnapshot([proven]);
+
+            await h.supervisor.start();
+            await h.settle();
+            await h.tickAlive(60000, h.client.connections[0]);
+
+            const active = h.client.connections[0];
+            h.registry.applyCrawlSnapshot([changed]);
+            await h.tick(2000);
+            expect(active?.closeCount).toBe(0);
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:8443']);
+
+            active?.callbacks.onClose({ code: 1008, reason: 'policy' });
+            h.registry.applyCrawlSnapshot([changed, idle]);
+            await h.tick(2000);
+
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:8443', 'wss://45.55.10.2:443']);
 
             await h.supervisor.stop();
         } finally {
@@ -1086,6 +1499,42 @@ describe('stream supervisor', () => {
             const events = h.eventsOf('stream_subscribe_failed');
             expect(events).toHaveLength(1);
             expect(events[0]).toMatchObject({ payload: { reason: 'all_endpoints_failed', count: 2 } });
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('writes one aggregate connect diagnostic with the last identity-stage reason', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ ports: [443, 80, 81] });
+            h.client.script('wss://45.55.10.1:443', 'node_identity_invalid');
+            h.client.script('wss://45.55.10.1:80', 'subscribe-failed');
+            h.client.script('wss://45.55.10.1:81', 'node_identity_mismatch');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.client.connectCalls).toEqual([
+                'wss://45.55.10.1:443',
+                'wss://45.55.10.1:80',
+                'wss://45.55.10.1:81',
+            ]);
+            expect(h.eventsOf('stream_connect_failed')).toEqual([
+                expect.objectContaining({
+                    payload: expect.objectContaining({
+                        subject: 'N1',
+                        reason: 'node_identity_mismatch',
+                        count: 3,
+                    }),
+                }),
+            ]);
+            expect(h.eventsOf('stream_subscribe_failed')).toHaveLength(0);
+            expect(h.store.opens).toHaveLength(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
 
             await h.supervisor.stop();
         } finally {
@@ -1150,7 +1599,7 @@ describe('stream supervisor', () => {
             h.store.failCloses(3);
             h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
             await h.settle();
-            // First attempt failed; the node already cooled down and counts disconnected.
+            // First attempt failed. The node already cooled down and counts disconnected.
             expect(h.errors).toHaveLength(1);
             expect(connectedNodesOf(h.health)).toBe(0);
             expect(h.eventsOf('stream_reconnect_scheduled')).toHaveLength(1);
@@ -1186,7 +1635,7 @@ describe('stream supervisor', () => {
             await h.supervisor.start();
             await h.settle();
 
-            // The first close write fails; the retry is waiting out its delay when stop() runs.
+            // The first close write fails. The retry is waiting out its delay when stop() runs.
             h.store.failCloses(1);
             h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
             await h.settle();
@@ -1199,6 +1648,150 @@ describe('stream supervisor', () => {
             expect(h.store.closes).toEqual([]);
             expect(h.errors).toHaveLength(1);
             expect(h.store.bulkCloses[1]).toMatchObject({ reason: 'observer_shutdown' });
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('skips the shutdown bulk close when stop is invoked with an already-aborted signal', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.store.bulkCloses).toHaveLength(1); // only the restart reap so far
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            // The shared shutdown deadline had already elapsed before stop began. Starting a bulk close
+            // now could outlive the budget and race pool.end(), so stop skips it and leaves the open row
+            // to the next boot's reap-on-start.
+            const controller = new AbortController();
+            controller.abort();
+            await expect(h.supervisor.stop({ signal: controller.signal })).resolves.toBeUndefined();
+
+            expect(h.store.bulkCloses).toHaveLength(1);
+            expect(h.warns.some((w) => w.module === 'streams')).toBe(true);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('stop returns on the shutdown deadline when a connect attempt hangs, and skips the bulk close it cannot afford', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            // The subscribe succeeds, but the session-open DB write never resolves: the connect attempt
+            // is parked inside openConnectionSession and never settles, ignoring the abort signal.
+            h.store.holdOpens();
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.store.opens).toHaveLength(1);
+
+            const controller = new AbortController();
+            let stopped = false;
+            const stopPromise = h.supervisor.stop({ signal: controller.signal }).then(() => {
+                stopped = true;
+            });
+            await h.settle();
+            expect(stopped).toBe(false); // the hung attempt still blocks the attempt drain
+
+            // Deadline fires: stop returns despite the never-settling attempt.
+            controller.abort();
+            await stopPromise;
+            expect(stopped).toBe(true);
+            // The deadline already elapsed, so stop does not launch a bulk close that could outlive the
+            // budget: only the restart reap ran, and the still-open row is left to the next reap-on-start.
+            expect(h.store.bulkCloses).toHaveLength(1);
+            expect(h.warns.some((w) => w.module === 'streams')).toBe(true);
+
+            // Releasing the abandoned open afterward must not throw or leak.
+            h.store.releaseOpens();
+            await h.settle();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('stop awaits a session close already mid-write, then runs the bulk close in order', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            // A disconnect issues the detached close. The store holds it mid-write.
+            h.store.holdCloses();
+            h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.settle();
+            expect(h.store.closes).toEqual([]); // parked inside closeConnectionSession
+
+            const controller = new AbortController();
+            let stopped = false;
+            const stopPromise = h.supervisor.stop({ signal: controller.signal }).then(() => {
+                stopped = true;
+            });
+            await h.settle();
+            // stop is blocked awaiting the owned in-flight close. The bulk write has not run yet.
+            expect(stopped).toBe(false);
+            expect(h.store.bulkCloses).toHaveLength(1);
+
+            // Release the close: it lands first, then stop proceeds to the bulk write.
+            h.store.releaseCloses();
+            await stopPromise;
+            expect(stopped).toBe(true);
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: 1006 }]);
+            expect(h.store.bulkCloses[1]).toMatchObject({ reason: 'observer_shutdown' });
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('stop returns on the deadline when a session close hangs mid-write and observes its late rejection', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            // The detached close is held mid-write and configured to reject once released.
+            h.store.holdCloses({ thenReject: true });
+            h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.settle();
+            const errorsBeforeStop = h.errors.length;
+
+            const controller = new AbortController();
+            let stopped = false;
+            const stopPromise = h.supervisor.stop({ signal: controller.signal }).then(() => {
+                stopped = true;
+            });
+            await h.settle();
+            expect(stopped).toBe(false);
+
+            // Deadline fires: stop returns despite the never-settling close. The deadline already
+            // elapsed, so the bulk close is skipped rather than launched past the budget.
+            controller.abort();
+            await stopPromise;
+            expect(stopped).toBe(true);
+            expect(h.store.bulkCloses).toHaveLength(1);
+
+            // Release the held close so it rejects after the deadline. The tracked rejection observer
+            // logs it rather than letting it surface as an unhandled rejection.
+            h.store.releaseCloses();
+            await h.settle();
+            expect(h.errors.length).toBeGreaterThan(errorsBeforeStop);
+            expect(h.errors[h.errors.length - 1]).toMatchObject({ module: 'streams' });
         } finally {
             jest.useRealTimers();
         }
@@ -1229,11 +1822,56 @@ describe('stream supervisor', () => {
             expect(h.eventsOf('stream_reconnect_scheduled')[1]).toMatchObject({ payload: { count: 2 } });
 
             // A session that outlives the stable threshold resets the schedule to base.
-            await h.tick(61000);
+            await h.tickAlive(61000, h.client.connections[2]);
             h.client.connections[2]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
             await h.tick(1100);
             expect(h.client.connectCalls).toHaveLength(4);
             expect(h.eventsOf('stream_reconnect_scheduled')[2]).toMatchObject({ payload: { count: 1 } });
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('silences repeat failure events at the backoff cap and re-arms them after a stable session', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            // Four dial failures walk the backoff to its 4000ms cap, then the fifth attempt connects.
+            h.client.script(
+                'wss://45.55.10.1:443',
+                'connect-failed',
+                'connect-failed',
+                'connect-failed',
+                'connect-failed',
+                'ok',
+                'connect-failed',
+            );
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.client.connectCalls).toHaveLength(1); // failure 1: cooldown 1000ms, recorded
+            await h.tick(1100);
+            expect(h.client.connectCalls).toHaveLength(2); // failure 2: cooldown 2000ms, recorded
+            await h.tick(2100);
+            expect(h.client.connectCalls).toHaveLength(3); // failure 3: at the cap, silent
+            await h.tick(4100);
+            expect(h.client.connectCalls).toHaveLength(4); // failure 4: still dialing, still silent
+            await h.tick(4100);
+            expect(h.client.connectCalls).toHaveLength(5); // attempt 5 connects
+
+            // The retries at the cap kept dialing but only the ramp was recorded.
+            expect(h.eventsOf('stream_connect_failed')).toHaveLength(2);
+            expect(h.eventsOf('stream_subscribed')).toHaveLength(1);
+
+            // A stable session resets the failure streak, so the next failure starts a fresh ramp.
+            await h.tickAlive(61000, h.client.connections[0]);
+            h.client.connections[0]?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.tick(1100);
+            expect(h.client.connectCalls).toHaveLength(6);
+            expect(h.eventsOf('stream_connect_failed')).toHaveLength(3);
 
             await h.supervisor.stop();
         } finally {
@@ -1332,6 +1970,69 @@ describe('stream supervisor', () => {
             await h.tick(1100);
             expect(h.store.opens).toHaveLength(2);
             expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('tears down a silent active session as stale after the liveness window and reconnects', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            // No message ever arrives: the TCP flow died without a close frame, so no close or
+            // error event will ever fire. The sweep must close the zombie socket itself.
+            await h.tick(30_000);
+
+            expect(connectedNodesOf(h.health)).toBe(0);
+            expect(h.client.connections[0]?.closeCount).toBe(1);
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'stale', closeCode: null }]);
+            expect(h.eventsOf('stream_disconnected')[0]).toMatchObject({
+                payload: { subject: 'N1', reason: 'stale' },
+            });
+            // The freed slot reconnects after cooldown instead of staying occupied forever.
+            expect(h.eventsOf('stream_reconnect_scheduled')).toHaveLength(1);
+            await h.tick(1100);
+            expect(h.store.opens).toHaveLength(2);
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('keeps an active session open while messages keep arriving inside the liveness window', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            // A message every 20s restarts the 30s window, so 80s of runtime never goes stale.
+            for (let i = 0; i < 4; i++) {
+                await h.tick(20_000);
+                h.client.connections[0]?.callbacks.onMessage(capturedLedgerClosed);
+                await h.settle();
+            }
+            expect(connectedNodesOf(h.health)).toBe(1);
+            expect(h.client.connections[0]?.closeCount).toBe(0);
+            expect(h.store.closes).toEqual([]);
+
+            // Silence after the last message trips the teardown from that message's timestamp.
+            await h.tick(30_000);
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'stale', closeCode: null }]);
 
             await h.supervisor.stop();
         } finally {
@@ -1438,8 +2139,111 @@ describe('stream supervisor', () => {
             expect(h.client.connections[0]?.closeCount).toBe(1);
             expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: null }]);
             expect(connectedNodesOf(h.health)).toBe(0);
+            expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
 
             await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('the store closes the row of a late open resolving after stop skipped its deadline-exceeded bulk close', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.store.holdOpens();
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.store.opens).toHaveLength(1); // subscribe ok, but the session open is parked
+
+            // Shutdown runs to its deadline while the open is still parked. Because the deadline elapsed,
+            // stop skips the bulk observer_shutdown close, so the eventual row relies on the store's own
+            // abort compensation and the next reap-on-start.
+            const controller = new AbortController();
+            let stopped = false;
+            const stopPromise = h.supervisor.stop({ signal: controller.signal }).then(() => {
+                stopped = true;
+            });
+            await h.settle();
+            expect(stopped).toBe(false); // the parked open attempt still blocks the drain
+
+            controller.abort();
+            await stopPromise;
+            expect(stopped).toBe(true);
+            expect(h.store.bulkCloses).toHaveLength(1); // deadline elapsed, so no shutdown bulk close ran
+            expect(h.store.closes).toEqual([]); // the open is still parked
+
+            // The open finally resolves after shutdown. The supervisor passed the aborted attempt signal,
+            // so the store closed the just-inserted row inside its own open workflow (a workflow pool
+            // shutdown drains) rather than leaving it open. The supervisor issues no detached close.
+            h.store.releaseOpens();
+            await h.settle();
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: null }]);
+            expect(h.errors).toHaveLength(0); // the store owned the close cleanly, no rejection observed
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('does not issue a second close when the store already compensated a late aborted open', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.store.holdOpens();
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            const controller = new AbortController();
+            const stopPromise = h.supervisor.stop({ signal: controller.signal });
+            await h.settle();
+            controller.abort();
+            await stopPromise;
+
+            h.store.releaseOpens();
+            await h.settle();
+
+            // Exactly one close, the store's own abort compensation. The supervisor recognized the
+            // closedOnAbort outcome and did not layer a second detached close on top of it.
+            expect(h.store.closes).toEqual([{ sessionId: 1, reason: 'close', closeCode: null }]);
+            expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
+            expect(h.errors).toHaveLength(0);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('observes a failure when the store cannot compensate a late aborted open', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.store.holdOpens();
+            h.store.failNextAbortClose(); // the store's own compensating close fails
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            const controller = new AbortController();
+            const stopPromise = h.supervisor.stop({ signal: controller.signal });
+            await h.settle();
+            controller.abort();
+            await stopPromise;
+
+            h.store.releaseOpens();
+            await h.settle();
+
+            // The store surfaced the compensation failure as an open error: the row is left for the next
+            // reap-on-start, the socket is closed, and the failure is logged rather than swallowed.
+            expect(h.store.closes).toEqual([]);
+            expect(h.client.connections[0]?.closeCount).toBe(1);
+            expect(h.errors.some((e) => e.data?.node === 'N1')).toBe(true);
         } finally {
             jest.useRealTimers();
         }
@@ -1469,7 +2273,35 @@ describe('stream supervisor', () => {
         }
     });
 
-    it('a preferred-IP change resets the cooldown and clears the last-good endpoint hint', async () => {
+    it('keeps an active session through a preferred-IP change, then tries the new IP after disconnect', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.client.script('wss://45.55.10.2:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const active = h.client.connections[0];
+
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.2')]);
+            await h.tick(100);
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443']);
+            expect(active?.closeCount).toBe(0);
+
+            active?.callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.tick(100);
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443', 'wss://45.55.10.2:443']);
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('tries a new preferred IP immediately from cooldown and clears the last-good endpoint hint', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ ports: [443, 80], backoffBaseMs: 600000 });
@@ -1495,6 +2327,249 @@ describe('stream supervisor', () => {
             expect(redial[0]).toBe('wss://45.55.10.2:443');
             expect(redial).not.toContain('wss://45.55.10.1:80');
             expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('preserves node backoff escalation when crawl rotates through previously attempted IPs', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.1:443']);
+
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.2')]);
+            await h.tick(100);
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.3')]);
+            await h.tick(100);
+            expect(h.client.connectCalls).toEqual([
+                'wss://45.55.10.1:443',
+                'wss://45.55.10.2:443',
+                'wss://45.55.10.3:443',
+            ]);
+
+            // Returning to an IP already tried in this failure streak keeps the 4s node cooldown.
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+            await h.tick(3900);
+            expect(h.client.connectCalls).toHaveLength(3);
+            await h.tick(100);
+            expect(h.client.connectCalls).toHaveLength(4);
+            expect(h.client.connectCalls[3]).toBe('wss://45.55.10.1:443');
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('exhausts the immediate-new-IP budget without aging earlier IPs back into eligibility', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            for (let ip = 2; ip <= 8; ip++) {
+                h.registry.applyCrawlSnapshot([candidate('N1', `45.55.10.${ip}`)]);
+                await h.tick(100);
+            }
+            expect(h.client.connectCalls).toHaveLength(8);
+
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.9')]);
+            await h.tick(100);
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+            await h.tick(100);
+            expect(h.client.connectCalls).toHaveLength(8);
+
+            for (let i = 0; i < 3; i++) {
+                h.registry.applyCrawlSnapshot([]);
+            }
+            await h.tick(100);
+            h.client.script('wss://45.55.10.10:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.10')]);
+            await h.tick(100);
+            expect(h.client.connectCalls).toHaveLength(8);
+
+            await h.tick(3500);
+            expect(h.client.connectCalls).toHaveLength(8);
+            await h.tick(100);
+            expect(h.client.connectCalls).toHaveLength(9);
+            expect(h.client.connectCalls[8]).toBe('wss://45.55.10.10:443');
+
+            await h.tickAlive(61000, connectionFor(h.client, '45.55.10.10'));
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.11')]);
+            await h.tick(100);
+            connectionFor(h.client, '45.55.10.10').callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.tick(100);
+            expect(h.client.connectCalls).toHaveLength(10);
+            expect(h.client.connectCalls[9]).toBe('wss://45.55.10.11:443');
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('keeps exhausted cooldown after an unstable active session sees a preferred-IP change', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            for (let ip = 2; ip < 8; ip++) {
+                h.registry.applyCrawlSnapshot([candidate('N1', `45.55.10.${ip}`)]);
+                await h.tick(100);
+            }
+            h.client.script('wss://45.55.10.8:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.8')]);
+            await h.tick(100);
+            expect(h.client.connectCalls).toHaveLength(8);
+
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.9')]);
+            await h.tick(100);
+            connectionFor(h.client, '45.55.10.8').callbacks.onClose({ code: 1006, reason: 'abnormal' });
+            await h.tick(3900);
+            expect(h.client.connectCalls).toHaveLength(8);
+            await h.tick(100);
+            expect(h.client.connectCalls).toHaveLength(9);
+            expect(h.client.connectCalls[8]).toBe('wss://45.55.10.9:443');
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('preserves node cooldown and escalation across removal and re-add', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.client.connectCalls).toHaveLength(1);
+
+            for (let i = 0; i < 3; i++) {
+                h.registry.applyCrawlSnapshot([]);
+            }
+            await h.tick(100);
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+            await h.tick(800);
+            expect(h.client.connectCalls).toHaveLength(1);
+            await h.tick(100);
+            expect(h.client.connectCalls).toHaveLength(2);
+
+            // The failed re-added attempt is failure two, so its next retry waits 2s.
+            await h.tick(1900);
+            expect(h.client.connectCalls).toHaveLength(2);
+            await h.tick(100);
+            expect(h.client.connectCalls).toHaveLength(3);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('retains exhausted cooldown when removed at exactly eight attempted IPs and re-added on IP9', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            for (let ip = 2; ip <= 8; ip++) {
+                h.registry.applyCrawlSnapshot([candidate('N1', `45.55.10.${ip}`)]);
+                await h.tick(100);
+            }
+            expect(h.client.connectCalls).toHaveLength(8);
+
+            for (let i = 0; i < 3; i++) {
+                h.registry.applyCrawlSnapshot([]);
+            }
+            await h.tick(100);
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.9')]);
+            await h.tick(100);
+            expect(h.client.connectCalls).toHaveLength(8);
+
+            await h.tick(3700);
+            expect(h.client.connectCalls).toHaveLength(8);
+            await h.tick(100);
+            expect(h.client.connectCalls).toHaveLength(9);
+            expect(h.client.connectCalls[8]).toBe('wss://45.55.10.9:443');
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('evicts the oldest removed-node retry history after the 1024-entry bound', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const candidates = retryHistoryCandidates(1025);
+            const oldest = candidates[0];
+            const retained = candidates[1];
+            if (oldest === undefined || retained === undefined) {
+                throw new Error('expected retry-history candidates');
+            }
+            const h = harness({ connectConcurrency: candidates.length });
+            h.registry.applyCrawlSnapshot(candidates);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.client.connectCalls).toHaveLength(1025);
+
+            for (let i = 0; i < 3; i++) {
+                h.registry.applyCrawlSnapshot([]);
+            }
+            await h.tick(100);
+            h.registry.applyCrawlSnapshot([oldest, retained]);
+            await h.tick(100);
+
+            const oldestUrl = `wss://${oldest.ip}:443`;
+            const retainedUrl = `wss://${retained.ip}:443`;
+            expect(h.client.connectCalls.filter((url) => url === oldestUrl)).toHaveLength(2);
+            expect(h.client.connectCalls.filter((url) => url === retainedUrl)).toHaveLength(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('clears removed-node retry history when the supervisor stops', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            const down = candidate('N1', '45.55.10.1');
+            h.registry.applyCrawlSnapshot([down]);
+
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.client.connectCalls).toHaveLength(1);
+
+            for (let i = 0; i < 3; i++) {
+                h.registry.applyCrawlSnapshot([]);
+            }
+            await h.tick(100);
+            await h.supervisor.stop();
+
+            h.registry.applyCrawlSnapshot([down]);
+            await h.supervisor.start();
+            await h.settle();
+            expect(h.client.connectCalls).toHaveLength(2);
 
             await h.supervisor.stop();
         } finally {

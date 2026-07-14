@@ -1,11 +1,15 @@
-import type { ManifestObservation, ValidatorMasterPublicKey, ValidatorSigningPublicKey } from '@vhs-plus/domain';
+import type {
+    ValidatorMasterPublicKey,
+    ValidatorSigningPublicKey,
+    VerifiedManifestObservation,
+} from '@vhs-plus/domain';
 
 /**
  * The streams worker's narrow view of the validator-identity subsystem: the seams the fact converter
  * reads to attribute a validation to its canonical master key, and the manifest evidence shape they
  * exchange. Held apart from the converter so the attribution policy (attribution.ts) and the converter
  * (facts.ts) can both depend on these contracts without importing each other. Mirrors the per-worker
- * store.ts pattern. This maps signing key to validator master only; node identity is never involved.
+ * store.ts pattern. This maps signing key to validator master only. Node identity is never involved.
  */
 
 // Read-only by design: the converter never mutates signing-key attribution, so this seam cannot
@@ -24,5 +28,5 @@ export interface ManifestBackfill {
 
 export type ValidationManifestEvidence =
     | { readonly kind: 'none' }
-    | { readonly kind: 'verified'; readonly manifest: ManifestObservation }
+    | { readonly kind: 'verified'; readonly manifest: VerifiedManifestObservation }
     | { readonly kind: 'rejected'; readonly reason: string };

@@ -1,6 +1,12 @@
 import { observationProvenanceReplaces } from '@vhs-plus/domain';
-import type { CrawlIncompleteReason, CrawlResult, NodeObservation, NodePublicKey } from '@vhs-plus/domain';
-import { isPublicIp, toIPv4Address } from '../ip.ts';
+import type {
+    CrawlIncompleteReason,
+    CrawlResult,
+    NodeObservation,
+    NodePeerListingSnapshot,
+    NodePublicKey,
+} from '@vhs-plus/domain';
+import { isPublicIp, normalizeIpv4MappedAddress } from '../ip.ts';
 import { ledgerInRange, parseCompleteLedgers } from './ledger-range.ts';
 import { createSemaphore } from './semaphore.ts';
 import type {
@@ -9,7 +15,9 @@ import type {
     CrawlPeer,
     CrawlSeed,
     CrawlServer,
+    DirectEndpoint,
     RawCrawl,
+    StreamEndpointAdvertisement,
     StreamEndpointCandidate,
 } from './types.ts';
 
@@ -19,22 +27,32 @@ type VisitOrigin = 'seed' | 'peer';
 
 /**
  * Recursively walk `/crawl` from the seeds. Cycle prevention is by normalized key. Out-of-range and
- * unknown-coverage peers are excluded entirely. Each node is deduped to one observation
- * (direct-fetch data beats a peer listing) stamped with its own fetch time and a `direct` flag.
+ * unknown-coverage peers remain in `peerListings` but are excluded from node discovery observations and
+ * recursion. Each node is deduped to one observation (direct-fetch data beats a peer listing) stamped
+ * with its own fetch time and a `direct` flag.
  * Concurrent fetches are bounded by `concurrency`.
  */
 export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promise<CrawlData> {
     const seen = new Set<string>(); // normalized keys whose own /crawl was fetched and verified
     const scheduledEndpoints = new Set<string>();
     const observations = new Map<string, NodeObservation>();
+    const peerListings = new Map<string, NodePeerListingSnapshot>();
     const streamCandidates = new Map<string, StreamEndpointCandidate>();
+    // Direct, probeable endpoints: only nodes the observer reached first-hand at a public IP, keyed by
+    // node public key. A listed second-hand peer never lands here.
+    const directEndpoints = new Map<string, DirectEndpoint>();
     const semaphore = createSemaphore(deps.concurrency);
     let failedFetches = 0;
 
     // Keep one preferred public IP per node key: a direct crawl IP wins over a listed IP, and the
     // latest sighting wins within the same source strength. Configured seed hosts never become
     // candidates by themselves. Only crawl-discovered public IPs do.
-    const recordCandidate = (key: NodePublicKey, ip: string, source: StreamEndpointCandidate['source']): void => {
+    const recordCandidate = (
+        key: NodePublicKey,
+        ip: string,
+        source: StreamEndpointCandidate['source'],
+        advertisedEndpoints: readonly StreamEndpointAdvertisement[] = [],
+    ): void => {
         const existing = streamCandidates.get(key);
         if (
             existing !== undefined &&
@@ -42,13 +60,24 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
         ) {
             return;
         }
-        streamCandidates.set(key, { nodePublicKey: key, ip, source });
+        streamCandidates.set(
+            key,
+            source === 'direct' && advertisedEndpoints.length > 0
+                ? { nodePublicKey: key, ip, source, advertisedEndpoints }
+                : { nodePublicKey: key, ip, source },
+        );
+    };
+
+    // Record a direct endpoint for a first-hand-reached node at a public IP. A direct fetch is
+    // authoritative, so a re-sighting overwrites. `peerPort` is the `/crawl` peer port that answered.
+    const recordDirectEndpoint = (key: NodePublicKey, ip: string, peerPort: number): void => {
+        directEndpoints.set(key, { nodePublicKey: key, ip, peerPort });
     };
 
     // Record this node's own server block. A direct fetch always wins, so it overwrites any prior listing.
     const recordDirect = (key: NodePublicKey, server: CrawlServer, at: Date): void => {
         observations.set(key, {
-            publicKey: key,
+            nodePublicKey: key,
             observedAt: at,
             direct: true,
             serverState: server.serverState,
@@ -63,7 +92,7 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
             return;
         }
         observations.set(key, {
-            publicKey: key,
+            nodePublicKey: key,
             observedAt: at,
             direct: false,
             serverState: null,
@@ -75,11 +104,11 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
     // Decide whether to recurse into a peer, returning its endpoint once (deduped) or null to skip it.
     const scheduleVisit = (key: NodePublicKey, peer: CrawlPeer): Endpoint | null => {
         if (seen.has(key)) {
-            return null; // already fetched directly
+            return null;
         }
         const endpoint = reachableEndpoint(peer);
         if (endpoint === null) {
-            return null; // listed-only or non-public: leave unseen for a later reachable sighting
+            return null;
         }
         const endpointKey = `${endpoint.host}:${endpoint.port}`;
         if (scheduledEndpoints.has(endpointKey)) {
@@ -102,10 +131,10 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
                 continue;
             }
             recordListed(peerKey, peer, at);
-            if (peer.ip !== null && isPublicIp(toIPv4Address(peer.ip))) {
+            if (peer.ip !== null && isPublicIp(normalizeIpv4MappedAddress(peer.ip))) {
                 // A listed public IP is a stream candidate even without a usable crawl port: peer
                 // ports are recursive crawl input only, never WebSocket ports.
-                recordCandidate(peerKey, toIPv4Address(peer.ip), 'listed');
+                recordCandidate(peerKey, normalizeIpv4MappedAddress(peer.ip), 'listed');
             }
             const next = scheduleVisit(peerKey, peer);
             if (next !== null) {
@@ -121,6 +150,15 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
             failedFetches++;
             return res.reason;
         }
+        // Reject the whole response before its direct facts or peer list can enter discovery.
+        if (
+            deps.expectedNetworkId !== null &&
+            res.node.thisNode.networkId !== null &&
+            deps.expectedNetworkId !== res.node.thisNode.networkId
+        ) {
+            failedFetches++;
+            return 'error';
+        }
         const at = deps.now();
         const selfKey = deps.normalizeKey(res.node.thisNode.publicKey);
         if (selfKey === null) {
@@ -129,10 +167,35 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
         }
         seen.add(selfKey);
         recordDirect(selfKey, res.node.thisNode, at);
+        const listedNodePublicKeys = new Set<NodePublicKey>();
+        for (const peer of res.node.peers) {
+            const peerKey = deps.normalizeKey(peer.publicKey);
+            if (peerKey !== null && peerKey !== selfKey) {
+                listedNodePublicKeys.add(peerKey);
+            }
+        }
+        // This snapshot is independent from discovery policy below: an out-of-range peer is still an
+        // irreducible observer-relative edge even though it is not recorded as discovered or recursed.
+        const existingListing = peerListings.get(selfKey);
+        if (existingListing === undefined || at.getTime() >= existingListing.observedAt.getTime()) {
+            peerListings.set(selfKey, {
+                sourceNodePublicKey: selfKey,
+                listedNodePublicKeys: [...listedNodePublicKeys],
+                observedAt: at,
+            });
+        }
         if (origin === 'peer') {
             // Peer-origin hosts came through reachableEndpoint, so they are public IPs discovered
             // by this crawl. Seed hosts are configuration, not discovery, and are never candidates.
-            recordCandidate(selfKey, host, 'direct');
+            recordCandidate(selfKey, host, 'direct', res.node.thisNode.advertisedEndpoints);
+        }
+        // A first-hand-reached node at a public IP is directly probeable. Peer-origin hosts are always
+        // public IPs (reachableEndpoint gated them). A seed-origin host is recorded only when the seed
+        // literal is itself a public IP: there is no DNS resolver here, so a hostname seed has no IP to
+        // store until it is rediscovered as a peer. Direct endpoints stay separate from stream
+        // candidates, so a public-IP seed being a probe target does not make it a stream candidate.
+        if (isPublicIp(host)) {
+            recordDirectEndpoint(selfKey, host, res.peerPort);
         }
 
         // The semaphore slot is already released, so awaiting the children cannot deadlock.
@@ -145,10 +208,12 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
 
     return {
         observations: [...observations.values()],
+        peerListings: [...peerListings.values()],
         nodesDiscovered: observations.size,
         result: crawlResult(seedStatuses),
         failedFetches,
         streamCandidates: [...streamCandidates.values()],
+        directEndpoints: [...directEndpoints.values()],
     };
 }
 
@@ -176,7 +241,7 @@ function reachableEndpoint(peer: CrawlPeer): Endpoint | null {
     if (peer.ip === null || peer.port === null) {
         return null;
     }
-    const host = toIPv4Address(peer.ip);
+    const host = normalizeIpv4MappedAddress(peer.ip);
     if (!isPublicIp(host)) {
         return null;
     }

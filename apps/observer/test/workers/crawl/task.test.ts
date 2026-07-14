@@ -1,8 +1,16 @@
 import { describe, it, expect } from '@jest/globals';
-import { parseCrawlRunId, Result, type CrawlRunId, type NodeObservation, type NodePublicKey } from '@vhs-plus/domain';
+import {
+    parseCrawlRunId,
+    Result,
+    type CrawlRunId,
+    type NodeObservation,
+    type NodePeerListingSnapshot,
+    type NodePublicKey,
+} from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
-import type { CrawlFetcher, RawCrawl } from '@vhs-plus/xrpl';
+import type { CrawlFetcher, DirectEndpoint, RawCrawl, StreamEndpointCandidate } from '@vhs-plus/xrpl';
 import { createCrawlTask } from '../../../src/workers/crawl/task.ts';
+import { createNodeAdmission, type NodeAdmission } from '../../../src/workers/crawl/node-admission.ts';
 import type { CrawlStore } from '../../../src/workers/crawl/store.ts';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
 import { silentLogger } from '../../support/logger.ts';
@@ -32,12 +40,15 @@ function recordingLogger(): { readonly logger: Logger; readonly errors: readonly
     };
 }
 
-function server(publicKey: string) {
+function server(publicKey: string, extra: Partial<RawCrawl['thisNode']> = {}) {
     return {
         publicKey,
         completeLedgers: '100-200',
         serverState: 'full',
         version: '2.0.0',
+        networkId: null,
+        advertisedEndpoints: [],
+        ...extra,
     };
 }
 
@@ -45,6 +56,8 @@ function recorder() {
     const facts: Fact[] = [];
     const calls: string[] = [];
     const observations: Array<readonly NodeObservation[]> = [];
+    const directEndpoints: Array<readonly DirectEndpoint[]> = [];
+    const peerListings: Array<readonly NodePeerListingSnapshot[]> = [];
     const store: CrawlStore = {
         startCrawl: async () => {
             calls.push('start');
@@ -54,8 +67,10 @@ function recorder() {
             calls.push(`end:${args.result}`);
             return Result.ok();
         },
-        recordNodeObservations: async (obs: readonly NodeObservation[]) => {
+        recordNodeObservations: async (obs, direct, listings) => {
             observations.push(obs);
+            directEndpoints.push(direct);
+            peerListings.push(listings);
             return Result.ok();
         },
     };
@@ -64,20 +79,29 @@ function recorder() {
         facts,
         calls,
         observations,
+        directEndpoints,
+        peerListings,
         writer: { enqueue: (fact: Fact) => facts.push(fact) },
         store,
     };
 }
 
+// Most tests exercise the crawl flow itself, so they bypass admission decisions with a pass-through adapter.
+const passThroughAdmission: NodeAdmission = {
+    filterCrawlData: async (data) => ({ data, deferredKeys: 0, droppedOwnKeys: 0 }),
+};
+
 const baseDeps = (r: ReturnType<typeof recorder>, fetchCrawl: CrawlFetcher) => ({
     writer: r.writer,
     store: r.store,
+    nodeAdmission: passThroughAdmission,
     fetchCrawl,
     normalizeKey: (raw: string) => raw as NodePublicKey,
     seeds: [{ host: 'seed', port: 51235 }],
     intervalMs: 120000,
     concurrency: 4,
     ledgerRangeThreshold: 100000,
+    expectedNetworkId: null,
     logger: silentLogger,
     now,
 });
@@ -85,7 +109,7 @@ const baseDeps = (r: ReturnType<typeof recorder>, fetchCrawl: CrawlFetcher) => (
 const seedGraph: CrawlFetcher = async (host) => {
     const graph: Record<string, RawCrawl> = { seed: { thisNode: server('S'), peers: [] } };
     const node = graph[host];
-    return node ? { ok: true, node } : { ok: false, reason: 'error' };
+    return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
 };
 
 describe('createCrawlTask', () => {
@@ -111,6 +135,27 @@ describe('createCrawlTask', () => {
         expect(r.observations[0]).toMatchObject([
             { direct: true, oldestLedger: 100, newestLedger: 200, version: '2.0.0' },
         ]);
+        expect(r.peerListings[0]).toEqual([{ sourceNodePublicKey: 'S', listedNodePublicKeys: [], observedAt: now() }]);
+    });
+
+    it('passes discovered direct endpoints to recordNodeObservations', async () => {
+        const r = recorder();
+        // A seed reached at a public IP is a direct endpoint: the crawler surfaces it with the peer port
+        // that answered /crawl, and the crawl worker threads it into the same persistence call.
+        const publicSeedGraph: CrawlFetcher = async (host) => {
+            const graph: Record<string, RawCrawl> = { '45.55.10.7': { thisNode: server('S'), peers: [] } };
+            const node = graph[host];
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
+        };
+        const task = createCrawlTask({
+            ...baseDeps(r, publicSeedGraph),
+            seeds: [{ host: '45.55.10.7', port: 51235 }],
+        });
+
+        await task.run(ctx);
+
+        expect(r.directEndpoints).toHaveLength(1);
+        expect(r.directEndpoints[0]).toMatchObject([{ nodePublicKey: 'S', ip: '45.55.10.7', peerPort: 51235 }]);
     });
 
     it('records observations every crawl without doing node-coverage change-gating', async () => {
@@ -149,7 +194,7 @@ describe('createCrawlTask', () => {
                 },
             };
             const node = graph[host];
-            return node ? { ok: true, node } : { ok: false, reason: 'error' };
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
         };
         const task = createCrawlTask({ ...baseDeps(r, withPeerGraph), onSuccessfulCrawl });
 
@@ -159,6 +204,74 @@ describe('createCrawlTask', () => {
         expect(r.observations).toHaveLength(1);
         expect(snapshots).toHaveLength(1);
         expect(snapshots[0]).toEqual([{ nodePublicKey: 'P', ip: '45.55.10.7', source: 'listed' }]);
+    });
+
+    it('treats a null expected network id as no comparison and preserves direct endpoint advertisements', async () => {
+        const r = recorder();
+        const snapshots: Array<readonly StreamEndpointCandidate[]> = [];
+        const advertisedGraph: CrawlFetcher = async (host) => {
+            const graph: Record<string, RawCrawl> = {
+                seed: {
+                    thisNode: server('S'),
+                    peers: [
+                        {
+                            publicKey: 'P',
+                            ip: '45.55.10.7',
+                            port: 51235,
+                            completeLedgers: '100-200',
+                            version: '2.0.0',
+                        },
+                    ],
+                },
+                '45.55.10.7': {
+                    thisNode: server('P', {
+                        networkId: 21337,
+                        advertisedEndpoints: [{ scheme: 'wss', port: 443 }],
+                    }),
+                    peers: [],
+                },
+            };
+            const node = graph[host];
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
+        };
+        const task = createCrawlTask({
+            ...baseDeps(r, advertisedGraph),
+            onSuccessfulCrawl: (data) => {
+                snapshots.push([...data.streamCandidates]);
+            },
+        });
+
+        await task.run(ctx);
+
+        expect(r.calls).toEqual(['start', 'end:success']);
+        expect(snapshots).toEqual([
+            [
+                {
+                    nodePublicKey: 'P',
+                    ip: '45.55.10.7',
+                    source: 'direct',
+                    advertisedEndpoints: [{ scheme: 'wss', port: 443 }],
+                },
+            ],
+        ]);
+    });
+
+    it('passes a configured expected network id into the crawl comparison', async () => {
+        const r = recorder();
+        const task = createCrawlTask({
+            ...baseDeps(r, async () => ({
+                ok: true,
+                node: { thisNode: server('S', { networkId: 21337 }), peers: [] },
+                peerPort: 51235,
+            })),
+            expectedNetworkId: 0,
+        });
+
+        await task.run(ctx);
+
+        expect(r.calls).toEqual(['start', 'end:error']);
+        expect(r.observations).toEqual([[]]);
+        expect(r.peerListings).toEqual([[]]);
     });
 
     it('does not call the successful-crawl handler after a failed or timed-out crawl', async () => {
@@ -247,10 +360,10 @@ describe('createCrawlTask', () => {
         await task.run(ctx);
 
         expect(r.calls).toEqual(['start', 'end:timeout']);
-        const events = r.facts.filter((f) => f.table === 'collector_event');
+        const events = r.facts.filter((f) => f.factType === 'collector_event');
         expect(events).toHaveLength(1);
         expect(events[0]).toMatchObject({
-            table: 'collector_event',
+            factType: 'collector_event',
             payload: { kind: 'crawl_incomplete', reason: 'timeout' },
         });
     });
@@ -271,6 +384,84 @@ describe('createCrawlTask', () => {
         );
 
         expect(r.calls).toEqual(['start', 'end:interrupted']);
+    });
+
+    it('withholds a first-sighting listed key from persistence and stream candidates, then admits it next crawl', async () => {
+        const r = recorder();
+        const snapshots: Array<readonly StreamEndpointCandidate[]> = [];
+        const withPeerGraph: CrawlFetcher = async (host) => {
+            const graph: Record<string, RawCrawl> = {
+                seed: {
+                    thisNode: server('S'),
+                    peers: [
+                        {
+                            publicKey: 'P',
+                            ip: '45.55.10.7',
+                            port: null,
+                            completeLedgers: '100-200',
+                            version: '2.0.0',
+                        },
+                    ],
+                },
+            };
+            const node = graph[host];
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
+        };
+        const task = createCrawlTask({
+            ...baseDeps(r, withPeerGraph),
+            nodeAdmission: createNodeAdmission({
+                loadKnownNodeKeys: async () => [],
+                ownNodeKeys: [],
+                now,
+                stagingTtlMs: 600_000,
+            }),
+            onSuccessfulCrawl: (data) => {
+                snapshots.push([...data.streamCandidates]);
+            },
+        });
+
+        await task.run(ctx);
+        await task.run(ctx);
+
+        // First crawl: P is a lone first sighting, so neither persistence nor the registry sees it.
+        expect(r.peerListings[0]).toEqual([{ sourceNodePublicKey: 'S', listedNodePublicKeys: [], observedAt: now() }]);
+        expect(r.observations[0]).toMatchObject([{ nodePublicKey: 'S', direct: true }]);
+        expect(snapshots[0]).toEqual([]);
+        // Second crawl: the recurring sighting admits P everywhere.
+        expect(r.peerListings[1]).toEqual([
+            { sourceNodePublicKey: 'S', listedNodePublicKeys: ['P'], observedAt: now() },
+        ]);
+        expect(snapshots[1]).toEqual([{ nodePublicKey: 'P', ip: '45.55.10.7', source: 'listed' }]);
+    });
+
+    it("never persists the observer's own probe key from a peer listing", async () => {
+        const r = recorder();
+        const withOwnKeyGraph: CrawlFetcher = async (host) => {
+            const graph: Record<string, RawCrawl> = {
+                seed: {
+                    thisNode: server('S'),
+                    peers: [{ publicKey: 'OWN', ip: null, port: null, completeLedgers: null, version: null }],
+                },
+            };
+            const node = graph[host];
+            return node ? { ok: true, node, peerPort: 51235 } : { ok: false, reason: 'error' };
+        };
+        const task = createCrawlTask({
+            ...baseDeps(r, withOwnKeyGraph),
+            nodeAdmission: createNodeAdmission({
+                loadKnownNodeKeys: async () => [],
+                ownNodeKeys: ['OWN'],
+                now,
+                stagingTtlMs: 600_000,
+            }),
+        });
+
+        await task.run(ctx);
+        await task.run(ctx);
+
+        for (const listings of r.peerListings) {
+            expect(listings).toEqual([{ sourceNodePublicKey: 'S', listedNodePublicKeys: [], observedAt: now() }]);
+        }
     });
 
     it('throws a tagged store error when the crawl run cannot be closed', async () => {
