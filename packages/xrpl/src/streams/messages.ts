@@ -31,7 +31,7 @@ const VALIDATION_PUBLIC_KEY_CACHE_CAPACITY = 1024;
 export type ParseStreamMessageResult =
     | { readonly kind: 'message'; readonly message: XrplStreamMessage }
     | { readonly kind: 'ignored' }
-    | { readonly kind: 'rejected'; readonly reason: string; readonly streamType?: string | null };
+    | { readonly kind: 'rejected'; readonly reason: string; readonly streamType: string | null };
 
 /** A stateful stream parser whose internal resources share the parser instance's lifetime. */
 export type StreamMessageParser = (json: unknown) => ParseStreamMessageResult;

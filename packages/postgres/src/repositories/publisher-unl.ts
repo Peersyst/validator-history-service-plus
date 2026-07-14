@@ -23,11 +23,13 @@ export type UnlListEntryInsert = typeof unlListEntry.$inferInsert;
 
 type UnlSnapshotEntry = UnlSnapshotObservation['entries'][number];
 
-interface EmbeddedValidatorManifestRow {
-    readonly entry: UnlSnapshotEntry;
-    readonly manifest: VerifiedManifestObservation | null;
-    readonly manifestRow: ManifestInsert | null;
-}
+type EmbeddedValidatorManifestRow =
+    | {
+          readonly entry: UnlSnapshotEntry;
+          readonly manifest: VerifiedManifestObservation;
+          readonly manifestRow: ManifestInsert;
+      }
+    | { readonly entry: UnlSnapshotEntry; readonly manifest: null; readonly manifestRow: null };
 
 // Primitive writes
 //
@@ -240,12 +242,11 @@ function toUnlListEntryRow(
 
 function toEmbeddedValidatorManifestRows(snapshot: UnlSnapshotObservation): EmbeddedValidatorManifestRow[] {
     return snapshot.entries.map((entry) => {
-        const manifest = entry.manifest === null ? null : toManifestObservation(snapshot, entry.manifest);
-        return {
-            entry,
-            manifest,
-            manifestRow: manifest === null ? null : toManifestRow(manifest),
-        };
+        if (entry.manifest === null) {
+            return { entry, manifest: null, manifestRow: null };
+        }
+        const manifest = toManifestObservation(snapshot, entry.manifest);
+        return { entry, manifest, manifestRow: toManifestRow(manifest) };
     });
 }
 

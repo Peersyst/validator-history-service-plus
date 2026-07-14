@@ -58,7 +58,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
 
     function logRejection(
         node: NodePublicKey,
-        streamType: string | null | undefined,
+        streamType: string | null,
         reason: string,
         arrivalTime: Date,
         message: string,
@@ -168,7 +168,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                     enqueueDiagnostic(
                         makeStreamMessageRejectedEvent({
                             observedAt: arrivalTime,
-                            streamType: result.streamType ?? null,
+                            streamType: result.streamType,
                             reason: result.reason,
                         }),
                     );

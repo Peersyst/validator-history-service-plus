@@ -312,11 +312,19 @@ describe('SigningKeyResolverCache', () => {
         expect(cache.resolve(staleSigningKey)).toBeNull();
     });
 
-    it('requires complete verified evidence on every seeded snapshot row', () => {
+    it('requires verified manifest evidence on every seeded snapshot row', () => {
         const cache = new SigningKeyResolverCache();
-        // @ts-expect-error a snapshot row cannot omit domain/revoked/manifestHex: a defaulted null blob
-        // would downgrade a persisted verified winner to a claim and let a live claim displace it.
-        cache.seed([{ signingKey: signingKeyOneValue, masterKey: masterKeyValue, seq: 1 }]);
+        cache.seed([
+            {
+                signingKey: signingKeyOneValue,
+                masterKey: masterKeyValue,
+                seq: 1,
+                domain: null,
+                revoked: false,
+                // @ts-expect-error a null blob would downgrade a persisted verified winner to a claim
+                manifestHex: null,
+            },
+        ]);
         expect(cache.resolve(signingKey(signingKeyOneValue))?.masterKey).toBe(masterKeyValue);
     });
 

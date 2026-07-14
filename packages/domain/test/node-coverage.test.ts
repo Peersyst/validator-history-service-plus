@@ -17,7 +17,7 @@ function coverage(over: Partial<NodeCoverageObservation> = {}): NodeCoverageObse
     };
 }
 
-const current = (ledgerCount: number | null): NodeCoverageCurrent => ({ ledgerCount });
+const current = (ledgerCount: number): NodeCoverageCurrent => ({ ledgerCount });
 
 describe('decideNodeCoverage', () => {
     it('applies the first direct parsed observation with no prune (no current row)', () => {
@@ -48,9 +48,8 @@ describe('decideNodeCoverage', () => {
         expect(d).toMatchObject({ kind: 'apply', prune: null });
     });
 
-    it('emits no prune when the previous count is unknown (first current row)', () => {
+    it('emits no prune when there is no current row', () => {
         expect(decideNodeCoverage(undefined, coverage({ ledgerCount: 80 }))).toMatchObject({ prune: null });
-        expect(decideNodeCoverage(current(null), coverage({ ledgerCount: 80 }))).toMatchObject({ prune: null });
     });
 
     it('emits no prune when the new count is missing: the direct observation carries no parsed coverage', () => {

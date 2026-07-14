@@ -1,6 +1,6 @@
 import { Result, type LedgerIndex, type PublisherMasterPublicKey } from '@vhs-plus/domain';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
-import type { LedgerBackfillService } from '../ledger-backfill/service.ts';
+import type { LedgerBackfillService } from './backfill.ts';
 import { logMaintenanceOutcome } from '../maintenance-log.ts';
 
 /** Tagged validation-compaction store failure surfaced by the worker. */

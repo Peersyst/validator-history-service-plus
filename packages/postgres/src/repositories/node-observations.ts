@@ -137,7 +137,7 @@ async function applyNodeCoverage(db: Db, observations: readonly NodeCoverageObse
         .select({ nodePublicKey: nodeCoverage.nodePublicKey, ledgerCount: nodeCoverage.ledgerCount })
         .from(nodeCoverage)
         .where(inArray(nodeCoverage.nodePublicKey, keys));
-    const currentByKey = new Map<string, number | null>(currentRows.map((r) => [r.nodePublicKey, r.ledgerCount]));
+    const currentByKey = new Map<string, number>(currentRows.map((r) => [r.nodePublicKey, r.ledgerCount]));
 
     // Fold sequentially so a batch behaves like the same observations applied one crawl at a time. The
     // current row is last-wins per node. Every accepted decrease still appends its own prune event.
@@ -145,7 +145,11 @@ async function applyNodeCoverage(db: Db, observations: readonly NodeCoverageObse
     const pruneRows: NodePruneEventInsert[] = [];
     for (const obs of ordered) {
         const key = nodePublicKeyToString(obs.nodePublicKey);
-        const decision = decideNodeCoverage({ ledgerCount: currentByKey.get(key) ?? null }, obs);
+        const currentLedgerCount = currentByKey.get(key);
+        const decision = decideNodeCoverage(
+            currentLedgerCount === undefined ? undefined : { ledgerCount: currentLedgerCount },
+            obs,
+        );
         if (decision.kind === 'skip') continue;
         stateByKey.set(key, {
             nodePublicKey: key,

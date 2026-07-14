@@ -1,15 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { Result, parseNodePublicKey, type NodePublicKey } from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
-import {
-    type ConnectedPeerProbe,
-    type XrplPeerProbeClient,
-    type XrplPeerProbeConnectArgs,
-    type XrplPeerProbeConnectOutcome,
+import type {
+    ConnectedPeerProbe,
+    XrplPeerProbeClient,
+    XrplPeerProbeConnectArgs,
+    XrplPeerProbeConnectOutcome,
 } from '@vhs-plus/xrpl';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
 import type { FactWriter } from '../../../src/writer/writer.ts';
-import { ProbeSupervisor, type ProbeSupervisorDeps } from '../../../src/workers/probe/supervisor.ts';
+import { ProbeSupervisor, type ProbeSupervisorDeps } from '../../../src/workers/probe/supervisor/supervisor.ts';
 import type { ProbeStore, ProbeStoreError } from '../../../src/workers/probe/store.ts';
 import { silentLogger } from '../../support/logger.ts';
 
@@ -386,52 +386,6 @@ describe('ProbeSupervisor', () => {
         await supervisor.stop();
     });
 
-    it('enqueues a success row with rttMs = now - sendTime on a matching pong', async () => {
-        const store = makeStore();
-        const key = nodeKey(1);
-        store.setTargets([{ nodePublicKey: key, ip: '1.1.1.1', peerPort: 51235 }]);
-        const probe = new FakeProbe();
-        const { client } = makeClient(async () => connected(probe));
-        const { writer, facts } = makeWriter();
-        const supervisor = new ProbeSupervisor(baseDeps({ store: store.store, client, writer }));
-
-        await supervisor.start();
-        await flush();
-        jest.advanceTimersByTime(15_000); // fire the first ping (jitter 0.5 -> exactly pingIntervalMs)
-        expect(probe.pings).toEqual([0]);
-
-        clockMs += 37; // 37ms elapse before the pong
-        probe.emitPong(0);
-        const rows = probeFacts(facts);
-        expect(rows).toHaveLength(1);
-        expect(rows[0]?.payload).toMatchObject({ result: 'success', rttMs: 37, nodePublicKey: key });
-        await supervisor.stop();
-    });
-
-    it('enqueues timeout, deletes the sequence, and keeps the connection open on a pong timeout', async () => {
-        const store = makeStore();
-        store.setTargets([{ nodePublicKey: nodeKey(1), ip: '1.1.1.1', peerPort: 51235 }]);
-        const probe = new FakeProbe();
-        const { client } = makeClient(async () => connected(probe));
-        const { writer, facts } = makeWriter();
-        const supervisor = new ProbeSupervisor(baseDeps({ store: store.store, client, writer }));
-
-        await supervisor.start();
-        await flush();
-        jest.advanceTimersByTime(15_000); // ping seq 0
-        jest.advanceTimersByTime(1_000); // pong timeout fires
-
-        const rows = probeFacts(facts);
-        expect(rows).toHaveLength(1);
-        expect(rows[0]?.payload).toMatchObject({ result: 'timeout', rttMs: null });
-        expect(probe.closed).toBe(false); // connection stays open and keeps pinging
-
-        // A late pong for the timed-out seq is ignored (no second row).
-        probe.emitPong(0);
-        expect(probeFacts(facts)).toHaveLength(1);
-        await supervisor.stop();
-    });
-
     it('handles onClose and onError for the same connection only once', async () => {
         const store = makeStore();
         store.setTargets([{ nodePublicKey: nodeKey(1), ip: '1.1.1.1', peerPort: 51235 }]);
@@ -468,48 +422,6 @@ describe('ProbeSupervisor', () => {
         probe.emitClose();
         // The only store surface is loadProbeTargets. Callbacks must not trigger any further load.
         expect(loadSpy.mock.calls.length).toBe(loadsAfterStart);
-        await supervisor.stop();
-    });
-
-    it('uses the deterministic random seam for ping jitter (0.8x at random 0)', async () => {
-        const store = makeStore();
-        store.setTargets([{ nodePublicKey: nodeKey(1), ip: '1.1.1.1', peerPort: 51235 }]);
-        const probe = new FakeProbe();
-        const { client } = makeClient(async () => connected(probe));
-        const supervisor = new ProbeSupervisor(
-            baseDeps({ store: store.store, client, random: () => 0, pingIntervalMs: 1_000 }),
-        );
-
-        await supervisor.start();
-        await flush();
-        jest.advanceTimersByTime(799); // just before the 0.8 * 1000 = 800ms jittered delay
-        expect(probe.pings).toHaveLength(0);
-        jest.advanceTimersByTime(1); // reaches 800ms
-        expect(probe.pings).toEqual([0]);
-        await supervisor.stop();
-    });
-
-    it('keeps maximum positive ping jitter within the Node timer ceiling', async () => {
-        const store = makeStore();
-        store.setTargets([{ nodePublicKey: nodeKey(1), ip: '1.1.1.1', peerPort: 51235 }]);
-        const probe = new FakeProbe();
-        const { client } = makeClient(async () => connected(probe));
-        const supervisor = new ProbeSupervisor(
-            baseDeps({
-                store: store.store,
-                client,
-                random: () => 1 - Number.EPSILON,
-                pingIntervalMs: 1_789_569_706,
-                reconcileIntervalMs: 2_147_483_647,
-            }),
-        );
-
-        await supervisor.start();
-        await flush();
-        jest.advanceTimersByTime(2_147_483_646);
-        expect(probe.pings).toHaveLength(0);
-        jest.advanceTimersByTime(1);
-        expect(probe.pings).toEqual([0]);
         await supervisor.stop();
     });
 

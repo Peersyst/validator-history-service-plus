@@ -22,7 +22,7 @@ export interface SigningKeyResolverSnapshotRow {
     // persisted verified winner to a claim and let a live blobless claim displace it.
     readonly domain: string | null;
     readonly revoked: boolean;
-    readonly manifestHex: string | null;
+    readonly manifestHex: string;
 }
 
 interface LatestManifestState {

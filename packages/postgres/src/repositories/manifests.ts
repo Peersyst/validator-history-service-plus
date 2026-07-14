@@ -33,7 +33,7 @@ export interface SigningKeyResolverSnapshotRow {
     // equal-sequence conflict with the same comparator this repository's fold uses.
     readonly domain: string | null;
     readonly revoked: boolean;
-    readonly manifestHex: string | null;
+    readonly manifestHex: string;
 }
 
 // Persistence projections
@@ -114,14 +114,20 @@ export async function loadSigningKeyResolverSnapshot(db: Db): Promise<SigningKey
         .where(isNotNull(manifest.manifestHex))
         .orderBy(manifest.masterKey, desc(manifest.seq));
 
-    return latestByMaster.map((row) => ({
-        masterKey: row.masterKey,
-        signingKey: row.signingKey,
-        seq: row.seq,
-        domain: row.domain,
-        revoked: row.revoked,
-        manifestHex: row.manifestHex,
-    }));
+    return latestByMaster.flatMap((row) =>
+        row.manifestHex === null
+            ? []
+            : [
+                  {
+                      masterKey: row.masterKey,
+                      signingKey: row.signingKey,
+                      seq: row.seq,
+                      domain: row.domain,
+                      revoked: row.revoked,
+                      manifestHex: row.manifestHex,
+                  },
+              ],
+    );
 }
 
 // Private DB helpers

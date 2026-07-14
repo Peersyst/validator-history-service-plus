@@ -21,7 +21,7 @@ import { createStreamHealth } from '../../../src/workers/streams/health.ts';
 import { connectedNodesOf } from '../../support/stream-health.ts';
 import { WriterQueueFullError } from '../../../src/writer/writer.ts';
 import { createMessageDispatch } from '../../../src/workers/streams/dispatch.ts';
-import { StreamSupervisor } from '../../../src/workers/streams/supervisor.ts';
+import { StreamSupervisor } from '../../../src/workers/streams/supervisor/supervisor.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
 import { createLedgerQuorum } from '../../../src/workers/streams/ledger-quorum.ts';
 import type { ValidationVerifier } from '../../../src/workers/streams/facts.ts';

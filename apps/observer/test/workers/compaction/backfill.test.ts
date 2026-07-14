@@ -15,7 +15,7 @@ import {
     createLedgerBackfillService,
     type FetchValidatedLedgerClose,
     type LedgerBackfillStore,
-} from '../../../src/workers/ledger-backfill/service.ts';
+} from '../../../src/workers/compaction/backfill.ts';
 import { silentLogger } from '../../support/logger.ts';
 
 const firstCorroboratedAt = new Date('2026-07-10T12:00:03.000Z');

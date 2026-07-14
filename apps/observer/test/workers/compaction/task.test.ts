@@ -19,7 +19,7 @@ import {
     type ValidationCompactionStoreError,
     type ValidationCompactionSummary,
 } from '../../../src/workers/compaction/validation.ts';
-import type { LedgerBackfillResult, LedgerBackfillService } from '../../../src/workers/ledger-backfill/service.ts';
+import type { LedgerBackfillResult, LedgerBackfillService } from '../../../src/workers/compaction/backfill.ts';
 
 function storeError(message: string): ValidationCompactionStoreError & ProbeCompactionStoreError {
     // The workers only read it as an opaque cause for the error log, so a tagged Error is enough.

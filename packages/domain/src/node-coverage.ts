@@ -23,7 +23,7 @@ export interface NodeCoverageObservation {
 
 /** The current coverage row's ledger count, the only prior value the prune decision compares against. */
 export interface NodeCoverageCurrent {
-    readonly ledgerCount: number | null;
+    readonly ledgerCount: number;
 }
 
 /** The current coverage row values written by a direct, fully parsed observation. */
@@ -94,7 +94,7 @@ export function decideNodeCoverage(
         lastObservedAt: obs.observedAt,
     };
     const prune: NodeCoveragePruneEvent | null =
-        current !== undefined && current.ledgerCount !== null && obs.ledgerCount < current.ledgerCount
+        current !== undefined && obs.ledgerCount < current.ledgerCount
             ? {
                   observedAt: obs.observedAt,
                   previousLedgerCount: current.ledgerCount,
