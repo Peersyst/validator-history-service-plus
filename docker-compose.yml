@@ -1,11 +1,20 @@
-# Local Postgres for development and manual migration checks.
+# Local Docker stack for development and manual migration checks.
 # The automated Jest suite uses @testcontainers/postgresql and does NOT need this.
-# Start:   docker compose up -d
-# Connect: postgres://vhs:vhs@localhost:55432/vhs_plus
+# Start: make local-test
+# Logs: docker compose logs -f observer
+# Database: postgres://vhs:vhs@localhost:55432/vhs_plus
 services:
+    base:
+        image: vhs-plus-base:local
+        build:
+            context: .
+            dockerfile: docker/base.Dockerfile
+        profiles: [build]
+
     postgres:
         image: postgres:16-alpine
         container_name: vhs-plus-postgres
+        restart: unless-stopped
         environment:
             POSTGRES_USER: vhs
             POSTGRES_PASSWORD: vhs
@@ -19,6 +28,38 @@ services:
             interval: 5s
             timeout: 5s
             retries: 5
+
+    migrate:
+        image: vhs-plus-base:local
+        command: ['pnpm', 'db:migrate']
+        environment:
+            DATABASE_URL: postgres://vhs:vhs@postgres:5432/vhs_plus
+        depends_on:
+            postgres:
+                condition: service_healthy
+        restart: 'no'
+
+    observer:
+        image: vhs-plus-observer:local
+        build:
+            context: .
+            dockerfile: docker/observer.Dockerfile
+            args:
+                BASE_IMAGE: vhs-plus-base:local
+        env_file:
+            - .env
+        environment:
+            DATABASE_URL: postgres://vhs:vhs@postgres:5432/vhs_plus
+            NODE_ENV: development
+            POSTGRES_SSL_MODE: disable
+        depends_on:
+            postgres:
+                condition: service_healthy
+            migrate:
+                condition: service_completed_successfully
+        ports:
+            - '127.0.0.1:8080:8080'
+        restart: unless-stopped
 
 volumes:
     vhs-plus-pgdata:

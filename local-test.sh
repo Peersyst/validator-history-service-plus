@@ -2,131 +2,124 @@
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OBSERVER_ENTRY="$ROOT/apps/observer/dist/main.js"
-OBSERVER_PID_FILE="$ROOT/logs/local-test-observer.pid"
-DATABASE_URL="postgres://vhs:vhs@localhost:55432/vhs_plus"
-observer_pid=''
+ENV_FILE="$ROOT/.env"
+ENV_EXAMPLE="$ROOT/.env.example"
+SETUP_LOG_FILE="$ROOT/logs/local-test-setup.log"
 reset_db=0
 
 fail() {
-    printf 'ERROR: %s\n' "$*" >&2
-    exit 1
+	printf '❌ %s\n' "$*" >&2
+	exit 1
 }
 
-stop_observer() {
-    [[ -f "$OBSERVER_PID_FILE" ]] || return
+run_step() {
+	local running_message="$1"
+	local done_message="$2"
+	shift 2
 
-    local pid
-    pid="$(<"$OBSERVER_PID_FILE")"
-    rm -f "$OBSERVER_PID_FILE"
+	printf '⏳ %s\n' "$running_message"
+	if ("$@") >>"$SETUP_LOG_FILE" 2>&1; then
+		printf '✅ %s\n' "$done_message"
+		return 0
+	fi
 
-    [[ "$pid" =~ ^[0-9]+$ ]] || return
-    kill -0 "$pid" >/dev/null 2>&1 || return
-
-    local command_line
-    command_line="$(ps -p "$pid" -o args= 2>/dev/null || true)"
-    [[ "$command_line" == *"$OBSERVER_ENTRY"* ]] || return
-
-    printf 'Stopping observer (PID %s)\n' "$pid"
-    kill -TERM "$pid"
-    for _ in {1..50}; do
-        kill -0 "$pid" >/dev/null 2>&1 || return
-        sleep 1
-    done
-
-    printf 'Observer did not stop within 50 seconds, forcing shutdown\n' >&2
-    kill -KILL "$pid"
+	printf '❌ %s\n' "$done_message failed" >&2
+	printf '   Setup details: %s\n' "$SETUP_LOG_FILE" >&2
+	tail -n 50 "$SETUP_LOG_FILE" >&2 || true
+	exit 1
 }
 
-cleanup() {
-    local status=$?
-    if [[ -n "$observer_pid" ]] && kill -0 "$observer_pid" >/dev/null 2>&1; then
-        kill -TERM "$observer_pid" >/dev/null 2>&1 || true
-        wait "$observer_pid" >/dev/null 2>&1 || true
-    fi
-    rm -f "$OBSERVER_PID_FILE"
-    exit "$status"
+ensure_local_env() {
+	if [[ -s "$ENV_FILE" ]]; then
+		printf '✅ Local configuration ready\n'
+		return 0
+	fi
+
+	[[ -f "$ENV_EXAMPLE" ]] || fail '.env.example is required to create the local .env file'
+	cp "$ENV_EXAMPLE" "$ENV_FILE"
+	printf '✅ Created .env from .env.example\n'
 }
 
 choose_database_reset() {
-    case "${RESET_DB:-}" in
-        1 | true | yes)
-            reset_db=1
-            return
-            ;;
-        0 | false | no)
-            return
-            ;;
-        '')
-            ;;
-        *)
-            fail "Invalid RESET_DB '${RESET_DB}', expected 1 or 0"
-            ;;
-    esac
+	case "${RESET_DB:-}" in
+	1 | true | yes)
+		reset_db=1
+		return 0
+		;;
+	0 | false | no)
+		return 0
+		;;
+	'')
+		;;
+	*)
+		fail "Invalid RESET_DB '${RESET_DB}', expected 1 or 0"
+		;;
+	esac
 
-    [[ -t 0 ]] || return
+	[[ -t 0 ]] || return 0
 
-    local answer
-    read -r -p 'Remove the local Postgres volume and start with an empty database? [y/N] ' answer
-    case "${answer,,}" in
-        y | yes)
-            reset_db=1
-            ;;
-        '' | n | no)
-            ;;
-        *)
-            fail "Invalid answer '${answer}', expected yes or no"
-            ;;
-    esac
+	local answer
+	read -r -p '🗄️  Remove the local PostgreSQL volume and start empty? [y/N] ' answer
+	case "${answer,,}" in
+	y | yes)
+		reset_db=1
+		;;
+	'' | n | no)
+		;;
+	*)
+		fail "Invalid answer '${answer}', expected yes or no"
+		;;
+	esac
 }
 
-wait_for_postgres() {
-    printf 'Waiting for Postgres readiness\n'
-    for _ in {1..60}; do
-        if docker compose exec -T postgres pg_isready -U vhs -d vhs_plus >/dev/null 2>&1; then
-            return
-        fi
-        sleep 1
-    done
+start_stack() {
+	docker compose up -d observer
+	sleep 5
 
-    docker compose ps postgres >&2 || true
-    docker compose logs --tail=100 postgres >&2 || true
-    fail 'Postgres did not become ready'
+	local postgres_id observer_id
+	postgres_id="$(docker compose ps -q postgres)"
+	observer_id="$(docker compose ps -q observer)"
+
+	if [[ -n "$postgres_id" ]] && [[ -n "$observer_id" ]] &&
+		[[ "$(docker inspect --format '{{.State.Health.Status}}' "$postgres_id")" == 'healthy' ]] &&
+		[[ "$(docker inspect --format '{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$observer_id")" == 'true false 0' ]]; then
+		return 0
+	fi
+
+	docker compose ps
+	docker compose logs --no-color --tail=100
+	return 1
 }
 
 command -v docker >/dev/null 2>&1 || fail 'docker is required'
-command -v node >/dev/null 2>&1 || fail 'node is required'
-command -v pnpm >/dev/null 2>&1 || fail 'pnpm is required'
 docker info >/dev/null 2>&1 || fail 'docker daemon is unavailable'
 
-mkdir -p "$(dirname "$OBSERVER_PID_FILE")"
+cd "$ROOT"
+mkdir -p "$(dirname "$SETUP_LOG_FILE")"
+: >"$SETUP_LOG_FILE"
+
+printf '\n📼 VHS+ local Docker environment\n\n'
+ensure_local_env
 choose_database_reset
-stop_observer
 
 if [[ "$reset_db" == "1" ]]; then
-    printf 'Stopping local Postgres and removing its volume\n'
-    docker compose down -v
+	run_step 'Removing the previous Docker stack and data...' 'Previous Docker data removed' docker compose down -v
 else
-    printf 'Stopping local Postgres and preserving its volume\n'
-    docker compose down
+	run_step 'Removing the previous Docker stack...' 'Existing PostgreSQL data preserved' docker compose down
 fi
 
-printf 'Building observer and workspace dependencies\n'
-pnpm exec turbo run build --filter=@vhs-plus/observer...
+run_step 'Building the workspace base image...' 'Workspace base image built' docker compose build base
+run_step 'Building the observer image...' 'Observer image built' docker compose build observer
+run_step 'Starting the local stack...' 'Docker services started' start_stack
 
-printf 'Starting local Postgres\n'
-docker compose up -d postgres
-wait_for_postgres
-
-printf 'Applying local database migrations\n'
-DATABASE_URL="$DATABASE_URL" pnpm db:migrate
-
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-printf 'Starting observer, press Ctrl-C to stop\n'
-DATABASE_URL="$DATABASE_URL" node --env-file-if-exists="$ROOT/.env" "$OBSERVER_ENTRY" &
-observer_pid=$!
-printf '%s\n' "$observer_pid" > "$OBSERVER_PID_FILE"
-wait "$observer_pid"
+printf '\n🎉 VHS+ is ready\n\n'
+printf '   🐘 PostgreSQL: running in Docker (detached)\n'
+printf '   👁️  Observer:   running in Docker (detached)\n'
+printf '\n📖 Watch observer logs:\n'
+printf '   docker compose logs -f observer\n'
+printf '\n🔎 Check service status:\n'
+printf '   docker compose ps\n'
+printf '\n🛑 Stop the local stack:\n'
+printf '   docker compose down\n'
+printf '\n🔧 Full setup details:\n'
+printf '   cat logs/local-test-setup.log\n\n'

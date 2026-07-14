@@ -5,24 +5,24 @@ OBSERVER := @vhs-plus/observer
 .PHONY: help install run dev start build local-test test lint typecheck format generate-migrations migrate dev-migrate skills clean
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' "$(MAKEFILE_LIST)" | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
 install: ## Install workspace dependencies
 	pnpm install
 
 run: ## Run the observer in watch mode (alias: dev)
-	pnpm --filter $(OBSERVER) dev
+	pnpm --filter "$(OBSERVER)" dev
 
 dev: run ## Alias for run
 
 start: build ## Build then run the compiled observer
-	pnpm --filter $(OBSERVER) start
+	pnpm --filter "$(OBSERVER)" start
 
 build: ## Build all packages (turbo)
 	pnpm build
 
-local-test: ## Rebuild and run the observer against local Postgres
+local-test: ## Build and run the local Docker stack
 	bash local-test.sh
 
 test: ## Run all tests (turbo)
