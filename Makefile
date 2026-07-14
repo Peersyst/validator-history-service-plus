@@ -2,7 +2,7 @@ OBSERVER := @vhs-plus/observer
 
 .DEFAULT_GOAL := help
 
-.PHONY: help install run dev start build local-test test test-release-image lint typecheck format generate-migrations migrate dev-migrate skills clean
+.PHONY: help install run dev start build local-test test lint typecheck format generate-migrations migrate dev-migrate skills clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -27,9 +27,6 @@ local-test: ## Rebuild and run the observer against local Postgres
 
 test: ## Run all tests (turbo)
 	pnpm test
-
-test-release-image: ## Build and launch the observer release image
-	bash docker/observer-release-smoke.sh
 
 lint: ## Lint all packages (turbo)
 	pnpm lint
