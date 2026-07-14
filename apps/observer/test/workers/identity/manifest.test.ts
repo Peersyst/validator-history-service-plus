@@ -331,9 +331,9 @@ describe('ManifestBackfillQueue', () => {
         await queue.stop();
     });
 
-    it('falls through to the next rpc url when the first fails, warning about the failed url', async () => {
+    it('falls through after failure and logs the failed RPC only as a sanitized origin', async () => {
         jest.useFakeTimers();
-        const failingUrl = 'https://s1.example.test';
+        const failingUrl = 'https://user:password@s1.example.test/private?token=secret';
         const succeedingUrl = 'https://s2.example.test';
         const fetchManifest: ManifestFetcher = async (args) =>
             args.url === succeedingUrl
@@ -367,10 +367,11 @@ describe('ManifestBackfillQueue', () => {
         // The success on the second url propagated: the manifest fact landed and the cache warmed.
         expect(facts).toHaveLength(1);
         expect(cache.resolve(unresolvedSigningKey)?.masterKey).toBe(masterKeyValue);
-        // Exactly one warn, naming the failed first url (the succeeding url must not warn).
+        // Exactly one warn identifies the failed first origin (the succeeding url must not warn).
         expect(warnings).toHaveLength(1);
         expect(warnings[0]?.msg).toBe('manifest RPC backfill failed');
-        expect(warnings[0]?.data).toMatchObject({ url: failingUrl });
+        expect(warnings[0]?.data).toMatchObject({ endpoint: 'https://s1.example.test' });
+        expect(JSON.stringify(warnings)).not.toMatch(/password|token=secret/);
         await queue.stop();
     });
 

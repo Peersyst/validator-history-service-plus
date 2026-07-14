@@ -71,10 +71,7 @@ export function buildPostgresPoolConfig(connectionString: string, opts: CreateDb
         maxLifetimeSeconds: pool.maxLifetimeSeconds,
         // A startup parameter applies before the connection enters the pool, without an async
         // connect listener that could race the first checkout.
-        options:
-            opts.purpose === 'migration'
-                ? '-c search_path=public,pg_catalog'
-                : '-c search_path=pg_catalog,public',
+        options: opts.purpose === 'migration' ? '-c search_path=public,pg_catalog' : '-c search_path=pg_catalog,public',
         ssl: toPgSsl(opts.ssl ?? { mode: 'disable' }),
     };
 }

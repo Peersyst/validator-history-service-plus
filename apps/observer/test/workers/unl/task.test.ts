@@ -18,7 +18,7 @@ import {
     type Fact,
 } from '@vhs-plus/facts';
 import type { ParsedUnlSnapshot, ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
-import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
+import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-manifest.ts';
 import { createUnlTask, type FetchUnlSnapshots } from '../../../src/workers/unl/task.ts';
 import type { UnlStore, UnlStoreError } from '../../../src/workers/unl/store.ts';
@@ -64,15 +64,19 @@ class StoreError extends Error {
 
 function recordingLogger(): {
     readonly logger: Logger;
+    readonly infos: LogFields[];
     readonly warns: ErrorLogFields[];
     readonly errors: ErrorLogFields[];
 } {
+    const infos: LogFields[] = [];
     const warns: ErrorLogFields[] = [];
     const errors: ErrorLogFields[] = [];
     return {
         logger: {
             debug() {},
-            info() {},
+            info(fields) {
+                infos.push(fields);
+            },
             warn(fields) {
                 warns.push(fields);
             },
@@ -80,6 +84,7 @@ function recordingLogger(): {
                 errors.push(fields);
             },
         },
+        infos,
         warns,
         errors,
     };
@@ -247,9 +252,56 @@ describe('createUnlTask', () => {
         expect(logs.warns).toEqual([
             expect.objectContaining({
                 module: 'unl',
-                data: { publisher: publisher.uri, reason: unlFetchFailed },
+                data: { publisher: publisher.name, reason: unlFetchFailed },
             }),
         ]);
+    });
+
+    it('logs a credentialed publisher URI only by configured publisher name', async () => {
+        const credentialedPublisher: ValidatorListPublisherConfig = {
+            ...publisher,
+            name: 'Private Publisher',
+            uri: 'https://user:password@publisher.example/list?token=secret',
+        };
+        const snapshot = unlSnapshot({
+            publisherName: credentialedPublisher.name,
+            sourceUri: credentialedPublisher.uri,
+        });
+        const logs = recordingLogger();
+        const successRecorder = recorder();
+        const successTask = createUnlTask({
+            ...baseDeps(successRecorder, async () => Result.ok([parsed(snapshot)])),
+            publishers: [credentialedPublisher],
+            logger: logs.logger,
+        });
+
+        await successTask.run(ctx);
+
+        const failureRecorder = recorder();
+        failureRecorder.failStore(new StoreError('PostgresOperationFailed'));
+        const failureTask = createUnlTask({
+            ...baseDeps(failureRecorder, async () => Result.ok([parsed(snapshot)])),
+            publishers: [credentialedPublisher],
+            logger: logs.logger,
+        });
+
+        await failureTask.run(ctx);
+
+        const fetchRecorder = recorder();
+        const fetchTask = createUnlTask({
+            ...baseDeps(fetchRecorder, async () => Result.err(new FetchError('unl_fetch_failed'))),
+            publishers: [credentialedPublisher],
+            logger: logs.logger,
+        });
+
+        await fetchTask.run(ctx);
+
+        expect(logs.infos[0]?.data).toMatchObject({ publisher: credentialedPublisher.name });
+        expect(logs.errors[0]?.data).toMatchObject({ publisher: credentialedPublisher.name });
+        expect(logs.warns[0]?.data).toMatchObject({ publisher: credentialedPublisher.name });
+        expect(JSON.stringify({ infos: logs.infos, warns: logs.warns, errors: logs.errors })).not.toMatch(
+            /password|token=secret/,
+        );
     });
 
     it('propagates cancellation to the fetch and emits no diagnostic after shutdown', async () => {
@@ -298,7 +350,7 @@ describe('createUnlTask', () => {
         expect(logs.warns).toEqual([
             expect.objectContaining({
                 module: 'unl',
-                data: { publisher: publisher.uri, reason: IdentityIngestionEventReason.unlExpiredWhenFetched },
+                data: { publisher: publisher.name, reason: IdentityIngestionEventReason.unlExpiredWhenFetched },
             }),
         ]);
     });
@@ -404,7 +456,7 @@ describe('createUnlTask', () => {
         expect(logs.errors).toEqual([
             expect.objectContaining({
                 module: 'unl',
-                data: { publisher: publisher.uri, reason: IdentityIngestionEventReason.unlStoreFailed },
+                data: { publisher: publisher.name, reason: IdentityIngestionEventReason.unlStoreFailed },
             }),
         ]);
     });
@@ -594,7 +646,7 @@ describe('createUnlTask', () => {
         ]);
         expect(logs.errors).toEqual([
             expect.objectContaining({
-                data: { publisher: publisher.uri },
+                data: { publisher: publisher.name },
                 err: expect.objectContaining({ message: 'unexpected publisher failure' }),
             }),
         ]);

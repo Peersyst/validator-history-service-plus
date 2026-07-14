@@ -11,18 +11,14 @@ import {
     makeNegativeUnlReadRejectedEvent,
     makeNegativeUnlRefreshSucceededEvent,
 } from '@vhs-plus/facts';
-import {
-    collectPublicRpcResponses,
-    fetchNegativeUnlRpc,
-    NegativeUnlRpcError,
-    type NegativeUnlRpcSnapshot,
-} from '@vhs-plus/xrpl';
+import { fetchNegativeUnlRpc, NegativeUnlRpcError, type NegativeUnlRpcSnapshot } from '@vhs-plus/xrpl';
 import type { AgreedLedgerReader, AgreedLedgerSnapshot } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import { sleepOrAbort } from '../../runtime/sleep.ts';
+import { httpUrlLogOrigin } from '../../runtime/url-log.ts';
 import type { FactWriter } from '../../writer/writer.ts';
-import { firstSuccessfulAttempt } from '../rpc-pool.ts';
+import { collectPublicRpcResponses, firstSuccessfulAttempt } from '../rpc-pool.ts';
 import type { NegativeUnlStore } from './store.ts';
 
 export interface FetchNegativeUnlArgs {
@@ -257,7 +253,7 @@ function dueNegativeUnlTarget(
 }
 
 function negativeUnlTargetFromAgreedLedger(
-    ledgerIndex: number,
+    ledgerIndex: LedgerIndex,
 ): Pick<NegativeUnlRefreshTarget, 'flagLedgerIndex' | 'targetLedgerIndex'> | null {
     const flagLedgerIndex = Math.floor(ledgerIndex / FLAG_LEDGER_INTERVAL) * FLAG_LEDGER_INTERVAL;
     const targetLedgerIndex = parseLedgerIndex(flagLedgerIndex + 1);
@@ -289,7 +285,11 @@ async function recordSnapshot(
             {
                 module: 'negative-unl',
                 err: written.error,
-                data: { url, ledgerIndex, reason: NegativeUnlReadRejectedReason.storeFailed },
+                data: {
+                    endpoint: httpUrlLogOrigin(url),
+                    ledgerIndex,
+                    reason: NegativeUnlReadRejectedReason.storeFailed,
+                },
             },
             'negative unl snapshot store failed',
         );

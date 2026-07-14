@@ -1,12 +1,12 @@
-import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from '@jest/globals';
 import { Result, ledgerHashToString, parseLedgerIndex } from '@vhs-plus/domain';
 import { fetchValidatedLedgerCloseRpc, type ValidatedLedgerCloseRpcReason } from '../src/rpc/validated-ledger-close.ts';
-import type { BoundedHttpResponse, HttpRequester, HttpResponseBody } from '../src/response-body.ts';
+import type { HttpRequester } from '../src/response-body.ts';
 import { asRecord } from '../src/value-parsers.ts';
+import { jsonHttpResponse, rawHttpResponse, requesterReturning, requesterRouting } from './support/http.ts';
 
 // Captured 2026-07-07 from a public XRPL server. That capture requested transactions=false;
 // validBody adds the array required by this adapter while retaining the captured ledger metadata.
@@ -15,50 +15,6 @@ const capturedLedger = JSON.parse(readFileSync(join(here, 'fixtures/ledger-valid
     string,
     unknown
 >;
-
-class FakeBody extends EventEmitter {
-    dumpCalls = 0;
-    private emitted = false;
-    private paused = true;
-
-    constructor(private readonly chunk: Buffer | null) {
-        super();
-    }
-
-    resume(): this {
-        this.paused = false;
-        void this.pump();
-        return this;
-    }
-
-    pause(): this {
-        this.paused = true;
-        return this;
-    }
-
-    async dump(): Promise<void> {
-        this.dumpCalls += 1;
-    }
-
-    private async pump(): Promise<void> {
-        if (this.emitted || this.paused) return;
-        this.emitted = true;
-        if (this.chunk !== null) this.emit('data', this.chunk);
-        this.emit('end');
-    }
-}
-
-function rawResponse(body: string, statusCode = 200, contentLength?: string): BoundedHttpResponse {
-    return {
-        statusCode,
-        headers: contentLength === undefined ? {} : { 'content-length': contentLength },
-        body: new FakeBody(Buffer.from(body, 'utf8')) as unknown as HttpResponseBody,
-    };
-}
-
-function responseFor(body: unknown, statusCode = 200, contentLength?: string): BoundedHttpResponse {
-    return rawResponse(JSON.stringify(body), statusCode, contentLength);
-}
 
 function cloneJson<T>(value: T): T {
     return JSON.parse(JSON.stringify(value)) as T;
@@ -91,7 +47,7 @@ function ledgerIndex() {
 async function fetchBody(body: unknown, requesterOverride?: HttpRequester) {
     return fetchValidatedLedgerCloseRpc(
         { url: 'https://archive.test', ledgerIndex: ledgerIndex(), timeoutMs: 5_000 },
-        requesterOverride ?? (async () => responseFor(body)),
+        requesterOverride ?? requesterReturning(jsonHttpResponse({ body })),
     );
 }
 
@@ -116,15 +72,11 @@ describe('fetchValidatedLedgerCloseRpc', () => {
     });
 
     it('sends the exact pinned ledger request with a numeric ledger index', async () => {
-        let requestBody: unknown;
-        const requester: HttpRequester = async (_url, options) => {
-            requestBody = JSON.parse(options.body ?? 'null') as unknown;
-            return responseFor(validBody());
-        };
+        const routed = requesterRouting({ ledger: jsonHttpResponse({ body: validBody() }) });
 
-        await fetchBody(validBody(), requester);
+        await fetchBody(validBody(), routed.requester);
 
-        expect(requestBody).toEqual({
+        expect(routed.calls[0]?.body).toEqual({
             method: 'ledger',
             params: [{ ledger_index: 105433827, transactions: true, expand: false, accounts: false }],
         });
@@ -236,15 +188,18 @@ describe('fetchValidatedLedgerCloseRpc', () => {
     });
 
     it('rejects malformed JSON and oversized responses with stable reasons', async () => {
-        const malformed = await fetchBody({}, async () => rawResponse('{'));
+        const malformed = await fetchBody({}, requesterReturning(rawHttpResponse({ body: '{' })));
         expect(Result.isError(malformed) && malformed.error.reason).toBe('response_invalid');
 
-        const oversized = await fetchBody({}, async () => responseFor({}, 200, '1000001'));
+        const oversized = await fetchBody(
+            {},
+            requesterReturning(jsonHttpResponse({ body: {}, contentLength: '1000001' })),
+        );
         expect(Result.isError(oversized) && oversized.error.reason).toBe('response_too_large');
     });
 
     it('maps HTTP failure and requester abort to stable transport reasons', async () => {
-        const http = await fetchBody({}, async () => responseFor({}, 503));
+        const http = await fetchBody({}, requesterReturning(jsonHttpResponse({ body: {}, statusCode: 503 })));
         expect(Result.isError(http) && http.error.reason).toBe('request_failed');
 
         const aborted = await fetchBody({}, async () => {
@@ -262,7 +217,7 @@ describe('fetchValidatedLedgerCloseRpc', () => {
             { url: 'https://archive.test', ledgerIndex: ledgerIndex(), timeoutMs: 5_000, signal: controller.signal },
             async () => {
                 called = true;
-                return responseFor(validBody());
+                return jsonHttpResponse({ body: validBody() });
             },
         );
 

@@ -6,7 +6,7 @@ import {
     applyNodeGeoLookupResult,
     type ApplyNodeGeoLookupResult,
     type ApplyNodeGeoLookupResultArgs,
-} from '../repositories/nodes.ts';
+} from '../repositories/node-geo.ts';
 import { runOp } from './op.ts';
 
 /** The geo-facing Postgres write surface. Geo changelog writes are transactional and not queued. */

@@ -1,15 +1,8 @@
 import { type CrawlIncompleteReason, type LedgerIndex, type NodePublicKey } from '@vhs-plus/domain';
+import type { CollectorEvent } from './collector-event.ts';
 import type { FactForTable, FactTable } from './envelope.ts';
 
-/** Diagnostic event a collector (or the writer itself) records so ingestion health is queryable. */
-export interface CollectorEvent {
-    readonly observedAt: Date;
-    readonly kind: string;
-    readonly subject?: string | null;
-    readonly ledgerIndex?: LedgerIndex | null;
-    readonly reason?: string | null;
-    readonly count?: number | null;
-}
+export type { CollectorEvent } from './collector-event.ts';
 
 /**
  * Stable collector-event reasons owned by the observer and persistence layers: store conflicts,
@@ -400,12 +393,11 @@ export function makeStreamLedgerRejectedEvent(args: {
 }
 
 /**
- * Build the diagnostic fact for a validation the supervisor dropped at the hot-window ingestion guard,
- * before it could reach the ledger-range-partitioned table. `subject` carries the reporting node so the
- * source is attributable, `reason` is the stable drop cause owned by the quorum's admission gate (see
- * ledger-quorum in the observer, an observer vocabulary carried through the open `reason` field per this
- * file's rule), and `ledgerIndex` records the out-of-window index. `count` stays 1 (one dropped fact) so a burst of drops
- * groups by kind and reason under SQL aggregation, exactly like the other counted stream diagnostics.
+ * Build the diagnostic fact for a validation rejected during admission, either before the observer has
+ * an agreed ledger index or by the supervisor's hot-window backstop. `subject` carries the reporting node
+ * so the source is attributable, `reason` is the stable rejection cause, and `ledgerIndex` records the
+ * reported validation index. `count` stays 1 (one rejected fact) so a burst of rejections groups by kind
+ * and reason under SQL aggregation, exactly like the other counted stream diagnostics.
  */
 export function makeStreamValidationRejectedEvent(args: {
     readonly observedAt: Date;

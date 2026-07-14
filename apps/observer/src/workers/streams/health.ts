@@ -24,7 +24,7 @@ export function createStreamHealth(): StreamHealth {
 
     return {
         markMessage(stream, at) {
-            lastMessage.set(stream, at);
+            lastMessage.set(stream, new Date(at.getTime()));
         },
         setConnectedNodes(count) {
             connected = count;
@@ -33,13 +33,17 @@ export function createStreamHealth(): StreamHealth {
             return {
                 observedAt,
                 connectedNodes: connected,
-                ledgerStreamLastMsg: lastMessage.get('ledger') ?? null,
-                validationsStreamLastMsg: lastMessage.get('validations') ?? null,
-                manifestsStreamLastMsg: lastMessage.get('manifests') ?? null,
+                ledgerStreamLastMsg: cloneDate(lastMessage.get('ledger')),
+                validationsStreamLastMsg: cloneDate(lastMessage.get('validations')),
+                manifestsStreamLastMsg: cloneDate(lastMessage.get('manifests')),
                 version,
             };
         },
     };
+}
+
+function cloneDate(value: Date | undefined): Date | null {
+    return value === undefined ? null : new Date(value.getTime());
 }
 
 /**

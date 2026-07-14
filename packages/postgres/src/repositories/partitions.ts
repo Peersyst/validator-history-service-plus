@@ -1,19 +1,11 @@
 import { sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 
-// Rollup grain. Fixed product decisions, never config: mixed-grain rows in one table would make
-// history incomparable across time and deployments. Buckets are epoch-floored, which is identical to
-// date_trunc over UTC hours and days while staying independent of the session timezone, and it lets a
-// smoke test scale the whole clock down by editing these two values. Production values: 3600 and 86400.
-export const HOUR_BUCKET_SECONDS = 3600;
-export const DAY_BUCKET_SECONDS = 86400;
-export const MILLIS_PER_HOUR = HOUR_BUCKET_SECONDS * 1000;
+export { DAY_BUCKET_SECONDS, HOUR_BUCKET_SECONDS, MILLIS_PER_HOUR } from '../rollup-geometry.ts';
 
 /**
- * Lazy partition creation: probe the live catalog per deduped start, run DDL only when the partition
- * is missing. The {@link https://www.postgresql.org/docs/current/functions-info.html to_regclass}
- * catalog probe is the only cache: nothing is held across calls, so a process restart stays correct.
- * After warm-up this is one probe and zero DDL.
+ * Lazily ensure each deduped partition start. A store-lifetime confirmed-name set makes the warm path
+ * zero-I/O while the first encounter after startup still probes the live catalog before running DDL.
  */
 export async function ensurePartitions(
     db: Db,
@@ -21,14 +13,21 @@ export async function ensurePartitions(
     opts: {
         readonly name: (start: number) => string;
         readonly ddl: (start: number) => string;
+        readonly confirmedNames?: Set<string> | undefined;
     },
-): Promise<void> {
+): Promise<readonly string[]> {
+    const confirmed: string[] = [];
     for (const start of starts) {
-        const probe = await db.execute(sql`select to_regclass(${`public.${opts.name(start)}`}) as reg`);
+        const name = opts.name(start);
+        if (opts.confirmedNames?.has(name) === true) continue;
+        const probe = await db.execute(sql`select to_regclass(${`public.${name}`}) as reg`);
         const reg = (probe.rows[0] as { reg: string | null } | undefined)?.reg;
-        if (reg != null) continue;
-        await db.execute(sql.raw(opts.ddl(start)));
+        if (reg == null) {
+            await db.execute(sql.raw(opts.ddl(start)));
+        }
+        confirmed.push(name);
     }
+    return confirmed;
 }
 
 /**

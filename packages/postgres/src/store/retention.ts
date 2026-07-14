@@ -1,7 +1,12 @@
 import { Result } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
 import type { PostgresOperationFailedError } from '../errors.ts';
-import { pruneExpired, retentionPolicies, type RetentionDays, type RetentionOutcome } from '../repositories/retention.ts';
+import {
+    pruneExpired,
+    retentionPolicies,
+    type RetentionDays,
+    type RetentionOutcome,
+} from '../repositories/retention.ts';
 import { runOp } from './op.ts';
 
 /**

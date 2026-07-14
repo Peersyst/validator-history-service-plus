@@ -283,10 +283,10 @@ CREATE TABLE "node_version" (
 CREATE TABLE "node_endpoint" (
 	"node_public_key" text PRIMARY KEY NOT NULL,
 	"ip" text NOT NULL,
-	"port" integer NOT NULL,
+	"peer_port" integer NOT NULL,
 	"last_seen" timestamp with time zone NOT NULL,
 	"last_geo_check_at" timestamp with time zone,
-	CONSTRAINT "node_endpoint_port_range" CHECK ("node_endpoint"."port" between 1 and 65535)
+	CONSTRAINT "node_endpoint_peer_port_range" CHECK ("node_endpoint"."peer_port" between 1 and 65535)
 );
 --> statement-breakpoint
 CREATE TABLE "node_endpoint_change" (
@@ -398,6 +398,8 @@ CREATE TABLE "validation_retention_state" (
 	CONSTRAINT "validation_retention_state_floor_safe" CHECK ("validation_retention_state"."raw_floor_ledger_index" <= 9007199254740991)
 );
 --> statement-breakpoint
+INSERT INTO "validation_retention_state" DEFAULT VALUES;
+--> statement-breakpoint
 ALTER TABLE "validation" ADD CONSTRAINT "validation_validator_master_key_validator_master_key_fk" FOREIGN KEY ("validator_master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "validator_status" ADD CONSTRAINT "validator_status_master_key_validator_master_key_fk" FOREIGN KEY ("master_key") REFERENCES "public"."validator"("master_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "node_probe_rollup_daily" ADD CONSTRAINT "node_probe_rollup_daily_node_public_key_node_public_key_fk" FOREIGN KEY ("node_public_key") REFERENCES "public"."node"("public_key") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
@@ -444,6 +446,7 @@ CREATE INDEX "node_connection_session_closed" ON "node_connection_session" USING
 CREATE UNIQUE INDEX "node_connection_session_one_open" ON "node_connection_session" USING btree ("node_public_key") WHERE "node_connection_session"."closed_at" is null;--> statement-breakpoint
 CREATE UNIQUE INDEX "node_peer_listing_one_current" ON "node_peer_listing" USING btree ("source_node_public_key","listed_node_public_key") WHERE "node_peer_listing"."superseded_at" is null;--> statement-breakpoint
 CREATE INDEX "node_peer_listing_current_listed" ON "node_peer_listing" USING btree ("listed_node_public_key","source_node_public_key") WHERE "node_peer_listing"."superseded_at" is null;--> statement-breakpoint
+CREATE INDEX "node_peer_listing_source_watermark" ON "node_peer_listing" USING btree ("source_node_public_key",greatest("last_seen_at", coalesce("superseded_at", "last_seen_at")));--> statement-breakpoint
 CREATE INDEX "node_peer_listing_superseded" ON "node_peer_listing" USING btree ("superseded_at");--> statement-breakpoint
 CREATE INDEX "node_probe_observed_brin" ON "node_probe" USING brin ("observed_at");--> statement-breakpoint
 CREATE INDEX "node_state_changed_brin" ON "node_state" USING brin ("changed_at");--> statement-breakpoint

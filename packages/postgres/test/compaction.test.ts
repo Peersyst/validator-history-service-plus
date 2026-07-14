@@ -7,9 +7,9 @@ import { runValidationCompaction as runValidationCompactionRepository } from '..
 import { insertValidations as insertValidationRows } from '../src/repositories/validators.ts';
 import {
     acquireValidationRetentionSharedLock,
-    loadValidationRawFloor,
+    loadOrInitializeValidationRawFloor,
 } from '../src/repositories/validation-retention.ts';
-import { VALIDATION_PARTITION_LEDGERS } from '../src/partitioning.ts';
+import { VALIDATION_PARTITION_LEDGERS } from '../src/validation-partitioning.ts';
 import { createDb, type Db } from '../src/db.ts';
 import {
     ledgerBranch,
@@ -604,7 +604,7 @@ describeDb('validation compaction', () => {
         const releaseWriter = createGate();
         const writer = db.transaction(async (tx) => {
             await acquireValidationRetentionSharedLock(tx);
-            expect(await loadValidationRawFloor(tx)).toBe(0);
+            expect(await loadOrInitializeValidationRawFloor(tx)).toBe(0);
             writerReady.open();
             await releaseWriter.wait;
             await tx.insert(validation).values({
@@ -643,15 +643,18 @@ describeDb('validation compaction', () => {
         await seedLedgerRange(db, 100, 1536, new Date('2026-03-01T01:00:00.000Z'));
         await Promise.all([100, 512, 1024, 1536].map((index) => ensureValidationPartition(db, index)));
         await db.execute(sql`alter table public.validation_p0 rename to ${sql.identifier(unusualName)}`);
+        const confirmedPartitions = new Set(await partitionNames(db));
 
         const result = await runValidationCompactionRepository(db, {
             hotWindowLedgers: 512,
             configuredPublisherMasterKeys: [PUBLISHER_A],
+            confirmedPartitions,
         });
         const validatorTable = await db.execute(sql`select to_regclass('public.validator') is not null as present`);
 
         expect(result).toMatchObject({ kind: 'complete', partitionsDropped: 1 });
         expect(await partitionNames(db)).not.toContain(unusualName);
+        expect(confirmedPartitions.has(unusualName)).toBe(false);
         expect(validatorTable.rows).toEqual([expect.objectContaining({ present: true })]);
     });
 
@@ -1779,34 +1782,34 @@ describeDb('validation compaction', () => {
         expect(findHour(await hourlyRows(db), 'VAL_A', '2026-03-01T01:00:00.000Z')?.signedInWindow).toBe(2);
     });
 
-    it('excludes the first sliver hour that straddles the lower frontier', async () => {
+    it('preserves the observer first partial hour until raw retention drops a partition', async () => {
         const db = h.db;
         await seedValidator(db, 'VAL_A');
         await seedDefaultUnl(db, ['VAL_A']);
-        // Oldest present close is 01:30, mid-hour, so hour 01:00 straddles the lower frontier and is dropped.
-        await seedLedger(db, 100, '2026-03-01T01:30:00.000Z', 'h100');
-        await seedLedger(db, 200, '2026-03-01T02:00:00.000Z', 'h200');
-        await seedLedger(db, 512, '2026-03-01T04:00:00.000Z', 'h512');
-        await ensureValidationPartition(db, 512);
+        await seedLedger(db, 600, '2026-03-01T01:30:00.000Z', 'h600');
+        await seedLedger(db, 1024, '2026-03-01T01:45:00.000Z', 'h1024');
+        await ensureValidationPartition(db, 1024);
         await seedValidation(db, {
             masterKey: 'VAL_A',
-            ledgerIndex: 100,
-            ledgerHash: 'h100',
+            ledgerIndex: 600,
+            ledgerHash: 'h600',
             status: 'full',
             arrivalTime: '2026-03-01T01:30:00.300Z',
         });
-        await seedValidation(db, {
-            masterKey: 'VAL_A',
-            ledgerIndex: 200,
-            ledgerHash: 'h200',
-            status: 'full',
-            arrivalTime: '2026-03-01T02:00:00.300Z',
-        });
 
         await runValidationCompaction(db, { hotWindowLedgers: 4096 });
-        const rows = await hourlyRows(db);
-        expect(findHour(rows, 'VAL_A', '2026-03-01T01:00:00.000Z')).toBeUndefined();
-        expect(findHour(rows, 'VAL_A', '2026-03-01T02:00:00.000Z')?.signedInWindow).toBe(1);
+        await seedLedger(db, 1536, '2026-03-01T03:00:00.000Z', 'h1536');
+        await ensureValidationPartition(db, 1536);
+        await runValidationCompaction(db, { hotWindowLedgers: 4096 });
+
+        expect(findHour(await hourlyRows(db), 'VAL_A', '2026-03-01T01:00:00.000Z')).toMatchObject({
+            signedInWindow: 1,
+            fullInWindowObserved: 1,
+        });
+        expect(await db.select().from(validationRetentionState)).toEqual([
+            expect.objectContaining({ rawFloorLedgerIndex: 0 }),
+        ]);
+        expect(await partitionNames(db)).toContain('validation_p512');
     });
 
     it('seals the observer first partial UTC day after the upper frontier crosses midnight', async () => {

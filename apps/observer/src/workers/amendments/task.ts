@@ -4,11 +4,12 @@ import {
     makeAmendmentRefreshRejectedEvent,
     makeAmendmentRefreshSucceededEvent,
 } from '@vhs-plus/facts';
-import { collectPublicRpcResponses, fetchFeatureRpc, type FeatureRpcError } from '@vhs-plus/xrpl';
+import { fetchFeatureRpc, type FeatureRpcError } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
+import { httpUrlLogOrigin } from '../../runtime/url-log.ts';
 import type { FactWriter } from '../../writer/writer.ts';
-import { firstSuccessfulAttempt } from '../rpc-pool.ts';
+import { collectPublicRpcResponses, firstSuccessfulAttempt } from '../rpc-pool.ts';
 import type { AmendmentStore } from './store.ts';
 
 export interface FetchFeaturesArgs {
@@ -104,7 +105,7 @@ async function recordSnapshot(
             {
                 module: 'amendments',
                 err: written.error,
-                data: { url, reason: AmendmentRefreshRejectedReason.storeFailed },
+                data: { endpoint: httpUrlLogOrigin(url), reason: AmendmentRefreshRejectedReason.storeFailed },
             },
             'amendment feature snapshot store failed',
         );
@@ -119,7 +120,10 @@ async function recordSnapshot(
     }
 
     deps.logger.info(
-        { module: 'amendments', data: { url, amendmentCount: snapshot.amendments.length } },
+        {
+            module: 'amendments',
+            data: { endpoint: httpUrlLogOrigin(url), amendmentCount: snapshot.amendments.length },
+        },
         'amendment feature snapshot recorded',
     );
     deps.writer.enqueue(

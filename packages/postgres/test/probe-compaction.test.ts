@@ -9,8 +9,10 @@ import {
 import { and, eq, sql } from 'drizzle-orm';
 import pg from 'pg';
 import { pruneExpired, retentionPolicies } from '../src/repositories/retention.ts';
+import { recordNodeProbes } from '../src/repositories/node-probes.ts';
 import { runProbeCompaction } from '../src/repositories/probe-rollups.ts';
 import { probePartitionDdl, probePartitionStart } from '../src/probe-partitioning.ts';
+import { MILLIS_PER_HOUR as HOUR_MS } from '../src/rollup-geometry.ts';
 import type { Db } from '../src/db.ts';
 import { node, nodeProbeRollupDaily, nodeProbeRollupHourly } from '../src/schema/index.ts';
 import { describeDb, dropAllProbePartitions, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
@@ -72,8 +74,6 @@ async function schemaProbePartitionNames(db: Db, schema: string): Promise<string
     return (res.rows as unknown as ReadonlyArray<{ name: string }>).map((r) => r.name);
 }
 
-const HOUR_MS = 3_600_000;
-
 type HourlyRollupRow = typeof nodeProbeRollupHourly.$inferSelect;
 type DailyRollupRow = typeof nodeProbeRollupDaily.$inferSelect;
 // The count columns shared by both rollup grains. Intersecting the two inferred row types keeps this to
@@ -97,6 +97,60 @@ describeDb('probe compaction', () => {
         await h.stop();
     });
 
+    it('rolls and retains the observer first partial hour before dropping its raw partition', async () => {
+        const hourStart = new Date('2026-06-01T10:00:00.000Z');
+        const runtimeState = {
+            dirtyHourVersions: new Map<number, number>(),
+            lastAggregateUpperMs: null as number | null,
+            lastCompleteDayUpperMs: null as number | null,
+        };
+        await recordNodeProbes(
+            h.db,
+            [{ nodePublicKey: KEY, observedAt: new Date('2026-06-01T10:29:00.000Z'), result: 'success', rttMs: 10 }],
+            {
+                now: new Date('2026-06-01T10:29:00.000Z'),
+                hotWindowMs: HOUR_MS,
+                dirtyRollupHourVersions: runtimeState.dirtyHourVersions,
+            },
+        );
+        await recordNodeProbes(
+            h.db,
+            [{ nodePublicKey: KEY, observedAt: new Date('2026-06-01T10:59:00.000Z'), result: 'success', rttMs: 20 }],
+            {
+                now: new Date('2026-06-01T10:59:00.000Z'),
+                hotWindowMs: HOUR_MS,
+                dirtyRollupHourVersions: runtimeState.dirtyHourVersions,
+            },
+        );
+
+        const rolled = await runProbeCompaction(h.db, {
+            hotWindowMs: HOUR_MS,
+            now: new Date('2026-06-01T12:00:00.000Z'),
+            runtimeState,
+        });
+        expect(rolled.hoursRecomputed).toBe(1);
+        expect(rolled.partitionsDropped).toBe(0);
+        expect(await probePartitionNames(h.db)).toContain('node_probe_p2026060110');
+        expect(
+            firstRow(
+                await h.db.select().from(nodeProbeRollupHourly).where(eq(nodeProbeRollupHourly.hourStart, hourStart)),
+            ),
+        ).toMatchObject({ successCount: 2, sumRttMs: 30 });
+
+        const dropped = await runProbeCompaction(h.db, {
+            hotWindowMs: HOUR_MS,
+            now: new Date('2026-06-01T14:00:00.000Z'),
+            runtimeState,
+        });
+        expect(dropped.partitionsDropped).toBe(1);
+        expect(await probePartitionNames(h.db)).not.toContain('node_probe_p2026060110');
+        expect(
+            firstRow(
+                await h.db.select().from(nodeProbeRollupHourly).where(eq(nodeProbeRollupHourly.hourStart, hourStart)),
+            ).successCount,
+        ).toBe(2);
+    });
+
     it('rolls up every histogram bucket, success count, failure counts, and sum_rtt_ms for a complete hour', async () => {
         await seedNode(h.db);
         // Hour 05:00, one probe per bucket plus each failure kind. Distinct minutes keep the PK unique.
@@ -117,7 +171,7 @@ describeDb('probe compaction', () => {
             hotWindowMs: HOUR_MS,
             now: new Date('2026-06-01T10:00:00.000Z'),
         });
-        expect(summary.hoursRolled).toBe(1);
+        expect(summary.hoursRecomputed).toBe(1);
 
         const rows = await h.db
             .select()
@@ -191,8 +245,8 @@ describeDb('probe compaction', () => {
         // First pass: INSERT one probe per result.
         await seedOnePerResult();
         const first = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now });
-        expect(first.hoursRolled).toBe(1);
-        expect(first.daysRolled).toBe(1);
+        expect(first.hoursRecomputed).toBe(1);
+        expect(first.daysRecomputed).toBe(1);
         expect(first.partitionsDropped).toBe(0); // 23:00 is a retained buffer partition, not dropped
         const afterFirst = await readRollups();
         for (const result of results) {
@@ -205,8 +259,8 @@ describeDb('probe compaction', () => {
         // conflict-update recompute of both rollups to 2.
         await seedOnePerResult();
         const second = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now });
-        expect(second.hoursRolled).toBe(1);
-        expect(second.daysRolled).toBe(1);
+        expect(second.hoursRecomputed).toBe(1);
+        expect(second.daysRecomputed).toBe(1);
         const afterSecond = await readRollups();
         for (const result of results) {
             const field = rollupCountFieldByResult[result];
@@ -246,6 +300,36 @@ describeDb('probe compaction', () => {
         expect(afterSecond.successCount).toBe(3);
     });
 
+    it('skips unchanged completed hours and rebuilds a retained hour only after it is dirtied', async () => {
+        await seedNode(h.db);
+        const hourStart = new Date('2026-06-01T07:00:00.000Z');
+        const now = new Date('2026-06-01T10:00:00.000Z');
+        const runtimeState = {
+            dirtyHourVersions: new Map<number, number>(),
+            lastAggregateUpperMs: null as number | null,
+            lastCompleteDayUpperMs: null as number | null,
+        };
+        await seedProbe(h.db, { observedAt: '2026-06-01T07:10:00.000Z', result: 'success', rttMs: 30 });
+
+        const first = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now, runtimeState });
+        expect(first.hoursRecomputed).toBe(1);
+
+        const unchanged = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now, runtimeState });
+        expect(unchanged.hoursRecomputed).toBe(0);
+        expect(unchanged.daysRecomputed).toBe(0);
+
+        await seedProbe(h.db, { observedAt: '2026-06-01T07:20:00.000Z', result: 'success', rttMs: 30 });
+        runtimeState.dirtyHourVersions.set(hourStart.getTime(), 1);
+        const rebuilt = await runProbeCompaction(h.db, { hotWindowMs: HOUR_MS, now, runtimeState });
+        expect(rebuilt.hoursRecomputed).toBe(1);
+        expect(runtimeState.dirtyHourVersions.has(hourStart.getTime())).toBe(false);
+
+        const hourly = firstRow(
+            await h.db.select().from(nodeProbeRollupHourly).where(eq(nodeProbeRollupHourly.hourStart, hourStart)),
+        );
+        expect(hourly.successCount).toBe(2);
+    });
+
     it('keeps two complete hourly buffer partitions and never drops the hot-window partition', async () => {
         await seedNode(h.db);
         // now=10:00, hotWindow=1h -> aggregateUpper=09:00, dropBound=07:00. Partitions strictly < 07:00 drop.
@@ -253,20 +337,24 @@ describeDb('probe compaction', () => {
             await seedProbe(h.db, { observedAt: `2026-06-01T${hour}:15:00.000Z`, result: 'success', rttMs: 15 });
         }
 
+        const confirmedPartitions = new Set(await probePartitionNames(h.db));
         const summary = await runProbeCompaction(h.db, {
             hotWindowMs: HOUR_MS,
             now: new Date('2026-06-01T10:00:00.000Z'),
+            confirmedPartitions,
         });
         expect(summary.partitionsDropped).toBe(2); // 05:00 and 06:00
         expect(summary.partitionsSkippedOnLock).toBe(0);
 
         // 07:00 and 08:00 are the two retained buffer partitions; 09:00 (hot window) and 10:00 (now) stay.
-        expect(await probePartitionNames(h.db)).toEqual([
+        const retainedNames = [
             'node_probe_p2026060107',
             'node_probe_p2026060108',
             'node_probe_p2026060109',
             'node_probe_p2026060110',
-        ]);
+        ];
+        expect(await probePartitionNames(h.db)).toEqual(retainedNames);
+        expect(confirmedPartitions).toEqual(new Set(retainedNames));
     });
 
     it('ignores a same-named node_probe in another schema and never drops its partitions', async () => {
@@ -329,6 +417,35 @@ describeDb('probe compaction', () => {
         }
     });
 
+    it('rolls a newly complete day even when no new probe hour completed after downtime', async () => {
+        await seedNode(h.db);
+        await seedProbe(h.db, { observedAt: '2026-06-01T20:30:00.000Z', result: 'success', rttMs: 10 });
+        const runtimeState = {
+            dirtyHourVersions: new Map<number, number>(),
+            lastAggregateUpperMs: null as number | null,
+            lastCompleteDayUpperMs: null as number | null,
+        };
+
+        const beforeMidnight = await runProbeCompaction(h.db, {
+            hotWindowMs: HOUR_MS,
+            now: new Date('2026-06-01T23:00:00.000Z'),
+            runtimeState,
+        });
+        expect(beforeMidnight.hoursRecomputed).toBe(1);
+        expect(beforeMidnight.daysRecomputed).toBe(0);
+
+        const afterMidnight = await runProbeCompaction(h.db, {
+            hotWindowMs: HOUR_MS,
+            now: new Date('2026-06-02T02:00:00.000Z'),
+            runtimeState,
+        });
+        expect(afterMidnight.hoursRecomputed).toBe(0);
+        expect(afterMidnight.daysRecomputed).toBe(1);
+        expect(await h.db.select().from(nodeProbeRollupDaily)).toEqual([
+            expect.objectContaining({ dayStart: new Date('2026-06-01T00:00:00.000Z'), successCount: 1 }),
+        ]);
+    });
+
     it('sums a day from hourly rollups and tolerates missing hours (observer downtime)', async () => {
         await seedNode(h.db);
         // Day 2026-06-01 with data only in hours 00:00 and 05:00; hours 01-04 are downtime gaps.
@@ -340,8 +457,8 @@ describeDb('probe compaction', () => {
             hotWindowMs: HOUR_MS,
             now: new Date('2026-06-02T02:00:00.000Z'),
         });
-        expect(summary.hoursRolled).toBe(2);
-        expect(summary.daysRolled).toBe(1);
+        expect(summary.hoursRecomputed).toBe(2);
+        expect(summary.daysRecomputed).toBe(1);
 
         const daily = await h.db
             .select()
@@ -369,7 +486,7 @@ describeDb('probe compaction', () => {
             expect(summary.partitionsSkippedOnLock).toBe(1);
             expect(summary.partitionsDropped).toBe(0);
             // The roll still committed before the drop was attempted.
-            expect(summary.hoursRolled).toBe(1);
+            expect(summary.hoursRecomputed).toBe(1);
         } finally {
             await blocker.query('rollback');
             await blocker.end();
@@ -385,7 +502,7 @@ describeDb('probe compaction', () => {
             hotWindowMs: HOUR_MS,
             now: new Date('2026-06-01T02:00:00.000Z'),
         });
-        expect(summary.daysRolled).toBe(0);
+        expect(summary.daysRecomputed).toBe(0);
         expect(await h.db.select().from(nodeProbeRollupDaily)).toHaveLength(0);
     });
 
@@ -394,7 +511,12 @@ describeDb('probe compaction', () => {
             hotWindowMs: HOUR_MS,
             now: new Date('2026-06-01T10:00:00.000Z'),
         });
-        expect(summary).toEqual({ hoursRolled: 0, daysRolled: 0, partitionsDropped: 0, partitionsSkippedOnLock: 0 });
+        expect(summary).toEqual({
+            hoursRecomputed: 0,
+            daysRecomputed: 0,
+            partitionsDropped: 0,
+            partitionsSkippedOnLock: 0,
+        });
     });
 
     describe('retention prunes probe rollups with the shared retention knobs', () => {

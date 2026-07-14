@@ -1,14 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { sql } from 'drizzle-orm';
 import type { Pool } from 'pg';
-import {
-    assertSupportedPostgresVersion,
-    buildPostgresPoolConfig,
-    createDb,
-    type Db,
-} from '../src/db.ts';
+import { assertSupportedPostgresVersion, buildPostgresPoolConfig, createDb, type Db } from '../src/db.ts';
 import { describeDb, startTestDb, type TestDb } from './support/pg.ts';
-import { validationPartitionDdl } from '../src/partitioning.ts';
+import { validationPartitionDdl } from '../src/validation-partitioning.ts';
 import { probePartitionDdl } from '../src/probe-partitioning.ts';
 import { createPostgresStore } from '../src/store/store.ts';
 

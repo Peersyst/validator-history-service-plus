@@ -207,11 +207,44 @@ describe('createAmendmentRefreshTask', () => {
         expect(logs.warns).toEqual([
             expect.objectContaining({
                 module: 'amendments',
-                data: { url: primaryUrl, reason: 'feature_rpc_failed' },
+                data: { endpoint: primaryUrl, reason: 'feature_rpc_failed' },
             }),
         ]);
         expect(r.facts).toEqual([refreshSucceeded(amendments, secondaryUrl)]);
         expect(r.snapshots).toEqual([snapshot(amendments)]);
+    });
+
+    it('logs credentialed RPC URLs only as sanitized origins', async () => {
+        const failedUrl = 'https://user:password@rpc-one.example/private?token=failed-secret';
+        const successfulUrl = 'https://other:credential@rpc-two.example/private?token=success-secret';
+        const amendments = [feature()];
+        const logs = recordingLogger();
+        const successRecorder = recorder();
+        const successFetch = scriptedFetch([
+            { kind: 'error', reason: 'feature_rpc_failed' },
+            { kind: 'ok', amendments },
+        ]);
+        const successTask = createAmendmentRefreshTask({
+            ...baseDeps(successRecorder, successFetch.fetchFeatures, [failedUrl, successfulUrl]),
+            logger: logs.logger,
+        });
+
+        await successTask.run(taskContext());
+
+        const failureRecorder = recorder();
+        failureRecorder.failNextStore(new StoreError());
+        const failureFetch = scriptedFetch([{ kind: 'ok', amendments }]);
+        const failureTask = createAmendmentRefreshTask({
+            ...baseDeps(failureRecorder, failureFetch.fetchFeatures, [successfulUrl]),
+            logger: logs.logger,
+        });
+
+        await failureTask.run(taskContext());
+
+        expect(logs.warns[0]?.data).toMatchObject({ endpoint: 'https://rpc-one.example' });
+        expect(logs.infos[0]?.data).toMatchObject({ endpoint: 'https://rpc-two.example' });
+        expect(logs.errors[0]?.data).toMatchObject({ endpoint: 'https://rpc-two.example' });
+        expect(JSON.stringify(logs)).not.toMatch(/password|credential|failed-secret|success-secret/);
     });
 
     it('stores the first successful feature response without reading later urls', async () => {

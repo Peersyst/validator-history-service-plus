@@ -23,13 +23,17 @@ import {
 } from '@vhs-plus/facts';
 import { and, desc, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { validationPartitionDdl, validationPartitionName, validationPartitionStart } from '../partitioning.ts';
+import {
+    validationPartitionDdl,
+    validationPartitionName,
+    validationPartitionStart,
+} from '../validation-partitioning.ts';
 import { validation, validator, validatorStatus } from '../schema/index.ts';
 import { partitionByPersistedConflict } from './conflict-partition.ts';
 import { recordCollectorEvents } from './ops.ts';
 import { ensurePartitions } from './partitions.ts';
 import { unwrapOrThrow } from './unwrap.ts';
-import { acquireValidationRetentionSharedLock, loadValidationRawFloor } from './validation-retention.ts';
+import { acquireValidationRetentionSharedLock, loadOrInitializeValidationRawFloor } from './validation-retention.ts';
 
 // Row and operation types
 //
@@ -37,9 +41,10 @@ export type ValidatorInsert = typeof validator.$inferInsert;
 export type ValidationInsert = typeof validation.$inferInsert;
 export type ValidatorStatusInsert = typeof validatorStatus.$inferInsert;
 
-/** Time context for a validation admission batch, read once by the caller's injected clock. */
+/** Time and process-local partition context for a validation admission batch. */
 export interface ValidationAdmissionOptions {
     readonly observedAt: Date;
+    readonly confirmedPartitions?: Set<string> | undefined;
 }
 
 // Persistence projections
@@ -93,40 +98,19 @@ export async function insertValidations(
     opts: ValidationAdmissionOptions,
 ): Promise<void> {
     if (rows.length === 0) return;
-    await db.transaction(async (tx) => {
+    const confirmed = await db.transaction(async (tx) => {
         await acquireValidationRetentionSharedLock(tx);
-        const rawFloorLedgerIndex = await loadValidationRawFloor(tx);
+        const rawFloorLedgerIndex = await loadOrInitializeValidationRawFloor(tx);
         const admission = admitValidationRows(rows, rawFloorLedgerIndex, opts.observedAt);
-        await insertRetainedValidations(tx, admission.accepted);
+        const newlyConfirmed = await insertRetainedValidations(tx, admission.accepted, opts.confirmedPartitions);
         if (admission.rejection !== null) {
             await recordCollectorEvents(tx, [admission.rejection]);
         }
+        return newlyConfirmed;
     });
-}
-
-async function insertRetainedValidations(db: Db, rows: readonly ValidationInsert[]): Promise<void> {
-    const deduped = mergeValidations(rows);
-    if (deduped.length === 0) return;
-    // The validation table is range-partitioned on ledger_index, so a covering partition must exist
-    // before the insert or Postgres rejects the row. Create them lazily here so the insert never
-    // fails for want of a partition.
-    await ensureValidationPartitions(
-        db,
-        deduped.map((row) => row.ledgerIndex),
-    );
-    await db
-        .insert(validation)
-        .values(deduped)
-        // Persisted-row half of the "full beats partial" rule (mergeValidations is the in-batch
-        // half): promote a stored partial to full and adopt the full row's signing/arrival times.
-        .onConflictDoUpdate({
-            target: [validation.validatorMasterKey, validation.ledgerIndex, validation.ledgerHash],
-            set: {
-                status: sql`case when ${validation.status} = 'full' or excluded.status = 'full' then 'full' else ${validation.status} end`,
-                signingTime: sql`case when ${validation.status} = 'partial' and excluded.status = 'full' then excluded.signing_time else ${validation.signingTime} end`,
-                arrivalTime: sql`case when ${validation.status} = 'partial' and excluded.status = 'full' then excluded.arrival_time else ${validation.arrivalTime} end`,
-            },
-        });
+    for (const name of confirmed) {
+        opts.confirmedPartitions?.add(name);
+    }
 }
 
 // Write workflows and state transitions
@@ -138,19 +122,23 @@ export async function recordValidationObservations(
     opts: ValidationAdmissionOptions,
 ): Promise<void> {
     if (observations.length === 0) return;
-    await db.transaction(async (tx) => {
+    const confirmed = await db.transaction(async (tx) => {
         await acquireValidationRetentionSharedLock(tx);
-        const rawFloorLedgerIndex = await loadValidationRawFloor(tx);
+        const rawFloorLedgerIndex = await loadOrInitializeValidationRawFloor(tx);
         const acceptedObservations = observations.filter(
             (observation) => ledgerIndexToNumber(observation.ledgerIndex) >= rawFloorLedgerIndex,
         );
         const admission = admitValidationRows(observations.map(toValidationRow), rawFloorLedgerIndex, opts.observedAt);
         await insertValidatorIdentities(tx, toValidationValidatorAnchors(acceptedObservations));
-        await insertRetainedValidations(tx, admission.accepted);
+        const newlyConfirmed = await insertRetainedValidations(tx, admission.accepted, opts.confirmedPartitions);
         if (admission.rejection !== null) {
             await recordCollectorEvents(tx, [admission.rejection]);
         }
+        return newlyConfirmed;
     });
+    for (const name of confirmed) {
+        opts.confirmedPartitions?.add(name);
+    }
 }
 
 /**
@@ -197,16 +185,56 @@ export async function recordValidatorStatusObservations(
 
 // Private DB helpers
 //
+async function insertRetainedValidations(
+    db: Db,
+    rows: readonly ValidationInsert[],
+    confirmedPartitions?: Set<string>,
+): Promise<readonly string[]> {
+    const deduped = mergeValidations(rows);
+    if (deduped.length === 0) return [];
+    // The validation table is range-partitioned on ledger_index, so a covering partition must exist
+    // before the insert or Postgres rejects the row. Create them lazily here so the insert never
+    // fails for want of a partition.
+    const newlyConfirmed = await ensureValidationPartitions(
+        db,
+        deduped.map((row) => row.ledgerIndex),
+        confirmedPartitions,
+    );
+    await db
+        .insert(validation)
+        .values(deduped)
+        // Persisted-row half of the "full beats partial" rule (mergeValidations is the in-batch
+        // half): promote a stored partial to full and adopt the full row's signing/arrival times.
+        .onConflictDoUpdate({
+            target: [validation.validatorMasterKey, validation.ledgerIndex, validation.ledgerHash],
+            set: {
+                status: sql`case when ${validation.status} = 'full' or excluded.status = 'full' then 'full' else ${validation.status} end`,
+                signingTime: sql`case when ${validation.status} = 'partial' and excluded.status = 'full' then excluded.signing_time else ${validation.signingTime} end`,
+                arrivalTime: sql`case when ${validation.status} = 'partial' and excluded.status = 'full' then excluded.arrival_time else ${validation.arrivalTime} end`,
+            },
+        });
+    return newlyConfirmed;
+}
+
 /**
  * Create every partition covering a batch's ledger indexes, aligned to {@link VALIDATION_PARTITION_LEDGERS}.
- * A typical batch spans one partition, so this is one probe and, after warm-up, zero DDL.
+ * A typical batch spans one partition. The first store encounter probes the catalog, then confirmed warm
+ * partitions need neither a probe nor DDL.
  */
-async function ensureValidationPartitions(db: Db, ledgerIndexes: readonly number[]): Promise<void> {
+async function ensureValidationPartitions(
+    db: Db,
+    ledgerIndexes: readonly number[],
+    confirmedPartitions?: Set<string>,
+): Promise<readonly string[]> {
     const starts = new Set<number>();
     for (const ledgerIndex of ledgerIndexes) {
         starts.add(validationPartitionStart(ledgerIndex));
     }
-    await ensurePartitions(db, starts, { name: validationPartitionName, ddl: validationPartitionDdl });
+    return ensurePartitions(db, starts, {
+        name: validationPartitionName,
+        ddl: validationPartitionDdl,
+        confirmedNames: confirmedPartitions,
+    });
 }
 
 async function loadLatestValidatorStatuses(

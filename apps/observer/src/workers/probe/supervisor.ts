@@ -1,26 +1,19 @@
 import { Result, nodePublicKeyToString, type NodePublicKey } from '@vhs-plus/domain';
 import { makeProbeRejectedEvent, ProbeRejectedReason, type FactForTable } from '@vhs-plus/facts';
-import {
-    ProbeConnectError,
-    ProbeHandshakeError,
-    type ConnectedPeerProbe,
-    type HandshakeKeypair,
-    type XrplPeerProbeClient,
-} from '@vhs-plus/xrpl';
+import { type ConnectedPeerProbe, type XrplPeerProbeClient, type XrplPeerProbeConnectOutcome } from '@vhs-plus/xrpl';
+import { safeErrorTag } from '../../runtime/error-tag.ts';
 import type { Component, ShutdownContext } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import { awaitOwnedWorkWithinShutdown, PRODUCER_SHUTDOWN_SETTLE_CAP_MS } from '../../runtime/shutdown.ts';
 import type { FactWriter } from '../../writer/writer.ts';
-import { countByStateKind } from '../state-count.ts';
 import { buildProbeObservation, enqueueProbe } from './facts.ts';
+import { PROBE_PING_JITTER_FRACTION } from './policy.ts';
 import type { ProbeStore } from './store.ts';
 
 export interface ProbeSupervisorDeps {
     readonly client: XrplPeerProbeClient;
     readonly store: ProbeStore;
     readonly writer: FactWriter;
-    readonly keypair: HandshakeKeypair;
-    readonly expectedNetworkId: number | null;
     readonly logger: Logger;
     readonly now: () => Date;
     // Deterministic seam for ping jitter. Defaults to Math.random.
@@ -36,7 +29,7 @@ export interface ProbeSupervisorDeps {
 interface ProbeTarget {
     readonly nodePublicKey: NodePublicKey;
     readonly ip: string;
-    readonly port: number;
+    readonly peerPort: number;
 }
 
 interface InFlightPing {
@@ -172,7 +165,7 @@ export class ProbeSupervisor implements Component {
         this.fireDueAttempts();
     }
 
-    /** Add new targets, drop removed ones, and reconnect entries whose ip or port changed. */
+    /** Add new targets, drop removed ones, and reconnect entries whose IP or peer port changed. */
     private syncTargets(targets: readonly ProbeTarget[]): void {
         const byKey = new Map(targets.map((t) => [t.nodePublicKey, t]));
 
@@ -191,8 +184,8 @@ export class ProbeSupervisor implements Component {
                 this.entries.set(target.nodePublicKey, { target, state: { kind: 'idle' } });
                 continue;
             }
-            if (entry.target.ip !== target.ip || entry.target.port !== target.port) {
-                // A changed endpoint must never attribute RTT to a stale ip/port: tear the attempt or
+            if (entry.target.ip !== target.ip || entry.target.peerPort !== target.peerPort) {
+                // A changed endpoint must never attribute RTT to a stale IP or peer port: tear the attempt or
                 // connection down and reset to idle (due immediately) so the next attempt dials the new one.
                 this.teardownEntry(entry);
                 entry.state = { kind: 'idle' };
@@ -201,23 +194,34 @@ export class ProbeSupervisor implements Component {
         }
     }
 
-    /** Fire due idle/cooldown attempts, bounded by maxConnections over active + connecting. */
+    /** Fill the bounded background probe sample with due targets. */
     private fireDueAttempts(): void {
         const nowMs = this.deps.now().getTime();
-        let openOrOpening =
-            countByStateKind(this.entries.values(), 'active') + countByStateKind(this.entries.values(), 'connecting');
+        let openOrOpening = this.openOrOpening();
         for (const entry of this.entries.values()) {
             if (openOrOpening >= this.deps.maxConnections) {
                 break;
             }
-            const due =
-                entry.state.kind === 'idle' || (entry.state.kind === 'cooldown' && entry.state.nextAttemptAt <= nowMs);
-            if (!due) {
+            if (!this.isAttemptDue(entry, nowMs)) {
                 continue;
             }
             this.startAttempt(entry);
             openOrOpening += 1;
         }
+    }
+
+    private openOrOpening(): number {
+        let count = 0;
+        for (const entry of this.entries.values()) {
+            if (entry.state.kind === 'active' || entry.state.kind === 'connecting') {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    private isAttemptDue(entry: ProbeEntry, nowMs: number): boolean {
+        return entry.state.kind === 'idle' || (entry.state.kind === 'cooldown' && entry.state.nextAttemptAt <= nowMs);
     }
 
     private startAttempt(entry: ProbeEntry): void {
@@ -229,6 +233,12 @@ export class ProbeSupervisor implements Component {
                 { module: 'probe', err: error, data: { node: entry.target.nodePublicKey } },
                 'probe attempt escaped its error handling',
             );
+            if (entry.state.kind === 'connecting' && entry.state.abort === abort) {
+                entry.state = {
+                    kind: 'cooldown',
+                    nextAttemptAt: this.deps.now().getTime() + this.deps.connectCooldownMs,
+                };
+            }
         });
         this.attempts.add(attempt);
         void attempt.finally(() => this.attempts.delete(attempt));
@@ -236,20 +246,23 @@ export class ProbeSupervisor implements Component {
 
     private async runAttempt(entry: ProbeEntry, abort: AbortController): Promise<void> {
         const target = entry.target;
-        let probe: ConnectedPeerProbe;
+        let outcome: XrplPeerProbeConnectOutcome;
         try {
-            probe = await this.deps.client.connect({
+            outcome = await this.deps.client.connect({
                 ip: target.ip,
-                port: target.port,
+                port: target.peerPort,
                 expectedNodeKey: target.nodePublicKey,
-                keypair: this.deps.keypair,
-                networkId: this.deps.expectedNetworkId,
                 signal: abort.signal,
             });
         } catch (error: unknown) {
-            this.handleConnectFailure(entry, abort, error);
+            this.handleUnexpectedConnectFailure(entry, abort, error);
             return;
         }
+        if (outcome.kind !== 'connected') {
+            this.handleConnectFailure(entry, abort, outcome);
+            return;
+        }
+        const probe = outcome.probe;
 
         // Reconcile or stop may have dropped, replaced, or aborted this entry while connecting. Only
         // adopt the socket if this attempt still owns the entry; otherwise close it and walk away.
@@ -270,43 +283,59 @@ export class ProbeSupervisor implements Component {
         this.scheduleNextPing(entry, connection);
     }
 
-    private handleConnectFailure(entry: ProbeEntry, abort: AbortController, error: unknown): void {
+    private handleConnectFailure(
+        entry: ProbeEntry,
+        abort: AbortController,
+        outcome: Exclude<XrplPeerProbeConnectOutcome, { readonly kind: 'connected' }>,
+    ): void {
         // Only mutate state this attempt still owns. A reconcile drop / endpoint change / stop may have
         // replaced or removed the entry; a stale attempt must never clobber the new state.
         if (entry.state.kind !== 'connecting' || entry.state.abort !== abort) {
             return;
         }
         const observedAt = this.deps.now();
-        const subject = nodePublicKeyToString(entry.target.nodePublicKey);
-
-        if (error instanceof ProbeHandshakeError && error.reason === 'peer_full') {
+        if (outcome.kind === 'peer-full') {
             // The node is up but full: not a latency/identity outcome, so a diagnostic, never a probe row.
             this.enqueueDiagnostic(
-                makeProbeRejectedEvent({ observedAt, subject, reason: ProbeRejectedReason.peerFull }),
+                makeProbeRejectedEvent({
+                    observedAt,
+                    subject: nodePublicKeyToString(entry.target.nodePublicKey),
+                    reason: ProbeRejectedReason.peerFull,
+                }),
             );
-        } else if (error instanceof ProbeHandshakeError) {
-            const result = error.reason === 'identity_mismatch' ? 'identity_mismatch' : 'handshake_failed';
+        } else {
+            const result =
+                outcome.kind === 'identity-mismatch'
+                    ? 'identity_mismatch'
+                    : outcome.kind === 'handshake-failed'
+                      ? 'handshake_failed'
+                      : 'connect_failed';
             enqueueProbe(
                 this.deps.writer,
                 buildProbeObservation({ nodePublicKey: entry.target.nodePublicKey, observedAt, result }),
             );
-        } else {
-            // ProbeConnectError (TCP/TLS/timeout/aborted) and any unexpected rejection: a connect failure.
-            enqueueProbe(
-                this.deps.writer,
-                buildProbeObservation({
-                    nodePublicKey: entry.target.nodePublicKey,
-                    observedAt,
-                    result: 'connect_failed',
-                }),
-            );
-            if (!(error instanceof ProbeConnectError)) {
-                this.deps.logger.warn(
-                    { module: 'probe', data: { node: subject, error: String(error) } },
-                    'probe attempt failed with an unexpected error',
-                );
-            }
         }
+        entry.state = { kind: 'cooldown', nextAttemptAt: observedAt.getTime() + this.deps.connectCooldownMs };
+    }
+
+    private handleUnexpectedConnectFailure(entry: ProbeEntry, abort: AbortController, error: unknown): void {
+        if (entry.state.kind !== 'connecting' || entry.state.abort !== abort) {
+            return;
+        }
+        const observedAt = this.deps.now();
+        const subject = nodePublicKeyToString(entry.target.nodePublicKey);
+        enqueueProbe(
+            this.deps.writer,
+            buildProbeObservation({
+                nodePublicKey: entry.target.nodePublicKey,
+                observedAt,
+                result: 'connect_failed',
+            }),
+        );
+        this.deps.logger.warn(
+            { module: 'probe', data: { node: subject, errorTag: safeErrorTag(error) } },
+            'probe attempt failed with an unexpected error',
+        );
         entry.state = { kind: 'cooldown', nextAttemptAt: observedAt.getTime() + this.deps.connectCooldownMs };
     }
 
@@ -322,7 +351,7 @@ export class ProbeSupervisor implements Component {
             return;
         }
         const seq = connection.probe.ping();
-        if (seq < 0) {
+        if (seq === null) {
             return; // socket already terminated; onClose/onError will run the teardown
         }
         const sendTimeMs = this.deps.now().getTime();
@@ -375,8 +404,8 @@ export class ProbeSupervisor implements Component {
             return; // reconcile/stop already replaced this entry; the socket is closed, nothing more to do
         }
         if (kind === 'error') {
-            // An active protocol or socket error is a diagnostic only: the last ping outcome was already
-            // recorded as its own probe row, so this never doubles as a probe row.
+            // Active protocol and socket errors are intentionally represented as diagnostics rather than
+            // probe rows.
             this.enqueueDiagnostic(
                 makeProbeRejectedEvent({
                     observedAt: this.deps.now(),
@@ -415,8 +444,9 @@ export class ProbeSupervisor implements Component {
     }
 
     private jitteredPingDelayMs(): number {
-        // pingIntervalMs +/- 20%: random() in [0,1) maps to a factor in [0.8, 1.2).
-        return Math.round(this.deps.pingIntervalMs * (0.8 + this.random() * 0.4));
+        const minimumFactor = 1 - PROBE_PING_JITTER_FRACTION;
+        const factorRange = PROBE_PING_JITTER_FRACTION * 2;
+        return Math.round(this.deps.pingIntervalMs * (minimumFactor + this.random() * factorRange));
     }
 
     // Diagnostics are sample-shaped collector events: drop-oldest under writer backpressure, never throw.

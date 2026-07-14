@@ -14,7 +14,7 @@ import {
     validationRollupDaily,
     validationRollupHourly,
 } from '../schema/index.ts';
-import { loadValidationRawFloor } from './validation-retention.ts';
+import { loadOrInitializeValidationRawFloor } from './validation-retention.ts';
 
 // Time-based row retention. One declarative list of tables, one bounded delete pass. This is the only
 // place that trims rows by age; whole-partition eviction for the raw sample tables (validation,
@@ -235,7 +235,7 @@ async function deleteOrdinaryLedgerBranchesInBatches(
     for (;;) {
         const deleted = await db.transaction(async (tx) => {
             await tx.execute(sql`lock table ${ledgerBranch} in share row exclusive mode`);
-            const rawFloorLedgerIndex = await loadValidationRawFloor(tx);
+            const rawFloorLedgerIndex = await loadOrInitializeValidationRawFloor(tx);
             if (rawFloorLedgerIndex === 0) {
                 return 0;
             }

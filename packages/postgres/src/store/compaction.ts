@@ -2,7 +2,11 @@ import { Result, type PublisherMasterPublicKey } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
 import type { PostgresOperationFailedError } from '../errors.ts';
 import { runValidationCompaction, type ValidationCompactionSummary } from '../repositories/compaction.ts';
-import { runProbeCompaction, type ProbeCompactionSummary } from '../repositories/probe-rollups.ts';
+import {
+    runProbeCompaction,
+    type ProbeCompactionSummary,
+    type ProbeRollupRuntimeState,
+} from '../repositories/probe-rollups.ts';
 import { runOp } from './op.ts';
 
 /** The compaction-facing Postgres write surface: partition drops and rollup aggregation, driven from a scheduler tick. */
@@ -20,14 +24,28 @@ export interface PostgresCompactionStore {
  * Build the concrete Postgres adapter for the compaction scheduler seam. The injected `now` feeds the
  * probe drop boundary through the same shared function the admission guard reads.
  */
-export function createPostgresCompactionStore(db: Db, now: () => Date): PostgresCompactionStore {
+export function createPostgresCompactionStore(
+    db: Db,
+    now: () => Date,
+    runtime?: {
+        readonly confirmedPartitions: Set<string>;
+        readonly probeRollups: ProbeRollupRuntimeState;
+    },
+): PostgresCompactionStore {
     return {
         runValidationCompaction(opts) {
-            return runOp('runValidationCompaction', () => runValidationCompaction(db, opts));
+            return runOp('runValidationCompaction', () =>
+                runValidationCompaction(db, { ...opts, confirmedPartitions: runtime?.confirmedPartitions }),
+            );
         },
         runProbeCompaction(opts) {
             return runOp('runProbeCompaction', () =>
-                runProbeCompaction(db, { hotWindowMs: opts.hotWindowMs, now: now() }),
+                runProbeCompaction(db, {
+                    hotWindowMs: opts.hotWindowMs,
+                    now: now(),
+                    confirmedPartitions: runtime?.confirmedPartitions,
+                    runtimeState: runtime?.probeRollups,
+                }),
             );
         },
     };

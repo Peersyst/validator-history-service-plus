@@ -4,12 +4,12 @@ import { node } from './nodes.ts';
 
 // One current endpoint row per node, existing ONLY for direct nodes (nodes the observer reached
 // first-hand at a public IP via /crawl). Listed second-hand peers are never stored: not-direct means
-// the observer could not contact it. `ip`/`port` and `last_seen` are connection context owned by the
-// crawl path; `last_geo_check_at` is owned by the geo worker. The two writers must never clobber each
-// other's columns: the crawl upsert sets ip/port/last_seen (and resets last_geo_check_at only on an IP
-// change), the geo worker stamps last_geo_check_at only when the current IP still matches its lookup
-// target, atomically with any geo changelog write. `port` is the peer port that answered /crawl (2459
-// or 51235), never a stream WebSocket port. Current-only and never pruned.
+// the observer could not contact it. `ip`/`peer_port` and `last_seen` are connection context owned by
+// the crawl path; `last_geo_check_at` is owned by the geo worker. The two writers must never clobber each
+// other's columns: the crawl upsert sets ip/peer_port/last_seen (and resets last_geo_check_at only on an
+// IP change), the geo worker stamps last_geo_check_at only when the current IP still matches its lookup
+// target, atomically with any geo changelog write. `peer_port` is the peer port that answered /crawl
+// (2459 or 51235), never a stream WebSocket port. Current-only and never pruned.
 export const nodeEndpoint = pgTable(
     'node_endpoint',
     {
@@ -17,11 +17,11 @@ export const nodeEndpoint = pgTable(
             .primaryKey()
             .references(() => node.publicKey),
         ip: text('ip').notNull(),
-        port: integer('port').notNull(),
+        peerPort: integer('peer_port').notNull(),
         lastSeen: timestamp('last_seen', { withTimezone: true }).notNull(),
         lastGeoCheckAt: timestamp('last_geo_check_at', { withTimezone: true }), // null = never geolocated
     },
-    (t) => [check('node_endpoint_port_range', sql`${t.port} between 1 and 65535`)],
+    (t) => [check('node_endpoint_peer_port_range', sql`${t.peerPort} between 1 and 65535`)],
 );
 // Forever history: one row per real direct endpoint move (a changed IP or peer port), keyed by
 // (node, changed_at) so replaying the same crawl stays idempotent. Initial discovery and unchanged

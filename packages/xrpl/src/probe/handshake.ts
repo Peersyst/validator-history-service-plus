@@ -97,7 +97,10 @@ export function parseHandshakeResponse(args: {
         return { kind: 'rejected', reason: 'identity_mismatch' };
     }
     const signature = headers['session-signature'];
-    if (signature === undefined || !verifyServerSignature(serverPublicKey, signature, args.finished, args.peerFinished)) {
+    if (
+        signature === undefined ||
+        !verifyServerSignature(serverPublicKey, signature, args.finished, args.peerFinished)
+    ) {
         return { kind: 'rejected', reason: 'identity_mismatch' };
     }
     return { kind: 'accepted', serverPublicKey };

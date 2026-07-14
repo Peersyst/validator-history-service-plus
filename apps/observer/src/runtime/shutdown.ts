@@ -2,9 +2,9 @@ import type { Logger } from './logger.ts';
 
 /**
  * Short local settling window a producer allows its owned work to unwind during shutdown before it
- * detaches. The shared cooperative grace period is 43s, but a producer that has already requested
- * cancellation only needs a moment for an in-flight task to observe the abort and return. Capping the
- * wait here, rather than letting it run to the shared deadline, is what keeps one task that ignores its
+ * detaches. The shared cooperative grace period is configured by the caller, but a producer that has
+ * already requested cancellation only needs a moment for an in-flight task to observe the abort and
+ * return. Capping the wait here, rather than letting it run to the shared deadline, is what keeps one task
  * abort from consuming the entire grace period: producers stop ahead of the writer in reverse teardown
  * order, so a full-grace wait here would hand the writer drain and the PostgreSQL close that follow an
  * already-elapsed budget. Producers stop serially, so the total cost is a small multiple of this cap.

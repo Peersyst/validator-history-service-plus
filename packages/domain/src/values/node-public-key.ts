@@ -22,8 +22,7 @@ export class InvalidNodePublicKeyError extends InvalidNodePublicKeyErrorBase {
     }
 }
 
-const canonicalBase64Pattern =
-    /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)$/;
+const canonicalBase64Pattern = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)$/;
 
 function decodeStrictBase64PublicKeyBytes(input: string): Uint8Array | null {
     if (!canonicalBase64Pattern.test(input)) {

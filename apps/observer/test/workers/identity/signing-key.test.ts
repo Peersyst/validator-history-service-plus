@@ -69,9 +69,30 @@ describe('SigningKeyResolverCache', () => {
 
         expect(() =>
             cache.seed([
-                { signingKey: signingKeyOneValue, masterKey: masterKeyValue, seq: 1, domain: null, revoked: false, manifestHex: 'AA' },
-                { signingKey: 'not-a-key', masterKey: masterKeyTwoValue, seq: 1, domain: null, revoked: false, manifestHex: 'AA' },
-                { signingKey: signingKeyTwoValue, masterKey: masterKeyTwoValue, seq: 2, domain: null, revoked: false, manifestHex: 'AA' },
+                {
+                    signingKey: signingKeyOneValue,
+                    masterKey: masterKeyValue,
+                    seq: 1,
+                    domain: null,
+                    revoked: false,
+                    manifestHex: 'AA',
+                },
+                {
+                    signingKey: 'not-a-key',
+                    masterKey: masterKeyTwoValue,
+                    seq: 1,
+                    domain: null,
+                    revoked: false,
+                    manifestHex: 'AA',
+                },
+                {
+                    signingKey: signingKeyTwoValue,
+                    masterKey: masterKeyTwoValue,
+                    seq: 2,
+                    domain: null,
+                    revoked: false,
+                    manifestHex: 'AA',
+                },
             ]),
         ).not.toThrow();
 
@@ -84,8 +105,22 @@ describe('SigningKeyResolverCache', () => {
         const validSigningKey = signingKey(signingKeyOneValue);
 
         const discarded = cache.seed([
-            { signingKey: signingKeyOneValue, masterKey: masterKeyValue, seq: 1, domain: null, revoked: false, manifestHex: 'AA' },
-            { signingKey: 'not-a-key', masterKey: masterKeyTwoValue, seq: 2, domain: null, revoked: false, manifestHex: 'AA' },
+            {
+                signingKey: signingKeyOneValue,
+                masterKey: masterKeyValue,
+                seq: 1,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
+            {
+                signingKey: 'not-a-key',
+                masterKey: masterKeyTwoValue,
+                seq: 2,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
         ]);
 
         expect(discarded).toBe(1);
@@ -98,8 +133,22 @@ describe('SigningKeyResolverCache', () => {
         const cache = new SigningKeyResolverCache();
 
         const discarded = cache.seed([
-            { signingKey: signingKeyOneValue, masterKey: masterKeyValue, seq: 1, domain: null, revoked: false, manifestHex: 'AA' },
-            { signingKey: signingKeyTwoValue, masterKey: masterKeyTwoValue, seq: 2, domain: null, revoked: false, manifestHex: 'AA' },
+            {
+                signingKey: signingKeyOneValue,
+                masterKey: masterKeyValue,
+                seq: 1,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
+            {
+                signingKey: signingKeyTwoValue,
+                masterKey: masterKeyTwoValue,
+                seq: 2,
+                domain: null,
+                revoked: false,
+                manifestHex: 'AA',
+            },
         ]);
 
         expect(discarded).toBe(0);
@@ -254,7 +303,9 @@ describe('SigningKeyResolverCache', () => {
         const cache = new SigningKeyResolverCache();
         const staleSigningKey = signingKey(signingKeyOneValue);
 
-        cache.seed([{ signingKey: null, masterKey: masterKeyValue, seq: 5, domain: null, revoked: true, manifestHex: 'AA' }]);
+        cache.seed([
+            { signingKey: null, masterKey: masterKeyValue, seq: 5, domain: null, revoked: true, manifestHex: 'AA' },
+        ]);
         // An older manifest for the revoked master must be rejected by the stale-seq guard.
         cache.applyManifest(manifest(1, staleSigningKey));
 

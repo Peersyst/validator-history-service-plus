@@ -20,17 +20,24 @@ export async function acquireValidationRetentionExclusiveLock(db: Db): Promise<v
     );
 }
 
-/** Load the singleton raw floor, creating its initial zero-valued row when needed. */
-export async function loadValidationRawFloor(db: Db): Promise<number> {
+/** Load the singleton raw floor, initializing it when the baseline seed is missing. */
+export async function loadOrInitializeValidationRawFloor(db: Db): Promise<number> {
+    const load = async () => {
+        const [row] = await db
+            .select({ rawFloorLedgerIndex: validationRetentionState.rawFloorLedgerIndex })
+            .from(validationRetentionState)
+            .where(eq(validationRetentionState.singleton, true));
+        return row;
+    };
+    const row = await load();
+    if (row !== undefined) return row.rawFloorLedgerIndex;
+
     await db.insert(validationRetentionState).values({ singleton: true }).onConflictDoNothing();
-    const [row] = await db
-        .select({ rawFloorLedgerIndex: validationRetentionState.rawFloorLedgerIndex })
-        .from(validationRetentionState)
-        .where(eq(validationRetentionState.singleton, true));
-    if (row === undefined) {
-        throw new Error('validation retention singleton is missing after initialization');
+    const repaired = await load();
+    if (repaired === undefined) {
+        throw new Error('validation retention singleton is missing after repair');
     }
-    return row.rawFloorLedgerIndex;
+    return repaired.rawFloorLedgerIndex;
 }
 
 /** Advance the raw floor monotonically after contiguous partition drops in the same transaction. */

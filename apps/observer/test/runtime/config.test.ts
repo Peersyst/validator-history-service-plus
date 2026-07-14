@@ -2,6 +2,7 @@ import { describe, it, expect } from '@jest/globals';
 import { MAX_FACT_ROWS_PER_INSERT } from '@vhs-plus/postgres';
 import { candidateStreamUrls } from '@vhs-plus/xrpl';
 import { loadConfig } from '../../src/runtime/config.ts';
+import { safeErrorTag } from '../../src/runtime/error-tag.ts';
 
 // CRAWL_SEEDS, MANIFEST_RPC_URLS, and LEDGER_BACKFILL_RPC_URLS are mandatory, so full configs supply all.
 // Cases that exercise one mandatory parser set or omit values to drive that check directly,
@@ -35,7 +36,7 @@ describe('config', () => {
         expect(config.writerFlushIntervalMs).toBe(1000);
         expect(config.shutdownGraceMs).toBe(43000);
         expect(config.shutdownWatchdogMs).toBe(45000);
-        expect(typeof config.version).toBe('string');
+        expect(config.version).toBe('0.0.0');
         expect(config.crawlSeeds).toEqual([{ host: 'seed.example.com', port: undefined }]);
         expect(config.crawlIntervalMs).toBe(120000);
         expect(config.crawlConcurrency).toBe(50);
@@ -86,6 +87,30 @@ describe('config', () => {
         expect(config.geoTargetRecencyMs).toBe(3 * 120000);
         expect(config.geoLookupTimeoutMs).toBe(10000);
         expect(config.geoConcurrency).toBe(4);
+    });
+
+    it('reads the observer version from runtime config and rejects blank values', () => {
+        expect(loadConfig({ ...baseEnv, VERSION: '1.2.3' }).version).toBe('1.2.3');
+        expect(() => loadConfig({ ...baseEnv, VERSION: '   ' })).toThrow(/Invalid VERSION/);
+    });
+
+    it('tags configuration failures with the invalid setting for safe bootstrap logging', () => {
+        const cases = [
+            { env: { ...baseEnv, VERSION: '   ' }, tag: 'InvalidConfig_VERSION' },
+            { env: { ...baseEnv, MANIFEST_RPC_URLS: '' }, tag: 'InvalidConfig_MANIFEST_RPC_URLS' },
+            { env: { ...baseEnv, WRITER_FLUSH_INTERVAL_MS: 'secret-value' }, tag: 'InvalidConfig_WRITER_FLUSH_INTERVAL_MS' },
+        ];
+
+        for (const testCase of cases) {
+            let failure: unknown;
+            try {
+                loadConfig(testCase.env);
+            } catch (error: unknown) {
+                failure = error;
+            }
+            expect(safeErrorTag(failure)).toBe(testCase.tag);
+            expect(safeErrorTag(failure)).not.toContain('secret-value');
+        }
     });
 
     it('parses shutdown timing and keeps the watchdog after the cooperative deadline', () => {
@@ -258,7 +283,7 @@ describe('config', () => {
             protocols: config.streamWsProtocols,
         });
         expect(urls).toHaveLength(config.streamWsPorts.length * config.streamWsProtocols.length);
-        expect(urls[0]).toBe('wss://1.1.1.1:443');
+        expect(urls.slice(0, 2)).toEqual(['wss://1.1.1.1:443', 'ws://1.1.1.1:443']);
     });
 
     it('parses singleton and comma-separated stream ports and protocols', () => {
@@ -437,9 +462,9 @@ describe('config', () => {
     });
 
     it('bounds PostgreSQL connection lifetime before conversion to milliseconds', () => {
-        expect(
-            loadConfig({ ...baseEnv, POSTGRES_MAX_LIFETIME_SECONDS: '2147483' }).postgresMaxLifetimeSeconds,
-        ).toBe(2147483);
+        expect(loadConfig({ ...baseEnv, POSTGRES_MAX_LIFETIME_SECONDS: '2147483' }).postgresMaxLifetimeSeconds).toBe(
+            2147483,
+        );
         expect(() => loadConfig({ ...baseEnv, POSTGRES_MAX_LIFETIME_SECONDS: '2147484' })).toThrow(
             /Invalid POSTGRES_MAX_LIFETIME_SECONDS.*2147483/,
         );
@@ -457,6 +482,20 @@ describe('config', () => {
 
     it('keeps count settings separate from timer bounds', () => {
         expect(loadConfig({ ...baseEnv, POSTGRES_POOL_MAX: '2147483648' }).postgresPoolMax).toBe(2147483648);
+    });
+
+    it('rejects integer settings that exceed JavaScript safe integer precision', () => {
+        for (const name of [
+            'POSTGRES_POOL_MAX',
+            'WRITER_MAX_BUFFERED_FACTS',
+            'NETWORK_ID',
+            'VALIDATION_HOT_WINDOW_LEDGERS',
+            'ROLLUP_DAILY_RETENTION_DAYS',
+        ]) {
+            expect(() => loadConfig({ ...baseEnv, [name]: '9007199254740993' })).toThrow(
+                new RegExp(`Invalid ${name}`),
+            );
+        }
     });
 
     it('rejects derived timer defaults above the schedulable limit', () => {
@@ -575,6 +614,17 @@ describe('config', () => {
     it('rejects a bracketed CRAWL_SEEDS entry whose suffix is not a colon-port', () => {
         expect(() => loadConfig({ CRAWL_SEEDS: '[::1]80' })).toThrow(
             "Invalid CRAWL_SEEDS entry '[::1]80', expected host[:port] or [ipv6][:port]",
+        );
+    });
+
+    it('rejects malformed UNL_PUBLISHERS without reflecting the configured value', () => {
+        const secretUrl = 'https://user:password@publisher.example/list?token=secret';
+
+        expect(() => loadConfig({ UNL_PUBLISHERS: `["${secretUrl}"` })).toThrow(
+            /^Invalid UNL_PUBLISHERS, expected a JSON array$/,
+        );
+        expect(() => loadConfig({ UNL_PUBLISHERS: JSON.stringify(secretUrl) })).toThrow(
+            /^Invalid UNL_PUBLISHERS, expected a JSON array$/,
         );
     });
 

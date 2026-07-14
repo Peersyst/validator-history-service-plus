@@ -27,9 +27,10 @@ RUN --mount=type=secret,id=turbo_token,env=TURBO_TOKEN \
     pnpm --filter=@vhs-plus/observer deploy --prod /artifacts
 
 
-FROM gcr.io/distroless/nodejs24-debian12 AS release
+FROM gcr.io/distroless/nodejs24-debian13:nonroot AS release
 WORKDIR /app
 COPY --from=integration /artifacts/dist /app/dist
 COPY --from=integration /artifacts/node_modules /app/node_modules
+COPY --from=integration /artifacts/package.json /app/package.json
 ENV NODE_ENV=production
 CMD [ "dist/main.js" ]

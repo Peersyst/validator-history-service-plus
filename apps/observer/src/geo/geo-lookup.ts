@@ -28,26 +28,16 @@ export interface GeoLookup {
     lookup(ip: string, opts?: GeoLookupOptions): Promise<GeoLookupResult>;
 }
 
-/** Native-fetch seam used by the ipwho.is adapter. */
+/** Native-fetch seam used by the ipquery.io adapter. */
 export type GeoFetch = (url: string, opts: { readonly signal: AbortSignal }) => Promise<Response>;
 
-/** Construction options for the bounded, cancellable ipwho.is adapter. */
-export interface IpwhoisGeoLookupOptions {
+/** Construction options for the bounded, cancellable ipquery.io adapter. */
+export interface IpqueryGeoLookupOptions {
     readonly timeoutMs: number;
     readonly maxResponseBytes?: number;
     readonly fetchImpl?: GeoFetch;
 }
 
-const IPWHOIS_FIELDS = [
-    'success',
-    'message',
-    'latitude',
-    'longitude',
-    'country',
-    'country_code',
-    'region',
-    'region_code',
-] as const;
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024;
 
 type BoundedTextResult =
@@ -55,14 +45,14 @@ type BoundedTextResult =
     | { readonly kind: 'too-large' }
     | { readonly kind: 'missing-body' };
 
-interface IpwhoisHttpMetadata {
+interface IpqueryHttpMetadata {
     readonly ok: boolean;
     readonly status: number;
     readonly retryAfter: string | null;
 }
 
-/** Build a {@link GeoLookup} backed by the loginless ipwho.is HTTPS endpoint. */
-export function createIpwhoisGeoLookup(opts: IpwhoisGeoLookupOptions): GeoLookup {
+/** Build a {@link GeoLookup} backed by the loginless ipquery.io HTTPS endpoint. */
+export function createIpqueryGeoLookup(opts: IpqueryGeoLookupOptions): GeoLookup {
     const fetchImpl: GeoFetch = opts.fetchImpl ?? ((url, init) => fetch(url, { signal: init.signal }));
     const maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
 
@@ -76,7 +66,7 @@ export function createIpwhoisGeoLookup(opts: IpwhoisGeoLookupOptions): GeoLookup
             const timeoutSignal = AbortSignal.timeout(opts.timeoutMs);
             const signal = callerSignal === undefined ? timeoutSignal : AbortSignal.any([callerSignal, timeoutSignal]);
             try {
-                const response = await fetchImpl(ipwhoisUrl(ip), { signal });
+                const response = await fetchImpl(ipqueryUrl(ip), { signal });
                 const body = await readBoundedText(response, maxResponseBytes);
                 if (body.kind === 'too-large') {
                     return { kind: 'error', message: 'Geo lookup response is too large' };
@@ -86,7 +76,7 @@ export function createIpwhoisGeoLookup(opts: IpwhoisGeoLookupOptions): GeoLookup
                         ? { kind: 'error', message: 'Geo lookup response body is missing' }
                         : httpFailure(response.status);
                 }
-                return parseIpwhoisJson(body.text, {
+                return parseIpqueryResponse(body.text, {
                     ok: response.ok,
                     status: response.status,
                     retryAfter: optionalString(response.headers.get('retry-after')),
@@ -104,10 +94,8 @@ export function createIpwhoisGeoLookup(opts: IpwhoisGeoLookupOptions): GeoLookup
     };
 }
 
-function ipwhoisUrl(ip: string): string {
-    const url = new URL(`https://ipwho.is/${encodeURIComponent(ip)}`);
-    url.searchParams.set('fields', IPWHOIS_FIELDS.join(','));
-    return url.toString();
+function ipqueryUrl(ip: string): string {
+    return new URL(`https://api.ipquery.io/${encodeURIComponent(ip)}`).toString();
 }
 
 async function cancelResponseBody(response: Response): Promise<void> {
@@ -148,42 +136,63 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<Bo
         reader.releaseLock();
     }
 
-    return { kind: 'ok', text: Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), totalBytes).toString('utf8') };
+    return {
+        kind: 'ok',
+        text: Buffer.concat(
+            chunks.map((chunk) => Buffer.from(chunk)),
+            totalBytes,
+        ).toString('utf8'),
+    };
 }
 
-function parseIpwhoisJson(json: string, http: IpwhoisHttpMetadata): GeoLookupResult {
+function parseIpqueryResponse(body: string, http: IpqueryHttpMetadata): GeoLookupResult {
+    if (!http.ok) {
+        const message = parseIpqueryErrorMessage(body);
+        return message === null ? httpFailure(http.status) : mapIpqueryError(message, http);
+    }
+
     let parsed: unknown;
     try {
-        parsed = JSON.parse(json);
+        parsed = JSON.parse(body);
     } catch {
-        return http.ok ? { kind: 'error', message: 'Geo lookup response is not valid JSON' } : httpFailure(http.status);
+        return { kind: 'error', message: 'Geo lookup response is not valid JSON' };
     }
 
-    const root = parseIpwhoisRoot(parsed);
+    const root = parseObject(parsed);
     if (root === null) {
-        return http.ok ? { kind: 'error', message: 'Geo lookup response is invalid' } : httpFailure(http.status);
-    }
-    if (!http.ok) {
-        return optionalString(root.message) === null ? httpFailure(http.status) : mapIpwhoisError(root, http);
-    }
-    if (root.success === false) {
-        return mapIpwhoisError(root, http);
-    }
-    if (root.success !== true) {
         return { kind: 'error', message: 'Geo lookup response is invalid' };
     }
-    return mapIpwhoisSuccess(root);
+    const errorMessage = optionalString(root.message) ?? optionalString(root.error);
+    if (errorMessage !== null) {
+        return mapIpqueryError(errorMessage, http);
+    }
+    const location = parseObject(root.location);
+    if (location === null) {
+        return { kind: 'error', message: 'Geo lookup response is invalid' };
+    }
+    return mapIpquerySuccess(location);
 }
 
-function parseIpwhoisRoot(value: unknown): Readonly<Record<string, unknown>> | null {
+function parseObject(value: unknown): Readonly<Record<string, unknown>> | null {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
         return null;
     }
     return value as Readonly<Record<string, unknown>>;
 }
 
-function mapIpwhoisError(root: Readonly<Record<string, unknown>>, http: IpwhoisHttpMetadata): GeoLookupResult {
-    const message = optionalString(root.message) ?? 'Geo lookup failed';
+function parseIpqueryErrorMessage(body: string): string | null {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(body);
+    } catch {
+        return optionalString(body);
+    }
+
+    const root = parseObject(parsed);
+    return root === null ? null : (optionalString(root.message) ?? optionalString(root.error));
+}
+
+function mapIpqueryError(message: string, http: IpqueryHttpMetadata): GeoLookupResult {
     const normalized = message.toLowerCase();
     if (normalized.includes('reserved range') || normalized.includes('private range')) {
         return { kind: 'not-found' };
@@ -198,9 +207,9 @@ function httpFailure(status: number): GeoLookupResult {
     return { kind: 'error', message: `Geo lookup failed with HTTP ${status}` };
 }
 
-function mapIpwhoisSuccess(root: Readonly<Record<string, unknown>>): GeoLookupResult {
-    const lat = root.latitude;
-    const lon = root.longitude;
+function mapIpquerySuccess(location: Readonly<Record<string, unknown>>): GeoLookupResult {
+    const lat = location.latitude;
+    const lon = location.longitude;
     if (!isFiniteNumber(lat) || !isFiniteNumber(lon)) {
         return { kind: 'not-found' };
     }
@@ -209,10 +218,10 @@ function mapIpwhoisSuccess(root: Readonly<Record<string, unknown>>): GeoLookupRe
         reading: {
             lat,
             lon,
-            country: optionalString(root.country),
-            countryCode: optionalString(root.country_code),
-            region: optionalString(root.region),
-            regionCode: optionalString(root.region_code),
+            country: optionalString(location.country),
+            countryCode: optionalString(location.country_code),
+            region: optionalString(location.state),
+            regionCode: null,
         },
     };
 }

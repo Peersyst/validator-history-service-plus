@@ -36,11 +36,43 @@ export const validationRollupHourly = pgTable(
         index('validation_rollup_hourly_hour_brin').using('brin', t.hourStart),
         check(
             'validation_rollup_hourly_counts_nonneg',
-            sql`${t.opportunityCount} >= 0 and ${t.signedInWindow} >= 0 and ${t.fullInWindowObserved} >= 0 and ${t.lateFullOnly} >= 0 and ${t.partialOnly} >= 0 and ${t.confirmedFullObserved} >= 0 and ${t.unconfirmedFullObserved} >= 0 and ${t.validationObserved} >= 0 and ${t.arrLt500ms} >= 0 and ${t.arrLt1s} >= 0 and ${t.arrLt2s} >= 0 and ${t.arrLt4s} >= 0 and ${t.arrLt8s} >= 0 and ${t.arrLt30s} >= 0 and ${t.arrGte30s} >= 0`,
+            sql`
+                ${t.opportunityCount} >= 0
+                and ${t.signedInWindow} >= 0
+                and ${t.fullInWindowObserved} >= 0
+                and ${t.lateFullOnly} >= 0
+                and ${t.partialOnly} >= 0
+                and ${t.confirmedFullObserved} >= 0
+                and ${t.unconfirmedFullObserved} >= 0
+                and ${t.validationObserved} >= 0
+                and ${t.arrLt500ms} >= 0
+                and ${t.arrLt1s} >= 0
+                and ${t.arrLt2s} >= 0
+                and ${t.arrLt4s} >= 0
+                and ${t.arrLt8s} >= 0
+                and ${t.arrLt30s} >= 0
+                and ${t.arrGte30s} >= 0
+            `,
         ),
         check(
             'validation_rollup_hourly_classification_consistent',
-            sql`${t.signedInWindow} <= ${t.opportunityCount} and ${t.signedInWindow} <= ${t.fullInWindowObserved} and ${t.confirmedFullObserved} = ${t.fullInWindowObserved} + ${t.lateFullOnly} and ${t.confirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved} and ${t.unconfirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved} and ${t.validationObserved} <= ${t.confirmedFullObserved} + ${t.unconfirmedFullObserved} + ${t.partialOnly} and ${t.arrLt500ms} + ${t.arrLt1s} + ${t.arrLt2s} + ${t.arrLt4s} + ${t.arrLt8s} + ${t.arrLt30s} + ${t.arrGte30s} = ${t.confirmedFullObserved}`,
+            sql`
+                ${t.signedInWindow} <= ${t.opportunityCount}
+                and ${t.signedInWindow} <= ${t.fullInWindowObserved}
+                and ${t.confirmedFullObserved} = ${t.fullInWindowObserved} + ${t.lateFullOnly}
+                and ${t.confirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved}
+                and ${t.unconfirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved}
+                and ${t.validationObserved}
+                    <= ${t.confirmedFullObserved} + ${t.unconfirmedFullObserved} + ${t.partialOnly}
+                and ${t.arrLt500ms}
+                    + ${t.arrLt1s}
+                    + ${t.arrLt2s}
+                    + ${t.arrLt4s}
+                    + ${t.arrLt8s}
+                    + ${t.arrLt30s}
+                    + ${t.arrGte30s}
+                    = ${t.confirmedFullObserved}
+            `,
         ),
     ],
 );
@@ -75,11 +107,43 @@ export const validationRollupDaily = pgTable(
         index('validation_rollup_daily_day_brin').using('brin', t.dayStart),
         check(
             'validation_rollup_daily_counts_nonneg',
-            sql`${t.opportunityCount} >= 0 and ${t.signedInWindow} >= 0 and ${t.fullInWindowObserved} >= 0 and ${t.lateFullOnly} >= 0 and ${t.partialOnly} >= 0 and ${t.confirmedFullObserved} >= 0 and ${t.unconfirmedFullObserved} >= 0 and ${t.validationObserved} >= 0 and ${t.arrLt500ms} >= 0 and ${t.arrLt1s} >= 0 and ${t.arrLt2s} >= 0 and ${t.arrLt4s} >= 0 and ${t.arrLt8s} >= 0 and ${t.arrLt30s} >= 0 and ${t.arrGte30s} >= 0`,
+            sql`
+                ${t.opportunityCount} >= 0
+                and ${t.signedInWindow} >= 0
+                and ${t.fullInWindowObserved} >= 0
+                and ${t.lateFullOnly} >= 0
+                and ${t.partialOnly} >= 0
+                and ${t.confirmedFullObserved} >= 0
+                and ${t.unconfirmedFullObserved} >= 0
+                and ${t.validationObserved} >= 0
+                and ${t.arrLt500ms} >= 0
+                and ${t.arrLt1s} >= 0
+                and ${t.arrLt2s} >= 0
+                and ${t.arrLt4s} >= 0
+                and ${t.arrLt8s} >= 0
+                and ${t.arrLt30s} >= 0
+                and ${t.arrGte30s} >= 0
+            `,
         ),
         check(
             'validation_rollup_daily_classification_consistent',
-            sql`${t.signedInWindow} <= ${t.opportunityCount} and ${t.signedInWindow} <= ${t.fullInWindowObserved} and ${t.confirmedFullObserved} = ${t.fullInWindowObserved} + ${t.lateFullOnly} and ${t.confirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved} and ${t.unconfirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved} and ${t.validationObserved} <= ${t.confirmedFullObserved} + ${t.unconfirmedFullObserved} + ${t.partialOnly} and ${t.arrLt500ms} + ${t.arrLt1s} + ${t.arrLt2s} + ${t.arrLt4s} + ${t.arrLt8s} + ${t.arrLt30s} + ${t.arrGte30s} = ${t.confirmedFullObserved}`,
+            sql`
+                ${t.signedInWindow} <= ${t.opportunityCount}
+                and ${t.signedInWindow} <= ${t.fullInWindowObserved}
+                and ${t.confirmedFullObserved} = ${t.fullInWindowObserved} + ${t.lateFullOnly}
+                and ${t.confirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved}
+                and ${t.unconfirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved}
+                and ${t.validationObserved}
+                    <= ${t.confirmedFullObserved} + ${t.unconfirmedFullObserved} + ${t.partialOnly}
+                and ${t.arrLt500ms}
+                    + ${t.arrLt1s}
+                    + ${t.arrLt2s}
+                    + ${t.arrLt4s}
+                    + ${t.arrLt8s}
+                    + ${t.arrLt30s}
+                    + ${t.arrGte30s}
+                    = ${t.confirmedFullObserved}
+            `,
         ),
     ],
 );
@@ -115,11 +179,36 @@ export const nodeProbeRollupHourly = pgTable(
         index('node_probe_rollup_hourly_hour_brin').using('brin', t.hourStart),
         check(
             'node_probe_rollup_hourly_counts_nonneg',
-            sql`${t.rttLt10ms} >= 0 and ${t.rttLt25ms} >= 0 and ${t.rttLt50ms} >= 0 and ${t.rttLt100ms} >= 0 and ${t.rttLt250ms} >= 0 and ${t.rttLt500ms} >= 0 and ${t.rttLt1s} >= 0 and ${t.rttGte1s} >= 0 and ${t.sumRttMs} >= 0 and ${t.successCount} >= 0 and ${t.timeoutCount} >= 0 and ${t.connectFailedCount} >= 0 and ${t.handshakeFailedCount} >= 0 and ${t.identityMismatchCount} >= 0`,
+            sql`
+                ${t.rttLt10ms} >= 0
+                and ${t.rttLt25ms} >= 0
+                and ${t.rttLt50ms} >= 0
+                and ${t.rttLt100ms} >= 0
+                and ${t.rttLt250ms} >= 0
+                and ${t.rttLt500ms} >= 0
+                and ${t.rttLt1s} >= 0
+                and ${t.rttGte1s} >= 0
+                and ${t.sumRttMs} >= 0
+                and ${t.successCount} >= 0
+                and ${t.timeoutCount} >= 0
+                and ${t.connectFailedCount} >= 0
+                and ${t.handshakeFailedCount} >= 0
+                and ${t.identityMismatchCount} >= 0
+            `,
         ),
         check(
             'node_probe_rollup_hourly_buckets_match_successes',
-            sql`${t.rttLt10ms} + ${t.rttLt25ms} + ${t.rttLt50ms} + ${t.rttLt100ms} + ${t.rttLt250ms} + ${t.rttLt500ms} + ${t.rttLt1s} + ${t.rttGte1s} = ${t.successCount}`,
+            sql`
+                ${t.rttLt10ms}
+                + ${t.rttLt25ms}
+                + ${t.rttLt50ms}
+                + ${t.rttLt100ms}
+                + ${t.rttLt250ms}
+                + ${t.rttLt500ms}
+                + ${t.rttLt1s}
+                + ${t.rttGte1s}
+                = ${t.successCount}
+            `,
         ),
         check('node_probe_rollup_hourly_zero_success_rtt_sum', sql`${t.successCount} <> 0 or ${t.sumRttMs} = 0`),
     ],
@@ -154,11 +243,36 @@ export const nodeProbeRollupDaily = pgTable(
         index('node_probe_rollup_daily_day_brin').using('brin', t.dayStart),
         check(
             'node_probe_rollup_daily_counts_nonneg',
-            sql`${t.rttLt10ms} >= 0 and ${t.rttLt25ms} >= 0 and ${t.rttLt50ms} >= 0 and ${t.rttLt100ms} >= 0 and ${t.rttLt250ms} >= 0 and ${t.rttLt500ms} >= 0 and ${t.rttLt1s} >= 0 and ${t.rttGte1s} >= 0 and ${t.sumRttMs} >= 0 and ${t.successCount} >= 0 and ${t.timeoutCount} >= 0 and ${t.connectFailedCount} >= 0 and ${t.handshakeFailedCount} >= 0 and ${t.identityMismatchCount} >= 0`,
+            sql`
+                ${t.rttLt10ms} >= 0
+                and ${t.rttLt25ms} >= 0
+                and ${t.rttLt50ms} >= 0
+                and ${t.rttLt100ms} >= 0
+                and ${t.rttLt250ms} >= 0
+                and ${t.rttLt500ms} >= 0
+                and ${t.rttLt1s} >= 0
+                and ${t.rttGte1s} >= 0
+                and ${t.sumRttMs} >= 0
+                and ${t.successCount} >= 0
+                and ${t.timeoutCount} >= 0
+                and ${t.connectFailedCount} >= 0
+                and ${t.handshakeFailedCount} >= 0
+                and ${t.identityMismatchCount} >= 0
+            `,
         ),
         check(
             'node_probe_rollup_daily_buckets_match_successes',
-            sql`${t.rttLt10ms} + ${t.rttLt25ms} + ${t.rttLt50ms} + ${t.rttLt100ms} + ${t.rttLt250ms} + ${t.rttLt500ms} + ${t.rttLt1s} + ${t.rttGte1s} = ${t.successCount}`,
+            sql`
+                ${t.rttLt10ms}
+                + ${t.rttLt25ms}
+                + ${t.rttLt50ms}
+                + ${t.rttLt100ms}
+                + ${t.rttLt250ms}
+                + ${t.rttLt500ms}
+                + ${t.rttLt1s}
+                + ${t.rttGte1s}
+                = ${t.successCount}
+            `,
         ),
         check('node_probe_rollup_daily_zero_success_rtt_sum', sql`${t.successCount} <> 0 or ${t.sumRttMs} = 0`),
     ],

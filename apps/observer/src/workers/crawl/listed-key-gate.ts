@@ -60,7 +60,7 @@ export function createListedKeyGate(deps: ListedKeyGateDeps): ListedKeyGate {
 
         for (const observation of data.observations) {
             if (observation.direct) {
-                admitted.add(nodePublicKeyToString(observation.publicKey));
+                admitted.add(nodePublicKeyToString(observation.nodePublicKey));
             }
         }
 
@@ -100,14 +100,10 @@ export function createListedKeyGate(deps: ListedKeyGateDeps): ListedKeyGate {
         const keep = (key: string): boolean => !own.has(key) && admitted.has(key);
         const gated: CrawlData = {
             ...data,
-            observations: data.observations.filter(
-                (o) => o.direct || keep(nodePublicKeyToString(o.publicKey)),
-            ),
+            observations: data.observations.filter((o) => o.direct || keep(nodePublicKeyToString(o.nodePublicKey))),
             peerListings: data.peerListings.map((snapshot) => ({
                 ...snapshot,
-                listedNodePublicKeys: snapshot.listedNodePublicKeys.filter((key) =>
-                    keep(nodePublicKeyToString(key)),
-                ),
+                listedNodePublicKeys: snapshot.listedNodePublicKeys.filter((key) => keep(nodePublicKeyToString(key))),
             })),
             streamCandidates: data.streamCandidates.filter(
                 (candidate) => candidate.source === 'direct' || keep(nodePublicKeyToString(candidate.nodePublicKey)),

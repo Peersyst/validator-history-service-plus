@@ -12,7 +12,12 @@ export type ProbeStoreError = Error;
  * resolved facade signature so a dead node cannot keep a probe connection alive forever.
  */
 export interface ProbeStore {
-    loadProbeTargets(args: { readonly recencyCutoff: Date }): Promise<
-        Result<readonly { readonly nodePublicKey: NodePublicKey; readonly ip: string; readonly port: number }[], ProbeStoreError>
+    loadProbeTargets(args: {
+        readonly recencyCutoff: Date;
+    }): Promise<
+        Result<
+            readonly { readonly nodePublicKey: NodePublicKey; readonly ip: string; readonly peerPort: number }[],
+            ProbeStoreError
+        >
     >;
 }

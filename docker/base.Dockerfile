@@ -6,10 +6,18 @@ ENV TURBO_TEAM=$TURBO_TEAM
 WORKDIR /project
 RUN npm install -g pnpm@${PNPM_VERSION}
 
-# Add project files
-COPY . /project
-# Install package and app dependencies
+# Install package and app dependencies from stable workspace metadata
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json ./
+COPY apps/observer/package.json apps/observer/package.json
+COPY packages/domain/package.json packages/domain/package.json
+COPY packages/facts/package.json packages/facts/package.json
+COPY packages/postgres/package.json packages/postgres/package.json
+COPY packages/tsconfig/package.json packages/tsconfig/package.json
+COPY packages/xrpl/package.json packages/xrpl/package.json
 RUN --mount=type=secret,id=turbo_token,env=TURBO_TOKEN pnpm install
+
+# Add source after the dependency layer so code-only changes reuse it
+COPY . /project
 # Build dist packages
 RUN --mount=type=secret,id=turbo_token,env=TURBO_TOKEN npx turbo run build --filter="./packages/**/*"
 # Run linting

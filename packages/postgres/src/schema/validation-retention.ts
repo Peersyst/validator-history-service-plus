@@ -3,9 +3,9 @@ import { bigint, boolean, check, pgTable, timestamp } from 'drizzle-orm/pg-core'
 
 const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
 
-// Singleton fence shared by validation admission and raw-partition compaction. Zero is the initial
-// sentinel. The first complete compaction may initialize the floor to the oldest retained partition's
-// lower bound, and every later committed DROP advances it monotonically.
+// Singleton fence shared by validation admission and raw-partition compaction. Zero proves that no raw
+// partition has been dropped. The first committed DROP sets the floor, and every later DROP advances it
+// monotonically.
 export const validationRetentionState = pgTable(
     'validation_retention_state',
     {

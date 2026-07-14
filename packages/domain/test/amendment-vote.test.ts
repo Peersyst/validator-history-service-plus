@@ -216,7 +216,10 @@ describe('decideAmendmentBallots', () => {
 
     it('keys ballots per validator, so one validator set never speaks for another', () => {
         const d = decideAmendmentBallots(
-            [set({ amendmentIds: [amendmentA, amendmentB] }), set({ validatorMasterKey: validatorB, amendmentIds: [] })],
+            [
+                set({ amendmentIds: [amendmentA, amendmentB] }),
+                set({ validatorMasterKey: validatorB, amendmentIds: [] }),
+            ],
             latest([]),
         );
         // Validator B voted for nothing and has no prior ballot: its first ballot is still emitted (an

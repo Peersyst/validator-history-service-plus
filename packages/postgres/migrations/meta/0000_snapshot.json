@@ -1776,6 +1776,27 @@
           "method": "btree",
           "with": {}
         },
+        "node_peer_listing_source_watermark": {
+          "name": "node_peer_listing_source_watermark",
+          "columns": [
+            {
+              "expression": "source_node_public_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "greatest(\"last_seen_at\", coalesce(\"superseded_at\", \"last_seen_at\"))",
+              "isExpression": true,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "node_peer_listing_superseded": {
           "name": "node_peer_listing_superseded",
           "columns": [
@@ -2155,8 +2176,8 @@
           "primaryKey": false,
           "notNull": true
         },
-        "port": {
-          "name": "port",
+        "peer_port": {
+          "name": "peer_port",
           "type": "integer",
           "primaryKey": false,
           "notNull": true
@@ -2194,9 +2215,9 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
-        "node_endpoint_port_range": {
-          "name": "node_endpoint_port_range",
-          "value": "\"node_endpoint\".\"port\" between 1 and 65535"
+        "node_endpoint_peer_port_range": {
+          "name": "node_endpoint_peer_port_range",
+          "value": "\"node_endpoint\".\"peer_port\" between 1 and 65535"
         }
       },
       "isRLSEnabled": false

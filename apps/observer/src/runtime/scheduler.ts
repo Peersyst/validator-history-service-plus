@@ -9,14 +9,21 @@ export interface TaskContext {
 }
 
 export interface ScheduledTask {
-    name: string;
-    intervalMs: number;
-    run: (ctx: TaskContext) => void | Promise<void>;
-    runOnStart?: boolean;
+    readonly name: string;
+    readonly intervalMs: number;
+    readonly run: (ctx: TaskContext) => void | Promise<void>;
+    readonly runOnStart?: boolean;
+}
+
+interface RegisteredTask {
+    readonly name: string;
+    readonly intervalMs: number;
+    readonly run: ScheduledTask['run'];
+    readonly runOnStart: boolean | undefined;
 }
 
 interface TaskState {
-    task: ScheduledTask;
+    readonly task: RegisteredTask;
     timer?: NodeJS.Timeout | undefined;
     abortController?: AbortController | undefined;
     inFlight?: Promise<void> | undefined;
@@ -38,7 +45,14 @@ export class Scheduler implements Component {
         if (this.running) {
             throw new Error(`scheduler task '${task.name}' registered after start`);
         }
-        this.tasks.push({ task });
+        this.tasks.push({
+            task: {
+                name: task.name,
+                intervalMs: task.intervalMs,
+                run: task.run,
+                runOnStart: task.runOnStart,
+            },
+        });
     }
 
     async start(): Promise<void> {

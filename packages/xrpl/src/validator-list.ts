@@ -7,7 +7,7 @@ import {
     type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
 import { asRecord, parseJsonRecord, toNonEmptyStringOrNull } from './value-parsers.ts';
-import { composeAbortSignal, defaultRequester, fetchBoundedBody, type HttpRequester } from './response-body.ts';
+import { composeAbortSignal, defaultRequester, validateAndReadBoundedResponseBody, type HttpRequester } from './response-body.ts';
 import { rippleTimeToDate } from './time.ts';
 import { validatorMasterKeyFromHex, verifySafely } from './keys.ts';
 import { decodeValidatorManifest, decodeVerifiedPublisherManifest, type ManifestDecodeReason } from './manifest.ts';
@@ -59,7 +59,7 @@ export async function fetchAndParseValidatorList(
     try {
         const signal = composeAbortSignal(opts.timeoutMs, opts.signal);
         const response = await requester(opts.uri, { method: 'GET', signal });
-        const body = await fetchBoundedBody(response, opts.maxBytes ?? DEFAULT_MAX_BYTES);
+        const body = await validateAndReadBoundedResponseBody(response, opts.maxBytes ?? DEFAULT_MAX_BYTES);
         if (body.kind === 'http_error') {
             return Result.err(new ValidatorListError('unl_fetch_failed', `HTTP ${body.statusCode}`));
         }
@@ -237,12 +237,38 @@ function parseSignedBlob(opts: {
     // Freshness outcome (not an error): compared against the observer-supplied clock so the caller can
     // reject an already-expired list rather than persist stale membership.
     const expired = expirationTime.getTime() <= opts.args.acceptedAt.getTime();
-    if (!Array.isArray(decodedBlob.value.validators)) {
+    const entries = parseValidatorEntries(decodedBlob.value.validators);
+    if (Result.isError(entries)) {
+        return Result.err(entries.error);
+    }
+
+    return Result.ok({
+        snapshot: {
+            publisherPublicKey: opts.args.publisherPublicKey,
+            publisherName: opts.args.publisherName,
+            sourceUri: opts.args.sourceUri,
+            listSequence: sequence.value,
+            version: opts.version,
+            effectiveTime,
+            expirationTime,
+            acceptedAt: opts.args.acceptedAt,
+            blob: opts.blob,
+            blobSha256: createHash('sha256').update(blobBytes).digest('hex').toUpperCase(),
+            signature: signatureHex,
+            publisherManifest: publisherManifest.value,
+            entries: entries.value,
+        },
+        expired,
+    });
+}
+
+function parseValidatorEntries(validators: unknown): Result<UnlSnapshotObservation['entries'], ValidatorListError> {
+    if (!Array.isArray(validators)) {
         return Result.err(new ValidatorListError('unl_json_invalid', 'validator-list validators must be an array'));
     }
 
-    const entries = [];
-    for (const validatorEntry of decodedBlob.value.validators) {
+    const entries: Array<UnlSnapshotObservation['entries'][number]> = [];
+    for (const validatorEntry of validators) {
         const record = asRecord(validatorEntry);
         if (record === null) {
             return Result.err(new ValidatorListError('unl_json_invalid', 'validator entry must be an object'));
@@ -276,25 +302,7 @@ function parseSignedBlob(opts: {
             manifest: decodedManifest.value,
         });
     }
-
-    return Result.ok({
-        snapshot: {
-            publisherPublicKey: opts.args.publisherPublicKey,
-            publisherName: opts.args.publisherName,
-            sourceUri: opts.args.sourceUri,
-            listSequence: sequence.value,
-            version: opts.version,
-            effectiveTime,
-            expirationTime,
-            acceptedAt: opts.args.acceptedAt,
-            blob: opts.blob,
-            blobSha256: createHash('sha256').update(blobBytes).digest('hex').toUpperCase(),
-            signature: signatureHex,
-            publisherManifest: publisherManifest.value,
-            entries,
-        },
-        expired,
-    });
+    return Result.ok(entries);
 }
 
 function parseJsonObject(json: string): Result<Record<string, unknown>, ValidatorListError> {

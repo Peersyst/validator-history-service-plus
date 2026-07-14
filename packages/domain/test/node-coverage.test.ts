@@ -56,7 +56,10 @@ describe('decideNodeCoverage', () => {
     it('emits no prune when the new count is missing: the direct observation carries no parsed coverage', () => {
         // A direct reading without complete_ledgers evidence (all coverage fields null) skips: the whole
         // current row, including last_observed_at, is left untouched, and there is no prune.
-        const d = decideNodeCoverage(current(100), coverage({ oldestLedger: null, newestLedger: null, ledgerRanges: null, ledgerCount: null }));
+        const d = decideNodeCoverage(
+            current(100),
+            coverage({ oldestLedger: null, newestLedger: null, ledgerRanges: null, ledgerCount: null }),
+        );
         expect(d).toEqual({ kind: 'skip' });
     });
 

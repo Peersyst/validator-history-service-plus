@@ -42,7 +42,9 @@ describe('decideNodeEndpointChange', () => {
     });
 
     it('returns a change when both ip and peer port move', () => {
-        expect(decideNodeEndpointChange(current('1.1.1.1', 2459), observed({ ip: '2.2.2.2', peerPort: 51235 }))).toEqual({
+        expect(
+            decideNodeEndpointChange(current('1.1.1.1', 2459), observed({ ip: '2.2.2.2', peerPort: 51235 })),
+        ).toEqual({
             kind: 'changed',
             previousIp: '1.1.1.1',
             previousPeerPort: 2459,

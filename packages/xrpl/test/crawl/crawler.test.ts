@@ -85,7 +85,7 @@ const deps = (fetchCrawl: CrawlFetcher) => ({
 });
 
 function byKey(data: { observations: readonly NodeObservation[] }) {
-    return new Map(data.observations.map((o): [string, NodeObservation] => [o.publicKey, o]));
+    return new Map(data.observations.map((o): [string, NodeObservation] => [o.nodePublicKey, o]));
 }
 
 describe('crawl', () => {
@@ -328,28 +328,22 @@ describe('crawl', () => {
     });
 
     it('accepts matching and missing direct network ids', async () => {
-        const matching = await crawl(
-            [{ host: 'matching' }],
-            {
-                ...deps(async () => ({
-                    ok: true,
-                    node: { thisNode: server('M', '100-200', { networkId: 21337 }), peers: [] },
-                    peerPort: 51235,
-                })),
-                expectedNetworkId: 21337,
-            },
-        );
-        const missing = await crawl(
-            [{ host: 'missing' }],
-            {
-                ...deps(async () => ({
-                    ok: true,
-                    node: { thisNode: server('N', '100-200'), peers: [] },
-                    peerPort: 51235,
-                })),
-                expectedNetworkId: 21337,
-            },
-        );
+        const matching = await crawl([{ host: 'matching' }], {
+            ...deps(async () => ({
+                ok: true,
+                node: { thisNode: server('M', '100-200', { networkId: 21337 }), peers: [] },
+                peerPort: 51235,
+            })),
+            expectedNetworkId: 21337,
+        });
+        const missing = await crawl([{ host: 'missing' }], {
+            ...deps(async () => ({
+                ok: true,
+                node: { thisNode: server('N', '100-200'), peers: [] },
+                peerPort: 51235,
+            })),
+            expectedNetworkId: 21337,
+        });
 
         expect(matching.result).toBe('success');
         expect([...byKey(matching).keys()]).toEqual(['M']);
@@ -371,16 +365,13 @@ describe('crawl', () => {
                 },
             ],
         };
-        const data = await crawl(
-            [{ host: '45.55.10.1', port: 51235 }],
-            {
-                ...deps(async (host) => {
-                    visited.push(host);
-                    return { ok: true, node: mismatched, peerPort: 51235 };
-                }),
-                expectedNetworkId: 0,
-            },
-        );
+        const data = await crawl([{ host: '45.55.10.1', port: 51235 }], {
+            ...deps(async (host) => {
+                visited.push(host);
+                return { ok: true, node: mismatched, peerPort: 51235 };
+            }),
+            expectedNetworkId: 0,
+        });
 
         expect(visited).toEqual(['45.55.10.1']);
         expect(data).toMatchObject({

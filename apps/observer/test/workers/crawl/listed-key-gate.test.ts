@@ -27,7 +27,7 @@ function listing(source: string, listed: readonly string[], observedAt = new Dat
 }
 
 function listedObservation(publicKey: string, observedAt = new Date('2026-05-01T00:00:00.000Z')) {
-    return { publicKey: key(publicKey), observedAt, direct: false, version: '2.0.0' };
+    return { nodePublicKey: key(publicKey), observedAt, direct: false, version: '2.0.0' };
 }
 
 function gateDeps(over: Partial<ListedKeyGateDeps> = {}): ListedKeyGateDeps {
@@ -60,7 +60,7 @@ describe('createListedKeyGate', () => {
 
     it('admits a direct key immediately and keeps its listing and candidate rows', async () => {
         const gate = createListedKeyGate(gateDeps());
-        const direct = { publicKey: key('D'), observedAt: new Date('2026-05-01T00:00:00.000Z'), direct: true };
+        const direct = { nodePublicKey: key('D'), observedAt: new Date('2026-05-01T00:00:00.000Z'), direct: true };
 
         const result = await gate.filterCrawlData(
             crawlData({
@@ -98,7 +98,7 @@ describe('createListedKeyGate', () => {
         expect(result.data.peerListings).toEqual([listing('S1', ['P']), listing('S2', ['P'])]);
     });
 
-    it('never admits the observer\'s own key, even when corroborated and recurring', async () => {
+    it("never admits the observer's own key, even when corroborated and recurring", async () => {
         const gate = createListedKeyGate(gateDeps({ ownNodeKeys: ['OWN'] }));
 
         const first = await gate.filterCrawlData(
@@ -192,7 +192,7 @@ describe('createListedKeyGate', () => {
         const gate = createListedKeyGate(gateDeps());
 
         await gate.filterCrawlData(crawlData({ peerListings: [listing('S', ['P'])] }));
-        const direct = { publicKey: key('P'), observedAt: new Date('2026-05-01T00:02:00.000Z'), direct: true };
+        const direct = { nodePublicKey: key('P'), observedAt: new Date('2026-05-01T00:02:00.000Z'), direct: true };
         const second = await gate.filterCrawlData(
             crawlData({ observations: [direct], peerListings: [listing('S', ['P'])] }),
         );

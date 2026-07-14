@@ -1,6 +1,12 @@
 import WebSocket from 'ws';
 import type { NodePublicKey } from '@vhs-plus/domain';
-import { buildServerInfoMessage, parseServerInfoResponse, SERVER_INFO_ID, StreamIdentityError } from './server-info.ts';
+import {
+    buildServerInfoMessage,
+    parseServerInfoResponse,
+    SERVER_INFO_ID,
+    StreamIdentityError,
+    type StreamIdentityFailureReason,
+} from './server-info.ts';
 import { buildSubscribeMessage, isSubscribeRejection, isSubscribeSuccess, SUBSCRIBE_ID } from './subscribe.ts';
 
 /** Options for building a stream client. `WebSocketImpl` is an injection seam for tests. */
@@ -24,36 +30,59 @@ export interface ConnectedXrplStream {
     close(code?: number, reason?: string): void;
 }
 
+/** Explicit outcome of one stream connection, identity check, and subscription attempt. */
+export type XrplStreamConnectOutcome =
+    | { readonly kind: 'connected'; readonly stream: ConnectedXrplStream }
+    | { readonly kind: 'connect-failed'; readonly error: Error }
+    | { readonly kind: 'identity-failed'; readonly reason: StreamIdentityFailureReason; readonly error: Error }
+    | { readonly kind: 'subscribe-failed'; readonly reason: StreamSubscribeError['reason']; readonly error: Error };
+
 /** Inputs and lifecycle callbacks for one expected-node stream connection attempt. */
 export interface XrplStreamConnectArgs {
     readonly url: string;
     readonly expectedNodeKey: NodePublicKey;
     readonly signal: AbortSignal;
-    readonly onSubscribed: () => void;
     readonly onMessage: (json: unknown) => void;
     readonly onClose: (event: { readonly code: number; readonly reason: string }) => void;
     readonly onError: (error: Error) => void;
 }
 
 /**
- * One socket, one identity check, one subscription. `connect` resolves only after the same socket
- * proves the expected crawl key and acknowledges subscribe. The app supervisor owns reconnect policy.
+ * One socket, one identity check, one subscription. `connect` returns a connected outcome only after the endpoint
+ * reports the expected crawl key and acknowledges subscribe. The app supervisor owns reconnect policy.
  */
 export interface XrplStreamClient {
-    connect(args: XrplStreamConnectArgs): Promise<ConnectedXrplStream>;
+    connect(args: XrplStreamConnectArgs): Promise<XrplStreamConnectOutcome>;
 }
 
 /** Build the production stream client over `ws`, with the VHS-proven handshake timeout behavior. */
 export function createXrplStreamClient(opts: XrplStreamClientOptions): XrplStreamClient {
     const WebSocketImpl = opts.WebSocketImpl ?? WebSocket;
     return {
-        connect(args: XrplStreamConnectArgs): Promise<ConnectedXrplStream> {
+        connect(args: XrplStreamConnectArgs): Promise<XrplStreamConnectOutcome> {
             if (args.signal.aborted) {
-                return Promise.reject(new Error('stream connect aborted'));
+                return Promise.resolve({ kind: 'connect-failed', error: new Error('stream connect aborted') });
             }
-            return new StreamConnectAttempt(args, opts.connectTimeoutMs, WebSocketImpl).result;
+            try {
+                return new StreamConnectAttempt(args, opts.connectTimeoutMs, WebSocketImpl).result.then(
+                    (stream) => ({ kind: 'connected', stream }),
+                    (error: unknown) => toConnectFailure(error),
+                );
+            } catch (error: unknown) {
+                return Promise.resolve(toConnectFailure(error));
+            }
         },
     };
+}
+
+function toConnectFailure(error: unknown): Exclude<XrplStreamConnectOutcome, { readonly kind: 'connected' }> {
+    if (error instanceof StreamIdentityError) {
+        return { kind: 'identity-failed', reason: error.reason, error };
+    }
+    if (error instanceof StreamSubscribeError) {
+        return { kind: 'subscribe-failed', reason: error.reason, error };
+    }
+    return { kind: 'connect-failed', error: error instanceof Error ? error : new Error(String(error)) };
 }
 
 /** Owns the mutable state for one socket from construction through verified subscribe acknowledgement. */
@@ -195,7 +224,6 @@ class StreamConnectAttempt {
         this.messageCallbacksEnabled = true;
         this.settled = true;
         this.cleanupPending();
-        this.args.onSubscribed();
         this.resolve({
             url: this.args.url,
             close: (code, reason) => {

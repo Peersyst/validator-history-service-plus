@@ -5,7 +5,7 @@ import { sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { createDb, type Db } from '../../src/db.ts';
-import { validationPartitionDdl, validationPartitionStart } from '../../src/partitioning.ts';
+import { validationPartitionDdl, validationPartitionStart } from '../../src/validation-partitioning.ts';
 import { probePartitionDdl, probePartitionStart } from '../../src/probe-partitioning.ts';
 
 const migrationsFolder = fileURLToPath(new URL('../../migrations', import.meta.url));
@@ -35,6 +35,31 @@ export interface TestDb {
     db: Db;
     connectionString: string;
     stop: () => Promise<void>;
+}
+
+export function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+        resolve = done;
+    });
+    return { promise, resolve };
+}
+
+export async function waitForConcurrentLockWait(db: Db): Promise<void> {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+        const result = await db.execute(sql`
+            select exists (
+                select 1
+                from pg_stat_activity
+                where pid <> pg_backend_pid()
+                    and state = 'active'
+                    and wait_event_type = 'Lock'
+            ) as blocked
+        `);
+        if (result.rows[0]?.blocked === true) return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error('timed out waiting for a concurrent database lock');
 }
 
 export async function startTestDb(): Promise<TestDb> {

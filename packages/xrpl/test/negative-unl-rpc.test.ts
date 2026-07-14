@@ -1,4 +1,3 @@
-import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,8 +5,14 @@ import { describe, expect, it } from '@jest/globals';
 import { Result, ledgerIndexToNumber, parseLedgerIndex, type LedgerIndex } from '@vhs-plus/domain';
 import { validatorMasterKeyFromHex } from '../src/keys.ts';
 import { fetchNegativeUnlRpc, NEGATIVE_UNL_KEYLET_INDEX } from '../src/rpc/negative-unl.ts';
-import type { BoundedHttpResponse, HttpRequester, HttpResponseBody } from '../src/response-body.ts';
+import type { BoundedHttpResponse } from '../src/response-body.ts';
 import { asRecord } from '../src/value-parsers.ts';
+import {
+    jsonHttpResponse as responseFor,
+    rawHttpResponse,
+    requesterRouting,
+    type HttpRoute as Route,
+} from './support/http.ts';
 
 // Fixture provenance: ledger-validated.json was captured 2026-07-07 with curl against
 // https://s1.ripple.com:51234, method ledger, ledger_index validated, transactions false,
@@ -31,93 +36,10 @@ const negativeUnlEntry = JSON.parse(readFileSync(join(here, 'fixtures/negative-u
     unknown
 >;
 
-interface RecordedCall {
-    readonly url: string;
-    readonly body: Record<string, unknown>;
-    readonly signal: AbortSignal;
-}
-
-type Route = BoundedHttpResponse | ((body: Record<string, unknown>) => BoundedHttpResponse);
-
 interface FailureCase {
     readonly name: string;
     readonly ledgerResponse?: () => BoundedHttpResponse;
     readonly ledgerEntryResponse?: () => BoundedHttpResponse;
-}
-
-// Minimal stand-in for an undici response body, matching the manifest RPC test style.
-class FakeBody extends EventEmitter {
-    dumpCalls = 0;
-    private emitted = false;
-    private paused = true;
-
-    constructor(private readonly chunk: Buffer | null) {
-        super();
-    }
-
-    resume(): this {
-        this.paused = false;
-        void this.pump();
-        return this;
-    }
-
-    pause(): this {
-        this.paused = true;
-        return this;
-    }
-
-    async dump(): Promise<void> {
-        this.dumpCalls += 1;
-    }
-
-    private async pump(): Promise<void> {
-        if (this.emitted || this.paused) {
-            return;
-        }
-        this.emitted = true;
-        if (this.chunk !== null) {
-            this.emit('data', this.chunk);
-            await Promise.resolve();
-        }
-        this.emit('end');
-    }
-}
-
-function responseFor(args: {
-    readonly body: unknown;
-    readonly statusCode?: number;
-    readonly contentLength?: string;
-}): BoundedHttpResponse {
-    return rawResponse(Buffer.from(JSON.stringify(args.body), 'utf8'), args.statusCode, args.contentLength);
-}
-
-function rawResponse(body: string | Buffer, statusCode = 200, contentLength?: string): BoundedHttpResponse {
-    const chunk = typeof body === 'string' ? Buffer.from(body, 'utf8') : body;
-    return {
-        statusCode,
-        headers: contentLength === undefined ? {} : { 'content-length': contentLength },
-        body: new FakeBody(chunk) as unknown as HttpResponseBody,
-    };
-}
-
-function requesterRouting(routes: Readonly<Record<string, Route>>): {
-    readonly requester: HttpRequester;
-    readonly calls: RecordedCall[];
-} {
-    const calls: RecordedCall[] = [];
-    const requester: HttpRequester = async (url, options) => {
-        const parsed = asRecord(JSON.parse(options.body ?? '{}'));
-        if (parsed === null || typeof parsed.method !== 'string') {
-            throw new Error('request body must carry a method');
-        }
-        calls.push({ url, body: parsed, signal: options.signal });
-        const route = routes[parsed.method];
-        if (route === undefined) {
-            throw new Error(`unexpected method ${parsed.method}`);
-        }
-        return typeof route === 'function' ? route(parsed) : route;
-    };
-    return { requester, calls };
 }
 
 function cloneJson<T>(value: T): T {
@@ -450,10 +372,10 @@ describe('fetchNegativeUnlRpc', () => {
     });
 
     it.each([
-        { name: 'malformed JSON on step 1', ledgerResponse: () => rawResponse('{') },
-        { name: 'non-object root on step 1', ledgerResponse: () => rawResponse('[]') },
-        { name: 'malformed JSON on step 2', ledgerEntryResponse: () => rawResponse('{') },
-        { name: 'non-object root on step 2', ledgerEntryResponse: () => rawResponse('[]') },
+        { name: 'malformed JSON on step 1', ledgerResponse: () => rawHttpResponse({ body: '{' }) },
+        { name: 'non-object root on step 1', ledgerResponse: () => rawHttpResponse({ body: '[]' }) },
+        { name: 'malformed JSON on step 2', ledgerEntryResponse: () => rawHttpResponse({ body: '{' }) },
+        { name: 'non-object root on step 2', ledgerEntryResponse: () => rawHttpResponse({ body: '[]' }) },
     ] satisfies readonly FailureCase[])('maps $name to invalid', async ({ ledgerResponse, ledgerEntryResponse }) => {
         const { result } = fetchWithRoutes({
             ledger: ledgerResponse?.() ?? okLedgerResponse(),

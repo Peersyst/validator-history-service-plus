@@ -7,13 +7,25 @@ import {
     type NodePeerListingSnapshot,
     type NodePublicKey,
 } from '@vhs-plus/domain';
-import { recordNodeObservations } from '../src/repositories/nodes.ts';
+import { sql } from 'drizzle-orm';
+import { recordNodeObservations } from '../src/repositories/node-observations.ts';
 import { node, nodePeerListing, nodePeerListingCurrent } from '../src/schema/index.ts';
 import { describeDb, expectRejectsWithCode, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
 
 function nodeKey(fillByte: number): NodePublicKey {
     const bytes = new Uint8Array(33).fill(fillByte);
     bytes[0] = 0x02;
+    return parseTestNodeKey(bytes);
+}
+
+function numberedNodeKey(value: number): NodePublicKey {
+    const bytes = Buffer.alloc(33);
+    bytes[0] = 0x02;
+    bytes.writeUInt32BE(value, 29);
+    return parseTestNodeKey(bytes);
+}
+
+function parseTestNodeKey(bytes: Uint8Array): NodePublicKey {
     const parsed = parseNodePublicKey(Buffer.from(bytes).toString('base64'));
     if (Result.isError(parsed)) throw parsed.error;
     return parsed.value;
@@ -28,6 +40,7 @@ const SOURCE_STRING = nodePublicKeyToString(SOURCE);
 const OTHER_SOURCE_STRING = nodePublicKeyToString(OTHER_SOURCE);
 const A_STRING = nodePublicKeyToString(A);
 const B_STRING = nodePublicKeyToString(B);
+const C_STRING = nodePublicKeyToString(C);
 const at = (second: number): Date => new Date(`2026-05-01T00:00:0${second}.000Z`);
 
 function snapshot(
@@ -40,7 +53,7 @@ function snapshot(
 
 function observation(over: Partial<NodeObservation> = {}): NodeObservation {
     return {
-        publicKey: SOURCE,
+        nodePublicKey: SOURCE,
         observedAt: at(1),
         direct: true,
         serverState: 'full',
@@ -62,7 +75,7 @@ describeDb('node peer listing history', () => {
 
     afterEach(async () => {
         await truncateAll(h.db);
-    });
+    }, 120_000);
 
     afterAll(async () => {
         await h.stop();
@@ -137,6 +150,80 @@ describeDb('node peer listing history', () => {
             expect.objectContaining({ sourceNodePublicKey: OTHER_SOURCE_STRING, listedNodePublicKey: A_STRING }),
         ]);
     });
+
+    it('folds interleaved source snapshots in time order before applying batched changes', async () => {
+        await recordNodeObservations(
+            h.db,
+            [],
+            [],
+            [
+                snapshot(SOURCE, [B], at(5)),
+                snapshot(SOURCE, [A], at(1)),
+                snapshot(OTHER_SOURCE, [C], at(2)),
+                snapshot(SOURCE, [], at(4)),
+                snapshot(SOURCE, [A, B], at(3)),
+                snapshot(SOURCE, [C], at(4)),
+            ],
+        );
+
+        const rows = await h.db
+            .select()
+            .from(nodePeerListing)
+            .orderBy(
+                nodePeerListing.sourceNodePublicKey,
+                nodePeerListing.listedNodePublicKey,
+                nodePeerListing.epochStart,
+            );
+        expect(rows).toHaveLength(4);
+        expect(rows).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    sourceNodePublicKey: OTHER_SOURCE_STRING,
+                    listedNodePublicKey: C_STRING,
+                    epochStart: at(2),
+                    lastSeenAt: at(2),
+                    supersededAt: null,
+                }),
+                expect.objectContaining({
+                    sourceNodePublicKey: SOURCE_STRING,
+                    listedNodePublicKey: A_STRING,
+                    epochStart: at(1),
+                    lastSeenAt: at(3),
+                    supersededAt: at(4),
+                }),
+                expect.objectContaining({
+                    sourceNodePublicKey: SOURCE_STRING,
+                    listedNodePublicKey: B_STRING,
+                    epochStart: at(3),
+                    lastSeenAt: at(3),
+                    supersededAt: at(4),
+                }),
+                expect.objectContaining({
+                    sourceNodePublicKey: SOURCE_STRING,
+                    listedNodePublicKey: B_STRING,
+                    epochStart: at(5),
+                    lastSeenAt: at(5),
+                    supersededAt: null,
+                }),
+            ]),
+        );
+    });
+
+    it('inserts and refreshes a peer batch beyond the single-statement parameter limit', async () => {
+        // Five bound columns per listing make row 13,108 exceed PostgreSQL's 65,535 parameter ceiling.
+        const targets = Array.from({ length: 13_108 }, (_, index) => numberedNodeKey(index + 1));
+
+        await recordNodeObservations(h.db, [], [], [snapshot(SOURCE, targets, at(1))]);
+        await recordNodeObservations(h.db, [], [], [snapshot(SOURCE, targets, at(2))]);
+
+        const result = await h.db.execute(sql`
+            select
+                count(*)::int as total,
+                count(*) filter (where last_seen_at = ${at(2)})::int as refreshed
+            from public.node_peer_listing
+        `);
+        expect(result.rows).toEqual([{ total: targets.length, refreshed: targets.length }]);
+    }, 180_000);
 
     it('rolls back topology and newly anchored identities when a later coverage write fails', async () => {
         await expectRejectsWithCode(

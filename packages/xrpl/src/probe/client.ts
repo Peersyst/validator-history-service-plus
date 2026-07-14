@@ -6,7 +6,12 @@ import * as tls from 'node:tls';
 import { encodeNodePublic } from 'ripple-address-codec';
 import type { NodePublicKey } from '@vhs-plus/domain';
 import { XrplReasonError } from '../reason-error.ts';
-import { buildUpgradeRequest, computeSessionSignature, parseHandshakeResponse, type HandshakeKeypair } from './handshake.ts';
+import {
+    buildUpgradeRequest,
+    computeSessionSignature,
+    parseHandshakeResponse,
+    type HandshakeKeypair,
+} from './handshake.ts';
 import { encodePingFrame, encodePongFrame } from './frame.ts';
 import { createFrameReader, type FrameReader } from './frame-reader.ts';
 
@@ -23,23 +28,22 @@ export class ProbeHandshakeError extends XrplReasonError<string> {}
 
 /**
  * One upgraded probe connection. `ping()` sends a fresh `ptPING` and returns the sequence it used so
- * the caller can time the round trip; the echoed sequence arrives via `onPong`. Callbacks are set by
- * the caller immediately after connect resolves.
+ * the caller can time the round trip; the echoed sequence arrives via `onPong`. It returns `null` when
+ * the connection is already closed. Callbacks are set by the caller immediately after connect resolves.
  */
 export interface ConnectedPeerProbe {
-    ping(): number;
+    ping(): number | null;
     onPong(cb: (seq: number) => void): void;
     onClose(cb: (info: { readonly code: number | null }) => void): void;
     onError(cb: (err: Error) => void): void;
     close(): void;
 }
 
+/** Endpoint-specific inputs for one probe connection attempt. */
 export interface XrplPeerProbeConnectArgs {
     readonly ip: string;
     readonly port: number;
     readonly expectedNodeKey: NodePublicKey;
-    readonly keypair: HandshakeKeypair;
-    readonly networkId: number | null;
     readonly signal: AbortSignal;
 }
 
@@ -64,27 +68,56 @@ export interface TlsConnectArgs {
 /** Test seam: create a TLS socket. Production pins TLS 1.2 with Web-PKI verification off. */
 export type TlsConnectFn = (args: TlsConnectArgs) => ProbeTlsSocket;
 
+/** Narrow node:tls binding consumed by the production probe adapter. */
+export type NodeTlsConnectFn = (
+    options: tls.ConnectionOptions,
+) => Pick<tls.TLSSocket, 'once' | 'on' | 'getFinished' | 'getPeerFinished' | 'write' | 'destroy'>;
+
+/** Stable observer identity, XRPL chain, timeouts, and IO seam for every connection from one client. */
 export interface XrplPeerProbeClientOptions {
+    readonly keypair: HandshakeKeypair;
+    readonly networkId: number | null;
     readonly connectTimeoutMs: number;
     readonly handshakeTimeoutMs: number;
     readonly tlsConnectImpl?: TlsConnectFn;
 }
 
+/** Explicit outcome of one probe connection and peer-protocol identity handshake. */
+export type XrplPeerProbeConnectOutcome =
+    | { readonly kind: 'connected'; readonly probe: ConnectedPeerProbe }
+    | { readonly kind: 'connect-failed'; readonly error: Error }
+    | { readonly kind: 'peer-full'; readonly error: Error }
+    | { readonly kind: 'identity-mismatch'; readonly error: Error }
+    | { readonly kind: 'handshake-failed'; readonly reason: string; readonly error: Error };
+
+/** Connect to peer endpoints using the client-wide observer identity and XRPL chain configuration. */
 export interface XrplPeerProbeClient {
-    connect(args: XrplPeerProbeConnectArgs): Promise<ConnectedPeerProbe>;
+    connect(args: XrplPeerProbeConnectArgs): Promise<XrplPeerProbeConnectOutcome>;
 }
 
 /** Build the production probe client. Identity is verified by XRPL key + session signature, not Web PKI. */
 export function createXrplPeerProbeClient(opts: XrplPeerProbeClientOptions): XrplPeerProbeClient {
     const tlsConnectImpl = opts.tlsConnectImpl ?? defaultTlsConnect;
     return {
-        connect(args: XrplPeerProbeConnectArgs): Promise<ConnectedPeerProbe> {
+        connect(args: XrplPeerProbeConnectArgs): Promise<XrplPeerProbeConnectOutcome> {
             if (args.signal.aborted) {
-                return Promise.reject(new ProbeConnectError('probe connect aborted'));
+                return Promise.resolve({
+                    kind: 'connect-failed',
+                    error: new ProbeConnectError('probe connect aborted'),
+                });
             }
-            return new PeerProbeAttempt(args, opts, tlsConnectImpl).result;
+            try {
+                return new PeerProbeAttempt(args, opts, tlsConnectImpl).result;
+            } catch (error: unknown) {
+                return Promise.resolve({ kind: 'connect-failed', error: normalizeProbeConnectError(error) });
+            }
         },
     };
+}
+
+function normalizeProbeConnectError(error: unknown): ProbeConnectError {
+    if (error instanceof ProbeConnectError) return error;
+    return new ProbeConnectError(error instanceof Error ? error.message : 'probe connection setup failed');
 }
 
 /** The head of a handshake response is bounded so a peer cannot force unbounded buffering. */
@@ -92,14 +125,15 @@ const MAX_RESPONSE_HEAD_BYTES = 64 * 1024;
 
 /** Owns one socket from TLS connect through the upgraded ping loop or a terminal failure. */
 class PeerProbeAttempt {
-    readonly result: Promise<ConnectedPeerProbe>;
+    readonly result: Promise<XrplPeerProbeConnectOutcome>;
 
     private readonly args: XrplPeerProbeConnectArgs;
+    private readonly keypair: HandshakeKeypair;
+    private readonly networkId: number | null;
     private readonly handshakeTimeoutMs: number;
     private readonly nodePublicKeyBase58: string;
     private readonly socket: ProbeTlsSocket;
-    private resolve!: (probe: ConnectedPeerProbe) => void;
-    private reject!: (err: Error) => void;
+    private resolve!: (outcome: XrplPeerProbeConnectOutcome) => void;
 
     private phase: 'connecting' | 'handshaking' | 'upgraded' = 'connecting';
     private settled = false; // connect promise settled (accepted or failed)
@@ -117,21 +151,27 @@ class PeerProbeAttempt {
 
     constructor(args: XrplPeerProbeConnectArgs, opts: XrplPeerProbeClientOptions, connect: TlsConnectFn) {
         this.args = args;
+        this.keypair = opts.keypair;
+        this.networkId = opts.networkId;
         this.handshakeTimeoutMs = opts.handshakeTimeoutMs;
-        this.nodePublicKeyBase58 = encodeNodePublic(Buffer.from(args.keypair.publicKey, 'hex'));
-        this.result = new Promise((res, rej) => {
-            this.resolve = res;
-            this.reject = rej;
+        this.nodePublicKeyBase58 = encodeNodePublic(Buffer.from(opts.keypair.publicKey, 'hex'));
+        this.result = new Promise((resolve) => {
+            this.resolve = resolve;
         });
         this.args.signal.addEventListener('abort', this.handleAbort, { once: true });
-        this.socket = connect({
-            host: args.ip,
-            port: args.port,
-            onSecureConnect: this.handleSecureConnect,
-            onData: this.handleData,
-            onError: this.handleSocketError,
-            onClose: this.handleSocketClose,
-        });
+        try {
+            this.socket = connect({
+                host: args.ip,
+                port: args.port,
+                onSecureConnect: this.handleSecureConnect,
+                onData: this.handleData,
+                onError: this.handleSocketError,
+                onClose: this.handleSocketClose,
+            });
+        } catch (error: unknown) {
+            this.args.signal.removeEventListener('abort', this.handleAbort);
+            throw error;
+        }
         this.connectTimer = setTimeout(this.handleConnectTimeout, opts.connectTimeoutMs);
     }
 
@@ -167,15 +207,17 @@ class PeerProbeAttempt {
         this.peerFinished = peerFinished;
         let signature: string;
         try {
-            signature = computeSessionSignature({ finished, peerFinished, keypair: this.args.keypair });
+            signature = computeSessionSignature({ finished, peerFinished, keypair: this.keypair });
         } catch (error) {
-            this.failConnect(new ProbeConnectError(error instanceof Error ? error.message : 'session signature failed'));
+            this.failConnect(
+                new ProbeConnectError(error instanceof Error ? error.message : 'session signature failed'),
+            );
             return;
         }
         const request = buildUpgradeRequest({
             nodePublicKeyBase58: this.nodePublicKeyBase58,
             sessionSignature: signature,
-            networkId: this.args.networkId,
+            networkId: this.networkId,
         });
         this.phase = 'handshaking';
         this.handshakeTimer = setTimeout(this.handleHandshakeTimeout, this.handshakeTimeoutMs);
@@ -225,7 +267,7 @@ class PeerProbeAttempt {
                 onError: (err) => this.handleProtocolError(err),
             });
             this.args.signal.removeEventListener('abort', this.handleAbort);
-            this.resolve(this.connectedProbe());
+            this.resolve({ kind: 'connected', probe: this.connectedProbe() });
             // Frame bytes that trailed the response head are the start of the post-upgrade stream.
             // Defer the push with queueMicrotask so the awaiting connect() continuation runs first:
             // resolve() above enqueues that continuation's microtask, and FIFO microtask ordering
@@ -288,9 +330,9 @@ class PeerProbeAttempt {
 
     private connectedProbe(): ConnectedPeerProbe {
         return {
-            ping: (): number => {
+            ping: (): number | null => {
                 if (this.terminated) {
-                    return -1;
+                    return null;
                 }
                 const seq = this.seq;
                 this.seq += 1;
@@ -321,20 +363,28 @@ class PeerProbeAttempt {
         this.socket.destroy();
     }
 
-    private failConnect(err: ProbeConnectError): void {
+    private failConnect(error: ProbeConnectError): void {
         if (this.settled || this.terminated) {
             return;
         }
         this.settle();
-        this.reject(err);
+        this.resolve({ kind: 'connect-failed', error });
     }
 
-    private failHandshake(err: ProbeHandshakeError): void {
+    private failHandshake(error: ProbeHandshakeError): void {
         if (this.settled || this.terminated) {
             return;
         }
         this.settle();
-        this.reject(err);
+        if (error.reason === 'peer_full') {
+            this.resolve({ kind: 'peer-full', error });
+            return;
+        }
+        if (error.reason === 'identity_mismatch') {
+            this.resolve({ kind: 'identity-mismatch', error });
+            return;
+        }
+        this.resolve({ kind: 'handshake-failed', reason: error.reason, error });
     }
 
     private settle(): void {
@@ -357,9 +407,11 @@ class PeerProbeAttempt {
     }
 }
 
+const nodeTlsConnect: NodeTlsConnectFn = (options) => tls.connect(options);
+
 /** Production TLS seam: pin TLS 1.2 (so `getFinished`/`getPeerFinished` are reliable) and skip Web PKI. */
-function defaultTlsConnect(args: TlsConnectArgs): ProbeTlsSocket {
-    const socket = tls.connect({
+export function defaultTlsConnect(args: TlsConnectArgs, connect: NodeTlsConnectFn = nodeTlsConnect): ProbeTlsSocket {
+    const socket = connect({
         host: args.host,
         port: args.port,
         minVersion: 'TLSv1.2',

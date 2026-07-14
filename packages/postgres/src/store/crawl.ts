@@ -9,10 +9,8 @@ import type { Db } from '../db.ts';
 import { CrawlRunNotOpenError, PostgresOperationFailedError } from '../errors.ts';
 import { finishCrawlRun, startCrawlRun } from '../repositories/crawl.ts';
 import { NodeEndpointChangeConflictError, type DirectCrawlEndpoint } from '../repositories/endpoints.ts';
-import {
-    loadNodePublicKeysSnapshot,
-    recordNodeObservations as recordNodeObservationRows,
-} from '../repositories/nodes.ts';
+import { loadNodePublicKeysSnapshot } from '../repositories/node-identities.ts';
+import { recordNodeObservations as recordNodeObservationRows } from '../repositories/node-observations.ts';
 import { runOp } from './op.ts';
 
 /** The crawl-facing Postgres write surface. */

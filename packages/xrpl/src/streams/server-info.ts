@@ -36,7 +36,7 @@ export type ParseServerInfoResponseResult =
     | { readonly kind: 'accepted'; readonly nodePublicKey: NodePublicKey }
     | { readonly kind: 'rejected'; readonly error: StreamIdentityError };
 
-/** Serialize the public `server_info` request used to prove the connected node's identity. */
+/** Serialize the public `server_info` request used to compare the endpoint's self-reported node key. */
 export function buildServerInfoMessage(id: number = SERVER_INFO_ID): string {
     return JSON.stringify({ id, command: 'server_info' });
 }

@@ -7,13 +7,12 @@ import {
     type NodePublicKey,
 } from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
-import {
-    StreamIdentityError,
-    StreamSubscribeError,
-    type ConnectedXrplStream,
-    type StreamEndpointAdvertisement,
-    type StreamEndpointCandidate,
-    type XrplStreamClient,
+import type {
+    StreamEndpointAdvertisement,
+    StreamEndpointCandidate,
+    StreamIdentityFailureReason,
+    XrplStreamClient,
+    XrplStreamConnectOutcome,
 } from '@vhs-plus/xrpl';
 import type { AgreedLedgerSnapshot } from '../../../src/runtime/agreed-ledger.ts';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
@@ -157,7 +156,7 @@ function sid(value: number) {
     return result.value;
 }
 
-type Behavior = 'ok' | 'connect-failed' | 'subscribe-failed' | 'hang' | StreamIdentityError['reason'];
+type Behavior = 'ok' | 'connect-failed' | 'subscribe-failed' | 'hang' | StreamIdentityFailureReason;
 
 interface FakeConnection {
     readonly url: string;
@@ -179,7 +178,7 @@ class FakeStreamClient implements XrplStreamClient {
         this.actualNodeKeys.set(url, actualNodeKey);
     }
 
-    connect(args: Parameters<XrplStreamClient['connect']>[0]): Promise<ConnectedXrplStream> {
+    connect(args: Parameters<XrplStreamClient['connect']>[0]): Promise<XrplStreamConnectOutcome> {
         this.connectCalls.push(args.url);
         const script = this.scripts.get(args.url);
         let behavior: Behavior = 'connect-failed';
@@ -187,32 +186,44 @@ class FakeStreamClient implements XrplStreamClient {
             behavior = (script.length > 1 ? script.shift() : script[0]) ?? 'connect-failed';
         }
         if (behavior === 'connect-failed') {
-            return Promise.reject(new Error('connect refused'));
+            return Promise.resolve({ kind: 'connect-failed', error: new Error('connect refused') });
         }
         if (behavior === 'subscribe-failed') {
-            return Promise.reject(new StreamSubscribeError('rejected'));
+            return Promise.resolve({
+                kind: 'subscribe-failed',
+                reason: 'rejected',
+                error: new Error('subscribe rejected'),
+            });
         }
         if (behavior === 'hang') {
-            return new Promise((_resolve, reject) => {
-                args.signal.addEventListener('abort', () => reject(new Error('stream connect aborted')), {
-                    once: true,
-                });
+            return new Promise((resolve) => {
+                args.signal.addEventListener(
+                    'abort',
+                    () => resolve({ kind: 'connect-failed', error: new Error('stream connect aborted') }),
+                    { once: true },
+                );
             });
         }
         if (behavior !== 'ok') {
-            return Promise.reject(new StreamIdentityError(behavior));
+            return Promise.resolve({ kind: 'identity-failed', reason: behavior, error: new Error(behavior) });
         }
         const actualNodeKey = this.actualNodeKeys.get(args.url);
         if (actualNodeKey !== undefined && actualNodeKey !== args.expectedNodeKey) {
-            return Promise.reject(new StreamIdentityError('node_identity_mismatch'));
+            return Promise.resolve({
+                kind: 'identity-failed',
+                reason: 'node_identity_mismatch',
+                error: new Error('node identity mismatch'),
+            });
         }
-        args.onSubscribed();
         const connection: FakeConnection = { url: args.url, closeCount: 0, callbacks: args };
         this.connections.push(connection);
         return Promise.resolve({
-            url: args.url,
-            close: () => {
-                connection.closeCount++;
+            kind: 'connected',
+            stream: {
+                url: args.url,
+                close: () => {
+                    connection.closeCount++;
+                },
             },
         });
     }
@@ -233,6 +244,7 @@ class FakeStoreError extends Error {
 function makeFakeStore() {
     let nextId = 1;
     let failOpens = 0;
+    let throwOpens = 0;
     let failCloses = 0;
     let failBulkCloses = 0;
     let failAbortCloses = 0;
@@ -257,6 +269,10 @@ function makeFakeStore() {
         },
         async openConnectionSession(start, opts) {
             opens.push({ endpointUrl: start.endpointUrl });
+            if (throwOpens > 0) {
+                throwOpens--;
+                throw new FakeStoreError('open threw');
+            }
             if (holdOpens) {
                 await new Promise<void>((resolve) => pendingOpens.push(resolve));
             }
@@ -303,6 +319,9 @@ function makeFakeStore() {
         bulkCloses,
         failNextOpen: () => {
             failOpens++;
+        },
+        throwNextOpen: () => {
+            throwOpens++;
         },
         failCloses: (count: number) => {
             failCloses = count;
@@ -626,6 +645,30 @@ describe('stream supervisor', () => {
             });
 
             // The failed attempt backs off, then reconnects and succeeds.
+            await h.tick(1100);
+            expect(h.store.opens).toHaveLength(2);
+            expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('retries after an attempt escapes its error handling while still connecting', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness();
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+            h.store.throwNextOpen();
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.store.opens).toHaveLength(1);
+            expect(h.errors).toEqual([expect.objectContaining({ module: 'streams', data: { node: 'N1' } })]);
+
             await h.tick(1100);
             expect(h.store.opens).toHaveLength(2);
             expect(connectedNodesOf(h.health)).toBe(1);
@@ -1125,16 +1168,16 @@ describe('stream supervisor', () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ protocols: ['wss', 'ws'], ports: [443, 6006, 51233] });
-            h.client.script('ws://45.55.10.9:51233', 'ok');
-            h.client.script('ws://45.55.10.9:6006', 'ok');
+            h.client.script('wss://45.55.10.9:51233', 'ok');
+            h.client.script('wss://45.55.10.9:6006', 'ok');
             h.registry.applyCrawlSnapshot([candidate('NRACE', '45.55.10.9')]);
 
             await h.supervisor.start();
             await h.settle();
 
-            expect(h.client.connectCalls).toEqual(['ws://45.55.10.9:51233', 'ws://45.55.10.9:6006']);
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.9:51233', 'wss://45.55.10.9:6006']);
             expect(h.store.opens).toHaveLength(1);
-            expect(h.store.opens[0]).toEqual({ endpointUrl: 'ws://45.55.10.9:51233' });
+            expect(h.store.opens[0]).toEqual({ endpointUrl: 'wss://45.55.10.9:51233' });
             expect(h.client.connections).toHaveLength(2);
             expect(h.client.connections.find((connection) => connection.url.endsWith(':6006'))?.closeCount).toBe(1);
             expect(connectedNodesOf(h.health)).toBe(1);
@@ -1146,7 +1189,7 @@ describe('stream supervisor', () => {
         }
     });
 
-    it('surveys proven ws endpoints first and retains wss fallback on retry', async () => {
+    it('surveys secure fast endpoints before plaintext fallbacks', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ protocols: ['wss', 'ws'], ports: [443, 6005, 6006, 51233] });
@@ -1156,12 +1199,7 @@ describe('stream supervisor', () => {
             await h.supervisor.start();
             await h.settle();
 
-            expect(h.client.connectCalls).toHaveLength(3);
-            expect(h.client.connectCalls.every((url) => url.startsWith('ws://'))).toBe(true);
-            expect(connectedNodesOf(h.health)).toBe(0);
-
-            await h.tick(1100);
-            expect(h.client.connectCalls).toContain('wss://45.55.10.9:51233');
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.9:51233', 'wss://45.55.10.9:6006']);
             expect(connectedNodesOf(h.health)).toBe(1);
 
             await h.supervisor.stop();
@@ -1170,7 +1208,7 @@ describe('stream supervisor', () => {
         }
     });
 
-    it('attempts every direct advertisement before configured fallbacks, including a non-default first URL', async () => {
+    it('ignores a plaintext direct advertisement when only wss is enabled', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness({ protocols: ['wss'], ports: [443] });
@@ -1185,13 +1223,33 @@ describe('stream supervisor', () => {
             await h.supervisor.start();
             await h.settle();
 
-            expect(h.client.connectCalls).toEqual([
-                'wss://45.55.10.9:8443',
-                'ws://45.55.10.9:6006',
-                'wss://45.55.10.9:443',
-            ]);
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.9:8443', 'wss://45.55.10.9:443']);
             expect(h.store.opens).toEqual([{ endpointUrl: 'wss://45.55.10.9:443' }]);
             expect(connectedNodesOf(h.health)).toBe(1);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('prioritizes a secure direct advertisement over an earlier plaintext advertisement', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ protocols: ['wss', 'ws'], ports: [443] });
+            h.client.script('wss://45.55.10.9:8443', 'ok');
+            h.registry.applyCrawlSnapshot([
+                candidate('NADVERTISED', '45.55.10.9', 'direct', [
+                    { scheme: 'ws', port: 6006 },
+                    { scheme: 'wss', port: 8443 },
+                ]),
+            ]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.client.connectCalls).toEqual(['wss://45.55.10.9:8443']);
+            expect(h.store.opens).toEqual([{ endpointUrl: 'wss://45.55.10.9:8443' }]);
 
             await h.supervisor.stop();
         } finally {

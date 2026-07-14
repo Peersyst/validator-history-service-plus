@@ -1,22 +1,28 @@
 import { describe, expect, it } from '@jest/globals';
-import { parseLedgerHash, parseLedgerIndex, Result, type NodePublicKey } from '@vhs-plus/domain';
+import { parseLedgerHash, parseLedgerIndex, Result, type LedgerIndex, type NodePublicKey } from '@vhs-plus/domain';
 import { parseStreamMessage } from '@vhs-plus/xrpl';
 import { streamMessageToFacts, type ValidationVerifier } from '../../../src/workers/streams/facts.ts';
 import { createValidationDeduper } from '../../../src/workers/streams/deduper.ts';
-import { createLedgerQuorum, VALIDATION_AHEAD_SLACK_LEDGERS } from '../../../src/workers/streams/ledger-quorum.ts';
+import { createLedgerQuorum } from '../../../src/workers/streams/ledger-quorum.ts';
+import { VALIDATION_AHEAD_SLACK_LEDGERS } from '../../../src/workers/streams/validation-window.ts';
 import type { ManifestBackfill } from '../../../src/workers/streams/identity.ts';
 import { SigningKeyResolverCache } from '../../../src/workers/identity/signing-key.ts';
 import { silentLogger } from '../../support/logger.ts';
 
-// The validation admission decision has two deliberate implementations: the converter pre-filter in
-// facts.ts (isStaleValidationLedger / isFarFutureValidationLedger, using validationMaxLedgerLag and
-// VALIDATION_AHEAD_SLACK_LEDGERS) and the partition-protection backstop admitValidation in
-// ledger-quorum.ts (using hotWindowLedgers and the same slack constant). A boot-time config rule
-// (validationMaxLedgerLag <= hotWindowLedgers) keeps them consistent. This test sweeps ledger indexes
-// across both boundaries and asserts the converter admits a SUBSET of what the gate admits, so the gate
-// can never reject something the converter already let through.
+// The converter pre-filter and partition-protection backstop use the shared validation-window policy with
+// distinct trailing windows. A boot-time config rule (validationMaxLedgerLag <= hotWindowLedgers) makes
+// the converter's window a subset of the backstop's. This sweep verifies that relationship through both
+// caller-facing interfaces.
 
 const arrivalTime = new Date('2026-07-01T21:00:00.000Z');
+
+function index(value: number): LedgerIndex {
+    const parsed = parseLedgerIndex(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
 
 // A captured validation reused from a real public node, with the ledger index rewritten per sweep step.
 // Its signing mapping is seeded below as verified evidence, so an admitted index yields a validation fact.
@@ -73,7 +79,7 @@ function converterAdmits(ledgerIndex: number, agreedLedgerIndex: number, validat
         deduper: createValidationDeduper(),
         logger: silentLogger,
         expectedNetworkId: 0,
-        agreedLedgerIndex,
+        agreedLedgerIndex: index(agreedLedgerIndex),
         validationMaxLedgerLag,
         signingKeys,
         manifestBackfill: acceptingBackfill,
@@ -100,7 +106,7 @@ function gateAdmits(ledgerIndex: number, agreedLedgerIndex: number, hotWindowLed
         txnCount: 1,
         observedAt: new Date('2026-07-01T00:00:00.000Z'),
     });
-    return quorum.admitValidation(ledgerIndex) === 'admitted';
+    return quorum.admitValidation(index(ledgerIndex)) === 'admitted';
 }
 
 const AGREED = 100_000;

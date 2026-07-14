@@ -345,14 +345,21 @@ describe('ledger backfill service', () => {
         const serialized = JSON.stringify(logs.calls);
         expect(serialized).not.toContain('password');
         expect(serialized).not.toContain('arbitrary secret cause');
-        expect(logs.calls[0]?.fields.data).toMatchObject({ sourceOrdinal: 1, sourceCount: 3 });
+        expect(logs.calls[0]?.fields.data).toMatchObject({
+            sourceCount: 3,
+            fetchFailureCount: 1,
+            sourceFailureCounts: [{ sourceOrdinal: 1, count: 1 }],
+            quorumMissingLedgerIndexCount: 0,
+        });
         expect(logs.calls[0]?.fields).not.toHaveProperty('err');
     });
 
-    it('bounds the incomplete index list while reporting the full missing count', async () => {
+    it('bounds the incomplete index list and aggregates outage warnings per run', async () => {
+        const logs = recordingLogger();
         const backfill = service({
             fetch: async () => rpcFailure(),
             store: { recordCorroboratedLedgerBranches: async () => {} },
+            logger: logs.logger,
         });
         const indexes = Array.from({ length: 125 }, (_, offset) => index(1_000 + offset));
 
@@ -363,5 +370,21 @@ describe('ledger backfill service', () => {
             expect(result.missingLedgerIndexCount).toBe(125);
             expect(result.missingLedgerIndexes).toHaveLength(100);
         }
+        expect(logs.calls).toHaveLength(1);
+        expect(logs.calls[0]).toMatchObject({
+            level: 'warn',
+            message: 'ledger backfill run degraded',
+            fields: {
+                data: {
+                    fetchFailureCount: 250,
+                    sourceFailureCounts: [
+                        { sourceOrdinal: 1, count: 125 },
+                        { sourceOrdinal: 2, count: 125 },
+                    ],
+                    quorumMissingLedgerIndexCount: 125,
+                },
+            },
+        });
+        expect(logs.calls[0]?.fields.data?.quorumMissingLedgerIndexes).toHaveLength(10);
     });
 });

@@ -1,5 +1,5 @@
 import { Result } from '@vhs-plus/domain';
-import { composeAbortSignal, defaultRequester, fetchBoundedBody, type HttpRequester } from '../response-body.ts';
+import { composeAbortSignal, defaultRequester, validateAndReadBoundedResponseBody, type HttpRequester } from '../response-body.ts';
 import { parseJsonRecord } from '../value-parsers.ts';
 
 export type { HttpRequester } from '../response-body.ts';
@@ -25,15 +25,6 @@ export interface JsonRpcRequestBody {
 
 export type PublicRpcEndpointFetch<T, E> = (args: JsonRpcPostArgs) => Promise<Result<T, E>>;
 
-export interface PublicRpcResponseAttempt<T, E> {
-    readonly url: string;
-    readonly result: Result<T, E>;
-}
-
-export type PublicRpcResponseCollection<T, E> =
-    | { readonly kind: 'completed'; readonly attempts: readonly PublicRpcResponseAttempt<T, E>[] }
-    | { readonly kind: 'aborted'; readonly attempts: readonly PublicRpcResponseAttempt<T, E>[] };
-
 // A ledger-state JSON-RPC response should be small. Anything near this bound is hostile.
 const MAX_RESPONSE_BYTES = 1_000_000;
 
@@ -55,7 +46,7 @@ export async function postJsonRpcRoot(
             headers: { 'content-type': 'application/json' },
             signal,
         });
-        const boundedBody = await fetchBoundedBody(response, MAX_RESPONSE_BYTES);
+        const boundedBody = await validateAndReadBoundedResponseBody(response, MAX_RESPONSE_BYTES);
         if (boundedBody.kind !== 'ok') {
             return Result.err(boundedBody);
         }
@@ -65,37 +56,6 @@ export async function postJsonRpcRoot(
     }
 
     return parseJsonRoot(responseBody.toString('utf8'));
-}
-
-/**
- * Try a configured public XRPL RPC URL pool with one request shape. This owns only the endpoint-loop
- * mechanics: URL ordering, shared timeout/signal args, optional first-success short-circuit, and
- * shutdown abort checks. Callers keep worker-specific selection, logging, and collector events local.
- */
-export async function collectPublicRpcResponses<T, E>(args: {
-    readonly urls: readonly string[];
-    readonly timeoutMs: number;
-    readonly signal: AbortSignal;
-    readonly fetch: PublicRpcEndpointFetch<T, E>;
-    readonly stopAfterFirstSuccess?: boolean;
-}): Promise<PublicRpcResponseCollection<T, E>> {
-    const attempts: PublicRpcResponseAttempt<T, E>[] = [];
-    for (const url of args.urls) {
-        if (args.signal.aborted) {
-            return { kind: 'aborted', attempts };
-        }
-
-        const result = await args.fetch({ url, timeoutMs: args.timeoutMs, signal: args.signal });
-        if (args.signal.aborted) {
-            return { kind: 'aborted', attempts };
-        }
-
-        attempts.push({ url, result });
-        if (args.stopAfterFirstSuccess === true && !Result.isError(result)) {
-            break;
-        }
-    }
-    return { kind: 'completed', attempts };
 }
 
 function parseJsonRoot(json: string): Result<Record<string, unknown>, JsonRpcRootError> {

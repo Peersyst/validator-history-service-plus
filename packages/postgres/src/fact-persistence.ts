@@ -4,7 +4,7 @@ import type { Db } from './db.ts';
 import { recordCorroboratedLedgerBranches } from './repositories/ledgers.ts';
 import { recordAmendmentVoteObservations } from './repositories/amendments.ts';
 import { recordManifestObservations } from './repositories/manifests.ts';
-import { recordNodeProbes } from './repositories/nodes.ts';
+import { recordNodeProbes } from './repositories/node-probes.ts';
 import { recordCollectorEvents, recordObserverStatusObservations } from './repositories/ops.ts';
 import { recordValidationObservations, recordValidatorStatusObservations } from './repositories/validators.ts';
 import {
@@ -43,8 +43,12 @@ export const MAX_FACT_ROWS_PER_INSERT = Math.floor(65535 / widestFactRowColumns)
 export interface PersistFactBatchOptions {
     /** Injected clock, read once by validation diagnostics and node-probe admission. */
     readonly now: () => Date;
-    /** Raw `node_probe` hot window in ms, feeding the shared retained-raw lower bound. */
+    /** Raw `node_probe` hot window in ms, feeding writable, rollup, and retained-raw boundaries. */
     readonly probeHotWindowMs: number;
+    /** Store-lifetime names already confirmed in the live partition catalog. */
+    readonly confirmedPartitions?: Set<string> | undefined;
+    /** Raw probe hours changed since their last successful rollup rebuild. */
+    readonly dirtyProbeRollupHourVersions?: Map<number, number> | undefined;
 }
 
 /**
@@ -63,7 +67,7 @@ export function createPersistFactBatch(db: Db, opts: PersistFactBatchOptions): P
                 return recordValidationObservations(
                     db,
                     batch.facts.map((f) => f.payload),
-                    { observedAt: opts.now() },
+                    { observedAt: opts.now(), confirmedPartitions: opts.confirmedPartitions },
                 );
             case 'collector_event':
                 return recordCollectorEvents(
@@ -89,7 +93,12 @@ export function createPersistFactBatch(db: Db, opts: PersistFactBatchOptions): P
                 return recordNodeProbes(
                     db,
                     batch.facts.map((f) => f.payload),
-                    { now: opts.now(), hotWindowMs: opts.probeHotWindowMs },
+                    {
+                        now: opts.now(),
+                        hotWindowMs: opts.probeHotWindowMs,
+                        confirmedPartitions: opts.confirmedPartitions,
+                        dirtyRollupHourVersions: opts.dirtyProbeRollupHourVersions,
+                    },
                 );
             case 'observer_status':
                 return recordObserverStatusObservations(

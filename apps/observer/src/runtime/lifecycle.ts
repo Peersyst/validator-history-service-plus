@@ -43,7 +43,7 @@ export interface StartupCleanupPolicy {
 /** Dependencies and startup-cleanup policy for {@link Application}. */
 export interface ApplicationOptions {
     readonly logger: Logger;
-    readonly components: Component[];
+    readonly components: readonly Component[];
     readonly startupCleanup?: StartupCleanupPolicy;
 }
 
@@ -63,7 +63,7 @@ export class Application {
 
     constructor(deps: ApplicationOptions) {
         this.logger = deps.logger;
-        this.components = deps.components;
+        this.components = [...deps.components];
         this.startupCleanupGraceMs = deps.startupCleanup?.graceMs ?? 43_000;
         this.startupCleanupWatchdogMs = deps.startupCleanup?.watchdogMs ?? 45_000;
         if (this.startupCleanupWatchdogMs <= this.startupCleanupGraceMs) {
@@ -211,8 +211,9 @@ class ShutdownDeadlineError extends Error {
 }
 
 /**
- * Wire SIGTERM/SIGINT to one graceful {@link Application.stop}. Cancellation begins after the 43s
- * cooperative grace period, while a separate 45s watchdog handles components that ignore it.
+ * Wire SIGTERM/SIGINT to one graceful {@link Application.stop}. Cancellation begins after the configured
+ * cooperative grace period (43s by default), while a separate watchdog (45s by default) handles components
+ * that ignore it.
  */
 export function installSignalHandlers(app: Application, logger: Logger, opts?: ShutdownSignalHandlerOptions): void {
     const shutdownGraceMs = opts?.shutdownGraceMs ?? 43_000;
@@ -269,9 +270,9 @@ export function installSignalHandlers(app: Application, logger: Logger, opts?: S
                         'shutdown completed after the cooperative deadline',
                     );
                     process.exit(1);
-                    return;
+                } else {
+                    process.exit(0);
                 }
-                process.exit(0);
             },
             (error: unknown) => {
                 clearTimers();

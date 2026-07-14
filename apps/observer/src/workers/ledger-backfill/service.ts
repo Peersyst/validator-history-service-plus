@@ -13,9 +13,11 @@ import {
     type ValidatedLedgerCloseRpcReason,
 } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
-import { ledgerBranchKey } from '../ledger-branch-key.ts';
+import { ledgerBranchCorroborationThreshold, ledgerBranchKey } from '../ledger-branch-key.ts';
 
 const MAX_REPORTED_MISSING_LEDGER_INDEXES = 100;
+const MAX_LOGGED_MISSING_LEDGER_INDEXES = 10;
+const MAX_LOGGED_SOURCE_FAILURE_COUNTS = 10;
 
 export type FetchValidatedLedgerClose = (
     args: ValidatedLedgerCloseRpcArgs,
@@ -70,7 +72,7 @@ interface FetchTask {
 export function createLedgerBackfillService(deps: LedgerBackfillServiceDeps): LedgerBackfillService {
     assertServiceOptions(deps);
     const fetchLedgerClose = deps.fetchLedgerClose ?? fetchValidatedLedgerCloseRpc;
-    const threshold = Math.max(2, Math.ceil(deps.rpcUrls.length * 0.1));
+    const threshold = ledgerBranchCorroborationThreshold(deps.rpcUrls.length);
 
     return {
         backfillLedgerIndexes: (indexes, signal) =>
@@ -137,25 +139,14 @@ async function backfillLedgerIndexes(args: {
 
     let branchesRecorded = 0;
     const missing: LedgerIndex[] = [];
+    const quorumMissing: LedgerIndex[] = [];
     for (const target of targets) {
         if (args.signal.aborted) return { kind: 'aborted' };
 
-        logFetchFailures(args.deps, target, args.deps.rpcUrls.length);
         const branches = corroboratedBranches(target);
         if (branches.length === 0) {
             missing.push(target.ledgerIndex);
-            args.deps.logger.warn(
-                {
-                    module: 'ledger-backfill',
-                    data: {
-                        ledgerIndex: ledgerIndexToNumber(target.ledgerIndex),
-                        sourceCount: args.deps.rpcUrls.length,
-                        threshold: args.threshold,
-                        reason: 'quorum_not_reached',
-                    },
-                },
-                'ledger backfill quorum not reached',
-            );
+            quorumMissing.push(target.ledgerIndex);
             continue;
         }
 
@@ -182,6 +173,8 @@ async function backfillLedgerIndexes(args: {
         if (args.signal.aborted) return { kind: 'aborted' };
         branchesRecorded += branches.length;
     }
+
+    logRunDegradation(args.deps, targets, quorumMissing, args.threshold);
 
     if (missing.length === 0) {
         return { kind: 'completed', indexesRequested: targets.length, branchesRecorded };
@@ -233,21 +226,45 @@ function corroboratedBranches(target: LedgerTargetState): CorroboratedLedgerBran
     return [...target.corroboratedBranchByHash.values()].flatMap((branch) => (branch === null ? [] : [branch]));
 }
 
-function logFetchFailures(deps: LedgerBackfillServiceDeps, target: LedgerTargetState, sourceCount: number): void {
-    for (const failure of target.failures) {
-        deps.logger.warn(
-            {
-                module: 'ledger-backfill',
-                data: {
-                    ledgerIndex: ledgerIndexToNumber(target.ledgerIndex),
-                    sourceOrdinal: failure.sourceOrdinal,
-                    sourceCount,
-                    reason: failure.reason,
-                },
-            },
-            'ledger backfill source rejected',
-        );
+function logRunDegradation(
+    deps: LedgerBackfillServiceDeps,
+    targets: readonly LedgerTargetState[],
+    quorumMissing: readonly LedgerIndex[],
+    threshold: number,
+): void {
+    const sourceFailures = new Map<number, number>();
+    const failureReasons = new Map<ValidatedLedgerCloseRpcReason, number>();
+    let fetchFailureCount = 0;
+    for (const target of targets) {
+        for (const failure of target.failures) {
+            fetchFailureCount += 1;
+            sourceFailures.set(failure.sourceOrdinal, (sourceFailures.get(failure.sourceOrdinal) ?? 0) + 1);
+            failureReasons.set(failure.reason, (failureReasons.get(failure.reason) ?? 0) + 1);
+        }
     }
+    if (fetchFailureCount === 0 && quorumMissing.length === 0) {
+        return;
+    }
+
+    deps.logger.warn(
+        {
+            module: 'ledger-backfill',
+            data: {
+                sourceCount: deps.rpcUrls.length,
+                threshold,
+                fetchFailureCount,
+                sourceFailureCounts: [...sourceFailures]
+                    .slice(0, MAX_LOGGED_SOURCE_FAILURE_COUNTS)
+                    .map(([sourceOrdinal, count]) => ({ sourceOrdinal, count })),
+                failureReasonCounts: [...failureReasons].map(([reason, count]) => ({ reason, count })),
+                quorumMissingLedgerIndexCount: quorumMissing.length,
+                quorumMissingLedgerIndexes: quorumMissing
+                    .slice(0, MAX_LOGGED_MISSING_LEDGER_INDEXES)
+                    .map(ledgerIndexToNumber),
+            },
+        },
+        'ledger backfill run degraded',
+    );
 }
 
 function assertServiceOptions(deps: LedgerBackfillServiceDeps): void {

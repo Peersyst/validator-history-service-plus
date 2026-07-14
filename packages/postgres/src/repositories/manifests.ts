@@ -20,7 +20,7 @@ import { insertValidatorIdentities, toValidatorAnchors, type ValidatorInsert } f
 //
 export type ManifestInsert = typeof manifest.$inferInsert;
 
-export interface AppendManifestsResult {
+export interface ReconcileManifestsResult {
     readonly accepted: readonly ManifestInsert[];
     readonly conflicted: readonly ManifestInsert[];
 }
@@ -59,7 +59,7 @@ export function toManifestValidatorAnchors(ms: readonly ManifestObservation[]): 
 // Write workflows and state transitions
 //
 /**
- * Append manifest changelog rows. Conflicting evidence for a persisted `(master_key, seq)` must not
+ * Reconcile manifest changelog rows. Conflicting evidence for a persisted `(master_key, seq)` must not
  * fail the batch: the writer retries a failed group forever, so one bad row would wedge manifest
  * persistence. In-batch candidates are folded first (a multi-row `ON CONFLICT DO UPDATE` with
  * duplicate arbiter keys is a PostgreSQL cardinality violation), then each folded candidate is merged
@@ -74,12 +74,59 @@ export function toManifestValidatorAnchors(ms: readonly ManifestObservation[]): 
  * candidate is classified against the durable winner, so accepted and conflicted are input-order
  * independent.
  */
-export async function appendManifests(db: Db, rows: ManifestInsert[]): Promise<AppendManifestsResult> {
+export async function reconcileManifests(db: Db, rows: ManifestInsert[]): Promise<ReconcileManifestsResult> {
     if (rows.length === 0) return { accepted: [], conflicted: [] };
     return db.transaction((tx) => applyManifests(tx, rows));
 }
 
-async function applyManifests(db: Db, rows: ManifestInsert[]): Promise<AppendManifestsResult> {
+/**
+ * Apply one batch of stream manifests: anchor validator identities, then reconcile the manifest
+ * changelog rows. Replay stays idempotent on the `(master_key, seq)` primary key, and revocation
+ * manifests store `signing_key = null` with `revoked = true`.
+ */
+export async function recordManifestObservations(db: Db, observations: readonly ManifestObservation[]): Promise<void> {
+    if (observations.length === 0) return;
+    await db.transaction(async (tx) => {
+        await insertValidatorIdentities(tx, toManifestValidatorAnchors(observations));
+        await reconcileManifests(tx, observations.map(toManifestRow));
+    });
+}
+
+// Public reads
+//
+/**
+ * Load the latest signature-verified manifest row per master for app cache warm-up, including
+ * revoked or signing-key-less rows. Those still carry a seq fence: dropping them would let a
+ * replayed older manifest re-poison attribution for a revoked master after a restart. This is a
+ * public snapshot read that seeds a boot-time cache and decides no writes.
+ */
+export async function loadSigningKeyResolverSnapshot(db: Db): Promise<SigningKeyResolverSnapshotRow[]> {
+    const latestByMaster = await db
+        .selectDistinctOn([manifest.masterKey], {
+            masterKey: manifest.masterKey,
+            signingKey: manifest.signingKey,
+            seq: manifest.seq,
+            domain: manifest.domain,
+            revoked: manifest.revoked,
+            manifestHex: manifest.manifestHex,
+        })
+        .from(manifest)
+        .where(isNotNull(manifest.manifestHex))
+        .orderBy(manifest.masterKey, desc(manifest.seq));
+
+    return latestByMaster.map((row) => ({
+        masterKey: row.masterKey,
+        signingKey: row.signingKey,
+        seq: row.seq,
+        domain: row.domain,
+        revoked: row.revoked,
+        manifestHex: row.manifestHex,
+    }));
+}
+
+// Private DB helpers
+//
+async function applyManifests(db: Db, rows: ManifestInsert[]): Promise<ReconcileManifestsResult> {
     const folded = foldManifestRows(rows);
     await lockManifestRows(db, folded);
 
@@ -158,60 +205,20 @@ async function applyManifests(db: Db, rows: ManifestInsert[]): Promise<AppendMan
     return { accepted, conflicted };
 }
 
-/**
- * Apply one batch of stream manifests: anchor validator identities, then append the manifest
- * changelog rows. Replay stays idempotent on the `(master_key, seq)` primary key, and revocation
- * manifests store `signing_key = null` with `revoked = true`.
- */
-export async function recordManifestObservations(db: Db, observations: readonly ManifestObservation[]): Promise<void> {
-    if (observations.length === 0) return;
-    await db.transaction(async (tx) => {
-        await insertValidatorIdentities(tx, toManifestValidatorAnchors(observations));
-        await appendManifests(tx, observations.map(toManifestRow));
-    });
-}
-
-// Public reads
-//
-/**
- * Load the latest signature-verified manifest row per master for app cache warm-up, including
- * revoked or signing-key-less rows. Those still carry a seq fence: dropping them would let a
- * replayed older manifest re-poison attribution for a revoked master after a restart. This is a
- * public snapshot read that seeds a boot-time cache and decides no writes.
- */
-export async function loadSigningKeyResolverSnapshot(db: Db): Promise<SigningKeyResolverSnapshotRow[]> {
-    const latestByMaster = await db
-        .selectDistinctOn([manifest.masterKey], {
-            masterKey: manifest.masterKey,
-            signingKey: manifest.signingKey,
-            seq: manifest.seq,
-            domain: manifest.domain,
-            revoked: manifest.revoked,
-            manifestHex: manifest.manifestHex,
-        })
-        .from(manifest)
-        .where(isNotNull(manifest.manifestHex))
-        .orderBy(manifest.masterKey, desc(manifest.seq));
-
-    return latestByMaster.map((row) => ({
-        masterKey: row.masterKey,
-        signingKey: row.signingKey,
-        seq: row.seq,
-        domain: row.domain,
-        revoked: row.revoked,
-        manifestHex: row.manifestHex,
-    }));
-}
-
-// Private DB helpers
-//
 async function lockManifestRows(db: Db, rows: readonly ManifestInsert[]): Promise<void> {
+    if (rows.length === 0) return;
     const ordered = [...rows].sort((left, right) =>
         manifestRowKey(left.masterKey, left.seq).localeCompare(manifestRowKey(right.masterKey, right.seq)),
     );
-    for (const row of ordered) {
-        await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${row.masterKey}, ${row.seq}))`);
-    }
+    const lockRows = sql.join(
+        ordered.map((row, order) => sql`(${row.masterKey}::text, ${row.seq}::bigint, ${order}::integer)`),
+        sql`, `,
+    );
+    await db.execute(sql`
+        select pg_advisory_xact_lock(hashtextextended(lock_row.master_key, lock_row.seq))
+        from (values ${lockRows}) as lock_row(master_key, seq, lock_order)
+        order by lock_row.lock_order
+    `);
 }
 
 async function loadManifestRows(db: Db, candidates: readonly ManifestInsert[]): Promise<ManifestInsert[]> {

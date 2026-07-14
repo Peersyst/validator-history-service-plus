@@ -10,7 +10,7 @@ import {
     closeNodeConnectionSession,
     closeOpenNodeConnectionSessions,
     openNodeConnectionSession,
-} from '../repositories/nodes.ts';
+} from '../repositories/node-connection-sessions.ts';
 import {
     runOpenConnectionSessionWorkflow,
     type OpenConnectionSessionOutcome,

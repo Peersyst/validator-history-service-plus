@@ -21,7 +21,7 @@ const COMPRESSED_FLAG = 0x80;
  */
 const RESERVED_HEADER_BITS = 0xfc;
 
-/** A malformed or unsupported (e.g. compressed) probe frame. Thrown from {@link decodeFrame}. */
+/** A malformed or unsupported (e.g. compressed) probe frame. Thrown from {@link parseFrameHeader}. */
 export class ProbeFrameError extends Error {
     constructor(message: string) {
         super(message);
@@ -48,12 +48,6 @@ function encodePingLikeFrame(pingType: 0 | 1, seq: number): Buffer {
     return Buffer.concat([header, payload]);
 }
 
-/** One decoded frame from the front of a read buffer. `need-more` means the frame is not fully buffered. */
-export type DecodedFrame =
-    | { readonly kind: 'ping'; readonly pingType: 0 | 1; readonly seq: number | null }
-    | { readonly kind: 'other'; readonly messageType: number }
-    | { readonly kind: 'need-more' };
-
 /**
  * Parse a 6-byte uncompressed frame header (`buf` must hold at least {@link HEADER_BYTES}) into its
  * payload length and message type. Throws {@link ProbeFrameError} on a compressed frame (high bit of
@@ -76,31 +70,6 @@ export function parseFrameHeader(buf: Buffer): { readonly payloadLength: number;
     const payloadLength = buf.readUInt32BE(0);
     const messageType = buf.readUInt16BE(4);
     return { payloadLength, messageType };
-}
-
-/**
- * Decode one frame from the front of `buf`. Returns `bytesConsumed` on `ping`/`other` so the caller can
- * advance its read buffer; `need-more` when the header or payload is not fully buffered yet. Throws
- * {@link ProbeFrameError} via {@link parseFrameHeader} on a compressed or reserved-bit header. `TMPing`
- * is decoded by scanning protobuf fields by tag, tolerating and skipping unknown fields. This buffers a
- * whole frame before yielding; the post-upgrade probe stream is drained incrementally by the streaming
- * frame reader instead, so this stays a pure single-frame codec for tests and one-shot decoding.
- */
-export function decodeFrame(buf: Buffer): DecodedFrame & { readonly bytesConsumed?: number } {
-    if (buf.length < HEADER_BYTES) {
-        return { kind: 'need-more' };
-    }
-    const { payloadLength, messageType } = parseFrameHeader(buf);
-    const frameLength = HEADER_BYTES + payloadLength;
-    if (buf.length < frameLength) {
-        return { kind: 'need-more' };
-    }
-    const payload = buf.subarray(HEADER_BYTES, frameLength);
-    if (messageType !== MT_PING) {
-        return { kind: 'other', messageType, bytesConsumed: frameLength };
-    }
-    const ping = decodeTMPing(payload);
-    return { kind: 'ping', pingType: ping.pingType, seq: ping.seq, bytesConsumed: frameLength };
 }
 
 /** Read `TMPing.type` (field 1) and `TMPing.seq` (field 2), skipping unknown fields (forward-compatible). */

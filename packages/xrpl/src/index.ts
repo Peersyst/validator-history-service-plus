@@ -14,7 +14,6 @@ export type {
     StreamEndpointAdvertisement,
     StreamEndpointCandidate,
 } from './crawl/types.ts';
-export type { NodePeerListingSnapshot } from '@vhs-plus/domain';
 export { rippleTimeToDate } from './time.ts';
 export { decodeValidatorManifest } from './manifest.ts';
 export { fetchManifestRpc, ManifestRpcError } from './manifest-rpc.ts';
@@ -32,8 +31,7 @@ export {
     type ValidatedLedgerCloseRpcArgs,
     type ValidatedLedgerCloseRpcReason,
 } from './rpc/validated-ledger-close.ts';
-export { collectPublicRpcResponses } from './rpc/rpc.ts';
-export type { PublicRpcEndpointFetch, PublicRpcResponseAttempt, PublicRpcResponseCollection } from './rpc/rpc.ts';
+export type { PublicRpcEndpointFetch } from './rpc/rpc.ts';
 export { fetchAndParseValidatorList } from './validator-list.ts';
 export type { ParsedUnlSnapshot, ValidatorListPublisherConfig } from './validator-list.ts';
 export type {
@@ -50,14 +48,16 @@ export { normalizeStreamManifest } from './streams/manifest.ts';
 export { advertisedStreamUrls, candidateStreamUrls } from './streams/endpoints.ts';
 export type { StreamEndpointDefaults } from './streams/endpoints.ts';
 export { createXrplStreamClient, StreamSubscribeError } from './streams/client.ts';
-export type { ConnectedXrplStream, XrplStreamClient } from './streams/client.ts';
+export type { ConnectedXrplStream, XrplStreamClient, XrplStreamConnectOutcome } from './streams/client.ts';
 export { StreamIdentityError } from './streams/server-info.ts';
+export type { StreamIdentityFailureReason } from './streams/server-info.ts';
 export { createXrplPeerProbeClient, ProbeConnectError, ProbeHandshakeError } from './probe/client.ts';
 export type {
     ConnectedPeerProbe,
     XrplPeerProbeClient,
     XrplPeerProbeClientOptions,
     XrplPeerProbeConnectArgs,
+    XrplPeerProbeConnectOutcome,
 } from './probe/client.ts';
 export { generateProbeKeypair } from './probe/keypair.ts';
 export type { HandshakeKeypair } from './probe/handshake.ts';

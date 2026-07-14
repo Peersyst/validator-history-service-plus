@@ -1,4 +1,8 @@
-import type { ValidatorMasterPublicKey, ValidatorSigningPublicKey, VerifiedManifestObservation } from '@vhs-plus/domain';
+import type {
+    ValidatorMasterPublicKey,
+    ValidatorSigningPublicKey,
+    VerifiedManifestObservation,
+} from '@vhs-plus/domain';
 
 /**
  * The streams worker's narrow view of the validator-identity subsystem: the seams the fact converter

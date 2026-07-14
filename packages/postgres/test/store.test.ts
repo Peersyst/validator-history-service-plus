@@ -447,9 +447,9 @@ describeDb('observer store', () => {
     });
 
     it('unl store records a snapshot and treats a same-sequence replay as a no-op', async () => {
-        const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
+        const first = await store.publisherUnl.recordPublisherUnlSnapshot(unlSnapshot());
         expect(Result.isOk(first)).toBe(true);
-        const replay = await store.unl.recordPublisherUnlSnapshot(
+        const replay = await store.publisherUnl.recordPublisherUnlSnapshot(
             unlSnapshot({ sourceUri: 'https://mirror.test/unl' }),
         );
         expect(Result.isOk(replay)).toBe(true);
@@ -468,7 +468,7 @@ describeDb('observer store', () => {
             revoked: false as const,
             manifestHex: 'VERIFIED-MANIFEST',
         };
-        const recorded = await store.unl.recordPublisherUnlSnapshot(
+        const recorded = await store.publisherUnl.recordPublisherUnlSnapshot(
             unlSnapshot({
                 acceptedAt,
                 entries: [{ validatorMasterKey: masterKey, manifest: embeddedManifest }],
@@ -482,7 +482,7 @@ describeDb('observer store', () => {
     });
 
     it('unl store maps a divergent same-sequence snapshot to a tagged UnlSequenceConflict result', async () => {
-        const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
+        const first = await store.publisherUnl.recordPublisherUnlSnapshot(unlSnapshot());
         if (Result.isError(first)) {
             throw first.error;
         }
@@ -490,7 +490,7 @@ describeDb('observer store', () => {
         // Same publisher and list sequence, identical manifest, but a divergent signed blob: the store
         // facade must surface this as the tagged UnlSequenceConflict (not a generic PostgresOperationFailed),
         // which the observer maps to the unl_sequence_conflict collector event.
-        const conflict = await store.unl.recordPublisherUnlSnapshot(
+        const conflict = await store.publisherUnl.recordPublisherUnlSnapshot(
             unlSnapshot({ blobSha256: 'B'.repeat(64), signature: 'DIVERGENT' }),
         );
         expect(Result.isError(conflict)).toBe(true);
@@ -505,12 +505,14 @@ describeDb('observer store', () => {
     });
 
     it('unl store maps blob reuse under another sequence to a tagged UnlSequenceConflict result', async () => {
-        const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
+        const first = await store.publisherUnl.recordPublisherUnlSnapshot(unlSnapshot());
         if (Result.isError(first)) {
             throw first.error;
         }
 
-        const conflict = await store.unl.recordPublisherUnlSnapshot(unlSnapshot({ listSequence: unlListSeq(2) }));
+        const conflict = await store.publisherUnl.recordPublisherUnlSnapshot(
+            unlSnapshot({ listSequence: unlListSeq(2) }),
+        );
 
         expect(Result.isError(conflict)).toBe(true);
         if (!Result.isError(conflict)) {
@@ -521,7 +523,7 @@ describeDb('observer store', () => {
     });
 
     it('unl store maps divergent same-sequence publisher manifest evidence to a tagged PublisherManifestConflict result', async () => {
-        const first = await store.unl.recordPublisherUnlSnapshot(unlSnapshot());
+        const first = await store.publisherUnl.recordPublisherUnlSnapshot(unlSnapshot());
         if (Result.isError(first)) {
             throw first.error;
         }
@@ -531,7 +533,7 @@ describeDb('observer store', () => {
         // PublisherManifestConflict (not a generic PostgresOperationFailed), which the observer maps to
         // the publisher_manifest_conflict collector event.
         const base = unlSnapshot();
-        const conflict = await store.unl.recordPublisherUnlSnapshot(
+        const conflict = await store.publisherUnl.recordPublisherUnlSnapshot(
             unlSnapshot({ publisherManifest: { ...base.publisherManifest, manifestHex: 'DIVERGENT' } }),
         );
         expect(Result.isError(conflict)).toBe(true);
@@ -546,7 +548,7 @@ describeDb('observer store', () => {
     });
 
     it('unl store records a NegativeUNL snapshot through the facade', async () => {
-        const recorded = await store.unl.recordNegativeUnlSnapshot(negativeUnlSnapshot());
+        const recorded = await store.negativeUnl.recordNegativeUnlSnapshot(negativeUnlSnapshot());
 
         expect(Result.isOk(recorded)).toBe(true);
         expect(await h.db.select().from(validator)).toHaveLength(1);
@@ -559,7 +561,7 @@ describeDb('observer store', () => {
         const broken = createPostgresStore(h.connectionString);
         await broken.close();
 
-        const recorded = await broken.unl.recordNegativeUnlSnapshot(negativeUnlSnapshot());
+        const recorded = await broken.negativeUnl.recordNegativeUnlSnapshot(negativeUnlSnapshot());
 
         expect(Result.isError(recorded)).toBe(true);
         if (!Result.isError(recorded)) {
@@ -624,7 +626,7 @@ describeDb('observer store', () => {
         await store.crawl.recordNodeObservations(
             [
                 {
-                    publicKey: key,
+                    nodePublicKey: key,
                     observedAt: new Date('2026-03-01T00:00:01.000Z'),
                     direct: true,
                     version: '2.0.0',
@@ -640,7 +642,7 @@ describeDb('observer store', () => {
         await store.crawl.recordNodeObservations(
             [
                 {
-                    publicKey: key,
+                    nodePublicKey: key,
                     observedAt: new Date('2026-03-01T00:00:02.000Z'),
                     direct: true,
                     version: '2.0.0',
@@ -664,7 +666,7 @@ describeDb('observer store', () => {
         await store.crawl.recordNodeObservations(
             [
                 {
-                    publicKey: key,
+                    nodePublicKey: key,
                     observedAt: new Date('2026-03-01T00:00:01.000Z'),
                     direct: true,
                     version: '2.0.0',
@@ -707,7 +709,7 @@ describeDb('observer store', () => {
         const recorded = await broken.crawl.recordNodeObservations(
             [
                 {
-                    publicKey: nodeKeyBytes(9),
+                    nodePublicKey: nodeKeyBytes(9),
                     observedAt: new Date('2026-03-01T00:00:01.000Z'),
                     direct: true,
                     version: '2.0.0',
@@ -731,7 +733,7 @@ describeDb('observer store', () => {
     it('crawl store preserves a divergent endpoint-change key as a tagged conflict and rolls back', async () => {
         const key = nodeKeyBytes(30);
         const obs = (over: { observedAt: Date }) => ({
-            publicKey: key,
+            nodePublicKey: key,
             direct: true as const,
             version: '2.0.0',
             serverState: 'full',

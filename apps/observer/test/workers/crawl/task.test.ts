@@ -425,7 +425,7 @@ describe('createCrawlTask', () => {
 
         // First crawl: P is a lone first sighting, so neither persistence nor the registry sees it.
         expect(r.peerListings[0]).toEqual([{ sourceNodePublicKey: 'S', listedNodePublicKeys: [], observedAt: now() }]);
-        expect(r.observations[0]).toMatchObject([{ publicKey: 'S', direct: true }]);
+        expect(r.observations[0]).toMatchObject([{ nodePublicKey: 'S', direct: true }]);
         expect(snapshots[0]).toEqual([]);
         // Second crawl: the recurring sighting admits P everywhere.
         expect(r.peerListings[1]).toEqual([
@@ -434,15 +434,13 @@ describe('createCrawlTask', () => {
         expect(snapshots[1]).toEqual([{ nodePublicKey: 'P', ip: '45.55.10.7', source: 'listed' }]);
     });
 
-    it('never persists the observer\'s own probe key from a peer listing', async () => {
+    it("never persists the observer's own probe key from a peer listing", async () => {
         const r = recorder();
         const withOwnKeyGraph: CrawlFetcher = async (host) => {
             const graph: Record<string, RawCrawl> = {
                 seed: {
                     thisNode: server('S'),
-                    peers: [
-                        { publicKey: 'OWN', ip: null, port: null, completeLedgers: null, version: null },
-                    ],
+                    peers: [{ publicKey: 'OWN', ip: null, port: null, completeLedgers: null, version: null }],
                 },
             };
             const node = graph[host];

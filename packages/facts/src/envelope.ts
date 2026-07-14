@@ -7,7 +7,7 @@ import type {
     ValidationObservation,
     ValidatorStatusObservation,
 } from '@vhs-plus/domain';
-import type { CollectorEvent } from './collector-events.ts';
+import type { CollectorEvent } from './collector-event.ts';
 
 /**
  * A fact is one irreducible observation the observer sends to persistence, such as one observed
@@ -41,7 +41,7 @@ export type FactTable = keyof FactPayloadByTable;
  * The one retention shape of each fact table. The table decides the shape, so facts do not carry a
  * shape field a caller could get wrong.
  */
-export const shapeByTable = {
+export const shapeByTable = Object.freeze({
     ledger_branch: 'changelog',
     validation: 'sample',
     manifest: 'changelog',
@@ -50,7 +50,7 @@ export const shapeByTable = {
     node_probe: 'sample',
     observer_status: 'sample',
     collector_event: 'sample',
-} as const satisfies Readonly<Record<FactTable, FactShape>>;
+} as const satisfies Readonly<Record<FactTable, FactShape>>);
 
 type FactEnvelope<Table extends FactTable, Payload> = {
     readonly table: Table;

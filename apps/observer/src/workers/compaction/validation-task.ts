@@ -3,10 +3,10 @@ import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import type { LedgerBackfillService } from '../ledger-backfill/service.ts';
 import { logMaintenanceOutcome } from '../maintenance-log.ts';
 
-/** Tagged compaction-store failure surfaced by the compaction worker. */
-export type CompactionStoreError = Error & { readonly _tag: string };
+/** Tagged validation-compaction store failure surfaced by the worker. */
+export type ValidationCompactionStoreError = Error & { readonly _tag: string };
 
-interface CompactionCounters {
+interface ValidationCompactionCounters {
     readonly hoursRecomputed: number;
     readonly daysRecomputed: number;
     readonly partitionsDropped: number;
@@ -15,71 +15,45 @@ interface CompactionCounters {
 }
 
 /** The validation-compaction outcome this worker handles. Mirrors the Postgres summary structurally. */
-export type CompactionSummary =
-    | (CompactionCounters & { readonly kind: 'complete' })
-    | (CompactionCounters & { readonly kind: 'unl_coverage_required' })
-    | (CompactionCounters & {
+export type ValidationCompactionSummary =
+    | (ValidationCompactionCounters & { readonly kind: 'complete' })
+    | (ValidationCompactionCounters & { readonly kind: 'unl_coverage_required' })
+    | (ValidationCompactionCounters & {
           readonly kind: 'ledger_backfill_required';
           readonly missingLedgerIndexCount: number;
           readonly missingLedgerIndexes: readonly LedgerIndex[];
       });
 
-/** The probe-compaction counters this worker logs. Mirrors the Postgres summary structurally. */
-export interface ProbeCompactionSummary {
-    readonly hoursRolled: number;
-    readonly daysRolled: number;
-    readonly partitionsDropped: number;
-    readonly partitionsSkippedOnLock: number;
-}
-
-/**
- * The narrow compaction surface this worker drives: partition drops and rollup aggregation. It mirrors
- * the Postgres compaction facade structurally, so `store.compaction` satisfies it without the worker
- * depending on the concrete store. Row-level retention is a separate concern; see workers/retention.
- */
-export interface CompactionStore {
+/** The narrow validation-compaction surface this worker drives. */
+export interface ValidationCompactionStore {
     runValidationCompaction(opts: {
         readonly hotWindowLedgers: number;
         readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
-    }): Promise<Result<CompactionSummary, CompactionStoreError>>;
-    runProbeCompaction(opts: {
-        readonly hotWindowMs: number;
-    }): Promise<Result<ProbeCompactionSummary, CompactionStoreError>>;
+    }): Promise<Result<ValidationCompactionSummary, ValidationCompactionStoreError>>;
 }
 
-export interface CompactionTaskDeps {
-    readonly store: CompactionStore;
+/** Dependencies for the independently scheduled validation-compaction task. */
+export interface ValidationCompactionTaskDeps {
+    readonly store: ValidationCompactionStore;
     readonly ledgerBackfill: LedgerBackfillService;
     readonly intervalMs: number;
     readonly hotWindowLedgers: number;
     readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
-    readonly probeHotWindowMs: number;
 }
 
-export function createCompactionTask(deps: CompactionTaskDeps): ScheduledTask {
+/** Create the validation rollup and partition-compaction task. */
+export function createValidationCompactionTask(deps: ValidationCompactionTaskDeps): ScheduledTask {
     return {
-        name: 'compaction',
+        name: 'validation-compaction',
         intervalMs: deps.intervalMs,
         // A restart or downtime leaves an aggregation and partition-drop backlog; the first tick clears it
         // immediately. The underlying work is idempotent, so running it on start is safe.
         runOnStart: true,
-        run: (ctx) => runCompaction(deps, ctx),
+        run: (ctx) => runValidationCompaction(deps, ctx),
     };
 }
 
-async function runCompaction(deps: CompactionTaskDeps, ctx: TaskContext): Promise<void> {
-    // The two steps are independent: each catches and logs its own failure and never blocks the next, so
-    // a validation-compaction failure cannot starve probe compaction. The next tick retries.
-    await runValidationCompaction(deps, ctx);
-    // A shutdown between the steps skips the rest so the scheduler stops promptly. Every step is
-    // idempotent and the runOnStart tick clears any backlog on next boot, so skipping is safe.
-    if (ctx.signal.aborted) {
-        return;
-    }
-    await runProbeCompaction(deps, ctx);
-}
-
-async function runValidationCompaction(deps: CompactionTaskDeps, ctx: TaskContext): Promise<void> {
+async function runValidationCompaction(deps: ValidationCompactionTaskDeps, ctx: TaskContext): Promise<void> {
     const result = await deps.store.runValidationCompaction({
         hotWindowLedgers: deps.hotWindowLedgers,
         configuredPublisherMasterKeys: deps.configuredPublisherMasterKeys,
@@ -145,7 +119,7 @@ async function runValidationCompaction(deps: CompactionTaskDeps, ctx: TaskContex
     logValidationCompactionSummary(retry.value, ctx);
 }
 
-function logValidationCompactionSummary(summary: CompactionSummary, ctx: TaskContext): void {
+function logValidationCompactionSummary(summary: ValidationCompactionSummary, ctx: TaskContext): void {
     if (summary.kind === 'ledger_backfill_required') {
         ctx.logger.warn(
             {
@@ -188,34 +162,6 @@ function logValidationCompactionSummary(summary: CompactionSummary, ctx: TaskCon
         ctx.logger.warn(
             { module: 'compaction', data: { kind: summary.kind } },
             'validation compaction requires UNL coverage',
-        );
-    }
-}
-
-async function runProbeCompaction(deps: CompactionTaskDeps, ctx: TaskContext): Promise<void> {
-    const result = await deps.store.runProbeCompaction({ hotWindowMs: deps.probeHotWindowMs });
-    if (Result.isError(result)) {
-        ctx.logger.error(
-            { module: 'compaction', err: result.error, data: { step: 'probe-compaction' } },
-            'probe compaction failed',
-        );
-        return;
-    }
-    const summary = result.value;
-    const active = summary.hoursRolled > 0 || summary.daysRolled > 0 || summary.partitionsDropped > 0;
-    const fields = {
-        module: 'compaction',
-        data: {
-            hoursRolled: summary.hoursRolled,
-            daysRolled: summary.daysRolled,
-            partitionsDropped: summary.partitionsDropped,
-        },
-    };
-    logMaintenanceOutcome(ctx.logger, active, fields, 'probe compaction complete');
-    if (summary.partitionsSkippedOnLock > 0) {
-        ctx.logger.warn(
-            { module: 'compaction', data: { partitionsSkippedOnLock: summary.partitionsSkippedOnLock } },
-            'probe compaction skipped partitions held by a reader lock',
         );
     }
 }

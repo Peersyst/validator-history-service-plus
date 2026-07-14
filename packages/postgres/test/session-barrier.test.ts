@@ -1,7 +1,7 @@
-import { describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { parseNodeConnectionSessionId, Result, type NodeConnectionSessionClose } from '@vhs-plus/domain';
 import { runOpenConnectionSessionWorkflow, SessionOpenBarrier } from '../src/store/session-barrier.ts';
-import type { OpenedNodeConnectionSession } from '../src/repositories/nodes.ts';
+import type { OpenedNodeConnectionSession } from '../src/repositories/node-connection-sessions.ts';
 
 // Pure barrier + workflow tests: no Postgres, no Docker. They prove the ownership boundary between a
 // late session-open workflow and pool shutdown, which is otherwise racy to reproduce against a real
@@ -39,6 +39,11 @@ const abortedSignal = (): AbortSignal => {
 };
 
 const fixedNow = (): Date => new Date('2026-07-13T00:00:00.000Z');
+
+afterEach(() => {
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+});
 
 describe('SessionOpenBarrier', () => {
     it('drains only after every in-flight workflow releases, then seals', async () => {
@@ -130,9 +135,7 @@ describe('runOpenConnectionSessionWorkflow', () => {
         });
 
         expect(outcome.closedOnAbort).toBe(true);
-        expect(closes).toEqual([
-            { sessionId: sessionId(7), closedAt: fixedNow(), reason: 'close', closeCode: null },
-        ]);
+        expect(closes).toEqual([{ sessionId: sessionId(7), closedAt: fixedNow(), reason: 'close', closeCode: null }]);
     });
 
     it('closes the inserted row before pool shutdown is allowed to complete', async () => {
@@ -243,6 +246,81 @@ describe('runOpenConnectionSessionWorkflow', () => {
             drained = true;
         });
         expect(drained).toBe(true);
+    });
+
+    it('uses the default unrefed retry timer and retries when its delay completes', async () => {
+        jest.useFakeTimers();
+        const timeout = jest.spyOn(globalThis, 'setTimeout');
+        const barrier = new SessionOpenBarrier();
+        let attempts = 0;
+
+        const workflow = runOpenConnectionSessionWorkflow({
+            barrier,
+            signal: abortedSignal(),
+            now: fixedNow,
+            abortCloseReason: 'close',
+            open: () => Promise.resolve(openedSession(2)),
+            close: async () => {
+                attempts += 1;
+                if (attempts === 1) {
+                    throw new Error('transient close failure');
+                }
+            },
+            compensationRetry: { attempts: 2, delayMs: 1000 },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(attempts).toBe(1);
+        const retryTimer = timeout.mock.results.find((result) => result.type === 'return')?.value;
+        expect(retryTimer?.hasRef()).toBe(false);
+        expect(jest.getTimerCount()).toBe(1);
+
+        await jest.advanceTimersByTimeAsync(999);
+        expect(attempts).toBe(1);
+        await jest.advanceTimersByTimeAsync(1);
+
+        await expect(workflow).resolves.toEqual({
+            sessionId: sessionId(2),
+            supersededSessionId: null,
+            closedOnAbort: true,
+        });
+        expect(attempts).toBe(2);
+        expect(jest.getTimerCount()).toBe(0);
+        await barrier.drainAndSeal(undefined);
+    });
+
+    it('wakes the default retry delay when the barrier seals and removes the pending timer', async () => {
+        jest.useFakeTimers();
+        const barrier = new SessionOpenBarrier();
+        let attempts = 0;
+
+        const workflow = runOpenConnectionSessionWorkflow({
+            barrier,
+            signal: abortedSignal(),
+            now: fixedNow,
+            abortCloseReason: 'close',
+            open: () => Promise.resolve(openedSession(3)),
+            close: async () => {
+                attempts += 1;
+                throw new Error('transient close failure');
+            },
+            compensationRetry: { attempts: 3, delayMs: 1000 },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(attempts).toBe(1);
+        expect(jest.getTimerCount()).toBe(1);
+        await barrier.drainAndSeal(abortedSignal());
+
+        await expect(workflow).resolves.toEqual({
+            sessionId: sessionId(3),
+            supersededSessionId: null,
+            closedOnAbort: true,
+        });
+        expect(attempts).toBe(1);
+        expect(jest.getTimerCount()).toBe(0);
     });
 
     it('retries a transient compensating-close failure while the pool is open, then succeeds', async () => {

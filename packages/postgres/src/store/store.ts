@@ -6,14 +6,16 @@ import { createPostgresCrawlStore, type PostgresCrawlStore } from './crawl.ts';
 import { createPostgresGeoStore, type PostgresGeoStore } from './geo.ts';
 import { createPostgresIdentityStore, type PostgresIdentityStore } from './identity.ts';
 import { createPostgresLedgerBackfillStore, type PostgresLedgerBackfillStore } from './ledger-backfill.ts';
+import { createPostgresNegativeUnlStore, type PostgresNegativeUnlStore } from './negative-unl.ts';
 import { closePoolWithinShutdown } from './pool-close.ts';
 import { createPostgresProbeStore, type PostgresProbeStore } from './probe.ts';
+import { createPostgresPublisherUnlStore, type PostgresPublisherUnlStore } from './publisher-unl.ts';
 import { createPostgresRetentionStore, type PostgresRetentionStore } from './retention.ts';
 import { SessionOpenBarrier } from './session-barrier.ts';
 import { createPostgresStreamStore, type PostgresStreamStore } from './stream.ts';
-import { createPostgresUnlStore, type PostgresUnlStore } from './unl.ts';
 import { assertSupportedPostgresVersion, createDb, type CreateDbOptions } from '../db.ts';
 import { createPersistFactBatch } from '../fact-persistence.ts';
+import type { ProbeRollupRuntimeState } from '../repositories/probe-rollups.ts';
 
 /** Default raw `node_probe` hot window (1 hour) when the caller does not pass one. */
 const DEFAULT_PROBE_HOT_WINDOW_MS = 3_600_000;
@@ -35,7 +37,8 @@ export interface ObserverStore {
     readonly persistFactBatch: PersistFactBatch;
     readonly crawl: PostgresCrawlStore;
     readonly streams: PostgresStreamStore;
-    readonly unl: PostgresUnlStore;
+    readonly publisherUnl: PostgresPublisherUnlStore;
+    readonly negativeUnl: PostgresNegativeUnlStore;
     readonly amendments: PostgresAmendmentStore;
     readonly identity: PostgresIdentityStore;
     readonly ledgerBackfill: PostgresLedgerBackfillStore;
@@ -58,6 +61,12 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
     const { db, close: closePool } = createDb(connectionString, opts);
     const now = opts.now ?? (() => new Date());
     const probeHotWindowMs = opts.probeHotWindowMs ?? DEFAULT_PROBE_HOT_WINDOW_MS;
+    const confirmedPartitions = new Set<string>();
+    const probeRollups: ProbeRollupRuntimeState = {
+        dirtyHourVersions: new Map<number, number>(),
+        lastAggregateUpperMs: null,
+        lastCompleteDayUpperMs: null,
+    };
     // One barrier shared by the stream store and this close: it counts in-flight session-open workflows
     // so the pool cannot end while one can still create a row or needs its compensating close.
     const sessionBarrier = new SessionOpenBarrier();
@@ -69,16 +78,22 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
             const [row] = result.rows as unknown as ReadonlyArray<{ readonly server_version_num?: unknown }>;
             assertSupportedPostgresVersion(row?.server_version_num);
         },
-        persistFactBatch: createPersistFactBatch(db, { now, probeHotWindowMs }),
+        persistFactBatch: createPersistFactBatch(db, {
+            now,
+            probeHotWindowMs,
+            confirmedPartitions,
+            dirtyProbeRollupHourVersions: probeRollups.dirtyHourVersions,
+        }),
         crawl: createPostgresCrawlStore(db),
         streams: createPostgresStreamStore(db, { barrier: sessionBarrier, now }),
-        unl: createPostgresUnlStore(db),
+        publisherUnl: createPostgresPublisherUnlStore(db),
+        negativeUnl: createPostgresNegativeUnlStore(db),
         amendments: createPostgresAmendmentStore(db),
         identity: createPostgresIdentityStore(db),
         ledgerBackfill: createPostgresLedgerBackfillStore(db),
         geo: createPostgresGeoStore(db),
         probe: createPostgresProbeStore(db),
-        compaction: createPostgresCompactionStore(db, now),
+        compaction: createPostgresCompactionStore(db, now, { confirmedPartitions, probeRollups }),
         retention: createPostgresRetentionStore(db),
         async close(closeOpts) {
             // Drain late session-open workflows (bounded by the shutdown deadline) before ending the pool.

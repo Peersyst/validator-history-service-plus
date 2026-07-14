@@ -1,8 +1,9 @@
+import { MILLIS_PER_HOUR } from './rollup-geometry.ts';
+
 // Hourly partition geometry for node_probe (partitioned by observed_at, wall clock). Twin of
-// partitioning.ts, but time-based. The hour size is a fixed constant, not runtime config: partition
+// validation-partitioning.ts, but time-based. The hour size is a fixed constant, not runtime config: partition
 // bounds align to whole UTC hours, so changing it against a live database would produce bounds that
 // overlap existing partitions and break partition creation.
-const MILLIS_PER_HOUR = 3_600_000;
 
 /** Complete hourly partitions kept beyond the hot window before older ones are dropped (the 2x buffer). */
 export const PROBE_RAW_BUFFER_PARTITIONS = 2;
@@ -39,14 +40,21 @@ export function probePartitionDdl(hourStart: Date): string {
 }
 
 /**
- * The ONE source of the retained-raw boundary, shared by the late-row admission guard (recordNodeProbes)
- * and the compaction partition drop (runProbeCompaction) so the two can never drift apart: partitions
- * whose start is strictly older than this are droppable, and observations older than this are not
- * admitted. It is `floor_to_hour(now - hotWindowMs)` minus PROBE_RAW_BUFFER_PARTITIONS hours, so the two
- * buffer partitions between the hot edge and this boundary absorb any clock skew between the guard's and
- * the drop's `now` reads.
+ * Oldest probe hour still open to writes. Hours before this boundary are complete and may be rolled up,
+ * so normal persistence rejects observations targeting them. Flooring preserves the whole first observer
+ * hour, including a partial startup hour such as 10:29 through 11:00.
+ */
+export function probeWritableLowerBound(now: Date, hotWindowMs: number): Date {
+    return probePartitionStart(new Date(now.getTime() - hotWindowMs));
+}
+
+/**
+ * Oldest retained raw probe hour. The complete partitions between this boundary and the writable boundary
+ * are immutable rollup buffers: compaction may rebuild them, but normal persistence cannot add rows. Keeping
+ * this drop boundary behind the writable boundary prevents an in-flight writer from targeting a partition
+ * that can be dropped by a compaction run whose clock has crossed into the next hour.
  */
 export function retainedRawLowerBound(now: Date, hotWindowMs: number): Date {
-    const hotEdge = probePartitionStart(new Date(now.getTime() - hotWindowMs));
-    return new Date(hotEdge.getTime() - PROBE_RAW_BUFFER_PARTITIONS * MILLIS_PER_HOUR);
+    const writableLowerBound = probeWritableLowerBound(now, hotWindowMs);
+    return new Date(writableLowerBound.getTime() - PROBE_RAW_BUFFER_PARTITIONS * MILLIS_PER_HOUR);
 }

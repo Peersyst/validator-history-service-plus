@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { Result, type NodePublicKey } from '@vhs-plus/domain';
+import { parseLedgerIndex, Result, type LedgerIndex, type NodePublicKey } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, identityIngestionRejection } from '@vhs-plus/facts';
 import { parseStreamMessage, XrplValidationVerifyError, type XrplStreamMessage } from '@vhs-plus/xrpl';
 import type { ErrorLogFields, Logger } from '../../../src/runtime/logger.ts';
@@ -20,6 +20,14 @@ import type { ManifestCacheSink } from '../../../src/workers/identity/accepted-m
 // serverVersion default to an omitted (null) signed set and are overridden per test to model exactly what
 // the validator signed, independent of any envelope echo. Real crypto is exercised in packages/xrpl.
 const CAPTURED_SIGNING_TIME = 836253972;
+
+function index(value: number): LedgerIndex {
+    const parsed = parseLedgerIndex(value);
+    if (Result.isError(parsed)) {
+        throw parsed.error;
+    }
+    return parsed.value;
+}
 
 function acceptingVerifierWith(
     signed: { readonly amendments?: readonly string[] | null; readonly serverVersion?: string | null } = {},
@@ -194,9 +202,11 @@ const ADMITTING_MAX_LAG = 105308231;
 // Production-like defaults so unrelated conversion tests exercise a validation whose signing mapping was
 // already learned from a verified manifest. Identity cold-cache tests opt into nullSigningKeys explicitly.
 function makeConvertContext(overrides: ConvertOverrides = {}) {
+    const agreedLedgerIndex = 'agreedLedgerIndex' in overrides ? overrides.agreedLedgerIndex : ADMITTING_AGREED_INDEX;
     return {
         expectedNetworkId: overrides.expectedNetworkId ?? null,
-        agreedLedgerIndex: 'agreedLedgerIndex' in overrides ? overrides.agreedLedgerIndex : ADMITTING_AGREED_INDEX,
+        agreedLedgerIndex:
+            agreedLedgerIndex === null || agreedLedgerIndex === undefined ? null : index(agreedLedgerIndex),
         validationMaxLedgerLag: overrides.validationMaxLedgerLag ?? ADMITTING_MAX_LAG,
         signingKeys: overrides.signingKeys ?? capturedSigningKeys,
         manifestBackfill: overrides.manifestBackfill ?? decliningManifestBackfill,
@@ -360,8 +370,8 @@ describe('streamMessageToFacts', () => {
                 validationMaxLedgerLag: 256,
             },
         );
-        // Mirrors the stale drop: no fact and no warn, only a debug log. The supervisor gate is the
-        // admission owner; this pre-filter just keeps the far-future index off the deduper.
+        // Mirrors the stale drop: no fact and no warn, only a debug log. The converter owns this production
+        // admission decision. The supervisor gate remains defense in depth for partition safety.
         expect(farFuture.facts).toEqual([]);
         expect(farFuture.warns).toEqual([]);
     });
@@ -515,7 +525,8 @@ describe('streamMessageToFacts', () => {
         expect(preQuorum.facts[2]).toMatchObject({ table: 'validator_status', payload: { flagLedgerIndex: 256 } });
         expect(preQuorum.facts[3]).toMatchObject({ table: 'amendment_vote', payload: { flagLedgerIndex: 256 } });
 
-        // The gated validation left no dedup memory, so the identical copy persists once quorum forms.
+        // The first quorum-agreed call clears retained startup-phase dedup claims before checking this
+        // identical copy, so it persists once quorum forms.
         const postQuorum = convert(fullPreFlag, deduper, {
             agreedLedgerIndex: 105308231,
             signingKeys: nullSigningKeys,

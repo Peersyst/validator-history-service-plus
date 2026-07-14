@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { distinctCount, isLockTimeoutError } from './compaction-helpers.ts';
-import { DAY_BUCKET_SECONDS, HOUR_BUCKET_SECONDS, MILLIS_PER_HOUR, loadPartitionLayout } from './partitions.ts';
+import { DAY_BUCKET_SECONDS, HOUR_BUCKET_SECONDS, loadPartitionLayout } from './partitions.ts';
 import { probePartitionStart, retainedRawLowerBound } from '../probe-partitioning.ts';
 import { probeResultRollupColumnByResult, probeResults } from '../schema/nodes.ts';
 
@@ -10,9 +10,9 @@ import { probeResultRollupColumnByResult, probeResults } from '../schema/nodes.t
 /** Outcome of one probe-compaction run, shaped for a single structured log line. */
 export interface ProbeCompactionSummary {
     /** Distinct hours whose per-node rollup rows were recomputed this run. */
-    readonly hoursRolled: number;
+    readonly hoursRecomputed: number;
     /** Distinct UTC days whose rollup rows were recomputed this run. */
-    readonly daysRolled: number;
+    readonly daysRecomputed: number;
     /** Complete raw partitions dropped this run. */
     readonly partitionsDropped: number;
     /** Complete raw partitions left in place because DROP could not take its lock in time. */
@@ -23,6 +23,21 @@ interface ProbePartition {
     readonly name: string;
     readonly start: Date;
 }
+
+/** Process-local probe rollup progress and dirtied raw hours, owned by one Postgres store. */
+export interface ProbeRollupRuntimeState {
+    readonly dirtyHourVersions: Map<number, number>;
+    lastAggregateUpperMs: number | null;
+    lastCompleteDayUpperMs: number | null;
+}
+
+interface ProbeRollupSelection {
+    readonly hours: readonly Date[];
+    readonly days: readonly Date[];
+    readonly dirtyVersions: ReadonlyMap<number, number>;
+}
+
+const MILLIS_PER_DAY = DAY_BUCKET_SECONDS * 1000;
 
 // Result-count classification, derived once from the exhaustive ProbeResult -> rollup-column mapping so a
 // new probe result cannot be stored in raw node_probe rows yet omitted from any stage of the
@@ -85,45 +100,64 @@ const rttHistogramConflictAssignments = sql.raw(
  * node_probe partitions on wall-clock `observed_at`, so hours date themselves (no ledger coverage
  * anchoring needed).
  *
- * Aggregate covers hours fully beyond the hot window (`hour_end <= now - hotWindowMs`); every write is a
- * full recompute-and-replace upsert, so a crash between the upsert and a DROP lets the re-run recompute
- * from raw and overwrite (never `onConflictDoNothing` loss). Raw retention keeps
- * PROBE_RAW_BUFFER_PARTITIONS complete partitions beyond the hot window before dropping older ones, and
- * the drop boundary is `retainedRawLowerBound(now, hotWindowMs)` (the same function the admission guard
- * reads), so the guard can never admit a row the drop already removed.
+ * Aggregate covers hours fully beyond the hot window (`hour_end <= now - hotWindowMs`). The first run
+ * discovers actual raw partition starts, so an observer that starts at 10:29 still rolls the 10:00 hour
+ * instead of beginning at 11:00. Store-backed runs then rebuild only newly completed or dirtied hours;
+ * direct repository calls without runtime state retain the full recompute behavior. Every write is a full
+ * recompute-and-replace upsert, so a crash between the upsert and a DROP lets the re-run recompute from raw
+ * and overwrite (never `onConflictDoNothing` loss). Raw retention keeps PROBE_RAW_BUFFER_PARTITIONS complete,
+ * immutable partitions behind the writable frontier before dropping older ones. Normal persistence cannot
+ * target those buffer partitions, so the buffer separates in-flight writes from the drop boundary.
  */
 export async function runProbeCompaction(
     db: Db,
-    opts: { readonly hotWindowMs: number; readonly now: Date },
+    opts: {
+        readonly hotWindowMs: number;
+        readonly now: Date;
+        readonly confirmedPartitions?: Set<string> | undefined;
+        readonly runtimeState?: ProbeRollupRuntimeState | undefined;
+    },
 ): Promise<ProbeCompactionSummary> {
     const partitions = await loadProbePartitionLayout(db);
     if (partitions.length === 0) {
-        return { hoursRolled: 0, daysRolled: 0, partitionsDropped: 0, partitionsSkippedOnLock: 0 };
+        return { hoursRecomputed: 0, daysRecomputed: 0, partitionsDropped: 0, partitionsSkippedOnLock: 0 };
     }
 
     const aggregateCutoff = new Date(opts.now.getTime() - opts.hotWindowMs);
     // Exclusive upper hour: hours with start < this are complete AND fully beyond the hot window.
     const aggregateUpper = probePartitionStart(aggregateCutoff);
-    const oldestStart = partitions[0]!.start;
+    const completeDayUpper = new Date(Math.floor(aggregateCutoff.getTime() / MILLIS_PER_DAY) * MILLIS_PER_DAY);
+    const selection = selectProbeRollups(partitions, aggregateUpper, completeDayUpper, opts.runtimeState);
 
-    let hoursRolled = 0;
-    let daysRolled = 0;
-    if (oldestStart.getTime() < aggregateUpper.getTime()) {
+    let hoursRecomputed = 0;
+    let daysRecomputed = 0;
+    if (selection.hours.length > 0 || selection.days.length > 0) {
         const rolled = await db.transaction(async (tx) => {
-            const hours = await upsertProbeHourlyRollups(tx, { lowerBound: oldestStart, upperBound: aggregateUpper });
-            const days = await upsertProbeDailyRollups(tx, {
-                firstHour: oldestStart,
-                lastHour: new Date(aggregateUpper.getTime() - MILLIS_PER_HOUR),
-                aggregateCutoff,
-            });
+            const hours = selection.hours.length === 0 ? 0 : await upsertProbeHourlyRollups(tx, selection.hours);
+            const days = selection.days.length === 0 ? 0 : await upsertProbeDailyRollups(tx, selection.days);
             return { hours, days };
         });
-        hoursRolled = rolled.hours;
-        daysRolled = rolled.days;
+        hoursRecomputed = rolled.hours;
+        daysRecomputed = rolled.days;
     }
 
-    const drop = await dropExpiredProbePartitions(db, partitions, retainedRawLowerBound(opts.now, opts.hotWindowMs));
-    return { hoursRolled, daysRolled, ...drop };
+    const drop = await dropExpiredProbePartitions(
+        db,
+        partitions,
+        retainedRawLowerBound(opts.now, opts.hotWindowMs),
+        opts.confirmedPartitions,
+        opts.runtimeState?.dirtyHourVersions,
+    );
+    if (opts.runtimeState !== undefined) {
+        opts.runtimeState.lastAggregateUpperMs = aggregateUpper.getTime();
+        opts.runtimeState.lastCompleteDayUpperMs = completeDayUpper.getTime();
+        for (const [start, version] of selection.dirtyVersions) {
+            if (opts.runtimeState.dirtyHourVersions.get(start) === version) {
+                opts.runtimeState.dirtyHourVersions.delete(start);
+            }
+        }
+    }
+    return { hoursRecomputed, daysRecomputed, ...drop };
 }
 
 // Private DB helpers
@@ -137,32 +171,101 @@ async function loadProbePartitionLayout(db: Db): Promise<readonly ProbePartition
     return [...partitions].sort((a, b) => a.start.getTime() - b.start.getTime());
 }
 
-/** Replacement upsert of the per-node hourly rollup from raw rows in `[lowerBound, upperBound)`. */
-async function upsertProbeHourlyRollups(
-    db: Db,
-    args: { readonly lowerBound: Date; readonly upperBound: Date },
-): Promise<number> {
+function selectProbeRollups(
+    partitions: readonly ProbePartition[],
+    aggregateUpper: Date,
+    completeDayUpper: Date,
+    runtimeState: ProbeRollupRuntimeState | undefined,
+): ProbeRollupSelection {
+    const aggregateUpperMs = aggregateUpper.getTime();
+    const completeDayUpperMs = completeDayUpper.getTime();
+    if (runtimeState === undefined || runtimeState.lastAggregateUpperMs === null) {
+        const hours = partitions.flatMap((partition) =>
+            partition.start.getTime() < aggregateUpperMs ? [partition.start] : [],
+        );
+        const selectedStarts = new Set(hours.map((hour) => hour.getTime()));
+        const dirtyVersions = new Map<number, number>();
+        for (const [start, version] of runtimeState?.dirtyHourVersions ?? []) {
+            if (selectedStarts.has(start)) dirtyVersions.set(start, version);
+        }
+        return {
+            hours,
+            days: daysForHours(hours, completeDayUpperMs),
+            dirtyVersions,
+        };
+    }
+
+    const presentStarts = new Set(partitions.map((partition) => partition.start.getTime()));
+    const targetStarts = new Set<number>();
+    const dirtyVersions = new Map<number, number>();
+    if (aggregateUpperMs < runtimeState.lastAggregateUpperMs) {
+        for (const start of presentStarts) {
+            if (start < aggregateUpperMs) targetStarts.add(start);
+        }
+    } else {
+        for (const start of presentStarts) {
+            if (start >= runtimeState.lastAggregateUpperMs && start < aggregateUpperMs) targetStarts.add(start);
+        }
+    }
+    for (const [start, version] of runtimeState.dirtyHourVersions) {
+        if (start < aggregateUpperMs && presentStarts.has(start)) {
+            targetStarts.add(start);
+            dirtyVersions.set(start, version);
+        }
+    }
+    const hours = [...targetStarts].sort((a, b) => a - b).map((start) => new Date(start));
+    const dayStarts = new Set(daysForHours(hours, completeDayUpperMs).map((day) => day.getTime()));
+    if (runtimeState.lastCompleteDayUpperMs !== null && completeDayUpperMs >= runtimeState.lastCompleteDayUpperMs) {
+        for (let start = runtimeState.lastCompleteDayUpperMs; start < completeDayUpperMs; start += MILLIS_PER_DAY) {
+            dayStarts.add(start);
+        }
+    }
+    return {
+        hours,
+        days: [...dayStarts].sort((a, b) => a - b).map((start) => new Date(start)),
+        dirtyVersions,
+    };
+}
+
+function daysForHours(hours: readonly Date[], completeDayUpperMs: number): Date[] {
+    const starts = new Set<number>();
+    for (const hour of hours) {
+        const start = Math.floor(hour.getTime() / MILLIS_PER_DAY) * MILLIS_PER_DAY;
+        if (start < completeDayUpperMs) starts.add(start);
+    }
+    return [...starts].sort((a, b) => a - b).map((start) => new Date(start));
+}
+
+/** Replacement upsert of the per-node hourly rollup for the selected raw hours. */
+async function upsertProbeHourlyRollups(db: Db, hourStarts: readonly Date[]): Promise<number> {
+    const targetHours = sql.join(
+        hourStarts.map((hourStart) => sql`(${hourStart}::timestamptz)`),
+        sql`, `,
+    );
     const res = await db.execute(
-        sql`insert into node_probe_rollup_hourly (
+        sql`with target_hours(hour_start) as (values ${targetHours})
+            insert into node_probe_rollup_hourly (
                 node_public_key, hour_start,
                 ${rttHistogramColumnList}, ${probeResultCountColumnList}
             )
             select
-                node_public_key,
-                to_timestamp(floor(extract(epoch from observed_at) / ${HOUR_BUCKET_SECONDS}) * ${HOUR_BUCKET_SECONDS}) as hour_start,
-                count(*) filter (where result = 'success' and rtt_ms < 10)::int,
-                count(*) filter (where result = 'success' and rtt_ms >= 10 and rtt_ms < 25)::int,
-                count(*) filter (where result = 'success' and rtt_ms >= 25 and rtt_ms < 50)::int,
-                count(*) filter (where result = 'success' and rtt_ms >= 50 and rtt_ms < 100)::int,
-                count(*) filter (where result = 'success' and rtt_ms >= 100 and rtt_ms < 250)::int,
-                count(*) filter (where result = 'success' and rtt_ms >= 250 and rtt_ms < 500)::int,
-                count(*) filter (where result = 'success' and rtt_ms >= 500 and rtt_ms < 1000)::int,
-                count(*) filter (where result = 'success' and rtt_ms >= 1000)::int,
-                coalesce(sum(rtt_ms) filter (where result = 'success'), 0)::bigint,
+                p.node_public_key,
+                t.hour_start,
+                count(*) filter (where p.result = 'success' and p.rtt_ms < 10)::int,
+                count(*) filter (where p.result = 'success' and p.rtt_ms >= 10 and p.rtt_ms < 25)::int,
+                count(*) filter (where p.result = 'success' and p.rtt_ms >= 25 and p.rtt_ms < 50)::int,
+                count(*) filter (where p.result = 'success' and p.rtt_ms >= 50 and p.rtt_ms < 100)::int,
+                count(*) filter (where p.result = 'success' and p.rtt_ms >= 100 and p.rtt_ms < 250)::int,
+                count(*) filter (where p.result = 'success' and p.rtt_ms >= 250 and p.rtt_ms < 500)::int,
+                count(*) filter (where p.result = 'success' and p.rtt_ms >= 500 and p.rtt_ms < 1000)::int,
+                count(*) filter (where p.result = 'success' and p.rtt_ms >= 1000)::int,
+                coalesce(sum(p.rtt_ms) filter (where p.result = 'success'), 0)::bigint,
                 ${probeResultCountFilters}
-            from node_probe
-            where observed_at >= ${args.lowerBound} and observed_at < ${args.upperBound}
-            group by node_public_key, 2
+            from target_hours t
+            join node_probe p
+                on p.observed_at >= t.hour_start
+                and p.observed_at < t.hour_start + make_interval(secs => ${HOUR_BUCKET_SECONDS})
+            group by p.node_public_key, t.hour_start
             on conflict (node_public_key, hour_start) do update set
                 ${rttHistogramConflictAssignments},
                 ${probeResultCountConflictAssignments}
@@ -176,31 +279,26 @@ async function upsertProbeHourlyRollups(
  * raw). Only whole UTC days whose end is at or below the aggregate cutoff are written, and missing hours
  * (observer downtime) contribute zero and never block the roll.
  */
-async function upsertProbeDailyRollups(
-    db: Db,
-    args: { readonly firstHour: Date; readonly lastHour: Date; readonly aggregateCutoff: Date },
-): Promise<number> {
-    if (args.firstHour.getTime() > args.lastHour.getTime()) {
-        return 0;
-    }
+async function upsertProbeDailyRollups(db: Db, dayStarts: readonly Date[]): Promise<number> {
+    const targetDays = sql.join(
+        dayStarts.map((dayStart) => sql`(${dayStart}::timestamptz)`),
+        sql`, `,
+    );
     const res = await db.execute(
-        sql`with target_days as (
-                select distinct to_timestamp(floor(extract(epoch from gs) / ${DAY_BUCKET_SECONDS}) * ${DAY_BUCKET_SECONDS}) as day_start
-                from generate_series(${args.firstHour}::timestamptz, ${args.lastHour}::timestamptz, make_interval(secs => ${HOUR_BUCKET_SECONDS})) as gs
-            )
+        sql`with target_days(day_start) as (values ${targetDays})
             insert into node_probe_rollup_daily (
                 node_public_key, day_start,
                 ${rttHistogramColumnList}, ${probeResultCountColumnList}
             )
             select
                 h.node_public_key,
-                to_timestamp(floor(extract(epoch from h.hour_start) / ${DAY_BUCKET_SECONDS}) * ${DAY_BUCKET_SECONDS}) as day_start,
+                td.day_start,
                 ${rttHistogramDailySums}, ${probeResultCountDailySums}
             from node_probe_rollup_hourly h
             join target_days td
-                on to_timestamp(floor(extract(epoch from h.hour_start) / ${DAY_BUCKET_SECONDS}) * ${DAY_BUCKET_SECONDS}) = td.day_start
-            where td.day_start + make_interval(secs => ${DAY_BUCKET_SECONDS}) <= ${args.aggregateCutoff}
-            group by h.node_public_key, 2
+                on h.hour_start >= td.day_start
+                and h.hour_start < td.day_start + make_interval(secs => ${DAY_BUCKET_SECONDS})
+            group by h.node_public_key, td.day_start
             on conflict (node_public_key, day_start) do update set
                 ${rttHistogramConflictAssignments},
                 ${probeResultCountConflictAssignments}
@@ -219,6 +317,8 @@ async function dropExpiredProbePartitions(
     db: Db,
     partitions: readonly ProbePartition[],
     dropBound: Date,
+    confirmedPartitions: Set<string> | undefined,
+    dirtyHourVersions: Map<number, number> | undefined,
 ): Promise<{ partitionsDropped: number; partitionsSkippedOnLock: number }> {
     const toDrop = partitions.filter((p) => p.start.getTime() < dropBound.getTime());
     let partitionsDropped = 0;
@@ -232,6 +332,8 @@ async function dropExpiredProbePartitions(
                 // search_path) would delete the wrong table. Matches probePartitionDdl's public creation.
                 await tx.execute(sql.raw(`drop table if exists public."${partition.name}"`));
             });
+            confirmedPartitions?.delete(partition.name);
+            dirtyHourVersions?.delete(partition.start.getTime());
             partitionsDropped += 1;
         } catch (err: unknown) {
             if (isLockTimeoutError(err)) {

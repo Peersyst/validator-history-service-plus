@@ -1,5 +1,5 @@
 import type { NodeConnectionCloseReason, NodeConnectionSessionClose } from '@vhs-plus/domain';
-import type { OpenedNodeConnectionSession } from '../repositories/nodes.ts';
+import type { OpenedNodeConnectionSession } from '../repositories/node-connection-sessions.ts';
 
 /**
  * Ownership boundary between late stream session-open workflows and pool shutdown.

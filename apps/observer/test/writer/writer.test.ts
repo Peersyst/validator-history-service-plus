@@ -8,7 +8,7 @@ import {
     Result,
 } from '@vhs-plus/domain';
 import type { Fact, FactBatch, FactForTable, PersistFactBatch } from '@vhs-plus/facts';
-import type { Logger } from '../../src/runtime/logger.ts';
+import type { ErrorLogFields, LogFields, Logger } from '../../src/runtime/logger.ts';
 import { Writer, WriterDrainError, WriterNotAcceptingError, WriterQueueFullError } from '../../src/writer/writer.ts';
 import { silentLogger } from '../support/logger.ts';
 
@@ -115,18 +115,23 @@ function recordingPersistFactBatch(failTable?: Fact['table']): {
     return { persistFactBatch, calls };
 }
 
-function recordingLogger(): { logger: Logger; errorCount: () => number } {
-    let errors = 0;
+interface CapturedLog {
+    readonly level: 'debug' | 'info' | 'warn' | 'error';
+    readonly fields: ErrorLogFields;
+    readonly message: string;
+}
+
+function recordingLogger(): { logger: Logger; logs: CapturedLog[]; errorCount: () => number } {
+    const logs: CapturedLog[] = [];
+    const capture =
+        (level: CapturedLog['level']) =>
+        (fields: LogFields | ErrorLogFields, message: string): void => {
+            logs.push({ level, fields, message });
+        };
     return {
-        logger: {
-            debug() {},
-            info() {},
-            warn() {},
-            error() {
-                errors++;
-            },
-        },
-        errorCount: () => errors,
+        logger: { debug: capture('debug'), info: capture('info'), warn: capture('warn'), error: capture('error') },
+        logs,
+        errorCount: () => logs.filter((log) => log.level === 'error').length,
     };
 }
 
@@ -573,6 +578,77 @@ describe('writer', () => {
             throw new Error('expected retried validation facts');
         }
         expect(retried.facts.map((f) => f.payload.ledgerIndex)).toEqual([1]);
+    });
+
+    it('rate-limits repeated flush errors by table and tag and logs recovery', async () => {
+        let nowMs = Date.parse('2026-06-26T00:00:00.000Z');
+        let errorTag = 'PostgresUnavailable';
+        let shouldFail = true;
+        const { logger, logs } = recordingLogger();
+        const writer = new Writer({
+            persistFactBatch: async () => {
+                if (shouldFail) {
+                    throw Object.assign(new Error('database failure details'), { _tag: errorTag });
+                }
+            },
+            logger,
+            maxBufferedFacts: 100,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            now: () => new Date(nowMs),
+        });
+
+        writer.enqueue(validationFact(1));
+        await writer.flush();
+        await writer.flush();
+
+        expect(logs.filter((log) => log.level === 'error')).toHaveLength(1);
+        expect(logs[0]).toEqual(
+            expect.objectContaining({
+                level: 'error',
+                message: 'writer flush failed',
+                fields: expect.objectContaining({
+                    data: expect.objectContaining({ table: 'validation', errorTag: 'PostgresUnavailable' }),
+                }),
+            }),
+        );
+
+        nowMs += 60_000;
+        await writer.flush();
+        const summary = logs.find((log) => log.message === 'writer flush still failing');
+        expect(summary).toEqual(
+            expect.objectContaining({
+                level: 'error',
+                fields: {
+                    module: 'writer',
+                    data: {
+                        table: 'validation',
+                        count: 1,
+                        errorTag: 'PostgresUnavailable',
+                        failures: 3,
+                        suppressedCount: 1,
+                    },
+                },
+            }),
+        );
+
+        errorTag = 'PostgresTimeout';
+        await writer.flush();
+        expect(logs.filter((log) => log.message === 'writer flush failed')).toHaveLength(2);
+
+        shouldFail = false;
+        await writer.flush();
+        const recoveries = logs.filter((log) => log.message === 'writer flush recovered');
+        expect(recoveries).toHaveLength(2);
+        expect(recoveries.map((log) => log.fields.data?.errorTag)).toEqual([
+            'PostgresUnavailable',
+            'PostgresTimeout',
+        ]);
+
+        shouldFail = true;
+        writer.enqueue(validationFact(2));
+        await writer.flush();
+        expect(logs.filter((log) => log.message === 'writer flush failed')).toHaveLength(3);
     });
 
     it('drops (never throws) a sample enqueued while the queue is saturated over capacity by changelog facts', async () => {

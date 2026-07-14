@@ -16,6 +16,14 @@ import type { ValidationDeduper } from './deduper.ts';
 import type { LedgerQuorum } from './ledger-quorum.ts';
 import { enqueueFactThenWarmCache, type ManifestCacheSink } from '../identity/accepted-manifest.ts';
 
+const REJECTION_LOG_INTERVAL_MS = 60_000;
+const MAX_REJECTION_LOG_KEYS = 4_096;
+
+interface RejectionLogState {
+    lastLoggedAtMs: number;
+    suppressedCount: number;
+}
+
 export interface MessageDispatchDeps {
     readonly writer: FactWriter;
     readonly health: StreamHealth;
@@ -46,6 +54,46 @@ export interface MessageDispatch {
  */
 export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatch {
     const parseStreamMessage = createStreamMessageParser();
+    const rejectionLogs = new Map<string, RejectionLogState>();
+
+    function logRejection(
+        node: NodePublicKey,
+        streamType: string | null | undefined,
+        reason: string,
+        arrivalTime: Date,
+        message: string,
+    ): void {
+        const normalizedStreamType = streamType ?? 'unknown';
+        const key = JSON.stringify([node, normalizedStreamType, reason]);
+        const nowMs = arrivalTime.getTime();
+        const state = rejectionLogs.get(key);
+        if (
+            state !== undefined &&
+            nowMs >= state.lastLoggedAtMs &&
+            nowMs - state.lastLoggedAtMs < REJECTION_LOG_INTERVAL_MS
+        ) {
+            state.suppressedCount += 1;
+            rejectionLogs.delete(key);
+            rejectionLogs.set(key, state);
+            return;
+        }
+
+        deps.logger.warn(
+            {
+                module: 'streams',
+                data: { node, reason, streamType: normalizedStreamType, suppressedCount: state?.suppressedCount ?? 0 },
+            },
+            message,
+        );
+        rejectionLogs.delete(key);
+        rejectionLogs.set(key, { lastLoggedAtMs: nowMs, suppressedCount: 0 });
+        if (rejectionLogs.size > MAX_REJECTION_LOG_KEYS) {
+            const oldestKey = rejectionLogs.keys().next().value;
+            if (oldestKey !== undefined) {
+                rejectionLogs.delete(oldestKey);
+            }
+        }
+    }
 
     // Build the fact list from validation or manifest messages. Ledger closes stay normalized XRPL data
     // until dispatch observes their branch cross the independent-source threshold.
@@ -60,6 +108,8 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             arrivalTime,
             deduper: deps.deduper,
             logger: deps.logger,
+            logRejection: ({ streamType, reason, message }) =>
+                logRejection(node, streamType, reason, arrivalTime, message),
             expectedNetworkId: deps.expectedNetworkId,
             agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
             validationMaxLedgerLag: deps.validationMaxLedgerLag,
@@ -114,10 +164,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                     return;
                 }
                 case 'rejected': {
-                    deps.logger.warn(
-                        { module: 'streams', data: { node, reason: result.reason, streamType: result.streamType } },
-                        'stream message rejected',
-                    );
+                    logRejection(node, result.streamType, result.reason, arrivalTime, 'stream message rejected');
                     enqueueDiagnostic(
                         makeStreamMessageRejectedEvent({
                             observedAt: arrivalTime,
@@ -155,13 +202,15 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             rejectInvalidLedgerIndex(node, message.raw.ledgerIndex, arrivalTime);
             return;
         }
-        const ledgerIndex: number = parsed.value;
+        const ledgerIndex = parsed.value;
 
         const conversion = streamLedgerMessageToClose({
             message,
             arrivalTime,
             expectedNetworkId: deps.expectedNetworkId,
             logger: deps.logger,
+            logRejection: ({ streamType, reason, message }) =>
+                logRejection(node, streamType, reason, arrivalTime, message),
         });
         if (conversion.kind === 'rejected') {
             enqueueDiagnostic(conversion.fact);
@@ -193,7 +242,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             txnCount: conversion.close.txnCount,
             observedAt: arrivalTime,
         };
-        const branchCorroborated = deps.ledgerQuorum.report(node, ledgerReport);
+        const quorumOutcome = deps.ledgerQuorum.report(node, ledgerReport);
         const clockSafeAgreedLedgerIndex = deps.ledgerQuorum.clockSafeAgreedLedgerIndex();
         if (clockSafeAgreedLedgerIndex !== null) {
             deps.agreedLedger.reportAgreedLedger({
@@ -202,7 +251,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             });
         }
 
-        if (!branchCorroborated) return;
+        if (quorumOutcome.kind !== 'corroborated') return;
 
         // Promotion happens only on the threshold transition, so the observer timestamp cannot be
         // confused with an uncorroborated source report's arrival time.
@@ -211,13 +260,13 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                 table: 'ledger_branch',
                 payload: {
                     ...conversion.close,
-                    firstCorroboratedAt: deps.ledgerQuorum.firstCorroboratedAt(ledgerReport),
+                    firstCorroboratedAt: quorumOutcome.firstCorroboratedAt,
                 },
             });
         } catch (error: unknown) {
             // Quorum crossed, but the must-not-drop fact never entered the queue. Re-arm only this
             // branch's transition so another source report can retry after backpressure clears.
-            deps.ledgerQuorum.retryCorroboration(ledgerReport);
+            quorumOutcome.retryCorroboration();
             throw error;
         }
         deps.health.markMessage(streamNameOf(message.type), arrivalTime);

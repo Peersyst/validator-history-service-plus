@@ -88,7 +88,6 @@ export const nodeGeo = pgTable(
 // provenance: true when the value came from the node's own `/crawl` fetch, false when it came
 // second-hand from a peer listing. A listed observation must never overwrite a value whose current
 // provenance is direct, so a stale lister can never write a false downgrade (see DOCS 5.1 and 6.5).
-// The default backfills historical rows (which predate the distinction) as direct.
 export const nodeVersion = pgTable(
     'node_version',
     {
@@ -201,6 +200,10 @@ export const nodePeerListing = pgTable(
         index('node_peer_listing_current_listed')
             .on(t.listedNodePublicKey, t.sourceNodePublicKey)
             .where(sql`${t.supersededAt} is null`),
+        index('node_peer_listing_source_watermark').on(
+            t.sourceNodePublicKey,
+            sql`greatest(${t.lastSeenAt}, coalesce(${t.supersededAt}, ${t.lastSeenAt}))`,
+        ),
         index('node_peer_listing_superseded').on(t.supersededAt),
         check('node_peer_listing_distinct_nodes', sql`${t.sourceNodePublicKey} <> ${t.listedNodePublicKey}`),
         check('node_peer_listing_seen_order', sql`${t.lastSeenAt} >= ${t.epochStart}`),

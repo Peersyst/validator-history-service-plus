@@ -68,10 +68,10 @@ export interface StreamEndpointCandidate {
 
 /**
  * One direct, probeable node endpoint discovered by a crawl: the node's own key, the public IP the
- * observer reached it at, and the peer port that answered `/crawl`. Only direct (first-hand) endpoints
- * are surfaced; a listed second-hand peer is never a direct endpoint, since not-direct means the
- * observer could not contact it. The IP and port are connection context, never node identity, and the
- * `peerPort` is a `/crawl` peer port, never a stream WebSocket port.
+ * observer reached it at, and the peer port that answered `/crawl`. Only endpoints the observer reached
+ * first-hand during this crawl are surfaced; a peer seen only in another node's listing is not a direct
+ * endpoint. The IP and port are connection context, never node identity, and the `peerPort` is a
+ * `/crawl` peer port, never a stream WebSocket port.
  */
 export interface DirectEndpoint {
     readonly nodePublicKey: NodePublicKey;

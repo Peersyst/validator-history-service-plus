@@ -153,7 +153,10 @@ export function decideAmendmentBallots(
  * of the same yes votes compare equal. The `canonical` string joins the sorted ids on a NUL, which is
  * unambiguous because amendment ids are fixed-length hex.
  */
-function canonicalizeAmendmentSet(amendmentIds: readonly AmendmentId[]): { canonical: string; amendmentIds: AmendmentId[] } {
+function canonicalizeAmendmentSet(amendmentIds: readonly AmendmentId[]): {
+    canonical: string;
+    amendmentIds: AmendmentId[];
+} {
     const sorted = [...new Set(amendmentIds)].sort();
     return { canonical: sorted.join('\0'), amendmentIds: sorted };
 }

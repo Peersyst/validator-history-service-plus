@@ -50,6 +50,18 @@ describe('lifecycle', () => {
         expect(log).toEqual(['start:a', 'start:b', 'stop:b', 'stop:a']);
     });
 
+    it('owns a snapshot of the component sequence', async () => {
+        const log: string[] = [];
+        const components = [recordingComponent('a', log)];
+        const app = new Application({ logger: silentLogger, components });
+
+        components.push(recordingComponent('b', log));
+        await app.start();
+        await app.stop();
+
+        expect(log).toEqual(['start:a', 'stop:a']);
+    });
+
     it('start failure stops already-started components and rethrows the original error', async () => {
         const log: string[] = [];
         const startupError = new Error('b start failed');

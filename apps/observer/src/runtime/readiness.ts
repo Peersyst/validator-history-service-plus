@@ -33,11 +33,7 @@ export function evaluateReadiness(args: EvaluateReadinessArgs): ReadinessInfo {
     const connectedNodesReady =
         args.stream.connectedNodes !== null && args.stream.connectedNodes >= args.minConnectedNodes;
     const ledgerStreamReady = isFresh(args.stream.ledgerStreamLastMsg, args.observedAt, args.streamStaleMs);
-    const validationsStreamReady = isFresh(
-        args.stream.validationsStreamLastMsg,
-        args.observedAt,
-        args.streamStaleMs,
-    );
+    const validationsStreamReady = isFresh(args.stream.validationsStreamLastMsg, args.observedAt, args.streamStaleMs);
     const ready = args.databaseReady && connectedNodesReady && ledgerStreamReady && validationsStreamReady;
 
     return {

@@ -3,10 +3,11 @@
 import type { NodePublicKey } from './values/node-public-key.ts';
 
 /**
- * One GeoIP reading resolved for a node at one crawl. Keys on canonical `NodePublicKey`, never
- * validator identity. `ip` is the crawled IP the reading was resolved from: connection context, never
- * identity. The adapter is responsible for never producing an observation without `lat`/`lon` (the
- * persisted columns are not null); `country`/`region` fields are null when GeoIP did not resolve them.
+ * One GeoIP reading resolved by a periodic lookup against a node's current crawled endpoint IP. Keys on
+ * canonical `NodePublicKey`, never validator identity. `ip` is the crawled IP the reading was resolved
+ * from: connection context, never identity. The adapter is responsible for never producing an observation
+ * without `lat`/`lon` (the persisted columns are not null); `country`/`region` fields are null when GeoIP
+ * did not resolve them.
  */
 export interface NodeGeoObservation {
     readonly nodePublicKey: NodePublicKey;
@@ -36,10 +37,7 @@ export const GEO_COORD_EPSILON = 1e-4;
  * any country or region field differs (strict null-safe equality), or when either coordinate drifts
  * beyond `GEO_COORD_EPSILON`. Identical fields and sub-epsilon coordinate noise do not append.
  */
-export function decideNodeGeoChange(
-    latest: NodeGeoLatest,
-    observed: NodeGeoObservation,
-): { readonly append: boolean } {
+export function decideNodeGeoChange(latest: NodeGeoLatest, observed: NodeGeoObservation): { readonly append: boolean } {
     if (latest === null) {
         return { append: true };
     }

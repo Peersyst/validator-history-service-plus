@@ -1,5 +1,5 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { Scheduler } from '../../src/runtime/scheduler.ts';
+import { Scheduler, type TaskContext } from '../../src/runtime/scheduler.ts';
 import { PRODUCER_SHUTDOWN_SETTLE_CAP_MS } from '../../src/runtime/shutdown.ts';
 import { silentLogger } from '../support/logger.ts';
 
@@ -60,9 +60,41 @@ describe('scheduler', () => {
         await scheduler.stop();
     });
 
+    it('owns a snapshot of each registered task', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        const scheduler = new Scheduler({ logger: silentLogger });
+        try {
+            const runs: string[] = [];
+            const task = {
+                name: 'original',
+                intervalMs: 100,
+                runOnStart: true,
+                run: (ctx: TaskContext) => void runs.push(`original:${ctx.task}`),
+            };
+            scheduler.register(task);
+
+            task.name = 'replacement';
+            task.intervalMs = 1_000;
+            task.runOnStart = false;
+            task.run = (ctx: TaskContext) => void runs.push(`replacement:${ctx.task}`);
+
+            await scheduler.start();
+            await flush();
+            expect(runs).toEqual(['original:original']);
+
+            jest.advanceTimersByTime(100);
+            await flush();
+            expect(runs).toEqual(['original:original', 'original:original']);
+        } finally {
+            await scheduler.stop();
+            jest.useRealTimers();
+        }
+    });
+
     it('aborts in-flight tasks on stop without logging cancellation as a task failure', async () => {
         let errors = 0;
-        const cancellations: Array<{ readonly task: unknown; readonly errorTag: unknown; readonly message: string }> = [];
+        const cancellations: Array<{ readonly task: unknown; readonly errorTag: unknown; readonly message: string }> =
+            [];
         const logger = {
             ...silentLogger,
             error: () => void errors++,

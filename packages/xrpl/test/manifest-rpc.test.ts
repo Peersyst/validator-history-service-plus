@@ -1,4 +1,3 @@
-import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -6,7 +5,8 @@ import { describe, expect, it } from '@jest/globals';
 import { Result, type ValidatorMasterPublicKey } from '@vhs-plus/domain';
 import { validatorMasterKeyFromHex } from '../src/keys.ts';
 import { fetchManifestRpc } from '../src/manifest-rpc.ts';
-import type { BoundedHttpResponse, HttpRequester, HttpResponseBody } from '../src/response-body.ts';
+import type { HttpRequester } from '../src/response-body.ts';
+import { jsonHttpResponse as responseFor, requesterReturning } from './support/http.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const rippleList = JSON.parse(readFileSync(join(here, 'fixtures/ripple-vl.json'), 'utf8')) as {
@@ -33,62 +33,6 @@ function aRequestedKey(): ValidatorMasterPublicKey {
         throw key.error;
     }
     return key.value;
-}
-
-// Minimal stand-in for an undici response body: a paused EventEmitter that pumps its single chunk
-// once the reader resumes it, and drains via `dump` when the bounded-fetch path rejects.
-class FakeBody extends EventEmitter {
-    dumpCalls = 0;
-    private emitted = false;
-    private paused = true;
-
-    constructor(private readonly chunk: Buffer | null) {
-        super();
-    }
-
-    resume(): this {
-        this.paused = false;
-        void this.pump();
-        return this;
-    }
-
-    pause(): this {
-        this.paused = true;
-        return this;
-    }
-
-    async dump(): Promise<void> {
-        this.dumpCalls += 1;
-    }
-
-    private async pump(): Promise<void> {
-        if (this.emitted || this.paused) {
-            return;
-        }
-        this.emitted = true;
-        if (this.chunk !== null) {
-            this.emit('data', this.chunk);
-            await Promise.resolve();
-        }
-        this.emit('end');
-    }
-}
-
-function responseFor(args: {
-    readonly body: unknown;
-    readonly statusCode?: number;
-    readonly contentLength?: string;
-}): BoundedHttpResponse {
-    const chunk = args.body === undefined ? null : Buffer.from(JSON.stringify(args.body), 'utf8');
-    return {
-        statusCode: args.statusCode ?? 200,
-        headers: args.contentLength === undefined ? {} : { 'content-length': args.contentLength },
-        body: new FakeBody(chunk) as unknown as HttpResponseBody,
-    };
-}
-
-function requesterReturning(response: BoundedHttpResponse): HttpRequester {
-    return async () => response;
 }
 
 describe('fetchManifestRpc', () => {

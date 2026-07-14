@@ -20,8 +20,8 @@ export function advertisedStreamUrls(
 }
 
 /**
- * Build the advertised-first candidate URL fanout for one public IP, bracketing IPv6 literals and
- * removing exact duplicates across advertisements and configured fallbacks.
+ * Build the advertised-first candidate URL fanout for one public IP, keeping only advertisements
+ * whose protocols are enabled, bracketing IPv6 literals, and removing exact duplicates.
  */
 export function candidateStreamUrls(
     ip: string,
@@ -31,7 +31,12 @@ export function candidateStreamUrls(
     if (!isPublicIp(ip)) return [];
     const host = hostForUrl(ip);
     const urls: string[] = [];
-    urls.push(...advertisedStreamUrls(ip, advertisedEndpoints));
+    urls.push(
+        ...advertisedStreamUrls(
+            ip,
+            advertisedEndpoints.filter(({ scheme }) => defaults.protocols.includes(scheme)),
+        ),
+    );
     for (const port of defaults.ports) {
         for (const protocol of defaults.protocols) {
             urls.push(`${protocol}://${host}:${port}`);

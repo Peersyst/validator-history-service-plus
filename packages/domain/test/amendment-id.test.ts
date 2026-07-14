@@ -1,10 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import {
-    InvalidAmendmentIdError,
-    parseAmendmentId,
-    Result,
-    type InvalidAmendmentIdReason,
-} from '../src/index.ts';
+import { InvalidAmendmentIdError, parseAmendmentId, Result, type InvalidAmendmentIdReason } from '../src/index.ts';
 
 function unwrap<Value, Error>(result: Result<Value, Error>): Value {
     if (Result.isError(result)) {

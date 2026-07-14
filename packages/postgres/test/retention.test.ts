@@ -95,7 +95,13 @@ describeDb('time-based row retention', () => {
     }
 
     async function seedRawFloor(db: Db, rawFloorLedgerIndex: number): Promise<void> {
-        await db.insert(validationRetentionState).values({ rawFloorLedgerIndex });
+        await db
+            .insert(validationRetentionState)
+            .values({ rawFloorLedgerIndex })
+            .onConflictDoUpdate({
+                target: validationRetentionState.singleton,
+                set: { rawFloorLedgerIndex },
+            });
     }
 
     it('deletes rows older than the window, keeps recent rows, and keeps the daily rollup forever at 0', async () => {
@@ -282,7 +288,7 @@ describeDb('time-based row retention', () => {
 
         const ledgerOnly = retentionPolicies({
             retention: 90,
-                       nodePeerListing: 90,
+            nodePeerListing: 90,
             hourly: 90,
             daily: 0,
         }).filter((policy) => policy.label === 'ledger_branch');
@@ -308,7 +314,7 @@ describeDb('time-based row retention', () => {
         await seedRawFloor(db, 21);
         const ledgerOnly = retentionPolicies({
             retention: 90,
-                       nodePeerListing: 90,
+            nodePeerListing: 90,
             hourly: 90,
             daily: 0,
         }).filter((policy) => policy.label === 'ledger_branch');
@@ -348,7 +354,7 @@ describeDb('time-based row retention', () => {
         await seedRawFloor(db, 6);
         const ledgerOnly = retentionPolicies({
             retention: 90,
-                       nodePeerListing: 90,
+            nodePeerListing: 90,
             hourly: 90,
             daily: 0,
         }).filter((p) => p.label === 'ledger_branch');

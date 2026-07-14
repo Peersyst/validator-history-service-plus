@@ -6,7 +6,7 @@ import type {
     NodePeerListingSnapshot,
     NodePublicKey,
 } from '@vhs-plus/domain';
-import { isPublicIp, toIPv4Address } from '../ip.ts';
+import { isPublicIp, normalizeIpv4MappedAddress } from '../ip.ts';
 import { ledgerInRange, parseCompleteLedgers } from './ledger-range.ts';
 import { createSemaphore } from './semaphore.ts';
 import type {
@@ -27,8 +27,9 @@ type VisitOrigin = 'seed' | 'peer';
 
 /**
  * Recursively walk `/crawl` from the seeds. Cycle prevention is by normalized key. Out-of-range and
- * unknown-coverage peers are excluded entirely. Each node is deduped to one observation
- * (direct-fetch data beats a peer listing) stamped with its own fetch time and a `direct` flag.
+ * unknown-coverage peers remain in `peerListings` but are excluded from node discovery observations and
+ * recursion. Each node is deduped to one observation (direct-fetch data beats a peer listing) stamped
+ * with its own fetch time and a `direct` flag.
  * Concurrent fetches are bounded by `concurrency`.
  */
 export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promise<CrawlData> {
@@ -76,7 +77,7 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
     // Record this node's own server block. A direct fetch always wins, so it overwrites any prior listing.
     const recordDirect = (key: NodePublicKey, server: CrawlServer, at: Date): void => {
         observations.set(key, {
-            publicKey: key,
+            nodePublicKey: key,
             observedAt: at,
             direct: true,
             serverState: server.serverState,
@@ -91,7 +92,7 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
             return;
         }
         observations.set(key, {
-            publicKey: key,
+            nodePublicKey: key,
             observedAt: at,
             direct: false,
             serverState: null,
@@ -130,10 +131,10 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
                 continue;
             }
             recordListed(peerKey, peer, at);
-            if (peer.ip !== null && isPublicIp(toIPv4Address(peer.ip))) {
+            if (peer.ip !== null && isPublicIp(normalizeIpv4MappedAddress(peer.ip))) {
                 // A listed public IP is a stream candidate even without a usable crawl port: peer
                 // ports are recursive crawl input only, never WebSocket ports.
-                recordCandidate(peerKey, toIPv4Address(peer.ip), 'listed');
+                recordCandidate(peerKey, normalizeIpv4MappedAddress(peer.ip), 'listed');
             }
             const next = scheduleVisit(peerKey, peer);
             if (next !== null) {
@@ -240,7 +241,7 @@ function reachableEndpoint(peer: CrawlPeer): Endpoint | null {
     if (peer.ip === null || peer.port === null) {
         return null;
     }
-    const host = toIPv4Address(peer.ip);
+    const host = normalizeIpv4MappedAddress(peer.ip);
     if (!isPublicIp(host)) {
         return null;
     }

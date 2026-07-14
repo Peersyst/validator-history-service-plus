@@ -8,6 +8,7 @@ import { fetchManifestRpc, type ManifestRpcError } from '@vhs-plus/xrpl';
 import { safeErrorTag } from '../../runtime/error-tag.ts';
 import type { Component, ShutdownContext } from '../../runtime/lifecycle.ts';
 import type { Logger } from '../../runtime/logger.ts';
+import { httpUrlLogOrigin } from '../../runtime/url-log.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import type { SigningKeyResolverCache } from './signing-key.ts';
 import { enqueueFactThenWarmCache } from './accepted-manifest.ts';
@@ -43,7 +44,7 @@ interface KeyBackoffState {
 
 type ManifestFetchOutcome =
     | { readonly kind: 'found'; readonly manifest: DecodedManifestObservation }
-    | { readonly kind: 'not-found' }
+    | { readonly kind: 'unresolved' }
     | { readonly kind: 'cancelled' };
 
 // Unresolvable signing keys are low-value: back off hard rather than retrying an unresolvable key
@@ -209,7 +210,7 @@ export class ManifestBackfillQueue implements Component {
                 case 'found':
                     this.persistDecodedManifest(key, outcome.manifest, this.fetchAbort.signal);
                     return;
-                case 'not-found':
+                case 'unresolved':
                     this.recordFailure(key);
                     return;
                 case 'cancelled':
@@ -250,7 +251,7 @@ export class ManifestBackfillQueue implements Component {
                 this.opts.logger.warn(
                     {
                         module: 'manifest-backfill',
-                        data: { url, signingKey, errorTag: safeErrorTag(cause) },
+                        data: { endpoint: httpUrlLogOrigin(url), signingKey, errorTag: safeErrorTag(cause) },
                     },
                     'manifest RPC backfill rejected',
                 );
@@ -263,11 +264,14 @@ export class ManifestBackfillQueue implements Component {
                 return { kind: 'found', manifest: result.value };
             }
             this.opts.logger.warn(
-                { module: 'manifest-backfill', data: { url, signingKey, reason: result.error.reason } },
+                {
+                    module: 'manifest-backfill',
+                    data: { endpoint: httpUrlLogOrigin(url), signingKey, reason: result.error.reason },
+                },
                 'manifest RPC backfill failed',
             );
         }
-        return { kind: 'not-found' };
+        return { kind: 'unresolved' };
     }
 
     private windowOpen(key: string): boolean {

@@ -1,5 +1,7 @@
+import type { LedgerIndex } from '@vhs-plus/domain';
+
 export interface AgreedLedgerSnapshot {
-    readonly ledgerIndex: number;
+    readonly ledgerIndex: LedgerIndex;
     readonly observedAt: Date;
 }
 

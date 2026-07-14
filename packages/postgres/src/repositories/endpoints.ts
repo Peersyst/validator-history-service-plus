@@ -19,7 +19,7 @@ export interface DirectCrawlEndpoint {
 export interface ProbeTarget {
     readonly nodePublicKey: NodePublicKey;
     readonly ip: string;
-    readonly port: number;
+    readonly peerPort: number;
 }
 
 /** One geo target: a direct, recently-seen node whose location may be stale. */
@@ -71,7 +71,7 @@ export async function applyNodeEndpoints(db: Db, rows: readonly NodeEndpointInse
     const foldByKey = new Map<string, EndpointFoldState>(
         currentRows.map((row) => [
             row.nodePublicKey,
-            { ip: row.ip, port: row.port, lastSeen: row.lastSeen, lastGeoCheckAt: row.lastGeoCheckAt },
+            { ip: row.ip, peerPort: row.peerPort, lastSeen: row.lastSeen, lastGeoCheckAt: row.lastGeoCheckAt },
         ]),
     );
 
@@ -81,19 +81,19 @@ export async function applyNodeEndpoints(db: Db, rows: readonly NodeEndpointInse
     for (const row of ordered) {
         const current = foldByKey.get(row.nodePublicKey);
         const decision = decideNodeEndpointChange(
-            current === undefined ? undefined : { ip: current.ip, peerPort: current.port },
+            current === undefined ? undefined : { ip: current.ip, peerPort: current.peerPort },
             {
                 nodePublicKey: row.nodePublicKey as NodePublicKey,
                 observedAt: row.lastSeen,
                 ip: row.ip,
-                peerPort: row.port,
+                peerPort: row.peerPort,
             },
         );
         switch (decision.kind) {
             case 'initial':
                 foldByKey.set(row.nodePublicKey, {
                     ip: row.ip,
-                    port: row.port,
+                    peerPort: row.peerPort,
                     lastSeen: row.lastSeen,
                     lastGeoCheckAt: null,
                 });
@@ -109,7 +109,7 @@ export async function applyNodeEndpoints(db: Db, rows: readonly NodeEndpointInse
                     previousIp: decision.previousIp,
                     previousPeerPort: decision.previousPeerPort,
                     newIp: row.ip,
-                    newPeerPort: row.port,
+                    newPeerPort: row.peerPort,
                 };
                 const key = changeKey(row.nodePublicKey, row.lastSeen);
                 const pending = changeRows.get(key);
@@ -122,7 +122,7 @@ export async function applyNodeEndpoints(db: Db, rows: readonly NodeEndpointInse
                 changeRows.set(key, changeRow);
                 foldByKey.set(row.nodePublicKey, {
                     ip: row.ip,
-                    port: row.port,
+                    peerPort: row.peerPort,
                     lastSeen: laterOf(current!.lastSeen, row.lastSeen),
                     // A changed IP resets the geo check; a port-only move keeps the existing stamp.
                     lastGeoCheckAt: ipMoved ? null : current!.lastGeoCheckAt,
@@ -137,7 +137,7 @@ export async function applyNodeEndpoints(db: Db, rows: readonly NodeEndpointInse
     const finalRows: NodeEndpointInsert[] = [...foldByKey.entries()].map(([key, state]) => ({
         nodePublicKey: key,
         ip: state.ip,
-        port: state.port,
+        peerPort: state.peerPort,
         lastSeen: state.lastSeen,
         lastGeoCheckAt: state.lastGeoCheckAt,
     }));
@@ -148,7 +148,7 @@ export async function applyNodeEndpoints(db: Db, rows: readonly NodeEndpointInse
             target: nodeEndpoint.nodePublicKey,
             set: {
                 ip: sql`excluded.ip`,
-                port: sql`excluded.port`,
+                peerPort: sql`excluded.peer_port`,
                 lastSeen: sql`excluded.last_seen`,
                 lastGeoCheckAt: sql`excluded.last_geo_check_at`,
             },
@@ -163,10 +163,10 @@ export async function loadProbeTargets(
     args: { readonly recencyCutoff: Date },
 ): Promise<readonly ProbeTarget[]> {
     const rows = await db
-        .select({ nodePublicKey: nodeEndpoint.nodePublicKey, ip: nodeEndpoint.ip, port: nodeEndpoint.port })
+        .select({ nodePublicKey: nodeEndpoint.nodePublicKey, ip: nodeEndpoint.ip, peerPort: nodeEndpoint.peerPort })
         .from(nodeEndpoint)
         .where(gte(nodeEndpoint.lastSeen, args.recencyCutoff));
-    return rows.map((r) => ({ nodePublicKey: r.nodePublicKey as NodePublicKey, ip: r.ip, port: r.port }));
+    return rows.map((r) => ({ nodePublicKey: r.nodePublicKey as NodePublicKey, ip: r.ip, peerPort: r.peerPort }));
 }
 
 /**
@@ -246,7 +246,7 @@ async function assertNodeEndpointChangeReplayOrConflict(db: Db, row: NodeEndpoin
 /** The in-memory current endpoint state folded across one batch of same-node sightings. */
 interface EndpointFoldState {
     readonly ip: string;
-    readonly port: number;
+    readonly peerPort: number;
     readonly lastSeen: Date;
     readonly lastGeoCheckAt: Date | null;
 }

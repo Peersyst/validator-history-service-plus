@@ -2,7 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 import { Result, parseNodePublicKey, type NodePublicKey } from '@vhs-plus/domain';
 import type { Fact } from '@vhs-plus/facts';
 import type { FactWriter } from '../../../src/writer/writer.ts';
-import { buildProbeObservation, enqueueProbe } from '../../../src/workers/ping/facts.ts';
+import { buildProbeObservation, enqueueProbe } from '../../../src/workers/probe/facts.ts';
 
 function nodeKey(fill: number): NodePublicKey {
     const bytes = new Uint8Array(33).fill(fill);

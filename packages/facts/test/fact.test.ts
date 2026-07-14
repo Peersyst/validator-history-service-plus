@@ -121,13 +121,14 @@ const capturedSigningKey = 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc
 const capturedNodeKey = Buffer.from(new Uint8Array(33).fill(2)).toString('base64');
 
 describe('fact', () => {
-    it('exposes retention shapes as a readonly fact-table contract', () => {
+    it('exposes retention shapes as an immutable fact-table contract', () => {
         const attemptMutation = () => {
             // @ts-expect-error The closed retention contract must not be mutable by consumers.
             shapeByTable.ledger_branch = 'sample';
         };
 
-        expect(attemptMutation).toEqual(expect.any(Function));
+        expect(Object.isFrozen(shapeByTable)).toBe(true);
+        expect(attemptMutation).toThrow(TypeError);
         expect(shapeByTable.ledger_branch).toBe('changelog');
     });
 

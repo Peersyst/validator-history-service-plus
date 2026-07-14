@@ -9,7 +9,7 @@ import { and, gte, lt, min, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { distinctCount, isLockTimeoutError } from './compaction-helpers.ts';
 import { DAY_BUCKET_SECONDS, HOUR_BUCKET_SECONDS, MILLIS_PER_HOUR, loadPartitionLayout } from './partitions.ts';
-import { VALIDATION_PARTITION_LEDGERS, validationPartitionEnd } from '../partitioning.ts';
+import { VALIDATION_PARTITION_LEDGERS, validationPartitionEnd } from '../validation-partitioning.ts';
 import {
     ledgerBranch,
     ledgerForkValidation,
@@ -20,7 +20,7 @@ import {
 import {
     acquireValidationRetentionExclusiveLock,
     advanceValidationRawFloor,
-    loadValidationRawFloor,
+    loadOrInitializeValidationRawFloor,
 } from './validation-retention.ts';
 
 // Row and operation types
@@ -60,8 +60,8 @@ interface Coverage {
     // Upper close-time frontier: hours with hourEnd <= this are fully covered. The hour containing it
     // is always excluded because that frontier hour is still being written.
     readonly upper: Date;
-    // Lower close-time frontier: min close of the oldest present partition. The hour straddling it is
-    // excluded because its earliest raw may already have been dropped.
+    // Lower close-time frontier: min close of the oldest present partition. Its hour is included only
+    // while the zero raw-floor sentinel proves that no earlier partition has been dropped.
     readonly lower: Date;
 }
 
@@ -70,8 +70,11 @@ interface CoveredHourRange {
     readonly end: Date;
 }
 
+type CoverageLowerBoundary = 'observer_start' | 'retention_floor';
+
 const MILLIS_PER_DAY = DAY_BUCKET_SECONDS * 1000;
 const MAX_REPORTED_MISSING_LEDGER_INDEXES = 100;
+const VALIDATION_ARRIVAL_WINDOW_SECONDS = 8;
 
 // Write workflows and state transitions
 //
@@ -82,8 +85,9 @@ const MAX_REPORTED_MISSING_LEDGER_INDEXES = 100;
  *
  * Retention is counted in whole partitions. With P = {@link VALIDATION_PARTITION_LEDGERS} and
  * W = hotWindowLedgers, the newest partition is the active one being written and the rest are complete.
- * We keep the newest 2*(W/P) complete partitions, so raw retention oscillates between W and 2W ledgers,
- * which guarantees an hour is rolled up well before its partition can drop.
+ * We keep the newest 2*(W/P) complete partitions plus the active partition, so raw retention spans
+ * roughly 2W through 2W+P ledgers as the active partition fills. This guarantees an hour is rolled up
+ * well before its partition can drop.
  *
  * That guarantee only holds while ledger close times anchor the coverage window. If the ledger-close
  * stream is down while the validations stream keeps writing, the oldest partition has raw rows but no
@@ -97,6 +101,7 @@ export async function runValidationCompaction(
     opts: {
         readonly hotWindowLedgers: number;
         readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
+        readonly confirmedPartitions?: Set<string> | undefined;
     },
 ): Promise<ValidationCompactionSummary> {
     if (opts.configuredPublisherMasterKeys.length === 0) {
@@ -112,7 +117,7 @@ export async function runValidationCompaction(
             public.unl_list_entry,
             public.negative_unl
             in share mode`);
-        const rawFloorLedgerIndex = await loadValidationRawFloor(tx);
+        const rawFloorLedgerIndex = await loadOrInitializeValidationRawFloor(tx);
         const partitions = await loadValidationPartitionLayout(tx);
 
         // Fewer than two partitions means nothing is complete yet: the sole partition is still active.
@@ -154,7 +159,10 @@ export async function runValidationCompaction(
             return emptyCompleteSummary(true);
         }
 
-        const coveredHours = coveredHourRange(coverage);
+        const coveredHours = coveredHourRange(
+            coverage,
+            rawFloorLedgerIndex === 0 ? 'observer_start' : 'retention_floor',
+        );
         if (
             coveredHours !== null &&
             !(await hasUnlCoverageForEveryBranch(
@@ -175,9 +183,13 @@ export async function runValidationCompaction(
             activeStart,
             opts.configuredPublisherMasterKeys,
         );
-        const initialRawFloorLedgerIndex =
-            rawFloorLedgerIndex === 0 ? Math.max(0, oldestPresentStart) : rawFloorLedgerIndex;
-        const drop = await dropExpiredPartitions(tx, partitions, opts.hotWindowLedgers, initialRawFloorLedgerIndex);
+        const drop = await dropExpiredPartitions(
+            tx,
+            partitions,
+            opts.hotWindowLedgers,
+            rawFloorLedgerIndex,
+            opts.confirmedPartitions,
+        );
         if (drop.rawFloorLedgerIndex > rawFloorLedgerIndex) {
             await advanceValidationRawFloor(tx, drop.rawFloorLedgerIndex);
         }
@@ -594,7 +606,8 @@ async function insertHourlyRollups(
                     coalesce(bool_or(
                         v.status = 'full'
                         and matching_branch.ledger_hash is not null
-                        and v.arrival_time <= matching_branch.close_time + make_interval(secs => 8)
+                        and v.arrival_time <= matching_branch.close_time
+                            + make_interval(secs => ${VALIDATION_ARRIVAL_WINDOW_SECONDS})
                     ), false) as full_in_window,
                     min(extract(epoch from (v.arrival_time - matching_branch.close_time))) filter (
                         where v.status = 'full' and matching_branch.ledger_hash is not null
@@ -741,6 +754,7 @@ async function dropExpiredPartitions(
     partitions: readonly PartitionLayout[],
     hotWindowLedgers: number,
     initialRawFloorLedgerIndex: number,
+    confirmedPartitions: Set<string> | undefined,
 ): Promise<{ partitionsDropped: number; partitionsSkippedOnLock: number; rawFloorLedgerIndex: number }> {
     const keepCount = 2 * (hotWindowLedgers / VALIDATION_PARTITION_LEDGERS);
     // The newest partition is active; the rest are complete. Keep the newest keepCount complete ones.
@@ -764,6 +778,7 @@ async function dropExpiredPartitions(
                 await archiveForkValidations(savepoint, partition.start, validationPartitionEnd(partition.start));
                 await savepoint.execute(sql`drop table ${sql.identifier('public')}.${sql.identifier(partition.name)}`);
             });
+            confirmedPartitions?.delete(partition.name);
             partitionsDropped += 1;
             rawFloorLedgerIndex = validationPartitionEnd(partition.start);
         } catch (err: unknown) {
@@ -852,8 +867,9 @@ function partitionStartFromBound(bound: string): number {
 }
 
 /** Fully covered UTC-hour range between the lower and upper ledger-close frontiers. */
-function coveredHourRange(coverage: Coverage): CoveredHourRange | null {
-    const first = ceilToHourUtc(coverage.lower);
+function coveredHourRange(coverage: Coverage, lowerBoundary: CoverageLowerBoundary): CoveredHourRange | null {
+    const first =
+        lowerBoundary === 'observer_start' ? floorToHourUtc(coverage.lower) : ceilToHourUtc(coverage.lower);
     const end = floorToHourUtc(coverage.upper);
     return first.getTime() < end.getTime() ? { first, end } : null;
 }

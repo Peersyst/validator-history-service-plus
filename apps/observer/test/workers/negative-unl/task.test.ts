@@ -107,7 +107,7 @@ function recorder() {
 }
 
 function agreedLedgerSnapshot(ledgerIndex = 257, observedAtValue: Date = observedAt): AgreedLedgerSnapshot {
-    return { ledgerIndex, observedAt: observedAtValue };
+    return { ledgerIndex: index(ledgerIndex), observedAt: observedAtValue };
 }
 
 function fakeAgreedLedger(initialSnapshot: AgreedLedgerSnapshot | null = agreedLedgerSnapshot()): {
@@ -486,12 +486,16 @@ describe('createNegativeUnlTask', () => {
 
     it('does not mark a target handled until its store write succeeds', async () => {
         const r = recorder();
+        const logs = recordingLogger();
+        const credentialedUrl = 'https://user:password@rpc-one.example/private?token=secret';
         const snapshot = rpcSnapshot(257);
         const fetch = scriptedFetch([
             { kind: 'ok', snapshot },
             { kind: 'ok', snapshot },
         ]);
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl));
+        const task = createNegativeUnlTask(
+            baseDeps(r, fetch.fetchNegativeUnl, { rpcUrls: [credentialedUrl], logger: logs.logger }),
+        );
         r.failNextStore();
 
         await task.run(taskContext());
@@ -503,12 +507,14 @@ describe('createNegativeUnlTask', () => {
         expect(r.facts).toEqual([
             makeNegativeUnlReadRejectedEvent({
                 observedAt,
-                subject: primaryUrl,
+                subject: credentialedUrl,
                 reason: NegativeUnlReadRejectedReason.storeFailed,
                 ledgerIndex: index(257),
             }),
-            refreshSucceeded(snapshot),
+            refreshSucceeded(snapshot, credentialedUrl),
         ]);
+        expect(logs.errors[0]?.data).toMatchObject({ endpoint: 'https://rpc-one.example' });
+        expect(JSON.stringify(logs.errors)).not.toMatch(/password|token=secret/);
     });
 
     it('stores an empty exact-target entryNotFound snapshot as a normal read', async () => {

@@ -30,6 +30,15 @@ describe('candidateStreamUrls', () => {
         ]);
     });
 
+    it('excludes advertised protocols that are not enabled', () => {
+        const urls = candidateStreamUrls('8.8.8.8', { protocols: ['wss'], ports: [443] }, [
+            { scheme: 'ws', port: 6006 },
+            { scheme: 'wss', port: 8443 },
+        ]);
+
+        expect(urls).toEqual(['wss://8.8.8.8:8443', 'wss://8.8.8.8:443']);
+    });
+
     it('returns no candidates for non-public, benchmarking, or garbage input', () => {
         const defaults = { protocols: ['wss', 'ws'] as const, ports: [443, 51233] };
 

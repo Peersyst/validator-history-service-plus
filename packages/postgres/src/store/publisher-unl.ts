@@ -1,16 +1,10 @@
-import {
-    Result,
-    type NegativeUnlSnapshotObservation,
-    type UnlSnapshotObservation,
-    type VerifiedManifestObservation,
-} from '@vhs-plus/domain';
+import { Result, type UnlSnapshotObservation, type VerifiedManifestObservation } from '@vhs-plus/domain';
 import type { Db } from '../db.ts';
 import { PostgresOperationFailedError, PublisherManifestConflictError, UnlSequenceConflictError } from '../errors.ts';
-import { recordNegativeUnlSnapshot, recordPublisherUnlSnapshot } from '../repositories/unl.ts';
-import { runOp } from './op.ts';
+import { recordPublisherUnlSnapshot } from '../repositories/publisher-unl.ts';
 
-/** The UNL-facing Postgres write surface. Snapshot writes are transactional and not queued. */
-export interface PostgresUnlStore {
+/** The publisher-UNL Postgres write surface. Snapshot writes are transactional and not queued. */
+export interface PostgresPublisherUnlStore {
     // Divergent evidence for one publisher list or manifest sequence surfaces as the matching tagged
     // conflict so the worker can report a permanent conflict instead of a retryable store failure.
     recordPublisherUnlSnapshot(
@@ -21,12 +15,10 @@ export interface PostgresUnlStore {
             PostgresOperationFailedError | UnlSequenceConflictError | PublisherManifestConflictError
         >
     >;
-    recordNegativeUnlSnapshot(
-        snapshot: NegativeUnlSnapshotObservation,
-    ): Promise<Result<void, PostgresOperationFailedError>>;
 }
 
-export function createPostgresUnlStore(db: Db): PostgresUnlStore {
+/** Build the concrete Postgres adapter for publisher validator-list ingestion. */
+export function createPostgresPublisherUnlStore(db: Db): PostgresPublisherUnlStore {
     return {
         async recordPublisherUnlSnapshot(snapshot) {
             try {
@@ -38,9 +30,6 @@ export function createPostgresUnlStore(db: Db): PostgresUnlStore {
                 }
                 return Result.err(new PostgresOperationFailedError({ operation: 'recordPublisherUnlSnapshot', cause }));
             }
-        },
-        recordNegativeUnlSnapshot(snapshot) {
-            return runOp('recordNegativeUnlSnapshot', () => recordNegativeUnlSnapshot(db, snapshot));
         },
     };
 }

@@ -8,7 +8,7 @@ import type { NodePublicKey } from './values/node-public-key.ts';
  * writes from this, and `direct` drives the second-hand guard on the coverage path.
  */
 export interface NodeObservation {
-    readonly publicKey: NodePublicKey;
+    readonly nodePublicKey: NodePublicKey;
     readonly observedAt: Date;
     readonly direct: boolean;
     readonly serverState?: string | null;

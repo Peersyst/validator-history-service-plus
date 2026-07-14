@@ -1,5 +1,5 @@
 import type { LedgerHash, LedgerIndex, ValidationStatus, ValidatorSigningPublicKey } from '@vhs-plus/domain';
-import { VALIDATION_AHEAD_SLACK_LEDGERS } from './ledger-quorum.ts';
+import { validationLedgerWindowBounds } from './validation-window.ts';
 
 /**
  * The first-arrival dedup key: `status` is part of the key so a later `full` is still recorded
@@ -128,7 +128,7 @@ function evictOverCap(
         evictLowestLedgers(byLedger, count, keepLedgerIndex);
         return;
     }
-    const protectedUpper = agreedLedgerIndex + VALIDATION_AHEAD_SLACK_LEDGERS;
+    const protectedUpper = validationLedgerWindowBounds(agreedLedgerIndex, PRUNE_WINDOW_LEDGERS).newestLedgerIndex;
     const aboveWindow = [...byLedger.keys()]
         .filter((index) => index > protectedUpper && index !== keepLedgerIndex)
         .sort((a, b) => b - a);

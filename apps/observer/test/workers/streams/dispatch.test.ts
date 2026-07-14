@@ -274,13 +274,49 @@ describe('message dispatch', () => {
         expect(h.errors).toHaveLength(0);
     });
 
-    it('rejected stream messages become collector events with stable reasons', () => {
+    it('rate-limits parser rejection warnings while retaining every collector event', () => {
         const h = dispatchHarness();
 
-        h.send('N1', 'not json {');
+        for (let i = 0; i < 10; i += 1) {
+            h.send('N1', 'not json {');
+        }
+        h.send('N2', 'not json {');
 
+        expect(h.eventsOf('stream_message_rejected')).toHaveLength(11);
         expect(h.eventsOf('stream_message_rejected')[0]).toMatchObject({
             payload: { subject: 'unknown', reason: 'not_an_object' },
+        });
+        expect(h.warns).toHaveLength(2);
+        expect(h.warns[0]?.data).toMatchObject({
+            node: 'N1',
+            streamType: 'unknown',
+            reason: 'not_an_object',
+            suppressedCount: 0,
+        });
+
+        h.clock.ms += 60_000;
+        h.send('N1', 'not json {');
+
+        expect(h.eventsOf('stream_message_rejected')).toHaveLength(12);
+        expect(h.warns).toHaveLength(3);
+        expect(h.warns[2]?.data).toMatchObject({ node: 'N1', suppressedCount: 9 });
+    });
+
+    it('rate-limits semantic rejection warnings while retaining every collector event', () => {
+        const h = dispatchHarness();
+        const mismatched = { ...capturedValidation, network_id: 1 };
+
+        for (let i = 0; i < 10; i += 1) {
+            h.send('N1', mismatched);
+        }
+
+        expect(h.eventsOf('stream_message_rejected')).toHaveLength(10);
+        expect(h.warns).toHaveLength(1);
+        expect(h.warns[0]?.data).toMatchObject({
+            node: 'N1',
+            streamType: 'validationReceived',
+            reason: 'network_id_mismatch',
+            suppressedCount: 0,
         });
     });
 

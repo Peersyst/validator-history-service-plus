@@ -1,7 +1,7 @@
 import { Agent, request, type Dispatcher } from 'undici';
 import { parseCrawlResponse } from './crawl-response.ts';
 import { hostForUrl } from '../ip.ts';
-import { fetchBoundedBody } from '../response-body.ts';
+import { validateAndReadBoundedResponseBody } from '../response-body.ts';
 import type { CrawlFetcher, CrawlFetchResult } from './types.ts';
 
 /** Low-level HTTP GET seam: fetch a URL and return parsed JSON, or throw. Injected for testing. */
@@ -79,7 +79,7 @@ function createDefaultHttpGet(dispatcher?: Dispatcher): { readonly httpGet: Http
             const response = await request(url, { dispatcher: agent, signal });
             // undici request() never follows redirects. The shared bounded-body envelope drains every
             // rejected response, while this adapter keeps crawl-specific throw-based error wording.
-            const boundedBody = await fetchBoundedBody(response, MAX_CRAWL_RESPONSE_BYTES);
+            const boundedBody = await validateAndReadBoundedResponseBody(response, MAX_CRAWL_RESPONSE_BYTES);
             switch (boundedBody.kind) {
                 case 'ok':
                     return JSON.parse(boundedBody.body.toString('utf8'));
