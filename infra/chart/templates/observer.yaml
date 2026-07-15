@@ -60,7 +60,7 @@ spec:
                     type: RuntimeDefault
             containers:
                 - name: observer
-                  image: ghcr.io/peersyst/validator-history-service-plus-observer:{{ .Values.tagObserver }}
+                  image: ghcr.io/peersyst/vhs-plus-observer:{{ .Values.tagObserver }}
                   imagePullPolicy: Always
                   securityContext:
                       allowPrivilegeEscalation: false

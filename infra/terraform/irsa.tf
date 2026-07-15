@@ -8,7 +8,6 @@ module "observer_irsa" {
   component    = "observer"
 
   eks_cluster_name     = var.eks_cluster_name
-  namespace            = "vhs-plus-${var.environment}"
   service_account_name = "observer-iamserviceaccount"
 
   policy_json = jsonencode({
@@ -30,7 +29,6 @@ module "migrations_irsa" {
   component    = "migrations"
 
   eks_cluster_name     = var.eks_cluster_name
-  namespace            = "vhs-plus-${var.environment}"
   service_account_name = "migrations-iamserviceaccount"
 
   policy_json = jsonencode({

@@ -9,7 +9,7 @@ variable "environment" {
 
 variable "project_name" {
   description = "Project name that needs to match the repository ej: near-mobile -> https://github.com/Peersyst/near-mobile"
-  default     = "validator-history-service-plus"
+  default     = "vhs-plus"
 }
 
 variable "eks_cluster_name" {

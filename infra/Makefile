@@ -4,7 +4,7 @@
 
 SHELL := bash
 
-PROJECT := validator-history-service-plus
+PROJECT := vhs-plus
 TF      := terraform -chdir=terraform
 
 # The Helm chart in infra/chart is deployed by the GitHub Actions workflows,

@@ -1,4 +1,4 @@
 apiVersion: v2
 name: VHS-PLUS
-description: validator-history-service-plus
+description: vhs-plus
 version: 1.0.0+${TAG}

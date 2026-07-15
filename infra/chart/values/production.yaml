@@ -15,10 +15,10 @@ observer:
         cpuLimit: '1'
     serviceAccount:
         name: observer-iamserviceaccount
-        roleArn: arn:aws:iam::291847425310:role/IRSA-validator-history-service-plus-production-observer
+        roleArn: arn:aws:iam::291847425310:role/IRSA-vhs-plus-production-observer
     secretProviderClass:
-        objectName: 'validator-history-service-plus/production/observer'
-        objectAlias: validator-history-service-plus-production-observer
+        objectName: 'vhs-plus/production/observer'
+        objectAlias: vhs-plus-production-observer
         secrets:
             databaseUrl: DATABASE_URL
             network: NETWORK
@@ -50,9 +50,9 @@ migrations:
     cpuLimit: 500m
     serviceAccount:
         name: migrations-iamserviceaccount
-        roleArn: arn:aws:iam::291847425310:role/IRSA-validator-history-service-plus-production-migrations
+        roleArn: arn:aws:iam::291847425310:role/IRSA-vhs-plus-production-migrations
     secretProviderClass:
-        objectName: 'validator-history-service-plus/production/migrations'
-        objectAlias: validator-history-service-plus-production-migrations
+        objectName: 'vhs-plus/production/migrations'
+        objectAlias: vhs-plus-production-migrations
         secrets:
             databaseUrl: DATABASE_URL
