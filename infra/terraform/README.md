@@ -39,9 +39,7 @@ and production live in completely separate state files.
 | File | Module | Resource created |
 |---|---|---|
 | `secrets.tf` | `peersyst-infra//tf-modules/secret` | Secret `vhs-plus/<env>/observer` in Secrets Manager. |
-| `secrets.tf` | `peersyst-infra//tf-modules/secret` | Secret `vhs-plus/<env>/migrations` in Secrets Manager. |
-| `irsa.tf` | `peersyst-infra//tf-modules/irsa` | IRSA role `IRSA-vhs-plus-<env>-observer`, scoped to the observer secret, bound to `observer-iamserviceaccount` in `vhs-plus-<env>`. |
-| `irsa.tf` | `peersyst-infra//tf-modules/irsa` | IRSA role `IRSA-vhs-plus-<env>-migrations`, scoped to the migrations secret, bound to `migrations-iamserviceaccount` in `vhs-plus-<env>`. |
+| `irsa.tf` | `peersyst-infra//tf-modules/irsa` | IRSA role `IRSA-vhs-plus-<env>-observer`, scoped to the observer secret, bound to `observer-iamserviceaccount` in `vhs-plus-<env>`. Shared by the observer Deployment and the migration Job. |
 | `deployments.tf` | `peersyst-infra//tf-modules/github-deployments` | GitHub Actions OIDC role `Deployments-vhs-plus` with secrets-read + `eks:DescribeCluster` policies. |
 | `main.tf` | — | AWS provider, S3 backend, default tags. |
 

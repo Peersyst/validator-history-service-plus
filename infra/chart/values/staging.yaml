@@ -48,11 +48,7 @@ migrations:
     cpuRequest: 100m
     memoryLimit: 512Mi
     cpuLimit: 500m
-    serviceAccount:
-        name: migrations-iamserviceaccount
-        roleArn: arn:aws:iam::291847425310:role/IRSA-vhs-plus-staging-migrations
     secretProviderClass:
-        objectName: 'vhs-plus/staging/migrations'
         objectAlias: vhs-plus-staging-migrations
         secrets:
             databaseUrl: DATABASE_URL
