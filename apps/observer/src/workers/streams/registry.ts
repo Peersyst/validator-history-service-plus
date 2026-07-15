@@ -21,7 +21,7 @@ export function createStreamCandidateRegistry(): StreamCandidateRegistry {
 
     return {
         /**
-         * Merge one successful crawl snapshot into the registry. Seam contract: the snapshot carries at
+         * Merge one successful crawl snapshot into the registry. Snapshot contract: the snapshot carries at
          * most one candidate per node key. The crawler owns that guarantee: `recordCandidate` already
          * folds observations to one preferred IP per node key through `observationProvenanceReplaces`
          * (direct beats listed, latest wins), so the preference verdict has a single owner upstream and

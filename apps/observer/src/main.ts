@@ -26,7 +26,6 @@ import { createNegativeUnlTask } from './workers/negative-unl/task.ts';
 import { createUnlTask } from './workers/unl/task.ts';
 import { createProbeCompactionTask } from './workers/compaction/probe.ts';
 import { createValidationCompactionTask } from './workers/compaction/validation.ts';
-import { createLedgerBackfillService } from './workers/compaction/backfill.ts';
 import { createRetentionTask } from './workers/retention/task.ts';
 import { loadConfig, type Config } from './runtime/config.ts';
 import { HealthServer, type HealthInfo } from './runtime/health.ts';
@@ -81,21 +80,6 @@ function createPersistenceRuntime(config: Config, logger: Logger, now: Now) {
         // (its row insert or compensating close) before ending the pool, without waiting unbounded.
         stop: (ctx) => store.close({ signal: ctx.signal }),
     };
-    const ledgerBackfill = createLedgerBackfillService({
-        rpcUrls: config.ledgerBackfillRpcUrls,
-        timeoutMs: config.ledgerBackfillTimeoutMs,
-        concurrency: config.ledgerBackfillConcurrency,
-        store: {
-            recordCorroboratedLedgerBranches: async (branches) => {
-                const result = await store.ledgerBackfill.recordCorroboratedLedgerBranches(branches);
-                if (Result.isError(result)) {
-                    throw result.error;
-                }
-            },
-        },
-        logger,
-        now,
-    });
     const writer = new Writer({
         persistFactBatch: store.persistFactBatch,
         logger,
@@ -104,7 +88,7 @@ function createPersistenceRuntime(config: Config, logger: Logger, now: Now) {
         flushIntervalMs: config.writerFlushIntervalMs,
     });
 
-    return { store, storeComponent, ledgerBackfill, writer };
+    return { store, storeComponent, writer };
 }
 
 function createStreamRuntime(args: {
@@ -332,16 +316,16 @@ function registerMaintenanceTasks(args: {
     readonly scheduler: TaskRegistrar;
     readonly store: ObserverStore;
     readonly writer: Writer;
-    readonly ledgerBackfill: ReturnType<typeof createLedgerBackfillService>;
     readonly streamHealth: ReturnType<typeof createStreamHealth>;
 }): void {
     args.scheduler.register(
         createValidationCompactionTask({
             store: args.store.compaction,
-            ledgerBackfill: args.ledgerBackfill,
+            writer: args.writer,
             intervalMs: args.config.compactionIntervalMs,
             hotWindowLedgers: args.config.validationHotWindowLedgers,
             configuredPublisherMasterKeys: args.config.unlPublishers.map((publisher) => publisher.publisherPublicKey),
+            now: args.now,
         }),
     );
 
@@ -396,7 +380,7 @@ function registerMaintenanceTasks(args: {
 /** Assemble the production task set and shutdown-sensitive component sequence without starting the process. */
 export function createObserverComposition(options: ObserverCompositionOptions): ObserverComposition {
     const { config, logger, now, uptimeSeconds } = options;
-    const { store, storeComponent, ledgerBackfill, writer } = createPersistenceRuntime(config, logger, now);
+    const { store, storeComponent, writer } = createPersistenceRuntime(config, logger, now);
     const {
         signingKeys,
         signingKeySeed,
@@ -447,7 +431,6 @@ export function createObserverComposition(options: ObserverCompositionOptions): 
         scheduler: taskRegistrar,
         store,
         writer,
-        ledgerBackfill,
         streamHealth,
     });
 

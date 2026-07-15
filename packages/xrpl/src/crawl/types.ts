@@ -42,7 +42,7 @@ export type CrawlFetchResult =
     | { readonly ok: true; readonly node: RawCrawl; readonly peerPort: number }
     | { readonly ok: false; readonly reason: CrawlIncompleteReason };
 
-/** The injected fetch seam: resolve one node's `/crawl`. `port` undefined means "guess the port". */
+/** Injected crawl fetcher: resolve one node's `/crawl`. `port` undefined means "guess the port". */
 export type CrawlFetcher = (host: string, port: number | undefined, signal: AbortSignal) => Promise<CrawlFetchResult>;
 
 /** A configured crawl seed. */

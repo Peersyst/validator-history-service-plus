@@ -1,5 +1,5 @@
 import { MANIFEST_REVOCATION_SEQUENCE } from '@vhs-plus/domain';
-import { sql } from 'drizzle-orm';
+import { isNotNull, sql } from 'drizzle-orm';
 import { pgTable, text, bigint, boolean, timestamp, primaryKey, index, check } from 'drizzle-orm/pg-core';
 import { validator } from './validators.ts';
 
@@ -22,9 +22,7 @@ export const manifest = pgTable(
     },
     (t) => [
         primaryKey({ columns: [t.masterKey, t.seq] }),
-        index('manifest_signing_key_idx')
-            .on(t.signingKey)
-            .where(sql`${t.signingKey} is not null`),
+        index('manifest_signing_key_idx').on(t.signingKey).where(isNotNull(t.signingKey)),
         check(
             'manifest_sequence_shape',
             sql`(${t.seq} = ${manifestRevocationSequenceSql} and ${t.revoked} = true and ${t.signingKey} is null)

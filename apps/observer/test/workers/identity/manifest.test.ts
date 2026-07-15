@@ -92,7 +92,7 @@ afterEach(() => {
 });
 
 describe('ManifestBackfillQueue', () => {
-    it('exposes a one-argument worker fetch seam', () => {
+    it('exposes a one-argument worker fetch contract', () => {
         const argumentCount: 1 = 1 as Parameters<ManifestFetcher>['length'];
 
         expect(argumentCount).toBe(1);

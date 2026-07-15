@@ -4,13 +4,11 @@ import { candidateStreamUrls } from '@vhs-plus/xrpl';
 import { loadConfig } from '../../src/runtime/config.ts';
 import { safeErrorTag } from '../../src/runtime/error-tag.ts';
 
-// CRAWL_SEEDS, MANIFEST_RPC_URLS, and LEDGER_BACKFILL_RPC_URLS are mandatory, so full configs supply all.
-// Cases that exercise one mandatory parser set or omit values to drive that check directly,
-// and throw cases whose target validation runs before those parses can stay minimal.
+// CRAWL_SEEDS and MANIFEST_RPC_URLS are mandatory, so full configs supply both. Cases that exercise
+// one mandatory parser set or omit values to drive that check directly can stay minimal.
 const baseEnv = {
     CRAWL_SEEDS: 'seed.example.com',
     MANIFEST_RPC_URLS: 'https://rpc.example',
-    LEDGER_BACKFILL_RPC_URLS: 'https://archive-1.example,https://archive-2.example',
 };
 
 describe('config', () => {
@@ -66,9 +64,6 @@ describe('config', () => {
         expect(config.manifestRpcUrls).toEqual(['https://rpc.example/']);
         expect(config.manifestRpcMinIntervalMs).toBe(1000);
         expect(config.manifestRpcTimeoutMs).toBe(10000);
-        expect(config.ledgerBackfillRpcUrls).toEqual(['https://archive-1.example/', 'https://archive-2.example/']);
-        expect(config.ledgerBackfillTimeoutMs).toBe(10000);
-        expect(config.ledgerBackfillConcurrency).toBe(4);
         expect(config.negativeUnlCheckIntervalMs).toBe(5000);
         expect(config.negativeUnlRefreshGraceMs).toBe(30000);
         expect(config.amendmentRefreshIntervalMs).toBe(3600000);
@@ -537,35 +532,6 @@ describe('config', () => {
         );
     });
 
-    it('requires at least two distinct ledger backfill URLs without falling back to manifest RPC', () => {
-        const withoutBackfill = { CRAWL_SEEDS: baseEnv.CRAWL_SEEDS, MANIFEST_RPC_URLS: baseEnv.MANIFEST_RPC_URLS };
-        expect(() => loadConfig(withoutBackfill)).toThrow(/Invalid LEDGER_BACKFILL_RPC_URLS/);
-        expect(() => loadConfig({ ...withoutBackfill, LEDGER_BACKFILL_RPC_URLS: '' })).toThrow(
-            /Invalid LEDGER_BACKFILL_RPC_URLS/,
-        );
-        expect(() => loadConfig({ ...withoutBackfill, LEDGER_BACKFILL_RPC_URLS: 'https://only.example' })).toThrow(
-            /at least two/,
-        );
-        expect(() =>
-            loadConfig({
-                ...withoutBackfill,
-                LEDGER_BACKFILL_RPC_URLS: 'https://same.example, https://same.example',
-            }),
-        ).toThrow(/URLs must be distinct/);
-        expect(() =>
-            loadConfig({
-                ...withoutBackfill,
-                LEDGER_BACKFILL_RPC_URLS: 'https://same.example, https://same.example/',
-            }),
-        ).toThrow(/URLs must be distinct/);
-        expect(() =>
-            loadConfig({
-                ...withoutBackfill,
-                LEDGER_BACKFILL_RPC_URLS: 'ftp://archive-a.example, https://archive-b.example',
-            }),
-        ).toThrow(/HTTP or HTTPS URL/);
-    });
-
     it('parses CRAWL_SEEDS into host/port pairs', () => {
         const config = loadConfig({ ...baseEnv, CRAWL_SEEDS: 'a.example.com, b.example.com:2459' });
         expect(config.crawlSeeds).toEqual([
@@ -711,9 +677,6 @@ describe('config', () => {
             MANIFEST_RPC_URLS: 'https://rpc1.example, https://rpc2.example',
             MANIFEST_RPC_MIN_INTERVAL_MS: '12',
             MANIFEST_RPC_TIMEOUT_MS: '13',
-            LEDGER_BACKFILL_RPC_URLS: 'https://archive-a.example, https://archive-b.example',
-            LEDGER_BACKFILL_TIMEOUT_MS: '18',
-            LEDGER_BACKFILL_CONCURRENCY: '3',
             NEGATIVE_UNL_CHECK_INTERVAL_MS: '14',
             NEGATIVE_UNL_REFRESH_GRACE_MS: '15',
             AMENDMENT_REFRESH_INTERVAL_MS: '16',
@@ -729,9 +692,6 @@ describe('config', () => {
         expect(config.manifestRpcUrls).toEqual(['https://rpc1.example/', 'https://rpc2.example/']);
         expect(config.manifestRpcMinIntervalMs).toBe(12);
         expect(config.manifestRpcTimeoutMs).toBe(13);
-        expect(config.ledgerBackfillRpcUrls).toEqual(['https://archive-a.example/', 'https://archive-b.example/']);
-        expect(config.ledgerBackfillTimeoutMs).toBe(18);
-        expect(config.ledgerBackfillConcurrency).toBe(3);
         expect(config.negativeUnlCheckIntervalMs).toBe(14);
         expect(config.negativeUnlRefreshGraceMs).toBe(15);
         expect(config.amendmentRefreshIntervalMs).toBe(16);
@@ -744,15 +704,6 @@ describe('config', () => {
         );
         expect(() => loadConfig({ ...baseEnv, MANIFEST_RPC_TIMEOUT_MS: '-1' })).toThrow(
             /Invalid MANIFEST_RPC_TIMEOUT_MS/,
-        );
-    });
-
-    it('rejects non-positive ledger backfill timeout and concurrency', () => {
-        expect(() => loadConfig({ ...baseEnv, LEDGER_BACKFILL_TIMEOUT_MS: '0' })).toThrow(
-            /Invalid LEDGER_BACKFILL_TIMEOUT_MS/,
-        );
-        expect(() => loadConfig({ ...baseEnv, LEDGER_BACKFILL_CONCURRENCY: '0' })).toThrow(
-            /Invalid LEDGER_BACKFILL_CONCURRENCY/,
         );
     });
 

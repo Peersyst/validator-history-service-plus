@@ -35,7 +35,7 @@ export interface PostgresCrawlStore {
     loadNodePublicKeys(): Promise<Result<readonly string[], PostgresOperationFailedError>>;
 }
 
-/** Build the concrete Postgres adapter for the crawl worker seam. */
+/** Build the concrete Postgres adapter for the crawl worker's store interface. */
 export function createPostgresCrawlStore(db: Db): PostgresCrawlStore {
     return {
         // crawl_run lifecycle is written directly through the facade (not the Writer): low-rate,

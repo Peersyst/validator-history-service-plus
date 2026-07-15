@@ -9,7 +9,7 @@ import {
 } from './server-info.ts';
 import { buildSubscribeMessage, isSubscribeRejection, isSubscribeSuccess, SUBSCRIBE_ID } from './subscribe.ts';
 
-/** Options for building a stream client. `WebSocketImpl` is an injection seam for tests. */
+/** Options for building a stream client. Tests can inject `WebSocketImpl`. */
 export interface XrplStreamClientOptions {
     readonly connectTimeoutMs: number;
     readonly WebSocketImpl?: typeof WebSocket;

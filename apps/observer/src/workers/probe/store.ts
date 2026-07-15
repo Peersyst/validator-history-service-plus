@@ -2,7 +2,7 @@ import type { NodePublicKey, Result } from '@vhs-plus/domain';
 
 /**
  * Probe-store failure surfaced by the probe supervisor. The supervisor only logs and emits a
- * diagnostic for it, never branching on a specific outcome, so a generic Error is all this seam needs.
+ * diagnostic for it, never branching on a specific outcome, so a generic Error is all this worker interface needs.
  */
 export type ProbeStoreError = Error;
 

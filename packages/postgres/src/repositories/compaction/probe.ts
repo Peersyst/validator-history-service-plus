@@ -331,7 +331,9 @@ async function dropExpiredProbePartitions(
                 // Always schema-qualify to public: the discovery query only returns public children, so an
                 // unqualified drop that resolved against a same-named relation in another schema (via
                 // search_path) would delete the wrong table. Matches probePartitionDdl's public creation.
-                await tx.execute(sql.raw(`drop table if exists public."${partition.name}"`));
+                await tx.execute(
+                    sql`drop table if exists ${sql.identifier('public')}.${sql.identifier(partition.name)}`,
+                );
             });
             confirmedPartitions?.delete(partition.name);
             dirtyHourVersions?.delete(partition.start.getTime());

@@ -34,7 +34,7 @@ export function streamMessageToFacts(args: {
     readonly validationMaxLedgerLag: number;
     readonly signingKeys: SigningKeyResolver;
     readonly manifestBackfill: ManifestBackfill;
-    // Optional test seam. Undefined in production, where the converter falls back to real crypto.
+    // Optional verifier override for tests. Undefined in production, where the converter uses real crypto.
     readonly verifyValidation?: ValidationVerifier | undefined;
 }): readonly Fact[] {
     switch (args.message.type) {

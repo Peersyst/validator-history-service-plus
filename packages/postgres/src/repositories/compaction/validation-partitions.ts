@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm';
+import { and, count, eq, exists, gt, gte, lt, sql } from 'drizzle-orm';
 import type { Db } from '../../db.ts';
 import { ledgerBranch, ledgerForkValidation, validation } from '../../schema/index.ts';
 import { VALIDATION_PARTITION_LEDGERS, validationPartitionEnd } from '../../validation-partitioning.ts';
@@ -105,49 +105,57 @@ async function dropExpiredPartitions(
  * idempotent and still promotes an archived partial if a later full reached the raw row before DROP.
  */
 async function archiveForkValidations(db: Db, fromLedgerIndex: number, toLedgerIndex: number): Promise<void> {
-    await db.execute(sql`
-        insert into ${ledgerForkValidation} (
-            validator_master_key,
-            ledger_index,
-            ledger_hash,
-            status,
-            signing_time,
-            arrival_time
+    const forkedIndex = db
+        .select({ value: sql`1` })
+        .from(ledgerBranch)
+        .where(eq(ledgerBranch.ledgerIndex, validation.ledgerIndex))
+        .groupBy(ledgerBranch.ledgerIndex)
+        .having(gt(count(), 1));
+
+    await db
+        .insert(ledgerForkValidation)
+        .select(
+            db
+                .select({
+                    validatorMasterKey: validation.validatorMasterKey,
+                    ledgerIndex: validation.ledgerIndex,
+                    ledgerHash: validation.ledgerHash,
+                    status: validation.status,
+                    signingTime: validation.signingTime,
+                    arrivalTime: validation.arrivalTime,
+                })
+                .from(validation)
+                .where(
+                    and(
+                        gte(validation.ledgerIndex, fromLedgerIndex),
+                        lt(validation.ledgerIndex, toLedgerIndex),
+                        exists(forkedIndex),
+                    ),
+                ),
         )
-        select
-            raw_validation.validator_master_key,
-            raw_validation.ledger_index,
-            raw_validation.ledger_hash,
-            raw_validation.status,
-            raw_validation.signing_time,
-            raw_validation.arrival_time
-        from ${validation} raw_validation
-        where raw_validation.ledger_index >= ${fromLedgerIndex}
-            and raw_validation.ledger_index < ${toLedgerIndex}
-            and exists (
-                select 1
-                from ${ledgerBranch} branch
-                where branch.ledger_index = raw_validation.ledger_index
-                group by branch.ledger_index
-                having count(*) > 1
-            )
-        on conflict (validator_master_key, ledger_index, ledger_hash) do update
-        set
-            status = case
-                when ${ledgerForkValidation.status} = 'full' or excluded.status = 'full' then 'full'
-                else ${ledgerForkValidation.status}
-            end,
-            signing_time = case
-                when ${ledgerForkValidation.status} = 'partial' and excluded.status = 'full'
-                    then excluded.signing_time
-                else ${ledgerForkValidation.signingTime}
-            end,
-            arrival_time = case
-                when ${ledgerForkValidation.status} = 'partial' and excluded.status = 'full'
-                    then excluded.arrival_time
-                else ${ledgerForkValidation.arrivalTime}
-            end
-    `);
+        .onConflictDoUpdate({
+            target: [
+                ledgerForkValidation.validatorMasterKey,
+                ledgerForkValidation.ledgerIndex,
+                ledgerForkValidation.ledgerHash,
+            ],
+            set: {
+                status: sql`case
+                    when ${ledgerForkValidation.status} = 'full' or excluded.status = 'full' then 'full'
+                    else ${ledgerForkValidation.status}
+                end`,
+                signingTime: sql`case
+                    when ${ledgerForkValidation.status} = 'partial' and excluded.status = 'full'
+                        then excluded.signing_time
+                    else ${ledgerForkValidation.signingTime}
+                end`,
+                arrivalTime: sql`case
+                    when ${ledgerForkValidation.status} = 'partial' and excluded.status = 'full'
+                        then excluded.arrival_time
+                    else ${ledgerForkValidation.arrivalTime}
+                end`,
+            },
+        });
 }
 
 /** Parse the aligned start ledger index from a partition's `FOR VALUES FROM (...) TO (...)` bound. */

@@ -254,22 +254,6 @@ describeDb('observer store', () => {
         expect(await h.db.select().from(validation)).toHaveLength(0);
     });
 
-    it('exposes a direct Result-safe ledger-backfill persistence seam', async () => {
-        const branch = {
-            ledgerIndex: ledgerIndex(10),
-            ledgerHash: ledgerHash('A'.repeat(64)),
-            closeTime: new Date('2026-01-01T00:00:01.000Z'),
-            txnCount: 3,
-            firstCorroboratedAt: new Date('2026-01-01T00:00:03.000Z'),
-        };
-
-        const result = await store.ledgerBackfill.recordCorroboratedLedgerBranches([branch]);
-
-        expect(Result.isOk(result)).toBe(true);
-        expect(await h.db.select().from(ledger)).toHaveLength(1);
-        expect(await h.db.select().from(ledgerBranch)).toHaveLength(1);
-    });
-
     it('persists validation facts and creates validator anchors', async () => {
         await store.persistFactBatch({
             factType: FactType.validation,

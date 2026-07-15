@@ -1,4 +1,10 @@
-import { publisherMasterPublicKeyToString, type PublisherMasterPublicKey } from '@vhs-plus/domain';
+import {
+    parseLedgerIndex,
+    publisherMasterPublicKeyToString,
+    Result,
+    type LedgerIndex,
+    type PublisherMasterPublicKey,
+} from '@vhs-plus/domain';
 import { and, gte, lt, sql } from 'drizzle-orm';
 import type { Db } from '../../db.ts';
 import { validationRollupHourly } from '../../schema/index.ts';
@@ -6,9 +12,26 @@ import { HOUR_BUCKET_SECONDS } from '../partitions.ts';
 import { distinctCount } from './rollup-count.ts';
 import type { CoveredHourRange } from './validation-rollup-coverage.ts';
 
-type ValidationHourlyRollupResult =
-    | { readonly kind: 'complete'; readonly hoursRecomputed: number }
-    | { readonly kind: 'unl_coverage_required' };
+interface ValidationHourlyRollupResult {
+    readonly kind: 'complete';
+    readonly hoursRecomputed: number;
+    readonly excludedInitialUnlLedgerIndexCount: number;
+    readonly excludedInitialUnlFirstIndex: LedgerIndex | null;
+    readonly excludedInitialUnlLastIndex: LedgerIndex | null;
+    readonly excludedInternalUnlLedgerIndexCount: number;
+    readonly excludedInternalUnlFirstIndex: LedgerIndex | null;
+    readonly excludedInternalUnlLastIndex: LedgerIndex | null;
+}
+
+interface UnlQualification {
+    readonly firstQualifiedLedgerIndex: LedgerIndex | null;
+    readonly excludedInitialLedgerIndexCount: number;
+    readonly excludedInitialFirstIndex: LedgerIndex | null;
+    readonly excludedInitialLastIndex: LedgerIndex | null;
+    readonly excludedInternalLedgerIndexCount: number;
+    readonly excludedInternalFirstIndex: LedgerIndex | null;
+    readonly excludedInternalLastIndex: LedgerIndex | null;
+}
 
 const VALIDATION_ARRIVAL_WINDOW_SECONDS = 8;
 
@@ -26,19 +49,15 @@ export async function rebuildValidationHourlyRollups(
     },
 ): Promise<ValidationHourlyRollupResult> {
     if (args.coveredHours === null) {
-        return { kind: 'complete', hoursRecomputed: 0 };
+        return completeResult(0, emptyUnlQualification());
     }
-    if (
-        !(await hasUnlCoverageForEveryBranch(
-            db,
-            args.coveredHours,
-            args.oldestPresentStart,
-            args.activeStart,
-            args.configuredPublisherMasterKeys,
-        ))
-    ) {
-        return { kind: 'unl_coverage_required' };
-    }
+    const qualification = await loadUnlQualification(
+        db,
+        args.coveredHours,
+        args.oldestPresentStart,
+        args.activeStart,
+        args.configuredPublisherMasterKeys,
+    );
 
     await db
         .delete(validationRollupHourly)
@@ -51,26 +70,33 @@ export async function rebuildValidationHourlyRollups(
     const hoursRecomputed = await insertHourlyRollups(db, {
         oldestPresentStart: args.oldestPresentStart,
         activeStart: args.activeStart,
+        firstQualifiedLedgerIndex: qualification.firstQualifiedLedgerIndex,
         firstCoveredHour: args.coveredHours.first,
         coveredEnd: args.coveredHours.end,
         configuredPublisherMasterKeys: args.configuredPublisherMasterKeys,
     });
-    return { kind: 'complete', hoursRecomputed };
+    return completeResult(hoursRecomputed, qualification);
 }
 
-/** Every branch of each covered index needs an eligible publisher list at that branch's close time. */
-async function hasUnlCoverageForEveryBranch(
+/** Classify indexes without an eligible configured publisher as pre-eligibility or later coverage gaps. */
+async function loadUnlQualification(
     db: Db,
     range: CoveredHourRange,
     oldestPresentStart: number,
     activeStart: number,
     configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[],
-): Promise<boolean> {
+): Promise<UnlQualification> {
     const configuredPublisherRows = toConfiguredPublisherRows(configuredPublisherMasterKeys);
     const result = await db.execute(sql`
         with configured_publishers(publisher_id) as (
             select distinct publisher_id
             from (values ${configuredPublisherRows}) configured(publisher_id)
+        ),
+        initial_eligibility as (
+            select min(coalesce(ul.effective_time, ul.accepted_at)) as eligibility_time
+            from public.unl_list ul
+            join configured_publishers configured on configured.publisher_id = ul.publisher_id
+            where coalesce(ul.effective_time, ul.accepted_at) < ul.expiration_time
         ),
         covered_indexes as (
             select branch.ledger_index
@@ -81,33 +107,99 @@ async function hasUnlCoverageForEveryBranch(
             having min(branch.close_time) >= ${range.first}
                 and min(branch.close_time) < ${range.end}
         ),
-        covered_branches as (
-            select branch.ledger_index, branch.ledger_hash, branch.close_time
-            from covered_indexes covered
-            join public.ledger_branch branch on branch.ledger_index = covered.ledger_index
+        branch_qualification as (
+            select
+                branch.ledger_index,
+                branch.close_time,
+                initial_eligibility.eligibility_time,
+                exists (
+                    select 1
+                    from configured_publishers configured
+                    where exists (
+                        select 1
+                        from public.unl_list ul
+                        where ul.publisher_id = configured.publisher_id
+                            and coalesce(ul.effective_time, ul.accepted_at) <= branch.close_time
+                            and branch.close_time < ul.expiration_time
+                    )
+                ) as qualified
+            from public.ledger_branch branch
+            join covered_indexes covered on covered.ledger_index = branch.ledger_index
+            cross join initial_eligibility
         ),
-        selected_lists as (
-            select branch.ledger_index, branch.ledger_hash, configured.publisher_id, selected.list_sequence
-            from covered_branches branch
-            cross join configured_publishers configured
-            left join lateral (
-                select ul.list_sequence
-                from public.unl_list ul
-                where ul.publisher_id = configured.publisher_id
-                    and coalesce(ul.effective_time, ul.accepted_at) <= branch.close_time
-                    and branch.close_time < ul.expiration_time
-                order by ul.list_sequence desc
-                limit 1
-            ) selected on true
+        index_qualification as (
+            select
+                ledger_index,
+                bool_and(qualified) as qualified,
+                bool_or(
+                    not qualified
+                    and (eligibility_time is null or close_time < eligibility_time)
+                ) as before_initial_eligibility
+            from branch_qualification
+            group by ledger_index
+        ),
+        frontier as (
+            select min(ledger_index) filter (where qualified) as first_qualified_ledger_index
+            from index_qualification
         )
-        select coalesce(bool_and(selected_lists.list_sequence is not null), true) as complete
-        from selected_lists
+        select
+            count(index_qualification.ledger_index)::float8 as total,
+            frontier.first_qualified_ledger_index::float8 as first_qualified_ledger_index,
+            count(index_qualification.ledger_index) filter (
+                where not index_qualification.qualified and index_qualification.before_initial_eligibility
+            )::float8 as excluded_initial_count,
+            min(index_qualification.ledger_index) filter (
+                where not index_qualification.qualified and index_qualification.before_initial_eligibility
+            )::float8 as excluded_initial_first_index,
+            max(index_qualification.ledger_index) filter (
+                where not index_qualification.qualified and index_qualification.before_initial_eligibility
+            )::float8 as excluded_initial_last_index,
+            count(index_qualification.ledger_index) filter (
+                where not index_qualification.qualified and not index_qualification.before_initial_eligibility
+            )::float8 as excluded_internal_count,
+            min(index_qualification.ledger_index) filter (
+                where not index_qualification.qualified and not index_qualification.before_initial_eligibility
+            )::float8 as excluded_internal_first_index,
+            max(index_qualification.ledger_index) filter (
+                where not index_qualification.qualified and not index_qualification.before_initial_eligibility
+            )::float8 as excluded_internal_last_index
+        from frontier
+        left join index_qualification on true
+        group by frontier.first_qualified_ledger_index
     `);
     const row = result.rows[0];
-    if (typeof row !== 'object' || row === null || !('complete' in row) || typeof row.complete !== 'boolean') {
-        throw new Error('branch UNL coverage query returned an invalid row');
+    if (
+        typeof row !== 'object' ||
+        row === null ||
+        !('total' in row) ||
+        !('first_qualified_ledger_index' in row) ||
+        !('excluded_initial_count' in row) ||
+        !('excluded_initial_first_index' in row) ||
+        !('excluded_initial_last_index' in row) ||
+        !('excluded_internal_count' in row) ||
+        !('excluded_internal_first_index' in row) ||
+        !('excluded_internal_last_index' in row) ||
+        typeof row.total !== 'number' ||
+        !Number.isSafeInteger(row.total) ||
+        row.total < 0 ||
+        typeof row.excluded_initial_count !== 'number' ||
+        !Number.isSafeInteger(row.excluded_initial_count) ||
+        row.excluded_initial_count < 0 ||
+        typeof row.excluded_internal_count !== 'number' ||
+        !Number.isSafeInteger(row.excluded_internal_count) ||
+        row.excluded_internal_count < 0
+    ) {
+        throw new Error('branch UNL qualification query returned an invalid row');
     }
-    return row.complete;
+    return {
+        firstQualifiedLedgerIndex: parseNullableLedgerIndex(row.first_qualified_ledger_index),
+        excludedInitialLedgerIndexCount: row.excluded_initial_count,
+        excludedInitialFirstIndex: parseNullableLedgerIndex(row.excluded_initial_first_index),
+        excludedInitialLastIndex: parseNullableLedgerIndex(row.excluded_initial_last_index),
+        excludedInternalLedgerIndexCount: row.excluded_internal_count,
+        excludedInternalFirstIndex: parseNullableLedgerIndex(row.excluded_internal_first_index),
+        excludedInternalLastIndex: parseNullableLedgerIndex(row.excluded_internal_last_index),
+    };
 }
 
 /**
@@ -121,6 +213,7 @@ async function insertHourlyRollups(
     args: {
         readonly oldestPresentStart: number;
         readonly activeStart: number;
+        readonly firstQualifiedLedgerIndex: LedgerIndex | null;
         readonly firstCoveredHour: Date;
         readonly coveredEnd: Date;
         readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
@@ -147,10 +240,28 @@ async function insertHourlyRollups(
                     ) as hour_start
                 from public.ledger_branch branch
                 where branch.ledger_index >= ${args.oldestPresentStart}
+                    and branch.ledger_index >= ${args.firstQualifiedLedgerIndex ?? args.activeStart}
                     and branch.ledger_index < ${args.activeStart}
                 group by branch.ledger_index
                 having min(branch.close_time) >= ${args.firstCoveredHour}
                     and min(branch.close_time) < ${args.coveredEnd}
+                    and not exists (
+                        select 1
+                        from public.ledger_branch candidate_branch
+                        where candidate_branch.ledger_index = branch.ledger_index
+                            and not exists (
+                                select 1
+                                from configured_publishers configured
+                                where exists (
+                                    select 1
+                                    from public.unl_list ul
+                                    where ul.publisher_id = configured.publisher_id
+                                        and coalesce(ul.effective_time, ul.accepted_at)
+                                            <= candidate_branch.close_time
+                                        and candidate_branch.close_time < ul.expiration_time
+                                )
+                            )
+                    )
             ),
             corroborated_branches as (
                 select branch.ledger_index, branch.ledger_hash, branch.close_time
@@ -296,6 +407,38 @@ async function insertHourlyRollups(
             returning hour_start`,
     );
     return distinctCount(res.rows, 'hour_start');
+}
+
+function completeResult(hoursRecomputed: number, qualification: UnlQualification): ValidationHourlyRollupResult {
+    return {
+        kind: 'complete',
+        hoursRecomputed,
+        excludedInitialUnlLedgerIndexCount: qualification.excludedInitialLedgerIndexCount,
+        excludedInitialUnlFirstIndex: qualification.excludedInitialFirstIndex,
+        excludedInitialUnlLastIndex: qualification.excludedInitialLastIndex,
+        excludedInternalUnlLedgerIndexCount: qualification.excludedInternalLedgerIndexCount,
+        excludedInternalUnlFirstIndex: qualification.excludedInternalFirstIndex,
+        excludedInternalUnlLastIndex: qualification.excludedInternalLastIndex,
+    };
+}
+
+function emptyUnlQualification(): UnlQualification {
+    return {
+        firstQualifiedLedgerIndex: null,
+        excludedInitialLedgerIndexCount: 0,
+        excludedInitialFirstIndex: null,
+        excludedInitialLastIndex: null,
+        excludedInternalLedgerIndexCount: 0,
+        excludedInternalFirstIndex: null,
+        excludedInternalLastIndex: null,
+    };
+}
+
+function parseNullableLedgerIndex(value: unknown): LedgerIndex | null {
+    if (value === null) return null;
+    const parsed = parseLedgerIndex(value);
+    if (Result.isError(parsed)) throw new Error('branch UNL qualification query returned an invalid ledger index');
+    return parsed.value;
 }
 
 function toConfiguredPublisherRows(configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[]) {

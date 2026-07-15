@@ -5,7 +5,6 @@ import { createPostgresCompactionStore, type PostgresCompactionStore } from './c
 import { createPostgresCrawlStore, type PostgresCrawlStore } from './crawl.ts';
 import { createPostgresGeoStore, type PostgresGeoStore } from './geo.ts';
 import { createPostgresIdentityStore, type PostgresIdentityStore } from './identity.ts';
-import { createPostgresLedgerBackfillStore, type PostgresLedgerBackfillStore } from './ledger-backfill.ts';
 import { createPostgresNegativeUnlStore, type PostgresNegativeUnlStore } from './negative-unl.ts';
 import { closePoolWithinShutdown } from './pool-close.ts';
 import { createPostgresProbeStore, type PostgresProbeStore } from './probe.ts';
@@ -30,7 +29,7 @@ export interface CreatePostgresStoreOptions extends CreateDbOptions {
 
 /**
  * The app-facing Postgres module. It exposes lifecycle methods plus the narrow persistence
- * seams used by the observer: queued facts, crawl writes, and stream session writes.
+ * interfaces used by the observer: queued facts, crawl writes, and stream session writes.
  */
 export interface ObserverStore {
     ping(): Promise<void>;
@@ -41,7 +40,6 @@ export interface ObserverStore {
     readonly negativeUnl: PostgresNegativeUnlStore;
     readonly amendments: PostgresAmendmentStore;
     readonly identity: PostgresIdentityStore;
-    readonly ledgerBackfill: PostgresLedgerBackfillStore;
     readonly geo: PostgresGeoStore;
     readonly probe: PostgresProbeStore;
     readonly compaction: PostgresCompactionStore;
@@ -74,9 +72,10 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
     return {
         // Force the lazy pool to open a connection so startup fails fast on an unreachable DB.
         async ping() {
-            const result = await db.execute(sql`select current_setting('server_version_num') as server_version_num`);
-            const [row] = result.rows as unknown as ReadonlyArray<{ readonly server_version_num?: unknown }>;
-            assertSupportedPostgresVersion(row?.server_version_num);
+            const result = await db.execute<{ readonly serverVersionNum: string }>(
+                sql`select current_setting('server_version_num') as "serverVersionNum"`,
+            );
+            assertSupportedPostgresVersion(result.rows[0]?.serverVersionNum);
         },
         persistFactBatch: createPersistFactBatch(db, {
             now,
@@ -90,7 +89,6 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
         negativeUnl: createPostgresNegativeUnlStore(db),
         amendments: createPostgresAmendmentStore(db),
         identity: createPostgresIdentityStore(db),
-        ledgerBackfill: createPostgresLedgerBackfillStore(db),
         geo: createPostgresGeoStore(db),
         probe: createPostgresProbeStore(db),
         compaction: createPostgresCompactionStore(db, now, { confirmedPartitions, probeRollups }),

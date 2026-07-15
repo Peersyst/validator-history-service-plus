@@ -1,6 +1,11 @@
 import { Result, type LedgerIndex, type PublisherMasterPublicKey } from '@vhs-plus/domain';
+import {
+    makeValidationCompactionIndexesExcludedEvent,
+    ValidationCompactionExclusionReason,
+    type ValidationCompactionExclusionReason as ValidationCompactionExclusionReasonValue,
+} from '@vhs-plus/facts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
-import type { LedgerBackfillService } from './backfill.ts';
+import type { FactWriter } from '../../writer/writer.ts';
 import { logMaintenanceOutcome } from '../maintenance-log.ts';
 
 /** Tagged validation-compaction store failure surfaced by the worker. */
@@ -11,18 +16,21 @@ interface ValidationCompactionCounters {
     readonly daysRecomputed: number;
     readonly partitionsDropped: number;
     readonly partitionsSkippedOnLock: number;
-    readonly dropsWithheldNoCoverage: boolean;
+    readonly excludedMissingLedgerIndexCount: number;
+    readonly excludedMissingLedgerFirstIndex: LedgerIndex | null;
+    readonly excludedMissingLedgerLastIndex: LedgerIndex | null;
+    readonly excludedInitialUnlLedgerIndexCount: number;
+    readonly excludedInitialUnlFirstIndex: LedgerIndex | null;
+    readonly excludedInitialUnlLastIndex: LedgerIndex | null;
+    readonly excludedInternalUnlLedgerIndexCount: number;
+    readonly excludedInternalUnlFirstIndex: LedgerIndex | null;
+    readonly excludedInternalUnlLastIndex: LedgerIndex | null;
 }
 
 /** The validation-compaction outcome this worker handles. Mirrors the Postgres summary structurally. */
 export type ValidationCompactionSummary =
     | (ValidationCompactionCounters & { readonly kind: 'complete' })
-    | (ValidationCompactionCounters & { readonly kind: 'unl_coverage_required' })
-    | (ValidationCompactionCounters & {
-          readonly kind: 'ledger_backfill_required';
-          readonly missingLedgerIndexCount: number;
-          readonly missingLedgerIndexes: readonly LedgerIndex[];
-      });
+    | (ValidationCompactionCounters & { readonly kind: 'unl_coverage_required' });
 
 /** The narrow validation-compaction surface this worker drives. */
 export interface ValidationCompactionStore {
@@ -35,10 +43,11 @@ export interface ValidationCompactionStore {
 /** Dependencies for the independently scheduled validation-compaction task. */
 export interface ValidationCompactionTaskDeps {
     readonly store: ValidationCompactionStore;
-    readonly ledgerBackfill: LedgerBackfillService;
+    readonly writer: FactWriter;
     readonly intervalMs: number;
     readonly hotWindowLedgers: number;
     readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
+    readonly now: () => Date;
 }
 
 /** Create the validation rollup and partition-compaction task. */
@@ -65,76 +74,21 @@ async function runValidationCompaction(deps: ValidationCompactionTaskDeps, ctx: 
         );
         return;
     }
-    if (result.value.kind !== 'ledger_backfill_required') {
-        logValidationCompactionSummary(result.value, ctx);
-        return;
-    }
-
-    const required = result.value;
-    ctx.logger.warn(
-        {
-            module: 'compaction',
-            data: {
-                kind: required.kind,
-                missingLedgerIndexCount: required.missingLedgerIndexCount,
-                reportedLedgerIndexCount: required.missingLedgerIndexes.length,
-            },
-        },
-        'validation compaction requires ledger backfill',
-    );
-    const backfill = await deps.ledgerBackfill.backfillLedgerIndexes(required.missingLedgerIndexes, ctx.signal);
-    if (backfill.kind === 'aborted') {
-        ctx.logger.debug({ module: 'compaction', data: { kind: backfill.kind } }, 'validation ledger backfill aborted');
-        return;
-    }
-    if (backfill.kind === 'incomplete') {
-        ctx.logger.warn(
-            {
-                module: 'compaction',
-                data: {
-                    kind: backfill.kind,
-                    missingLedgerIndexCount: backfill.missingLedgerIndexCount,
-                    reportedLedgerIndexCount: backfill.missingLedgerIndexes.length,
-                },
-            },
-            'validation ledger backfill incomplete',
-        );
-        return;
-    }
-    if (ctx.signal.aborted) {
-        return;
-    }
-
-    const retry = await deps.store.runValidationCompaction({
-        hotWindowLedgers: deps.hotWindowLedgers,
-        configuredPublisherMasterKeys: deps.configuredPublisherMasterKeys,
-    });
-    if (Result.isError(retry)) {
-        ctx.logger.error(
-            { module: 'compaction', err: retry.error, data: { step: 'validation-compaction-retry' } },
-            'validation compaction retry failed',
-        );
-        return;
-    }
-    logValidationCompactionSummary(retry.value, ctx);
+    logValidationCompactionSummary(result.value, deps, ctx);
 }
 
-function logValidationCompactionSummary(summary: ValidationCompactionSummary, ctx: TaskContext): void {
-    if (summary.kind === 'ledger_backfill_required') {
-        ctx.logger.warn(
-            {
-                module: 'compaction',
-                data: {
-                    kind: summary.kind,
-                    missingLedgerIndexCount: summary.missingLedgerIndexCount,
-                    reportedLedgerIndexCount: summary.missingLedgerIndexes.length,
-                },
-            },
-            'validation compaction still requires ledger backfill after retry',
-        );
-        return;
-    }
-    const active = summary.hoursRecomputed > 0 || summary.daysRecomputed > 0 || summary.partitionsDropped > 0;
+function logValidationCompactionSummary(
+    summary: ValidationCompactionSummary,
+    deps: ValidationCompactionTaskDeps,
+    ctx: TaskContext,
+): void {
+    const active =
+        summary.hoursRecomputed > 0 ||
+        summary.daysRecomputed > 0 ||
+        summary.partitionsDropped > 0 ||
+        summary.excludedMissingLedgerIndexCount > 0 ||
+        summary.excludedInitialUnlLedgerIndexCount > 0 ||
+        summary.excludedInternalUnlLedgerIndexCount > 0;
     const fields = {
         module: 'compaction',
         data: {
@@ -146,16 +100,9 @@ function logValidationCompactionSummary(summary: ValidationCompactionSummary, ct
     };
     logMaintenanceOutcome(ctx.logger, active, fields, 'validation compaction complete');
     if (summary.partitionsSkippedOnLock > 0) {
-        // Expected while a long-running reader holds the partition. Surfaced so it stays visible.
         ctx.logger.warn(
             { module: 'compaction', data: { partitionsSkippedOnLock: summary.partitionsSkippedOnLock } },
             'validation compaction skipped partitions held by a reader lock',
-        );
-    }
-    if (summary.dropsWithheldNoCoverage) {
-        ctx.logger.warn(
-            { module: 'compaction', data: { dropsWithheldNoCoverage: true } },
-            'validation compaction withheld partition drops without enumerable ledger coverage',
         );
     }
     if (summary.kind === 'unl_coverage_required') {
@@ -164,4 +111,76 @@ function logValidationCompactionSummary(summary: ValidationCompactionSummary, ct
             'validation compaction requires UNL coverage',
         );
     }
+
+    const observedAt = deps.now();
+    emitExclusion(
+        {
+            reason: ValidationCompactionExclusionReason.missingLedgerBranch,
+            count: summary.excludedMissingLedgerIndexCount,
+            firstLedgerIndex: summary.excludedMissingLedgerFirstIndex,
+            lastLedgerIndex: summary.excludedMissingLedgerLastIndex,
+        },
+        observedAt,
+        deps.writer,
+        ctx,
+    );
+    emitExclusion(
+        {
+            reason: ValidationCompactionExclusionReason.beforeInitialUnlEligibility,
+            count: summary.excludedInitialUnlLedgerIndexCount,
+            firstLedgerIndex: summary.excludedInitialUnlFirstIndex,
+            lastLedgerIndex: summary.excludedInitialUnlLastIndex,
+        },
+        observedAt,
+        deps.writer,
+        ctx,
+    );
+    emitExclusion(
+        {
+            reason: ValidationCompactionExclusionReason.internalUnlEligibilityGap,
+            count: summary.excludedInternalUnlLedgerIndexCount,
+            firstLedgerIndex: summary.excludedInternalUnlFirstIndex,
+            lastLedgerIndex: summary.excludedInternalUnlLastIndex,
+        },
+        observedAt,
+        deps.writer,
+        ctx,
+    );
+}
+
+function emitExclusion(
+    exclusion: {
+        readonly reason: ValidationCompactionExclusionReasonValue;
+        readonly count: number;
+        readonly firstLedgerIndex: LedgerIndex | null;
+        readonly lastLedgerIndex: LedgerIndex | null;
+    },
+    observedAt: Date,
+    writer: FactWriter,
+    ctx: TaskContext,
+): void {
+    if (exclusion.count === 0) return;
+    if (exclusion.firstLedgerIndex === null || exclusion.lastLedgerIndex === null) {
+        throw new Error('validation compaction exclusion count requires a ledger-index range');
+    }
+    ctx.logger.warn(
+        {
+            module: 'compaction',
+            data: {
+                reason: exclusion.reason,
+                count: exclusion.count,
+                firstLedgerIndex: exclusion.firstLedgerIndex,
+                lastLedgerIndex: exclusion.lastLedgerIndex,
+            },
+        },
+        'validation compaction excluded ledger indexes',
+    );
+    writer.enqueue(
+        makeValidationCompactionIndexesExcludedEvent({
+            observedAt,
+            reason: exclusion.reason,
+            count: exclusion.count,
+            firstExcludedLedgerIndex: exclusion.firstLedgerIndex,
+        }),
+    );
 }

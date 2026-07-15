@@ -244,7 +244,7 @@ describe('stream validation identity fact conversion', () => {
         expect(first.warns).toEqual([]);
         expect(relayedCopy.facts).toEqual([]);
         expect(relayedCopy.warns).toEqual([]);
-        // Every unresolved copy asks the backfill seam, so a later copy can open a new window after backoff.
+        // Every unresolved copy asks the backfill queue, so a later copy can open a new window after backoff.
         expect(enqueued).toEqual([capturedValidation.validation_public_key, capturedValidation.validation_public_key]);
     });
 

@@ -2,9 +2,10 @@ import { Agent, request, type Dispatcher } from 'undici';
 import { parseCrawlResponse } from './crawl-response.ts';
 import { hostForUrl } from '../ip.ts';
 import { validateAndReadBoundedResponseBody } from '../response-body.ts';
+import { parseJsonRecord } from '../value-parsers.ts';
 import type { CrawlFetcher, CrawlFetchResult } from './types.ts';
 
-/** Low-level HTTP GET seam: fetch a URL and return parsed JSON, or throw. Injected for testing. */
+/** Low-level injectable HTTP getter: fetch a URL and return parsed JSON, or throw. */
 export type HttpGet = (url: string, signal: AbortSignal) => Promise<unknown>;
 
 /** Closeable production crawl fetcher plus its owned HTTP resources. */
@@ -26,7 +27,7 @@ const MAX_CRAWL_RESPONSE_BYTES = 10 * 1024 * 1024;
 export function createCrawlFetcherHandle(
     opts: { readonly timeoutMs?: number; readonly dispatcher?: Dispatcher } = {},
 ): CrawlFetcherHandle {
-    // `dispatcher` is a test seam: production leaves it unset so the self-signed-cert Agent is built.
+    // `dispatcher` is injected for tests; production leaves it unset so the self-signed-cert Agent is built.
     const { httpGet, close } = createDefaultHttpGet(opts.dispatcher);
     return {
         fetchCrawl: createCrawlFetcher(
@@ -37,7 +38,7 @@ export function createCrawlFetcherHandle(
 }
 
 /**
- * Build a crawl fetcher around an injected HTTP seam. A port-less host is tried on 2459 then 51235
+ * Build a crawl fetcher around an injected HTTP getter. A port-less host is tried on 2459 then 51235
  * (first success wins). An explicit port is used directly. A per-request timeout is combined with
  * the caller's signal so shutdown still cancels in-flight fetches.
  */
@@ -80,16 +81,24 @@ function createDefaultHttpGet(dispatcher?: Dispatcher): { readonly httpGet: Http
             // undici request() never follows redirects. The shared bounded-body envelope drains every
             // rejected response, while this adapter keeps crawl-specific throw-based error wording.
             const boundedBody = await validateAndReadBoundedResponseBody(response, MAX_CRAWL_RESPONSE_BYTES);
-            switch (boundedBody.kind) {
-                case 'ok':
-                    return JSON.parse(boundedBody.body.toString('utf8'));
-                case 'http_error':
-                    throw new Error(`crawl http ${boundedBody.statusCode}`);
-                case 'too_large':
-                    throw new Error('crawl response body too large');
-                case 'stream_error':
-                    throw new Error(String(boundedBody.cause));
+            if (boundedBody.kind === 'http_error') {
+                throw new Error(`crawl http ${boundedBody.statusCode}`);
             }
+            if (boundedBody.kind === 'too_large') {
+                throw new Error('crawl response body too large');
+            }
+            if (boundedBody.kind === 'stream_error') {
+                throw new Error(String(boundedBody.cause));
+            }
+
+            const parsed = parseJsonRecord(boundedBody.body.toString('utf8'));
+            if (parsed.kind === 'invalid_json') {
+                throw new Error('crawl response body is not valid JSON', { cause: parsed.cause });
+            }
+            if (parsed.kind === 'non_object') {
+                throw new Error('crawl response body is not a JSON object');
+            }
+            return parsed.record;
         },
         async close() {
             await agent.close();

@@ -11,7 +11,7 @@ import {
     index,
     check,
 } from 'drizzle-orm/pg-core';
-import { sql } from 'drizzle-orm';
+import { isNull, sql } from 'drizzle-orm';
 import { manifest } from './manifests.ts';
 import { validator } from './validators.ts';
 
@@ -120,9 +120,7 @@ export const negativeUnl = pgTable(
     },
     (t) => [
         primaryKey({ columns: [t.validatorMasterKey, t.disabledFromIndex] }),
-        uniqueIndex('negative_unl_one_open')
-            .on(t.validatorMasterKey)
-            .where(sql`${t.disabledToIndex} is null`),
+        uniqueIndex('negative_unl_one_open').on(t.validatorMasterKey).where(isNull(t.disabledToIndex)),
         // A close must not run backwards. A stale or duplicate close fails loudly here.
         check(
             'negative_unl_disabled_from_index_safe_positive',

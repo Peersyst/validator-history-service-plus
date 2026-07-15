@@ -26,7 +26,7 @@ export interface RetentionDays {
 /**
  * The narrow retention surface this worker drives. It mirrors the Postgres retention facade structurally,
  * so `store.retention` satisfies it without the worker depending on the concrete store. All retention
- * policy (which tables, which columns) lives in packages/postgres. This seam only passes the windows.
+ * policy (which tables, which columns) lives in packages/postgres. This interface only passes the windows.
  */
 export interface RetentionStore {
     pruneExpired(days: RetentionDays): Promise<Result<readonly RetentionOutcome[], RetentionStoreError>>;

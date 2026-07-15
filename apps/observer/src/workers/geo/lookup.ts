@@ -23,7 +23,7 @@ export interface GeoLookupOptions {
     readonly signal?: AbortSignal;
 }
 
-/** Geo lookup seam consumed by the refresh worker and implemented by providers. */
+/** Geo lookup interface consumed by the refresh worker and implemented by providers. */
 export interface GeoLookup {
     lookup(ip: string, opts?: GeoLookupOptions): Promise<GeoLookupResult>;
 }

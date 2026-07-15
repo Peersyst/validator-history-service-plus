@@ -1,5 +1,5 @@
 import type { CrawlIncompleteReason, LedgerIndex, NodePublicKey } from '@vhs-plus/domain';
-import { FactType, queuedFact, type FactForType } from './envelope.ts';
+import { type FactType, queuedFact, type FactForType } from './envelope.ts';
 
 /** Diagnostic event a collector (or the writer itself) records so ingestion health is queryable. */
 export interface CollectorEvent {
@@ -83,6 +83,14 @@ export const ValidationRejectedReason = {
 } as const;
 export type ValidationRejectedReason = (typeof ValidationRejectedReason)[keyof typeof ValidationRejectedReason];
 
+export const ValidationCompactionExclusionReason = {
+    missingLedgerBranch: 'missing_ledger_branch',
+    beforeInitialUnlEligibility: 'before_initial_unl_eligibility',
+    internalUnlEligibilityGap: 'internal_unl_eligibility_gap',
+} as const;
+export type ValidationCompactionExclusionReason =
+    (typeof ValidationCompactionExclusionReason)[keyof typeof ValidationCompactionExclusionReason];
+
 /**
  * Build the aggregate diagnostic payload for one validation batch rejected by the raw-retention fence.
  * `ledgerIndex` is the highest rejected index, the closest stale ledger to the committed floor.
@@ -117,6 +125,23 @@ export function makeBackpressureEvent(args: {
         subject: 'sample',
         reason: 'buffer_over_capacity',
         count: args.dropped,
+    });
+}
+
+/** Build the sample diagnostic for validation ledger indexes deliberately excluded from rollups. */
+export function makeValidationCompactionIndexesExcludedEvent(args: {
+    readonly observedAt: Date;
+    readonly reason: ValidationCompactionExclusionReason;
+    readonly count: number;
+    readonly firstExcludedLedgerIndex: LedgerIndex;
+}): FactForType<typeof FactType.collectorEvent> {
+    return collectorEventFact({
+        observedAt: args.observedAt,
+        kind: 'validation_compaction_indexes_excluded',
+        subject: 'validation',
+        ledgerIndex: args.firstExcludedLedgerIndex,
+        reason: args.reason,
+        count: args.count,
     });
 }
 

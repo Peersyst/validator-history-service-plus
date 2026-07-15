@@ -51,8 +51,8 @@ export interface PostgresStreamStoreDeps {
 }
 
 /**
- * Build the concrete Postgres adapter for the stream worker seam. Session lifecycle writes are
- * direct store writes, not queued facts: they update intervals and must not be dropped.
+ * Build the concrete Postgres adapter for the stream worker's store interface. Session lifecycle
+ * writes are direct store writes, not queued facts: they update intervals and must not be dropped.
  */
 export function createPostgresStreamStore(db: Db, deps: PostgresStreamStoreDeps): PostgresStreamStore {
     return {
