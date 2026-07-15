@@ -181,7 +181,7 @@ function unlSnapshot(overrides: Partial<UnlSnapshotObservation> = {}): UnlSnapsh
     };
 }
 
-// The fetch seam returns parsed blobs paired with their expired-at-fetch outcome, so tests wrap a
+// The fetch dependency returns parsed blobs paired with their expired-at-fetch outcome, so tests wrap a
 // snapshot in that envelope. Fresh unless a case opts into expiry.
 function parsed(snapshot: UnlSnapshotObservation, expired = false): ParsedUnlSnapshot {
     return { snapshot, expired };

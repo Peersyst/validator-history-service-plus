@@ -267,7 +267,7 @@ describe('createNegativeUnlTask', () => {
         expect(logs.warns).toHaveLength(1);
     });
 
-    it('rejects a non-target snapshot from the fetch seam and continues through the pool', async () => {
+    it('rejects a non-target snapshot from the fetch dependency and continues through the pool', async () => {
         const r = recorder();
         const exact = rpcSnapshot(257);
         const fetch = scriptedFetch([

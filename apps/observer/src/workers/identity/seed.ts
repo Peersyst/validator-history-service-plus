@@ -8,7 +8,7 @@ export interface SigningKeySeedStore {
     loadSigningKeyResolverSnapshot(): Promise<Result<readonly SigningKeyResolverSnapshotRow[], Error>>;
 }
 
-/** The cache seam the seed warms: apply the snapshot, returning the count of unparseable rows dropped. */
+/** The cache interface the seed warms: apply the snapshot, returning the count of unparseable rows dropped. */
 export interface SigningKeySeedCache {
     seed(rows: readonly SigningKeyResolverSnapshotRow[]): number;
 }

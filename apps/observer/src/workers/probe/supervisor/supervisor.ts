@@ -20,7 +20,7 @@ export interface ProbeSupervisorDeps {
     readonly writer: FactWriter;
     readonly logger: Logger;
     readonly now: () => Date;
-    // Deterministic seam for ping jitter. Defaults to Math.random.
+    // Injected random source for deterministic ping jitter. Defaults to Math.random.
     readonly random?: () => number;
     readonly pingIntervalMs: number;
     readonly pongTimeoutMs: number;

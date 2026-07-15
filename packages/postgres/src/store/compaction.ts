@@ -21,7 +21,7 @@ export interface PostgresCompactionStore {
 }
 
 /**
- * Build the concrete Postgres adapter for the compaction scheduler seam. The injected `now` feeds the
+ * Build the concrete Postgres adapter for the compaction scheduler interface. The injected `now` feeds the
  * probe drop boundary through the same shared function the admission guard reads.
  */
 export function createPostgresCompactionStore(

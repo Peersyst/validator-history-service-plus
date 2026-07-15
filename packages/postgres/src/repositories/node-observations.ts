@@ -239,7 +239,7 @@ function changedNodeVersionRows(
  * with the shared direct-beats-listed verdict ({@link observationProvenanceReplaces}), so a stale
  * peer listing never overwrites a directly observed version (a false downgrade). A node seen
  * directly and then only in listings therefore freezes its version at the last directly observed
- * value until it is reached directly again (see DOCS 5.1 and 6.5).
+ * value until it is reached directly again.
  */
 function nodeVersionChanges(current: LatestNodeVersion | undefined, version: string, direct: boolean): boolean {
     return firstObservationOrChanged(current?.version, version) && observationProvenanceReplaces(current, { direct });

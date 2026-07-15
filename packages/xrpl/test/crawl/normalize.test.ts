@@ -2,7 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 import { encodeNodePublic } from 'ripple-address-codec';
 import { defaultNormalizeKey } from '../../src/crawl/normalize.ts';
 
-// The production seam between raw `/crawl` key strings and branded NodePublicKey identity. These
+// The production normalization path from raw `/crawl` key strings to branded NodePublicKey identity. These
 // tests pin `defaultNormalizeKey` directly, not through a fake normalizer: crawler tests inject an
 // identity stub, so this file is the only guard that garbage keys cannot become node identities.
 //

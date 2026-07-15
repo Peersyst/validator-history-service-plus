@@ -1,5 +1,5 @@
 // Resource-owning peer probe connection. One class per socket, structured like streams/client.ts:
-// injected IO seam, bound handlers, budget timers. Owns TLS connect, the XRPL upgrade handshake,
+// injected IO dependencies, bound handlers, budget timers. Owns TLS connect, the XRPL upgrade handshake,
 // identity verification, and the post-upgrade TMPing/TMPong loop. Does NOT own reconnection,
 // active-set policy, or cadence: the observer supervisor owns those.
 import * as tls from 'node:tls';
@@ -55,7 +55,7 @@ export interface ProbeTlsSocket {
     destroy(): void;
 }
 
-/** Event callbacks the TLS seam invokes on the connecting socket. */
+/** Event callbacks the TLS connector invokes on the connecting socket. */
 export interface TlsConnectArgs {
     readonly host: string;
     readonly port: number;
@@ -65,7 +65,7 @@ export interface TlsConnectArgs {
     readonly onClose: () => void;
 }
 
-/** Test seam: create a TLS socket. Production pins TLS 1.2 with Web-PKI verification off. */
+/** Injected TLS connection factory for tests. Production pins TLS 1.2 with Web-PKI verification off. */
 export type TlsConnectFn = (args: TlsConnectArgs) => ProbeTlsSocket;
 
 /** Narrow node:tls binding consumed by the production probe adapter. */
@@ -73,7 +73,7 @@ export type NodeTlsConnectFn = (
     options: tls.ConnectionOptions,
 ) => Pick<tls.TLSSocket, 'once' | 'on' | 'getFinished' | 'getPeerFinished' | 'write' | 'destroy'>;
 
-/** Stable observer identity, XRPL chain, timeouts, and IO seam for every connection from one client. */
+/** Stable observer identity, XRPL chain, timeouts, and IO dependencies for every connection from one client. */
 export interface XrplPeerProbeClientOptions {
     readonly keypair: HandshakeKeypair;
     readonly networkId: number | null;
@@ -409,7 +409,7 @@ class PeerProbeAttempt {
 
 const nodeTlsConnect: NodeTlsConnectFn = (options) => tls.connect(options);
 
-/** Production TLS seam: pin TLS 1.2 (so `getFinished`/`getPeerFinished` are reliable) and skip Web PKI. */
+/** Production TLS connector: pin TLS 1.2 so finished messages are reliable, and skip Web PKI. */
 export function defaultTlsConnect(args: TlsConnectArgs, connect: NodeTlsConnectFn = nodeTlsConnect): ProbeTlsSocket {
     const socket = connect({
         host: args.host,

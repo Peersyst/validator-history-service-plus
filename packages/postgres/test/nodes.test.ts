@@ -177,7 +177,7 @@ describeDb('nodes', () => {
 
     // Version provenance: a listing carries the lister's possibly-stale cache of a peer, so it
     // must never overwrite a directly observed version. These cases exercise the write rule in
-    // changedNodeVersionRows (DOCS 5.1, 6.5). `listed` mirrors a real listed-only peer: no state.
+    // changedNodeVersionRows. `listed` mirrors a real listed-only peer: no state.
     function listed(over: Partial<Parameters<typeof nodeObservations.recordNodeObservations>[1][number]> = {}) {
         return obs({ direct: false, serverState: null, ...over });
     }

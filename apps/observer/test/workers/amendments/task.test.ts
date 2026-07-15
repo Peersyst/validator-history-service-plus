@@ -162,7 +162,7 @@ function refreshSucceeded(amendments: readonly AmendmentFeatureObservation[], su
 }
 
 describe('createAmendmentRefreshTask', () => {
-    it('exposes a one-argument worker fetch seam', () => {
+    it('exposes a one-argument worker fetch contract', () => {
         const argumentCount: 1 = 1 as Parameters<FetchFeatures>['length'];
 
         expect(argumentCount).toBe(1);

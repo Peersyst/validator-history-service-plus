@@ -11,7 +11,7 @@ export interface PostgresProbeStore {
     }): Promise<Result<readonly ProbeTarget[], PostgresOperationFailedError>>;
 }
 
-/** Build the concrete Postgres adapter for the probe supervisor seam. */
+/** Build the concrete Postgres adapter for the probe supervisor's store interface. */
 export function createPostgresProbeStore(db: Db): PostgresProbeStore {
     return {
         loadProbeTargets(args) {

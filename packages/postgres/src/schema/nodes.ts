@@ -47,8 +47,8 @@ const probeResultCoverage = {
 export const probeResults = Object.keys(probeResultCoverage) as [ProbeResult, ...ProbeResult[]];
 const probeResultSqlList = sql.raw(probeResults.map((result) => `'${result}'`).join(', '));
 
-// Each probe result maps 1:1 to its rollup count column (probe rollups, DOCS section 8.2). Exhaustive
-// over ProbeResult so a new result cannot be stored in raw node_probe rows yet silently omitted from the
+// Each probe result maps 1:1 to its rollup count column. Exhaustive over ProbeResult so a new result
+// cannot be stored in raw node_probe rows yet silently omitted from the
 // durable rollups: probe-rollups.ts derives the rollup classification from this map. The keys drive the
 // order the rollup SQL emits, and it matches `probeResults` above.
 export const probeResultRollupColumnByResult = {
@@ -87,7 +87,7 @@ export const nodeGeo = pgTable(
 // Changelog: one row only when a node's reported software version changes. `direct` records
 // provenance: true when the value came from the node's own `/crawl` fetch, false when it came
 // second-hand from a peer listing. A listed observation must never overwrite a value whose current
-// provenance is direct, so a stale lister can never write a false downgrade (see DOCS 5.1 and 6.5).
+// provenance is direct, so a stale lister can never write a false downgrade.
 export const nodeVersion = pgTable(
     'node_version',
     {

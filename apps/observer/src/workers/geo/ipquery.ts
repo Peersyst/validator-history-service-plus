@@ -1,6 +1,6 @@
 import type { GeoLookup, GeoLookupOptions, GeoLookupResult } from './lookup.ts';
 
-/** Native-fetch seam used by the ipquery.io provider. */
+/** Native fetch dependency used by the ipquery.io provider. */
 type GeoFetch = (url: string, opts: { readonly signal: AbortSignal }) => Promise<Response>;
 
 /** Construction options for the bounded, cancellable ipquery.io provider. */

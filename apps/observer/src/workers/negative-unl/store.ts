@@ -2,7 +2,7 @@ import type { NegativeUnlSnapshotObservation, Result } from '@vhs-plus/domain';
 
 /**
  * NegativeUNL-store failure surfaced by the NegativeUNL refresh worker. The worker only logs and emits
- * a diagnostic for it, never branching on a specific outcome, so a generic Error is all this seam needs.
+ * a diagnostic for it, never branching on a specific outcome, so a generic Error is all this worker interface needs.
  */
 export type NegativeUnlStoreError = Error;
 

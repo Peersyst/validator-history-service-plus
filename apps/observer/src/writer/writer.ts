@@ -197,8 +197,8 @@ export class Writer implements Component, FactWriter {
     }
 
     /**
-     * The controlled-flush seam: drain the queue once, coalescing concurrent callers onto a single
-     * in-flight flush. Called by {@link Writer.stop} and by deterministic tests. `enqueue` and
+     * Drain the queue once, coalescing concurrent callers onto a single in-flight flush. Called by
+     * {@link Writer.stop} and by deterministic tests. `enqueue` and
      * `start` trigger it fire-and-forget.
      */
     flush(): Promise<void> {

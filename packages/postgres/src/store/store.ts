@@ -29,7 +29,7 @@ export interface CreatePostgresStoreOptions extends CreateDbOptions {
 
 /**
  * The app-facing Postgres module. It exposes lifecycle methods plus the narrow persistence
- * seams used by the observer: queued facts, crawl writes, and stream session writes.
+ * interfaces used by the observer: queued facts, crawl writes, and stream session writes.
  */
 export interface ObserverStore {
     ping(): Promise<void>;

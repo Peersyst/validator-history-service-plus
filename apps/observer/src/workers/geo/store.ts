@@ -2,7 +2,7 @@ import type { NodeGeoObservation, NodePublicKey, Result } from '@vhs-plus/domain
 
 /**
  * Geo-store failure surfaced by the geo refresh worker. The worker only logs and emits a diagnostic
- * for it, never branching on a specific outcome, so a generic Error is all this seam needs.
+ * for it, never branching on a specific outcome, so a generic Error is all this worker interface needs.
  */
 export type GeoStoreError = Error;
 

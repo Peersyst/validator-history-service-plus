@@ -39,7 +39,7 @@ export interface MessageDispatchDeps {
     // the write half, so neither side sees more capability than it owns.
     readonly signingKeys: SigningKeyResolver & ManifestCacheSink;
     readonly manifestBackfill: ManifestBackfill;
-    // Optional test seam. Undefined in production, where the converter falls back to real crypto.
+    // Optional verifier override for tests. Undefined in production, where the converter uses real crypto.
     readonly verifyValidation?: ValidationVerifier;
 }
 

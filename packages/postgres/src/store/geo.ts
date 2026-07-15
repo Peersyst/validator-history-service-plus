@@ -20,7 +20,7 @@ export interface PostgresGeoStore {
     ): Promise<Result<ApplyNodeGeoLookupResult, PostgresOperationFailedError>>;
 }
 
-/** Build the concrete Postgres adapter for the geo worker seam. */
+/** Build the concrete Postgres adapter for the geo worker's store interface. */
 export function createPostgresGeoStore(db: Db): PostgresGeoStore {
     return {
         loadGeoTargets(args) {

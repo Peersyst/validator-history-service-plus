@@ -15,7 +15,7 @@ export interface BoundedHttpResponse {
 }
 
 /**
- * Narrow request-like seam over undici's `request`, injected so the UNL and manifest fetchers can be
+ * Narrow request interface over undici's `request`, injected so the UNL and manifest fetchers can be
  * driven by plain fakes in tests instead of real sockets, and so a caller (observer shutdown) can
  * cancel an in-flight fetch through the signal it passes.
  */
@@ -34,8 +34,8 @@ export const defaultRequester: HttpRequester = (url, options) => request(url, op
 
 /**
  * Compose a per-fetch timeout with an optional caller signal (observer shutdown) so a fetch is
- * cancelled by whichever fires first. Shared by the public XRPL fetch surfaces that route through
- * this seam. (The crawl fetcher keeps its own retry-aware variant.)
+ * cancelled by whichever fires first. Shared by the public XRPL fetch surfaces that use this request
+ * interface. (The crawl fetcher keeps its own retry-aware variant.)
  */
 export function composeAbortSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
     const timeout = AbortSignal.timeout(timeoutMs);

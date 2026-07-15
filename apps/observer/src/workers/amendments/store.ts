@@ -2,7 +2,7 @@ import type { AmendmentFeatureSnapshotObservation, Result } from '@vhs-plus/doma
 
 /**
  * Amendment-store failure surfaced by the amendment refresh worker. The worker only logs and emits a
- * diagnostic for it, never branching on a specific outcome, so a generic Error is all this seam needs.
+ * diagnostic for it, never branching on a specific outcome, so a generic Error is all this worker interface needs.
  */
 export type AmendmentStoreError = Error;
 
