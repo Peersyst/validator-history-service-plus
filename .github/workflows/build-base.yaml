@@ -49,7 +49,7 @@ jobs:
                   file: docker/base.Dockerfile
                   platforms: linux/amd64
                   push: ${{ inputs.push }}
-                  tags: ghcr.io/peersyst/${{ github.event.repository.name }}-base:${{ inputs.tag }}
+                  tags: ghcr.io/peersyst/vhs-plus-base:${{ inputs.tag }}
                   build-args: |
                       TURBO_TEAM=peersyst
                   secrets: |
