@@ -8,7 +8,6 @@ describe('observer composition', () => {
         const config = loadConfig({
             CRAWL_SEEDS: 'seed.example.com',
             MANIFEST_RPC_URLS: 'https://rpc.example',
-            LEDGER_BACKFILL_RPC_URLS: 'https://archive-1.example,https://archive-2.example',
         });
 
         const composition = createObserverComposition({

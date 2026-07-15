@@ -25,12 +25,6 @@ export {
     type NegativeUnlRpcSnapshot,
 } from './rpc/negative-unl.ts';
 export { fetchFeatureRpc, FeatureRpcError } from './rpc/feature.ts';
-export {
-    fetchValidatedLedgerCloseRpc,
-    ValidatedLedgerCloseRpcError,
-    type ValidatedLedgerCloseRpcArgs,
-    type ValidatedLedgerCloseRpcReason,
-} from './rpc/validated-ledger-close.ts';
 export type { PublicRpcEndpointFetch } from './rpc/rpc.ts';
 export { fetchAndParseValidatorList } from './validator-list.ts';
 export type { ParsedUnlSnapshot, ValidatorListPublisherConfig } from './validator-list.ts';

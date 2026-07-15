@@ -24,7 +24,8 @@ type CoverageLowerBoundary = 'observer_start' | 'retention_floor';
  * the earliest corroborated branch close time, which is commutative and never chooses a winning hash.
  * coverageUpper is the minimum anchor in the active partition, where writing is still happening. When
  * the active partition has no ledger index yet, the frontier collapses to the newest complete anchor.
- * The hour containing it remains excluded. coverageLower is the minimum anchor in the oldest partition.
+ * The hour containing it remains excluded. coverageLower is the first live branch anchor anywhere in
+ * the complete range, so an unanchored old partition cannot hide later UNL safety checks.
  */
 export async function loadValidationRollupCoverage(
     db: Db,
@@ -32,16 +33,15 @@ export async function loadValidationRollupCoverage(
     activeStart: number,
 ): Promise<ValidationRollupCoverage | null> {
     const activeEnd = validationPartitionEnd(activeStart);
-    const oldestEnd = validationPartitionEnd(oldestPresentStart);
 
     const activeMin = await boundedOpportunityTime(db, activeStart, activeEnd, 'min');
     const completeMax = await boundedOpportunityTime(db, oldestPresentStart, activeStart, 'max');
-    const oldestMin = await boundedOpportunityTime(db, oldestPresentStart, oldestEnd, 'min');
+    const completeMin = await boundedOpportunityTime(db, oldestPresentStart, activeStart, 'min');
 
     const upper = activeMin ?? completeMax;
-    if (upper === null || oldestMin === null) return null;
+    if (upper === null || completeMin === null) return null;
 
-    return { upper, lower: oldestMin };
+    return { upper, lower: completeMin };
 }
 
 /** Fully covered UTC-hour range between the lower and upper ledger-close frontiers. */

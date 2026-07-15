@@ -5,7 +5,6 @@ import { createPostgresCompactionStore, type PostgresCompactionStore } from './c
 import { createPostgresCrawlStore, type PostgresCrawlStore } from './crawl.ts';
 import { createPostgresGeoStore, type PostgresGeoStore } from './geo.ts';
 import { createPostgresIdentityStore, type PostgresIdentityStore } from './identity.ts';
-import { createPostgresLedgerBackfillStore, type PostgresLedgerBackfillStore } from './ledger-backfill.ts';
 import { createPostgresNegativeUnlStore, type PostgresNegativeUnlStore } from './negative-unl.ts';
 import { closePoolWithinShutdown } from './pool-close.ts';
 import { createPostgresProbeStore, type PostgresProbeStore } from './probe.ts';
@@ -41,7 +40,6 @@ export interface ObserverStore {
     readonly negativeUnl: PostgresNegativeUnlStore;
     readonly amendments: PostgresAmendmentStore;
     readonly identity: PostgresIdentityStore;
-    readonly ledgerBackfill: PostgresLedgerBackfillStore;
     readonly geo: PostgresGeoStore;
     readonly probe: PostgresProbeStore;
     readonly compaction: PostgresCompactionStore;
@@ -90,7 +88,6 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
         negativeUnl: createPostgresNegativeUnlStore(db),
         amendments: createPostgresAmendmentStore(db),
         identity: createPostgresIdentityStore(db),
-        ledgerBackfill: createPostgresLedgerBackfillStore(db),
         geo: createPostgresGeoStore(db),
         probe: createPostgresProbeStore(db),
         compaction: createPostgresCompactionStore(db, now, { confirmedPartitions, probeRollups }),

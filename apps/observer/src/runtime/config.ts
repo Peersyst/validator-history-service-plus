@@ -57,9 +57,6 @@ export interface Config {
     manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mandatory
     manifestRpcMinIntervalMs: number; // MANIFEST_RPC_MIN_INTERVAL_MS (default 1000)
     manifestRpcTimeoutMs: number; // MANIFEST_RPC_TIMEOUT_MS (default 10000), per-request manifest RPC fetch timeout
-    ledgerBackfillRpcUrls: readonly string[]; // LEDGER_BACKFILL_RPC_URLS, at least two distinct archive-capable URLs
-    ledgerBackfillTimeoutMs: number; // LEDGER_BACKFILL_TIMEOUT_MS (default 10000)
-    ledgerBackfillConcurrency: number; // LEDGER_BACKFILL_CONCURRENCY (default 4), global request ceiling
     negativeUnlCheckIntervalMs: number; // NEGATIVE_UNL_CHECK_INTERVAL_MS, alias NEGATIVE_UNL_REFRESH_INTERVAL_MS (default 5000)
     negativeUnlRefreshGraceMs: number; // NEGATIVE_UNL_REFRESH_GRACE_MS, alias NEGATIVE_UNL_GRACE_PERIOD_MS (default 30000)
     amendmentRefreshIntervalMs: number; // AMENDMENT_REFRESH_INTERVAL_MS (default 3600000)
@@ -454,20 +451,6 @@ function parseManifestRpcUrls(value: string | undefined): readonly string[] {
     return urls.map((url) => parseHttpUrl(url, 'Invalid MANIFEST_RPC_URLS, every entry must be an HTTP or HTTPS URL'));
 }
 
-function parseLedgerBackfillRpcUrls(value: string | undefined): readonly string[] {
-    const urls = value === undefined ? [] : splitCsv(value);
-    if (urls.length < 2) {
-        throw new Error('Invalid LEDGER_BACKFILL_RPC_URLS, expected at least two comma-separated URLs');
-    }
-    const canonicalUrls = urls.map((url) =>
-        parseHttpUrl(url, 'Invalid LEDGER_BACKFILL_RPC_URLS, every entry must be an HTTP or HTTPS URL'),
-    );
-    if (new Set(canonicalUrls).size !== canonicalUrls.length) {
-        throw new Error('Invalid LEDGER_BACKFILL_RPC_URLS, URLs must be distinct');
-    }
-    return canonicalUrls;
-}
-
 function parseVersion(value: string | undefined): string {
     if (value === undefined) {
         return '0.0.0';
@@ -541,9 +524,6 @@ type LedgerStateConfig = Pick<
     | 'manifestRpcUrls'
     | 'manifestRpcMinIntervalMs'
     | 'manifestRpcTimeoutMs'
-    | 'ledgerBackfillRpcUrls'
-    | 'ledgerBackfillTimeoutMs'
-    | 'ledgerBackfillConcurrency'
     | 'negativeUnlCheckIntervalMs'
     | 'negativeUnlRefreshGraceMs'
     | 'amendmentRefreshIntervalMs'
@@ -852,9 +832,6 @@ function parseLedgerStateConfig(
             1000,
         ),
         manifestRpcTimeoutMs: parseMilliseconds('MANIFEST_RPC_TIMEOUT_MS', env.MANIFEST_RPC_TIMEOUT_MS, 10000),
-        ledgerBackfillRpcUrls: parseLedgerBackfillRpcUrls(env.LEDGER_BACKFILL_RPC_URLS),
-        ledgerBackfillTimeoutMs: parseMilliseconds('LEDGER_BACKFILL_TIMEOUT_MS', env.LEDGER_BACKFILL_TIMEOUT_MS, 10000),
-        ledgerBackfillConcurrency: parsePositiveInt('LEDGER_BACKFILL_CONCURRENCY', env.LEDGER_BACKFILL_CONCURRENCY, 4),
         negativeUnlCheckIntervalMs: parseMillisecondsWithAlias(
             'NEGATIVE_UNL_CHECK_INTERVAL_MS',
             env.NEGATIVE_UNL_CHECK_INTERVAL_MS,

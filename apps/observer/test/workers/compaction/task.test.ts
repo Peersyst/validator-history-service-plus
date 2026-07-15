@@ -6,6 +6,7 @@ import {
     type LedgerIndex,
     type PublisherMasterPublicKey,
 } from '@vhs-plus/domain';
+import { FactType, type Fact } from '@vhs-plus/facts';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
 import {
     createProbeCompactionTask,
@@ -19,7 +20,6 @@ import {
     type ValidationCompactionStoreError,
     type ValidationCompactionSummary,
 } from '../../../src/workers/compaction/validation.ts';
-import type { LedgerBackfillResult, LedgerBackfillService } from '../../../src/workers/compaction/backfill.ts';
 
 function storeError(message: string): ValidationCompactionStoreError & ProbeCompactionStoreError {
     // The workers only read it as an opaque cause for the error log, so a tagged Error is enough.
@@ -32,7 +32,15 @@ function validationSummary(
         readonly daysRecomputed: number;
         readonly partitionsDropped: number;
         readonly partitionsSkippedOnLock: number;
-        readonly dropsWithheldNoCoverage: boolean;
+        readonly excludedMissingLedgerIndexCount: number;
+        readonly excludedMissingLedgerFirstIndex: LedgerIndex | null;
+        readonly excludedMissingLedgerLastIndex: LedgerIndex | null;
+        readonly excludedInitialUnlLedgerIndexCount: number;
+        readonly excludedInitialUnlFirstIndex: LedgerIndex | null;
+        readonly excludedInitialUnlLastIndex: LedgerIndex | null;
+        readonly excludedInternalUnlLedgerIndexCount: number;
+        readonly excludedInternalUnlFirstIndex: LedgerIndex | null;
+        readonly excludedInternalUnlLastIndex: LedgerIndex | null;
         readonly kind: 'complete' | 'unl_coverage_required';
     }> = {},
 ): ValidationCompactionSummary {
@@ -41,7 +49,15 @@ function validationSummary(
         daysRecomputed: 0,
         partitionsDropped: 0,
         partitionsSkippedOnLock: 0,
-        dropsWithheldNoCoverage: false,
+        excludedMissingLedgerIndexCount: 0,
+        excludedMissingLedgerFirstIndex: null,
+        excludedMissingLedgerLastIndex: null,
+        excludedInitialUnlLedgerIndexCount: 0,
+        excludedInitialUnlFirstIndex: null,
+        excludedInitialUnlLastIndex: null,
+        excludedInternalUnlLedgerIndexCount: 0,
+        excludedInternalUnlFirstIndex: null,
+        excludedInternalUnlLastIndex: null,
         ...overrides,
     };
     if (counters.kind === 'unl_coverage_required') {
@@ -64,19 +80,6 @@ function publisherMasterPublicKey(value: string): PublisherMasterPublicKey {
         throw result.error;
     }
     return result.value;
-}
-
-function backfillRequired(indexes: readonly LedgerIndex[]): ValidationCompactionSummary {
-    return {
-        kind: 'ledger_backfill_required',
-        missingLedgerIndexCount: indexes.length,
-        missingLedgerIndexes: indexes,
-        hoursRecomputed: 0,
-        daysRecomputed: 0,
-        partitionsDropped: 0,
-        partitionsSkippedOnLock: 0,
-        dropsWithheldNoCoverage: false,
-    };
 }
 
 function probeSummary(overrides: Partial<ProbeCompactionSummary> = {}): ProbeCompactionSummary {
@@ -170,40 +173,14 @@ const config = {
     probeHotWindowMs: 3600000,
 };
 
-function validationTaskDeps(
-    store: ValidationCompactionStore,
-    ledgerBackfill: LedgerBackfillService = fixedBackfill({
-        kind: 'completed',
-        indexesRequested: 0,
-        branchesRecorded: 0,
-    }),
-) {
+function validationTaskDeps(store: ValidationCompactionStore) {
     return {
         store,
-        ledgerBackfill,
+        writer: { enqueue: () => undefined },
         intervalMs: config.intervalMs,
         hotWindowLedgers: config.hotWindowLedgers,
         configuredPublisherMasterKeys: config.configuredPublisherMasterKeys,
-    };
-}
-
-function fixedBackfill(result: LedgerBackfillResult): LedgerBackfillService {
-    return { backfillLedgerIndexes: async () => result };
-}
-
-function recordingBackfill(result: LedgerBackfillResult): {
-    readonly service: LedgerBackfillService;
-    readonly calls: Array<{ readonly indexes: readonly LedgerIndex[]; readonly signal: AbortSignal }>;
-} {
-    const calls: Array<{ readonly indexes: readonly LedgerIndex[]; readonly signal: AbortSignal }> = [];
-    return {
-        calls,
-        service: {
-            backfillLedgerIndexes: async (indexes, signal) => {
-                calls.push({ indexes, signal });
-                return result;
-            },
-        },
+        now: () => new Date('2026-07-14T12:00:00.000Z'),
     };
 }
 
@@ -236,6 +213,87 @@ describe('createValidationCompactionTask', () => {
         ]);
         expect(logs.logs).toEqual([
             expect.objectContaining({ level: 'info', message: 'validation compaction complete' }),
+        ]);
+    });
+
+    it('warns and emits one grouped event for missing live ledger branches', async () => {
+        const firstExcluded = ledgerIndex(100);
+        const recorded = validationRecorder(
+            Result.ok(
+                validationSummary({
+                    excludedMissingLedgerIndexCount: 7,
+                    excludedMissingLedgerFirstIndex: firstExcluded,
+                    excludedMissingLedgerLastIndex: ledgerIndex(110),
+                }),
+            ),
+        );
+        const logs = recordingLogger();
+        const facts: Fact[] = [];
+        const task = createValidationCompactionTask({
+            ...validationTaskDeps(recorded.store),
+            writer: { enqueue: (fact: Fact) => facts.push(fact) },
+            now: () => new Date('2026-07-14T12:00:00.000Z'),
+        });
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(logs.logs).toContainEqual(
+            expect.objectContaining({
+                level: 'warn',
+                message: 'validation compaction excluded ledger indexes',
+                fields: expect.objectContaining({
+                    data: expect.objectContaining({
+                        reason: 'missing_ledger_branch',
+                        count: 7,
+                        firstLedgerIndex: 100,
+                        lastLedgerIndex: 110,
+                    }),
+                }),
+            }),
+        );
+        expect(facts).toEqual([
+            {
+                factType: FactType.collectorEvent,
+                payload: {
+                    observedAt: new Date('2026-07-14T12:00:00.000Z'),
+                    kind: 'validation_compaction_indexes_excluded',
+                    subject: 'validation',
+                    ledgerIndex: firstExcluded,
+                    reason: 'missing_ledger_branch',
+                    count: 7,
+                },
+            },
+        ]);
+    });
+
+    it('emits distinct diagnostics for every exclusion reason', async () => {
+        const recorded = validationRecorder(
+            Result.ok(
+                validationSummary({
+                    excludedMissingLedgerIndexCount: 2,
+                    excludedMissingLedgerFirstIndex: ledgerIndex(100),
+                    excludedMissingLedgerLastIndex: ledgerIndex(101),
+                    excludedInitialUnlLedgerIndexCount: 3,
+                    excludedInitialUnlFirstIndex: ledgerIndex(200),
+                    excludedInitialUnlLastIndex: ledgerIndex(202),
+                    excludedInternalUnlLedgerIndexCount: 2,
+                    excludedInternalUnlFirstIndex: ledgerIndex(300),
+                    excludedInternalUnlLastIndex: ledgerIndex(301),
+                }),
+            ),
+        );
+        const facts: Fact[] = [];
+        const task = createValidationCompactionTask({
+            ...validationTaskDeps(recorded.store),
+            writer: { enqueue: (fact: Fact) => facts.push(fact) },
+        });
+
+        await task.run(makeCtx(task.name, recordingLogger().logger));
+
+        expect(facts.map((fact) => fact.payload)).toEqual([
+            expect.objectContaining({ reason: 'missing_ledger_branch', count: 2, ledgerIndex: 100 }),
+            expect.objectContaining({ reason: 'before_initial_unl_eligibility', count: 3, ledgerIndex: 200 }),
+            expect.objectContaining({ reason: 'internal_unl_eligibility_gap', count: 2, ledgerIndex: 300 }),
         ]);
     });
 
@@ -279,104 +337,6 @@ describe('createValidationCompactionTask', () => {
                 level: 'warn',
                 message: 'validation compaction skipped partitions held by a reader lock',
                 fields: expect.objectContaining({ data: { partitionsSkippedOnLock: 2 } }),
-            }),
-        );
-    });
-
-    it('warns when drops are withheld without an enumerable lower coverage anchor', async () => {
-        const recorded = validationRecorder(Result.ok(validationSummary({ dropsWithheldNoCoverage: true })));
-        const logs = recordingLogger();
-        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
-
-        await task.run(makeCtx(task.name, logs.logger));
-
-        expect(logs.logs).toContainEqual(
-            expect.objectContaining({
-                level: 'warn',
-                message: 'validation compaction withheld partition drops without enumerable ledger coverage',
-            }),
-        );
-    });
-
-    it('backfills exact gaps once and retries compaction once after completion', async () => {
-        const missing = [ledgerIndex(101), ledgerIndex(102)];
-        const recorded = validationRecorder([
-            Result.ok(backfillRequired(missing)),
-            Result.ok(validationSummary({ partitionsDropped: 1 })),
-        ]);
-        const backfill = recordingBackfill({
-            kind: 'completed',
-            indexesRequested: 2,
-            branchesRecorded: 2,
-        });
-        const logs = recordingLogger();
-        const task = createValidationCompactionTask(validationTaskDeps(recorded.store, backfill.service));
-        const ctx = makeCtx(task.name, logs.logger);
-
-        await task.run(ctx);
-
-        expect(backfill.calls).toEqual([{ indexes: missing, signal: ctx.signal }]);
-        expect(recorded.calls).toHaveLength(2);
-        expect(logs.logs).toContainEqual(
-            expect.objectContaining({ level: 'info', message: 'validation compaction complete' }),
-        );
-    });
-
-    it('does not retry compaction when ledger backfill is incomplete', async () => {
-        const missing = [ledgerIndex(101), ledgerIndex(102)];
-        const recorded = validationRecorder(Result.ok(backfillRequired(missing)));
-        const backfill = recordingBackfill({
-            kind: 'incomplete',
-            indexesRequested: 2,
-            branchesRecorded: 1,
-            missingLedgerIndexCount: 1,
-            missingLedgerIndexes: [missing[1] ?? ledgerIndex(102)],
-        });
-        const logs = recordingLogger();
-        const task = createValidationCompactionTask(validationTaskDeps(recorded.store, backfill.service));
-
-        await task.run(makeCtx(task.name, logs.logger));
-
-        expect(backfill.calls).toHaveLength(1);
-        expect(recorded.calls).toHaveLength(1);
-        expect(logs.logs).toContainEqual(
-            expect.objectContaining({ level: 'warn', message: 'validation ledger backfill incomplete' }),
-        );
-    });
-
-    it('does not retry compaction when ledger backfill aborts', async () => {
-        const recorded = validationRecorder(Result.ok(backfillRequired([ledgerIndex(101)])));
-        const backfill = recordingBackfill({ kind: 'aborted' });
-        const task = createValidationCompactionTask(validationTaskDeps(recorded.store, backfill.service));
-
-        await task.run(makeCtx(task.name, recordingLogger().logger));
-
-        expect(backfill.calls).toHaveLength(1);
-        expect(recorded.calls).toHaveLength(1);
-    });
-
-    it('never starts a second backfill loop when the single retry still reports gaps', async () => {
-        const missing = [ledgerIndex(101)];
-        const recorded = validationRecorder([
-            Result.ok(backfillRequired(missing)),
-            Result.ok(backfillRequired(missing)),
-        ]);
-        const backfill = recordingBackfill({
-            kind: 'completed',
-            indexesRequested: 1,
-            branchesRecorded: 1,
-        });
-        const logs = recordingLogger();
-        const task = createValidationCompactionTask(validationTaskDeps(recorded.store, backfill.service));
-
-        await task.run(makeCtx(task.name, logs.logger));
-
-        expect(backfill.calls).toHaveLength(1);
-        expect(recorded.calls).toHaveLength(2);
-        expect(logs.logs).toContainEqual(
-            expect.objectContaining({
-                level: 'warn',
-                message: 'validation compaction still requires ledger backfill after retry',
             }),
         );
     });

@@ -11,7 +11,7 @@ import {
     loadOrInitializeValidationRawFloor,
 } from '../src/repositories/validation-retention.ts';
 import { VALIDATION_PARTITION_LEDGERS } from '../src/validation-partitioning.ts';
-import { createDb, type Db } from '../src/db.ts';
+import type { Db } from '../src/db.ts';
 import {
     ledgerBranch,
     ledgerForkValidation,
@@ -349,7 +349,7 @@ describeDb('validation compaction', () => {
         await h.stop();
     });
 
-    it('writes an opportunity row for an expected validator with zero validations', async () => {
+    it('records a miss and retires raw history when a validation sample is absent', async () => {
         const db = h.db;
         await seedValidator(db, 'VAL_A');
         await seedUnl(db, {
@@ -364,10 +364,14 @@ describeDb('validation compaction', () => {
         await ensureValidationPartition(db, 100);
         await ensureValidationPartition(db, 512);
 
-        const result = await runValidationCompaction(db, { hotWindowLedgers: 4096 });
+        // At persistence, a dropped sample is indistinguishable from a validator miss. It may affect the
+        // metric, but it must not withhold compaction or partition retirement indefinitely.
+        const result = await runValidationCompaction(db, { hotWindowLedgers: 0 });
 
         expect(result.kind).toBe('complete');
         expect(result.hoursRecomputed).toBe(1);
+        expect(result.partitionsDropped).toBe(1);
+        expect(await partitionNames(db)).not.toContain('validation_p0');
         expect(await hourlyRows(db)).toEqual([
             expect.objectContaining({
                 validatorMasterKey: 'VAL_A',
@@ -488,11 +492,20 @@ describeDb('validation compaction', () => {
         }
     });
 
-    it('requests exact internal corroborated-ledger gaps before recompute, drop, or floor advance', async () => {
+    it('excludes validation-bearing indexes without ledger branches and continues retention', async () => {
         const db = h.db;
+        await seedValidator(db, 'VAL_A');
+        await seedDefaultUnl(db, ['VAL_A']);
         await seedLedgerRange(db, 100, 512, new Date('2026-03-01T01:00:00.000Z'));
         await db.delete(ledgerBranch).where(eq(ledgerBranch.ledgerIndex, 200));
-        await ensureValidationPartition(db, 100);
+        await seedLedger(db, 512, '2026-03-01T03:00:00.000Z', 'h512');
+        await seedValidation(db, {
+            masterKey: 'VAL_A',
+            ledgerIndex: 200,
+            ledgerHash: 'h200',
+            status: 'full',
+            arrivalTime: '2026-03-01T01:00:00.300Z',
+        });
         await ensureValidationPartition(db, 512);
 
         const result = await runValidationCompactionRepository(db, {
@@ -500,74 +513,27 @@ describeDb('validation compaction', () => {
             configuredPublisherMasterKeys: [PUBLISHER_A],
         });
 
-        expect(result).toEqual({
-            kind: 'ledger_backfill_required',
-            missingLedgerIndexCount: 1,
-            missingLedgerIndexes: [200],
-            hoursRecomputed: 0,
-            daysRecomputed: 0,
-            partitionsDropped: 0,
-            partitionsSkippedOnLock: 0,
-            dropsWithheldNoCoverage: false,
-        });
-        expect(await partitionNames(db)).toEqual(expect.arrayContaining(['validation_p0', 'validation_p512']));
-        expect(await db.select().from(validationRollupHourly)).toHaveLength(0);
+        expect(result.kind).toBe('complete');
+        expect(result.excludedMissingLedgerIndexCount).toBe(1);
+        expect(result.excludedMissingLedgerFirstIndex).toBe(200);
+        expect(result.excludedMissingLedgerLastIndex).toBe(200);
+        expect(result.partitionsDropped).toBe(1);
+        expect(await partitionNames(db)).not.toContain('validation_p0');
         expect(await db.select().from(validationRetentionState)).toEqual([
-            expect.objectContaining({ rawFloorLedgerIndex: 0 }),
+            expect.objectContaining({ rawFloorLedgerIndex: 512 }),
         ]);
     });
 
-    it('reports the total corroborated-ledger gap count while bounding the requested index list', async () => {
+    it('retires unanchored validations as diagnosed sparse history', async () => {
         const db = h.db;
-        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
-        await ensureValidationPartition(db, 100);
-        await ensureValidationPartition(db, 512);
-
-        const result = await runValidationCompactionRepository(db, {
-            hotWindowLedgers: 0,
-            configuredPublisherMasterKeys: [PUBLISHER_A],
+        await seedValidator(db, 'VAL_A');
+        await seedValidation(db, {
+            masterKey: 'VAL_A',
+            ledgerIndex: 100,
+            ledgerHash: 'h100',
+            status: 'full',
+            arrivalTime: '2026-03-01T01:00:00.300Z',
         });
-
-        expect(result.kind).toBe('ledger_backfill_required');
-        if (result.kind !== 'ledger_backfill_required') {
-            throw new Error('expected bounded ledger gaps');
-        }
-        expect(result.missingLedgerIndexCount).toBe(411);
-        expect(result.missingLedgerIndexes).toHaveLength(100);
-        expect(result.missingLedgerIndexes[0]).toBe(101);
-        expect(result.missingLedgerIndexes.at(-1)).toBe(200);
-    });
-
-    it('finds exact gaps across a huge sparse span without enumerating the numerical range', async () => {
-        const activeStart = 1_000_000_000;
-        const db = h.db;
-        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
-        await ensureValidationPartition(db, 100);
-        await ensureValidationPartition(db, activeStart);
-
-        const boundedRuntime = createDb(h.connectionString, { pool: { queryTimeoutMillis: 1_000 } });
-        try {
-            const result = await runValidationCompactionRepository(boundedRuntime.db, {
-                hotWindowLedgers: 0,
-                configuredPublisherMasterKeys: [PUBLISHER_A],
-            });
-
-            expect(result.kind).toBe('ledger_backfill_required');
-            if (result.kind !== 'ledger_backfill_required') {
-                throw new Error('expected bounded ledger gaps');
-            }
-            expect(result.missingLedgerIndexCount).toBe(999_999_899);
-            expect(result.missingLedgerIndexes).toHaveLength(100);
-            expect(result.missingLedgerIndexes[0]).toBe(101);
-            expect(result.missingLedgerIndexes.at(-1)).toBe(200);
-        } finally {
-            await boundedRuntime.close();
-        }
-    });
-
-    it('withholds drops without requesting backfill when the oldest complete partition has no lower anchor', async () => {
-        const db = h.db;
-        await ensureValidationPartition(db, 100);
         await ensureValidationPartition(db, 512);
         await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
 
@@ -576,15 +542,70 @@ describeDb('validation compaction', () => {
             configuredPublisherMasterKeys: [PUBLISHER_A],
         });
 
-        expect(result).toEqual({
+        expect(result.kind).toBe('complete');
+        expect(result.excludedMissingLedgerIndexCount).toBe(1);
+        expect(result.partitionsDropped).toBe(1);
+        expect(await partitionNames(db)).not.toContain('validation_p0');
+        expect(await db.select().from(validation)).toHaveLength(0);
+    });
+
+    it('retires a sparse covered hour containing no ledger indexes after the raw floor advances', async () => {
+        const db = h.db;
+        await seedDefaultUnl(db, []);
+        await db.update(validationRetentionState).set({ rawFloorLedgerIndex: 512 });
+        await seedLedger(db, 600, '2026-03-01T01:30:00.000Z', 'h600');
+        await seedLedger(db, 1536, '2026-03-01T03:00:00.000Z', 'h1536');
+        await ensureValidationPartition(db, 600);
+        await ensureValidationPartition(db, 1536);
+
+        const result = await runValidationCompactionRepository(db, {
+            hotWindowLedgers: 0,
+            configuredPublisherMasterKeys: [PUBLISHER_A],
+        });
+
+        expect(result).toMatchObject({
             kind: 'complete',
             hoursRecomputed: 0,
             daysRecomputed: 0,
-            partitionsDropped: 0,
-            partitionsSkippedOnLock: 0,
-            dropsWithheldNoCoverage: true,
+            partitionsDropped: 1,
+            excludedInitialUnlLedgerIndexCount: 0,
+            excludedInternalUnlLedgerIndexCount: 0,
         });
-        expect(await partitionNames(db)).toEqual(expect.arrayContaining(['validation_p0', 'validation_p512']));
+        expect(await partitionNames(db)).not.toContain('validation_p512');
+        expect(await db.select().from(validationRetentionState)).toEqual([
+            expect.objectContaining({ rawFloorLedgerIndex: 1024 }),
+        ]);
+    });
+
+    it('retires unanchored history and later indexes with no eligible UNL', async () => {
+        const db = h.db;
+        await seedValidator(db, 'VAL_A');
+        await seedValidation(db, {
+            masterKey: 'VAL_A',
+            ledgerIndex: 100,
+            ledgerHash: 'h100',
+            status: 'full',
+            arrivalTime: '2026-03-01T01:00:00.300Z',
+        });
+        await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
+        await ensureValidationPartition(db, 600);
+        await seedLedger(db, 1024, '2026-03-01T03:00:00.000Z', 'h1024');
+        await ensureValidationPartition(db, 1024);
+
+        const result = await runValidationCompactionRepository(db, {
+            hotWindowLedgers: 0,
+            configuredPublisherMasterKeys: [PUBLISHER_A],
+        });
+
+        expect(result).toMatchObject({
+            kind: 'complete',
+            partitionsDropped: 2,
+            excludedMissingLedgerIndexCount: 1,
+            excludedInitialUnlLedgerIndexCount: 1,
+        });
+        const names = await partitionNames(db);
+        expect(names).not.toContain('validation_p0');
+        expect(names).not.toContain('validation_p512');
     });
 
     it('takes its compaction snapshot after a waiting shared writer commits', async () => {
@@ -836,7 +857,7 @@ describeDb('validation compaction', () => {
         });
     });
 
-    it('withholds recompute and partition drops when a covered ledger has no eligible UNL list', async () => {
+    it('excludes covered indexes and continues retention when no publisher has an eligible UNL', async () => {
         const db = h.db;
         await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
         await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
@@ -847,23 +868,26 @@ describeDb('validation compaction', () => {
         const result = await runValidationCompaction(db, { hotWindowLedgers: 512 });
 
         expect(result).toMatchObject({
-            kind: 'unl_coverage_required',
+            kind: 'complete',
             hoursRecomputed: 0,
             daysRecomputed: 0,
-            partitionsDropped: 0,
+            partitionsDropped: 1,
+            excludedInitialUnlLedgerIndexCount: 3,
+            excludedInternalUnlLedgerIndexCount: 0,
         });
-        expect(await partitionNames(db)).toContain('validation_p0');
+        expect(await partitionNames(db)).not.toContain('validation_p0');
         expect(await hourlyRows(db)).toHaveLength(0);
     });
 
-    it('requires every configured publisher and ignores coverage from an unconfigured publisher', async () => {
+    it('accepts one configured publisher and ignores an unconfigured publisher', async () => {
         const db = h.db;
+        await seedValidator(db, 'VAL_A');
         await seedUnl(db, {
             publisherId: PUBLISHER_A,
             listSequence: 1,
             acceptedAt: '2026-03-01T00:00:00.000Z',
             expirationTime: '2026-03-02T00:00:00.000Z',
-            validators: [],
+            validators: ['VAL_A'],
         });
         await seedUnl(db, {
             publisherId: PUBLISHER_UNCONFIGURED,
@@ -884,16 +908,18 @@ describeDb('validation compaction', () => {
         });
 
         expect(result).toMatchObject({
-            kind: 'unl_coverage_required',
-            hoursRecomputed: 0,
-            daysRecomputed: 0,
-            partitionsDropped: 0,
+            kind: 'complete',
+            partitionsDropped: 1,
+            excludedInitialUnlLedgerIndexCount: 0,
+            excludedInternalUnlLedgerIndexCount: 0,
         });
-        expect(await partitionNames(db)).toContain('validation_p0');
-        expect(await hourlyRows(db)).toHaveLength(0);
+        expect(await partitionNames(db)).not.toContain('validation_p0');
+        expect(findHour(await hourlyRows(db), 'VAL_A', '2026-03-01T01:00:00.000Z')).toMatchObject({
+            opportunityCount: 1,
+        });
     });
 
-    it('withholds compaction when configured publisher lists are expired or not yet effective', async () => {
+    it('continues when another configured publisher is expired or not yet effective', async () => {
         const db = h.db;
         await seedUnl(db, {
             publisherId: PUBLISHER_A,
@@ -928,8 +954,140 @@ describeDb('validation compaction', () => {
             configuredPublisherMasterKeys: [PUBLISHER_A, PUBLISHER_B],
         });
 
-        expect(result).toMatchObject({ kind: 'unl_coverage_required', partitionsDropped: 0 });
-        expect(await partitionNames(db)).toContain('validation_p0');
+        expect(result).toMatchObject({
+            kind: 'complete',
+            partitionsDropped: 1,
+            excludedInitialUnlLedgerIndexCount: 0,
+            excludedInternalUnlLedgerIndexCount: 0,
+        });
+        expect(await partitionNames(db)).not.toContain('validation_p0');
+    });
+
+    it('excludes only the leading prefix before any configured publisher has an eligible UNL', async () => {
+        const db = h.db;
+        await seedValidator(db, 'VAL_A');
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T02:00:00.000Z',
+            expirationTime: '2026-03-02T00:00:00.000Z',
+            validators: ['VAL_A'],
+        });
+        await seedUnl(db, {
+            publisherId: PUBLISHER_B,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T03:00:00.000Z',
+            expirationTime: '2026-03-02T00:00:00.000Z',
+            validators: ['VAL_A'],
+        });
+        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
+        await seedLedger(db, 100, '2026-03-01T01:00:05.000Z', 'fork100');
+        await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
+        await seedLedger(db, 1024, '2026-03-01T03:00:00.000Z', 'h1024');
+        await seedLedger(db, 1536, '2026-03-01T04:00:00.000Z', 'h1536');
+        await Promise.all([100, 600, 1024, 1536].map((index) => ensureValidationPartition(db, index)));
+        await seedValidation(db, {
+            masterKey: 'VAL_A',
+            ledgerIndex: 100,
+            ledgerHash: 'h100',
+            status: 'full',
+            arrivalTime: '2026-03-01T01:00:01.000Z',
+        });
+
+        const result = await runValidationCompaction(db, {
+            hotWindowLedgers: 512,
+            configuredPublisherMasterKeys: [PUBLISHER_A, PUBLISHER_B],
+        });
+
+        expect(result.kind).toBe('complete');
+        expect(result.excludedInitialUnlLedgerIndexCount).toBe(1);
+        expect(result.excludedInitialUnlFirstIndex).toBe(100);
+        expect(result.excludedInitialUnlLastIndex).toBe(100);
+        expect(result.partitionsDropped).toBe(1);
+        expect(await partitionNames(db)).not.toContain('validation_p0');
+        const rows = await hourlyRows(db);
+        expect(rows.some((row) => row.hourStart.getTime() === new Date('2026-03-01T01:00:00.000Z').getTime())).toBe(
+            false,
+        );
+        expect(findHour(rows, 'VAL_A', '2026-03-01T02:00:00.000Z')).toMatchObject({ opportunityCount: 1 });
+        expect(findHour(rows, 'VAL_A', '2026-03-01T03:00:00.000Z')).toMatchObject({ opportunityCount: 1 });
+    });
+
+    it('keeps later UNL gaps internal after earlier eligibility leaves the covered range', async () => {
+        const db = h.db;
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T00:00:00.000Z',
+            expirationTime: '2026-03-01T01:00:00.000Z',
+            validators: [],
+        });
+        await db.update(validationRetentionState).set({ rawFloorLedgerIndex: 512 });
+        await seedLedger(db, 550, '2026-03-01T00:30:00.000Z', 'h550');
+        await seedLedger(db, 600, '2026-03-01T01:30:00.000Z', 'h600');
+        await seedLedger(db, 700, '2026-03-01T02:30:00.000Z', 'h700');
+        await seedLedger(db, 1536, '2026-03-01T04:00:00.000Z', 'h1536');
+        await ensureValidationPartition(db, 550);
+        await ensureValidationPartition(db, 1536);
+
+        const result = await runValidationCompactionRepository(db, {
+            hotWindowLedgers: 4096,
+            configuredPublisherMasterKeys: [PUBLISHER_A],
+        });
+
+        expect(result).toMatchObject({
+            kind: 'complete',
+            excludedInitialUnlLedgerIndexCount: 0,
+            excludedInternalUnlLedgerIndexCount: 2,
+            excludedInternalUnlFirstIndex: 600,
+            excludedInternalUnlLastIndex: 700,
+        });
+    });
+
+    it('excludes an internal UNL gap and continues rollups and retention', async () => {
+        const db = h.db;
+        await seedValidator(db, 'VAL_A');
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T00:00:00.000Z',
+            expirationTime: '2026-03-01T02:30:00.000Z',
+            validators: ['VAL_A'],
+        });
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 2,
+            acceptedAt: '2026-03-01T03:00:00.000Z',
+            expirationTime: '2026-03-02T00:00:00.000Z',
+            validators: ['VAL_A'],
+        });
+        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
+        await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
+        await seedLedger(db, 1024, '2026-03-01T02:45:00.000Z', 'h1024');
+        await seedLedger(db, 1536, '2026-03-01T04:00:00.000Z', 'h1536');
+        await Promise.all([100, 600, 1024, 1536].map((index) => ensureValidationPartition(db, index)));
+        await seedValidation(db, {
+            masterKey: 'VAL_A',
+            ledgerIndex: 1024,
+            ledgerHash: 'h1024',
+            status: 'full',
+            arrivalTime: '2026-03-01T02:45:01.000Z',
+        });
+
+        const result = await runValidationCompaction(db, { hotWindowLedgers: 0 });
+
+        expect(result).toMatchObject({
+            kind: 'complete',
+            partitionsDropped: 3,
+            excludedInternalUnlLedgerIndexCount: 1,
+            excludedInternalUnlFirstIndex: 1024,
+            excludedInternalUnlLastIndex: 1024,
+        });
+        expect(await partitionNames(db)).not.toContain('validation_p1024');
+        expect(findHour(await hourlyRows(db), 'VAL_A', '2026-03-01T02:00:00.000Z')).toMatchObject({
+            opportunityCount: 1,
+            validationObserved: 0,
+        });
     });
 
     it('withholds compaction when no publisher master keys are configured', async () => {
@@ -951,7 +1109,34 @@ describeDb('validation compaction', () => {
         expect(await hourlyRows(db)).toHaveLength(0);
     });
 
-    it('requires eligible UNL coverage at every corroborated branch close', async () => {
+    it('uses the initial reason when a fork straddles configured publisher eligibility', async () => {
+        const db = h.db;
+        await seedUnl(db, {
+            publisherId: PUBLISHER_A,
+            listSequence: 1,
+            acceptedAt: '2026-03-01T00:00:00.000Z',
+            effectiveTime: '2026-03-01T02:00:00.000Z',
+            expirationTime: '2026-03-01T03:00:00.000Z',
+            validators: [],
+        });
+        await seedLedger(db, 100, '2026-03-01T01:59:59.000Z', 'h100');
+        await seedLedger(db, 100, '2026-03-01T02:00:00.000Z', 'fork100');
+        await seedLedger(db, 512, '2026-03-01T03:00:00.000Z', 'h512');
+        await ensureValidationPartition(db, 100);
+        await ensureValidationPartition(db, 512);
+
+        const result = await runValidationCompaction(db, { hotWindowLedgers: 4096 });
+
+        expect(result).toMatchObject({
+            kind: 'complete',
+            excludedInitialUnlLedgerIndexCount: 1,
+            excludedInitialUnlFirstIndex: 100,
+            excludedInitialUnlLastIndex: 100,
+            excludedInternalUnlLedgerIndexCount: 0,
+        });
+    });
+
+    it('excludes an index when any corroborated branch has no eligible configured publisher', async () => {
         const db = h.db;
         await seedUnl(db, {
             publisherId: PUBLISHER_A,
@@ -970,10 +1155,13 @@ describeDb('validation compaction', () => {
         const result = await runValidationCompaction(db, { hotWindowLedgers: 4096 });
 
         expect(result).toMatchObject({
-            kind: 'unl_coverage_required',
+            kind: 'complete',
             hoursRecomputed: 0,
             daysRecomputed: 0,
             partitionsDropped: 0,
+            excludedInternalUnlLedgerIndexCount: 1,
+            excludedInternalUnlFirstIndex: 100,
+            excludedInternalUnlLastIndex: 100,
         });
         expect(await hourlyRows(db)).toHaveLength(0);
     });
@@ -2087,87 +2275,16 @@ describeDb('validation compaction', () => {
         });
 
         const result = await runValidationCompaction(db, { hotWindowLedgers: 512 });
-        expect(result).toEqual({
+        expect(result).toMatchObject({
             kind: 'complete',
             hoursRecomputed: 0,
             daysRecomputed: 0,
             partitionsDropped: 0,
             partitionsSkippedOnLock: 0,
-            dropsWithheldNoCoverage: false,
         });
 
         // Raw is untouched: nothing was rolled up or dropped.
         expect(await db.select().from(validation)).toHaveLength(1);
         expect(await hourlyRows(db)).toHaveLength(0);
-    });
-
-    it('requests ledger backfill when raw anchors make the oldest missing range enumerable, then recovers', async () => {
-        const db = h.db;
-        await seedValidator(db, 'VAL_A');
-        await seedDefaultUnl(db, ['VAL_A']);
-
-        // p0 [0,512): validations kept arriving but the ledger-close stream was down, so no ledger row
-        // dates any index in [0,512). oldest_min cannot be anchored, so coverage is null.
-        await seedValidation(db, {
-            masterKey: 'VAL_A',
-            ledgerIndex: 100,
-            ledgerHash: 'h100',
-            status: 'full',
-            arrivalTime: '2026-03-01T01:00:00.300Z',
-        });
-        await seedValidation(db, {
-            masterKey: 'VAL_A',
-            ledgerIndex: 200,
-            ledgerHash: 'h200',
-            status: 'full',
-            arrivalTime: '2026-03-01T01:30:00.300Z',
-        });
-        // Complete partitions p512 and p1024 carry normal ledger coverage, plus active p1536. keepCount is
-        // 2, so without the guard dropExpiredPartitions would drop the oldest p0.
-        await seedLedger(db, 600, '2026-03-01T02:00:00.000Z', 'h600');
-        await seedValidation(db, {
-            masterKey: 'VAL_A',
-            ledgerIndex: 600,
-            ledgerHash: 'h600',
-            status: 'full',
-            arrivalTime: '2026-03-01T02:00:00.300Z',
-        });
-        await seedLedger(db, 1024, '2026-03-01T03:00:00.000Z', 'h1024');
-        await seedValidation(db, {
-            masterKey: 'VAL_A',
-            ledgerIndex: 1024,
-            ledgerHash: 'h1024',
-            status: 'full',
-            arrivalTime: '2026-03-01T03:00:00.300Z',
-        });
-        await seedLedger(db, 1536, '2026-03-01T05:00:00.000Z', 'h1536');
-        await ensureValidationPartition(db, 1536);
-
-        // Raw supplies an exact lower anchor, so the compactor requests bounded concrete gaps and preserves p0.
-        const withheld = await runValidationCompactionRepository(db, {
-            hotWindowLedgers: 512,
-            configuredPublisherMasterKeys: [PUBLISHER_A],
-        });
-        expect(withheld.kind).toBe('ledger_backfill_required');
-        if (withheld.kind !== 'ledger_backfill_required') {
-            throw new Error('expected enumerable ledger gaps');
-        }
-        expect(withheld.missingLedgerIndexCount).toBeGreaterThan(0);
-        expect(withheld.missingLedgerIndexes).toContain(100);
-        expect(withheld.partitionsDropped).toBe(0);
-        expect(await partitionNames(db)).toContain('validation_p0');
-        expect(await hourlyRows(db)).toHaveLength(0);
-
-        // The ledger-close stream recovers: the missing ledger rows for p0's range arrive.
-        await seedLedger(db, 100, '2026-03-01T01:00:00.000Z', 'h100');
-        await seedLedger(db, 200, '2026-03-01T01:30:00.000Z', 'h200');
-
-        // Coverage is anchored again: hour 01:00 rolls up over p0's raw before the now-permitted drop.
-        const recovered = await runValidationCompaction(db, { hotWindowLedgers: 512 });
-        expect(recovered.dropsWithheldNoCoverage).toBe(false);
-        expect(recovered.hoursRecomputed).toBeGreaterThan(0);
-        expect(recovered.partitionsDropped).toBe(1);
-        expect(await partitionNames(db)).not.toContain('validation_p0');
-        expect(findHour(await hourlyRows(db), 'VAL_A', '2026-03-01T01:00:00.000Z')?.signedInWindow).toBe(2);
     });
 });

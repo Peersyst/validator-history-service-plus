@@ -18,6 +18,7 @@ import {
     IdentityIngestionEventReason,
     NegativeUnlReadRejectedReason,
     ProbeRejectedReason,
+    ValidationCompactionExclusionReason,
     ValidationRejectedReason,
     identityIngestionRejection,
     validationRetentionRejection,
@@ -40,6 +41,7 @@ import {
     makeStreamSubscribedEvent,
     makeStreamValidationRejectedEvent,
     makeUnlRefreshSucceededEvent,
+    makeValidationCompactionIndexesExcludedEvent,
     makeWriterFlushStalledEvent,
     FactType,
     queuedFact,
@@ -253,6 +255,40 @@ describe('fact', () => {
             subject: 'sample',
             reason: 'buffer_over_capacity',
             count: 7,
+        });
+    });
+
+    it('builds groupable validation compaction exclusion events', () => {
+        const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const firstExcluded = ledgerIndex(100);
+
+        const fact = makeValidationCompactionIndexesExcludedEvent({
+            observedAt,
+            reason: ValidationCompactionExclusionReason.missingLedgerBranch,
+            count: 7,
+            firstExcludedLedgerIndex: firstExcluded,
+        });
+
+        expect(fact.factType).toBe(FactType.collectorEvent);
+        expect(shapeByFactType[fact.factType]).toBe('sample');
+        expect(fact.payload).toEqual({
+            observedAt,
+            kind: 'validation_compaction_indexes_excluded',
+            subject: 'validation',
+            ledgerIndex: firstExcluded,
+            reason: 'missing_ledger_branch',
+            count: 7,
+        });
+
+        const internalGapFact = makeValidationCompactionIndexesExcludedEvent({
+            observedAt,
+            reason: ValidationCompactionExclusionReason.internalUnlEligibilityGap,
+            count: 3,
+            firstExcludedLedgerIndex: firstExcluded,
+        });
+        expect(internalGapFact.payload).toMatchObject({
+            reason: 'internal_unl_eligibility_gap',
+            count: 3,
         });
     });
 

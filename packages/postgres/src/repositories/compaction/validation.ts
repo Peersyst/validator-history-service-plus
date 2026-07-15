@@ -7,7 +7,7 @@ import {
 } from '../validation-retention.ts';
 import { rebuildValidationDailyRollups } from './validation-daily-rollups.ts';
 import { rebuildValidationHourlyRollups } from './validation-hourly-rollups.ts';
-import { checkValidationLedgerContinuity } from './validation-ledger-continuity.ts';
+import { loadValidationMissingLedgerExclusions } from './validation-exclusions.ts';
 import { loadValidationPartitions, retireValidationPartitions } from './validation-partitions.ts';
 import { coveredHourRange, loadValidationRollupCoverage } from './validation-rollup-coverage.ts';
 
@@ -22,22 +22,24 @@ interface ValidationCompactionCounters {
     readonly partitionsDropped: number;
     /** Complete partitions left in place because DROP could not take its lock in time. */
     readonly partitionsSkippedOnLock: number;
-    /**
-     * True when partition drops were withheld because the oldest complete partition has no raw or
-     * corroborated-ledger fact from which exact missing indexes can be enumerated safely.
-     */
-    readonly dropsWithheldNoCoverage: boolean;
+    /** Distinct raw-validation ledger indexes excluded because no live ledger branch was recorded. */
+    readonly excludedMissingLedgerIndexCount: number;
+    readonly excludedMissingLedgerFirstIndex: LedgerIndex | null;
+    readonly excludedMissingLedgerLastIndex: LedgerIndex | null;
+    /** Initial ledger-index prefix excluded before any configured publisher had an eligible UNL. */
+    readonly excludedInitialUnlLedgerIndexCount: number;
+    readonly excludedInitialUnlFirstIndex: LedgerIndex | null;
+    readonly excludedInitialUnlLastIndex: LedgerIndex | null;
+    /** Later ledger indexes excluded because no configured publisher had an eligible UNL. */
+    readonly excludedInternalUnlLedgerIndexCount: number;
+    readonly excludedInternalUnlFirstIndex: LedgerIndex | null;
+    readonly excludedInternalUnlLastIndex: LedgerIndex | null;
 }
 
-/** Outcome of one validation-compaction run, including bounded exact gaps when backfill is required. */
+/** Outcome of one sparse-history validation-compaction run. */
 export type ValidationCompactionSummary =
     | (ValidationCompactionCounters & { readonly kind: 'complete' })
-    | (ValidationCompactionCounters & { readonly kind: 'unl_coverage_required' })
-    | (ValidationCompactionCounters & {
-          readonly kind: 'ledger_backfill_required';
-          readonly missingLedgerIndexCount: number;
-          readonly missingLedgerIndexes: readonly LedgerIndex[];
-      });
+    | (ValidationCompactionCounters & { readonly kind: 'unl_coverage_required' });
 
 // Write workflows and state transitions
 //
@@ -49,11 +51,11 @@ export type ValidationCompactionSummary =
  * Retention is counted in whole partitions. With P equal to the validation partition size and W equal to
  * hotWindowLedgers, the newest partition is the active one being written and the rest are complete. We keep
  * the newest 2*(W/P) complete partitions plus the active partition, so raw retention spans roughly 2W through
- * 2W+P ledgers as the active partition fills. This guarantees an hour is rolled up before its partition drops.
+ * 2W+P ledgers as the active partition fills.
  *
- * That guarantee only holds while ledger close times anchor the coverage window. If the ledger-close stream is
- * down while validations keep writing, compaction withholds every drop until coverage recovers. Unaggregated
- * history is never traded away to reclaim disk.
+ * Rollups use only stored live-correlated ledger branches. Validation-bearing indexes without a branch and
+ * indexes where no configured publisher has an eligible UNL are diagnosed and excluded, then normal raw
+ * retention may remove them. One eligible configured publisher is sufficient; multiple eligible lists are unioned.
  */
 export async function runValidationCompaction(
     db: Db,
@@ -81,7 +83,7 @@ export async function runValidationCompaction(
 
         // Fewer than two partitions means nothing is complete yet: the sole partition is still active.
         if (partitions.length < 2) {
-            return emptyCompleteSummary(false);
+            return emptyCompleteSummary();
         }
 
         const [oldestPartition] = partitions;
@@ -92,41 +94,20 @@ export async function runValidationCompaction(
         const oldestPresentStart = oldestPartition.start;
         const activeStart = activePartition.start;
 
-        const ledgerContinuity = await checkValidationLedgerContinuity(tx, oldestPresentStart, activeStart);
-        if (ledgerContinuity.kind === 'unanchored') {
-            return emptyCompleteSummary(true);
-        }
-        if (ledgerContinuity.kind === 'missing') {
-            return {
-                kind: 'ledger_backfill_required',
-                missingLedgerIndexCount: ledgerContinuity.total,
-                missingLedgerIndexes: ledgerContinuity.indexes,
-                hoursRecomputed: 0,
-                daysRecomputed: 0,
-                partitionsDropped: 0,
-                partitionsSkippedOnLock: 0,
-                dropsWithheldNoCoverage: false,
-            };
-        }
-
-        const coverage = await loadValidationRollupCoverage(tx, oldestPresentStart, activeStart);
-        if (coverage === null) {
-            return emptyCompleteSummary(true);
-        }
-
-        const coveredHours = coveredHourRange(
-            coverage,
-            rawFloorLedgerIndex === 0 ? 'observer_start' : 'retention_floor',
+        const missingLedgerExclusions = await loadValidationMissingLedgerExclusions(
+            tx,
+            oldestPresentStart,
+            activeStart,
         );
+        const coverage = await loadValidationRollupCoverage(tx, oldestPresentStart, activeStart);
+        const lowerBoundary = rawFloorLedgerIndex === 0 ? 'observer_start' : 'retention_floor';
+        const coveredHours = coverage === null ? null : coveredHourRange(coverage, lowerBoundary);
         const hourly = await rebuildValidationHourlyRollups(tx, {
             coveredHours,
             oldestPresentStart,
             activeStart,
             configuredPublisherMasterKeys: opts.configuredPublisherMasterKeys,
         });
-        if (hourly.kind === 'unl_coverage_required') {
-            return unlCoverageRequiredSummary();
-        }
         const daysRecomputed = await rebuildValidationDailyRollups(tx, coveredHours);
         const retirement = await retireValidationPartitions(tx, {
             partitions,
@@ -141,21 +122,37 @@ export async function runValidationCompaction(
             daysRecomputed,
             partitionsDropped: retirement.partitionsDropped,
             partitionsSkippedOnLock: retirement.partitionsSkippedOnLock,
-            dropsWithheldNoCoverage: false,
+            excludedMissingLedgerIndexCount: missingLedgerExclusions.count,
+            excludedMissingLedgerFirstIndex: missingLedgerExclusions.firstLedgerIndex,
+            excludedMissingLedgerLastIndex: missingLedgerExclusions.lastLedgerIndex,
+            excludedInitialUnlLedgerIndexCount: hourly.excludedInitialUnlLedgerIndexCount,
+            excludedInitialUnlFirstIndex: hourly.excludedInitialUnlFirstIndex,
+            excludedInitialUnlLastIndex: hourly.excludedInitialUnlLastIndex,
+            excludedInternalUnlLedgerIndexCount: hourly.excludedInternalUnlLedgerIndexCount,
+            excludedInternalUnlFirstIndex: hourly.excludedInternalUnlFirstIndex,
+            excludedInternalUnlLastIndex: hourly.excludedInternalUnlLastIndex,
         };
     });
 }
 
 // Private row builders and merge rules
 //
-function emptyCompleteSummary(dropsWithheldNoCoverage: boolean): ValidationCompactionSummary {
+function emptyCompleteSummary(): ValidationCompactionSummary {
     return {
         kind: 'complete',
         hoursRecomputed: 0,
         daysRecomputed: 0,
         partitionsDropped: 0,
         partitionsSkippedOnLock: 0,
-        dropsWithheldNoCoverage,
+        excludedMissingLedgerIndexCount: 0,
+        excludedMissingLedgerFirstIndex: null,
+        excludedMissingLedgerLastIndex: null,
+        excludedInitialUnlLedgerIndexCount: 0,
+        excludedInitialUnlFirstIndex: null,
+        excludedInitialUnlLastIndex: null,
+        excludedInternalUnlLedgerIndexCount: 0,
+        excludedInternalUnlFirstIndex: null,
+        excludedInternalUnlLastIndex: null,
     };
 }
 
@@ -166,6 +163,14 @@ function unlCoverageRequiredSummary(): ValidationCompactionSummary {
         daysRecomputed: 0,
         partitionsDropped: 0,
         partitionsSkippedOnLock: 0,
-        dropsWithheldNoCoverage: false,
+        excludedMissingLedgerIndexCount: 0,
+        excludedMissingLedgerFirstIndex: null,
+        excludedMissingLedgerLastIndex: null,
+        excludedInitialUnlLedgerIndexCount: 0,
+        excludedInitialUnlFirstIndex: null,
+        excludedInitialUnlLastIndex: null,
+        excludedInternalUnlLedgerIndexCount: 0,
+        excludedInternalUnlFirstIndex: null,
+        excludedInternalUnlLastIndex: null,
     };
 }
