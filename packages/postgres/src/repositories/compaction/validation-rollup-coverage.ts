@@ -1,5 +1,6 @@
-import { sql } from 'drizzle-orm';
+import { and, gte, lt, min, sql } from 'drizzle-orm';
 import type { Db } from '../../db.ts';
+import { ledgerBranch } from '../../schema/index.ts';
 import { validationPartitionEnd } from '../../validation-partitioning.ts';
 import { MILLIS_PER_HOUR } from '../partitions.ts';
 
@@ -60,34 +61,26 @@ async function boundedOpportunityTime(
     toLedgerIndex: number,
     aggregate: 'min' | 'max',
 ): Promise<Date | null> {
-    const aggregateExpression = aggregate === 'min' ? sql`min(anchor.close_time)` : sql`max(anchor.close_time)`;
-    const result = await db.execute(sql`
-        select ${aggregateExpression} as value
-        from (
-            select min(branch.close_time) as close_time
-            from public.ledger_branch branch
-            where branch.ledger_index >= ${fromLedgerIndex}
-                and branch.ledger_index < ${toLedgerIndex}
-            group by branch.ledger_index
-        ) anchor
-    `);
-    const row = result.rows[0];
-    if (typeof row !== 'object' || row === null || !('value' in row)) {
+    const anchors = db
+        .select({ closeTime: min(ledgerBranch.closeTime).as('close_time') })
+        .from(ledgerBranch)
+        .where(and(gte(ledgerBranch.ledgerIndex, fromLedgerIndex), lt(ledgerBranch.ledgerIndex, toLedgerIndex)))
+        .groupBy(ledgerBranch.ledgerIndex)
+        .as('anchor');
+    const aggregateExpression =
+        aggregate === 'min' ? sql<Date | null>`min(${anchors.closeTime})` : sql<Date | null>`max(${anchors.closeTime})`;
+    const [row] = await db.select({ value: aggregateExpression }).from(anchors);
+    if (row === undefined) {
         throw new Error('ledger opportunity-time aggregate returned an invalid row');
     }
-    if (row.value === null) {
-        return null;
+    const value: unknown = row.value;
+    if (value === null) return null;
+    if (value instanceof Date && Number.isFinite(value.getTime())) return value;
+    if (typeof value === 'string') {
+        const parsed = new Date(value);
+        if (Number.isFinite(parsed.getTime())) return parsed;
     }
-    let value: Date | null = null;
-    if (row.value instanceof Date) {
-        value = row.value;
-    } else if (typeof row.value === 'string') {
-        value = new Date(row.value);
-    }
-    if (value === null || !Number.isFinite(value.getTime())) {
-        throw new Error('ledger opportunity-time aggregate returned an invalid timestamp');
-    }
-    return value;
+    throw new Error('ledger opportunity-time aggregate returned an invalid timestamp');
 }
 
 /** Smallest hour-bucket boundary at or after the given instant. */

@@ -72,9 +72,10 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
     return {
         // Force the lazy pool to open a connection so startup fails fast on an unreachable DB.
         async ping() {
-            const result = await db.execute(sql`select current_setting('server_version_num') as server_version_num`);
-            const [row] = result.rows as unknown as ReadonlyArray<{ readonly server_version_num?: unknown }>;
-            assertSupportedPostgresVersion(row?.server_version_num);
+            const result = await db.execute<{ readonly serverVersionNum: string }>(
+                sql`select current_setting('server_version_num') as "serverVersionNum"`,
+            );
+            assertSupportedPostgresVersion(result.rows[0]?.serverVersionNum);
         },
         persistFactBatch: createPersistFactBatch(db, {
             now,

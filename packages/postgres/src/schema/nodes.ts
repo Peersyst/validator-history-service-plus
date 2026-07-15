@@ -196,10 +196,10 @@ export const nodePeerListing = pgTable(
         primaryKey({ columns: [t.sourceNodePublicKey, t.listedNodePublicKey, t.epochStart] }),
         uniqueIndex('node_peer_listing_one_current')
             .on(t.sourceNodePublicKey, t.listedNodePublicKey)
-            .where(sql`${t.supersededAt} is null`),
+            .where(isNull(t.supersededAt)),
         index('node_peer_listing_current_listed')
             .on(t.listedNodePublicKey, t.sourceNodePublicKey)
-            .where(sql`${t.supersededAt} is null`),
+            .where(isNull(t.supersededAt)),
         index('node_peer_listing_source_watermark').on(
             t.sourceNodePublicKey,
             sql`greatest(${t.lastSeenAt}, coalesce(${t.supersededAt}, ${t.lastSeenAt}))`,
@@ -248,9 +248,7 @@ export const nodeConnectionSession = pgTable(
     (t) => [
         index('node_connection_session_opened_brin').using('brin', t.openedAt),
         index('node_connection_session_closed').on(t.closedAt),
-        uniqueIndex('node_connection_session_one_open')
-            .on(t.nodePublicKey)
-            .where(sql`${t.closedAt} is null`),
+        uniqueIndex('node_connection_session_one_open').on(t.nodePublicKey).where(isNull(t.closedAt)),
         check('node_connection_session_interval_order', sql`${t.closedAt} is null or ${t.closedAt} >= ${t.openedAt}`),
         check(
             'node_connection_session_close_lifecycle',

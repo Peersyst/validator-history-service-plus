@@ -20,9 +20,11 @@ export async function ensurePartitions(
     for (const start of starts) {
         const name = opts.name(start);
         if (opts.confirmedNames?.has(name) === true) continue;
-        const probe = await db.execute(sql`select to_regclass(${`public.${name}`}) as reg`);
-        const reg = (probe.rows[0] as { reg: string | null } | undefined)?.reg;
-        if (reg == null) {
+        const probe = await db.execute<{ readonly reg: string | null }>(
+            sql`select to_regclass(${`public.${name}`}) as reg`,
+        );
+        const reg = probe.rows[0]?.reg;
+        if (reg === undefined || reg === null) {
             await db.execute(sql.raw(opts.ddl(start)));
         }
         confirmed.push(name);

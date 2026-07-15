@@ -358,6 +358,30 @@ describeDb('probe compaction', () => {
         expect(confirmedPartitions).toEqual(new Set(retainedNames));
     });
 
+    it('drops a catalog-derived partition name as an escaped public identifier', async () => {
+        await seedNode(h.db);
+        for (const hour of ['05', '06', '07', '08', '09', '10']) {
+            await seedProbe(h.db, { observedAt: `2026-06-01T${hour}:15:00.000Z`, result: 'success', rttMs: 15 });
+        }
+        const unusualName = 'node_probe_p2026060105";select 1;--';
+        await h.db.execute(
+            sql`alter table ${sql.identifier('public')}.${sql.identifier('node_probe_p2026060105')}
+                rename to ${sql.identifier(unusualName)}`,
+        );
+        const confirmedPartitions = new Set(await probePartitionNames(h.db));
+
+        const summary = await runProbeCompaction(h.db, {
+            hotWindowMs: HOUR_MS,
+            now: new Date('2026-06-01T10:00:00.000Z'),
+            confirmedPartitions,
+        });
+
+        expect(summary.partitionsDropped).toBe(2);
+        expect(await probePartitionNames(h.db)).not.toContain(unusualName);
+        expect(confirmedPartitions.has(unusualName)).toBe(false);
+        expect(await h.db.select().from(node)).toHaveLength(1);
+    });
+
     it('ignores a same-named node_probe in another schema and never drops its partitions', async () => {
         await seedNode(h.db);
         // Public layout: 05 and 06 drop, 07 and 08 are retained buffers, 09 (hot) and 10 (now) stay.

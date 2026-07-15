@@ -1,6 +1,7 @@
 import { parseLedgerIndex, Result, type LedgerIndex } from '@vhs-plus/domain';
-import { sql } from 'drizzle-orm';
+import { and, countDistinct, eq, gte, lt, max, min, notExists } from 'drizzle-orm';
 import type { Db } from '../../db.ts';
+import { ledgerBranch, validation } from '../../schema/index.ts';
 
 export interface ValidationMissingLedgerExclusions {
     readonly count: number;
@@ -14,37 +15,32 @@ export async function loadValidationMissingLedgerExclusions(
     oldestPresentStart: number,
     activeStart: number,
 ): Promise<ValidationMissingLedgerExclusions> {
-    const result = await db.execute(sql`
-        select
-            count(distinct raw_validation.ledger_index)::float8 as count,
-            min(raw_validation.ledger_index)::float8 as first_ledger_index,
-            max(raw_validation.ledger_index)::float8 as last_ledger_index
-        from public.validation raw_validation
-        where raw_validation.ledger_index >= ${oldestPresentStart}
-            and raw_validation.ledger_index < ${activeStart}
-            and not exists (
-                select 1
-                from public.ledger_branch branch
-                where branch.ledger_index = raw_validation.ledger_index
-            )
-    `);
-    const row = result.rows[0];
-    if (
-        typeof row !== 'object' ||
-        row === null ||
-        !('count' in row) ||
-        !('first_ledger_index' in row) ||
-        !('last_ledger_index' in row) ||
-        typeof row.count !== 'number' ||
-        !Number.isSafeInteger(row.count) ||
-        row.count < 0
-    ) {
+    const [row] = await db
+        .select({
+            count: countDistinct(validation.ledgerIndex),
+            firstLedgerIndex: min(validation.ledgerIndex),
+            lastLedgerIndex: max(validation.ledgerIndex),
+        })
+        .from(validation)
+        .where(
+            and(
+                gte(validation.ledgerIndex, oldestPresentStart),
+                lt(validation.ledgerIndex, activeStart),
+                notExists(
+                    db
+                        .select({ ledgerIndex: ledgerBranch.ledgerIndex })
+                        .from(ledgerBranch)
+                        .where(eq(ledgerBranch.ledgerIndex, validation.ledgerIndex)),
+                ),
+            ),
+        );
+    if (row === undefined || !Number.isSafeInteger(row.count) || row.count < 0) {
         throw new Error('validation missing-ledger exclusion query returned an invalid row');
     }
     return {
         count: row.count,
-        firstLedgerIndex: parseNullableLedgerIndex(row.first_ledger_index),
-        lastLedgerIndex: parseNullableLedgerIndex(row.last_ledger_index),
+        firstLedgerIndex: parseNullableLedgerIndex(row.firstLedgerIndex),
+        lastLedgerIndex: parseNullableLedgerIndex(row.lastLedgerIndex),
     };
 }
 

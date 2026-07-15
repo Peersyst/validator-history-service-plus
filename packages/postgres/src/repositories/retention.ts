@@ -1,5 +1,5 @@
-import { lt, sql, type SQL } from 'drizzle-orm';
-import type { PgColumn, PgTable } from 'drizzle-orm/pg-core';
+import { and, eq, inArray, lt, ne, notExists, sql, type SQL } from 'drizzle-orm';
+import { alias, type PgColumn, type PgTable } from 'drizzle-orm/pg-core';
 import type { Db } from '../db.ts';
 import {
     collectorEvent,
@@ -231,6 +231,8 @@ async function deleteOrdinaryLedgerBranchesInBatches(
     retentionDays: number,
     batchSize: number,
 ): Promise<number> {
+    const branch = alias(ledgerBranch, 'branch');
+    const conflict = alias(ledgerBranch, 'conflict');
     let total = 0;
     for (;;) {
         const deleted = await db.transaction(async (tx) => {
@@ -239,23 +241,23 @@ async function deleteOrdinaryLedgerBranchesInBatches(
             if (rawFloorLedgerIndex === 0) {
                 return 0;
             }
-            const result = await tx.execute(sql`
-                delete from ${ledgerBranch} target
-                where target.ctid in (
-                    select branch.ctid
-                    from ${ledgerBranch} branch
-                    where branch.close_time < ${retentionCutoff(retentionDays)}
-                        and branch.ledger_index < ${rawFloorLedgerIndex}
-                        and not exists (
-                            select 1
-                            from ${ledgerBranch} conflict
-                            where conflict.ledger_index = branch.ledger_index
-                                and conflict.ledger_hash <> branch.ledger_hash
-                        )
-                    order by branch.ledger_index
-                    limit ${batchSize}
+            const conflictingBranch = tx
+                .select({ value: sql`1` })
+                .from(conflict)
+                .where(and(eq(conflict.ledgerIndex, branch.ledgerIndex), ne(conflict.ledgerHash, branch.ledgerHash)));
+            const candidates = tx
+                .select({ ctid: sql<string>`${branch}.ctid`.as('ctid') })
+                .from(branch)
+                .where(
+                    and(
+                        lt(branch.closeTime, retentionCutoff(retentionDays)),
+                        lt(branch.ledgerIndex, rawFloorLedgerIndex),
+                        notExists(conflictingBranch),
+                    ),
                 )
-            `);
+                .orderBy(branch.ledgerIndex)
+                .limit(batchSize);
+            const result = await tx.delete(ledgerBranch).where(inArray(sql<string>`${ledgerBranch}.ctid`, candidates));
             return result.rowCount ?? 0;
         });
         total += deleted;
