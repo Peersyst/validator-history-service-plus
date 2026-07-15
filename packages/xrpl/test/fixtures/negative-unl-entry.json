@@ -1,0 +1,31 @@
+{
+    "result": {
+        "ledger_hash": "F76C057FC29C85E87EE55282446C26505FB110254F1DCDB0540C60272E569DB3",
+        "ledger_index": 105418751,
+        "validated": true,
+        "index": "2E8A59AA9D3B5B186B0B9E0F62E6C02587CA74A4D778938E957B6357D364B244",
+        "node": {
+            "DisabledValidators": [
+                {
+                    "DisabledValidator": {
+                        "FirstLedgerSequence": 105411840,
+                        "PublicKey": "ED8252C2F91523126EEF9A21964C7E487A10D6D63D459139700DBC70D9F7BAD542"
+                    }
+                }
+            ],
+            "Flags": 0,
+            "LedgerEntryType": "NegativeUNL",
+            "PreviousTxnID": "081ED31B32EF83644711E48C8429B11F33383AEB526988E0D5DC06D5E2CCBE46",
+            "PreviousTxnLgrSeq": 105418496,
+            "ValidatorToReEnable": "ED8252C2F91523126EEF9A21964C7E487A10D6D63D459139700DBC70D9F7BAD542",
+            "index": "2E8A59AA9D3B5B186B0B9E0F62E6C02587CA74A4D778938E957B6357D364B244"
+        },
+        "status": "success"
+    },
+    "warnings": [
+        {
+            "id": 2001,
+            "message": "This is a clio server. clio only serves validated data. If you want to talk to rippled, include 'ledger_index':'current' in your request"
+        }
+    ]
+}

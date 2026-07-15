@@ -1,0 +1,33 @@
+{
+    "name": "@vhs-plus/facts",
+    "private": true,
+    "type": "module",
+    "files": [
+        "dist"
+    ],
+    "exports": {
+        ".": {
+            "types": "./src/index.ts",
+            "import": "./dist/index.js"
+        }
+    },
+    "main": "./dist/index.js",
+    "types": "./src/index.ts",
+    "scripts": {
+        "build": "tsc --project tsconfig.build.json",
+        "test": "NODE_OPTIONS=--experimental-vm-modules jest",
+        "lint": "eslint . --max-warnings 0",
+        "check-types": "tsc --project tsconfig.json --noEmit",
+        "clean": "rimraf dist"
+    },
+    "dependencies": {
+        "@vhs-plus/domain": "workspace:*"
+    },
+    "devDependencies": {
+        "@jest/globals": "^30.4.1",
+        "@vhs-plus/tsconfig": "workspace:*",
+        "jest": "^30.4.2",
+        "ts-jest": "^29.4.11"
+    },
+    "version": "0.0.0"
+}

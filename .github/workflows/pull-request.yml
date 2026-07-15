@@ -1,0 +1,48 @@
+name: 'Pull Request'
+
+on:
+    pull_request:
+        types: [opened, synchronize, reopened]
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    build-base:
+        permissions:
+            contents: read
+            packages: write
+        uses: ./.github/workflows/build-base.yaml
+        secrets:
+            TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+        with:
+            push: true
+            tag: ${{ github.sha }}
+
+    build-observer:
+        needs: [build-base]
+        permissions:
+            contents: read
+            packages: write
+        uses: ./.github/workflows/build-observer.yaml
+        secrets:
+            TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+        with:
+            push: false
+            target: integration
+            base_image: ${{ github.sha }}
+
+    build-migrations:
+        needs: [build-base]
+        permissions:
+            contents: read
+            packages: write
+        uses: ./.github/workflows/build-migrations.yaml
+        with:
+            push: false
+            target: integration
+            base_image: ${{ github.sha }}

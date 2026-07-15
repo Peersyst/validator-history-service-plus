@@ -4,3 +4,7 @@ dist/
 .direnv/
 coverage/
 .env
+/.idea
+/.agents/skills
+/logs
+infra/terraform/.terraform*

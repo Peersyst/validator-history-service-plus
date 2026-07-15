@@ -1,0 +1,85 @@
+# The migration Job shares the observer's identity and secret. It mounts its
+# own SecretProviderClass so only DATABASE_URL is exposed to the container.
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+    name: {{ .Values.migrations.secretProviderClass.objectAlias }}
+    namespace: {{ .Values.namespace }}
+spec:
+    provider: aws
+    parameters:
+        region: us-east-1
+        objects: |
+            - objectName: {{ .Values.observer.secretProviderClass.objectName }}
+              objectType: secretsmanager
+              jmesPath:
+              {{- range $key, $value := .Values.migrations.secretProviderClass.secrets }}
+                - path: {{ $value }}
+                  objectAlias: {{ $value }}
+              {{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+    name: 'migrations-{{ .Values.environment }}'
+    namespace: {{ .Values.namespace }}
+    annotations:
+        helm.sh/hook: pre-upgrade
+        helm.sh/hook-weight: '-5'
+        helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+    backoffLimit: {{ .Values.migrations.backoffLimit }}
+    activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+    template:
+        metadata:
+            labels:
+                app: 'migrations-{{ .Values.environment }}'
+        spec:
+            restartPolicy: Never
+            serviceAccountName: {{ .Values.observer.serviceAccount.name }}
+            automountServiceAccountToken: true
+            {{- if .Values.imagePullSecret }}
+            imagePullSecrets:
+                - name: {{ .Values.imagePullSecret }}
+            {{- end }}
+            securityContext:
+                runAsNonRoot: true
+                seccompProfile:
+                    type: RuntimeDefault
+            containers:
+                - name: migrations
+                  image: ghcr.io/peersyst/vhs-plus-migrations:{{ .Values.tagMigrations }}
+                  imagePullPolicy: Always
+                  securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                          drop:
+                              - ALL
+                      readOnlyRootFilesystem: true
+                  env:
+                      - name: NODE_ENV
+                        value: production
+                      - name: SECRETS_DIR
+                        value: /mnt/secrets
+                  volumeMounts:
+                      - name: migrations-secrets
+                        mountPath: /mnt/secrets
+                        readOnly: true
+                      - name: tmp
+                        mountPath: /tmp
+                  resources:
+                      requests:
+                          memory: {{ .Values.migrations.memoryRequest }}
+                          cpu: {{ .Values.migrations.cpuRequest }}
+                      limits:
+                          memory: {{ .Values.migrations.memoryLimit }}
+                          cpu: {{ .Values.migrations.cpuLimit }}
+            volumes:
+                - name: migrations-secrets
+                  csi:
+                      driver: secrets-store.csi.k8s.io
+                      readOnly: true
+                      volumeAttributes:
+                          secretProviderClass: {{ .Values.migrations.secretProviderClass.objectAlias }}
+                - name: tmp
+                  emptyDir: {}

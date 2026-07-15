@@ -2,15 +2,30 @@
     "name": "@vhs-plus/observer",
     "private": true,
     "type": "module",
+    "files": [
+        "dist"
+    ],
     "scripts": {
         "build": "tsc --project tsconfig.build.json",
-        "test": "node --test \"src/**/*.test.ts\"",
+        "start": "node dist/main.js",
+        "dev": "pnpm -w exec turbo run build --filter=@vhs-plus/observer... && node --watch src/main.ts",
+        "test": "NODE_OPTIONS=--experimental-vm-modules jest",
         "lint": "eslint . --max-warnings 0",
         "check-types": "tsc --project tsconfig.json --noEmit",
         "clean": "rimraf dist"
     },
+    "dependencies": {
+        "@vhs-plus/domain": "workspace:*",
+        "@vhs-plus/facts": "workspace:*",
+        "@vhs-plus/postgres": "workspace:*",
+        "@vhs-plus/xrpl": "workspace:*",
+        "pino": "^10.3.1"
+    },
     "devDependencies": {
-        "@vhs-plus/tsconfig": "workspace:*"
+        "@jest/globals": "^30.4.1",
+        "@vhs-plus/tsconfig": "workspace:*",
+        "jest": "^30.4.2",
+        "ts-jest": "^29.4.11"
     },
     "version": "0.0.0"
 }

@@ -1,0 +1,204 @@
+import type { GeoLookup, GeoLookupOptions, GeoLookupResult } from './lookup.ts';
+
+/** Native fetch dependency used by the ipquery.io provider. */
+type GeoFetch = (url: string, opts: { readonly signal: AbortSignal }) => Promise<Response>;
+
+/** Construction options for the bounded, cancellable ipquery.io provider. */
+export interface IpqueryGeoLookupOptions {
+    readonly timeoutMs: number;
+    readonly maxResponseBytes?: number;
+    readonly fetchImpl?: GeoFetch;
+}
+
+const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024;
+
+type BoundedTextResult =
+    | { readonly kind: 'ok'; readonly text: string }
+    | { readonly kind: 'too-large' }
+    | { readonly kind: 'missing-body' };
+
+interface IpqueryHttpMetadata {
+    readonly ok: boolean;
+    readonly status: number;
+    readonly retryAfter: string | null;
+}
+
+/** Build a {@link GeoLookup} backed by the loginless ipquery.io HTTPS endpoint. */
+export function createIpqueryGeoLookup(opts: IpqueryGeoLookupOptions): GeoLookup {
+    const fetchImpl: GeoFetch = opts.fetchImpl ?? ((url, init) => fetch(url, { signal: init.signal }));
+    const maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+
+    return {
+        async lookup(ip: string, lookupOpts?: GeoLookupOptions): Promise<GeoLookupResult> {
+            const callerSignal = lookupOpts?.signal;
+            if (callerSignal?.aborted) {
+                return { kind: 'cancelled' };
+            }
+
+            const timeoutSignal = AbortSignal.timeout(opts.timeoutMs);
+            const signal = callerSignal === undefined ? timeoutSignal : AbortSignal.any([callerSignal, timeoutSignal]);
+            try {
+                const url = new URL(`https://api.ipquery.io/${encodeURIComponent(ip)}`).toString();
+                const response = await fetchImpl(url, { signal });
+                const body = await readBoundedText(response, maxResponseBytes);
+                if (body.kind === 'too-large') {
+                    return { kind: 'error', message: 'Geo lookup response is too large' };
+                }
+                if (body.kind === 'missing-body') {
+                    return response.ok
+                        ? { kind: 'error', message: 'Geo lookup response body is missing' }
+                        : httpFailure(response.status);
+                }
+                return parseIpqueryResponse(body.text, {
+                    ok: response.ok,
+                    status: response.status,
+                    retryAfter: optionalString(response.headers.get('retry-after')),
+                });
+            } catch {
+                if (callerSignal?.aborted) {
+                    return { kind: 'cancelled' };
+                }
+                if (timeoutSignal.aborted) {
+                    return { kind: 'error', message: 'Geo lookup timed out' };
+                }
+                return { kind: 'error', message: 'Geo lookup request failed' };
+            }
+        },
+    };
+}
+
+async function cancelResponseBody(response: Response): Promise<void> {
+    try {
+        await response.body?.cancel();
+    } catch {
+        // The response is already being rejected. Body cancellation is only connection cleanup.
+    }
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<BoundedTextResult> {
+    const declaredBytes = Number(response.headers.get('content-length'));
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+        await cancelResponseBody(response);
+        return { kind: 'too-large' };
+    }
+    if (response.body === null) {
+        return { kind: 'missing-body' };
+    }
+
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+        while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) {
+                break;
+            }
+            totalBytes += chunk.value.byteLength;
+            if (totalBytes > maxBytes) {
+                await reader.cancel();
+                return { kind: 'too-large' };
+            }
+            chunks.push(chunk.value);
+        }
+    } finally {
+        reader.releaseLock();
+    }
+
+    return {
+        kind: 'ok',
+        text: Buffer.concat(
+            chunks.map((chunk) => Buffer.from(chunk)),
+            totalBytes,
+        ).toString('utf8'),
+    };
+}
+
+function parseIpqueryResponse(body: string, http: IpqueryHttpMetadata): GeoLookupResult {
+    if (!http.ok) {
+        const message = parseIpqueryErrorMessage(body);
+        return message === null ? httpFailure(http.status) : mapIpqueryError(message, http);
+    }
+
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(body);
+    } catch {
+        return { kind: 'error', message: 'Geo lookup response is not valid JSON' };
+    }
+
+    const root = parseObject(parsed);
+    if (root === null) {
+        return { kind: 'error', message: 'Geo lookup response is invalid' };
+    }
+    const errorMessage = optionalString(root.message) ?? optionalString(root.error);
+    if (errorMessage !== null) {
+        return mapIpqueryError(errorMessage, http);
+    }
+    const location = parseObject(root.location);
+    if (location === null) {
+        return { kind: 'error', message: 'Geo lookup response is invalid' };
+    }
+    return mapIpquerySuccess(location);
+}
+
+function parseObject(value: unknown): Readonly<Record<string, unknown>> | null {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        return null;
+    }
+    return value as Readonly<Record<string, unknown>>;
+}
+
+function parseIpqueryErrorMessage(body: string): string | null {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(body);
+    } catch {
+        return optionalString(body);
+    }
+
+    const root = parseObject(parsed);
+    return root === null ? null : (optionalString(root.message) ?? optionalString(root.error));
+}
+
+function mapIpqueryError(message: string, http: IpqueryHttpMetadata): GeoLookupResult {
+    const normalized = message.toLowerCase();
+    if (normalized.includes('reserved range') || normalized.includes('private range')) {
+        return { kind: 'not-found' };
+    }
+    if (http.status === 429 && http.retryAfter !== null) {
+        return { kind: 'error', message: `${message}; retry_after=${http.retryAfter}` };
+    }
+    return { kind: 'error', message };
+}
+
+function httpFailure(status: number): GeoLookupResult {
+    return { kind: 'error', message: `Geo lookup failed with HTTP ${status}` };
+}
+
+function mapIpquerySuccess(location: Readonly<Record<string, unknown>>): GeoLookupResult {
+    const lat = location.latitude;
+    const lon = location.longitude;
+    if (!isFiniteNumber(lat) || !isFiniteNumber(lon)) {
+        return { kind: 'not-found' };
+    }
+    return {
+        kind: 'found',
+        reading: {
+            lat,
+            lon,
+            country: optionalString(location.country),
+            countryCode: optionalString(location.country_code),
+            region: optionalString(location.state),
+            regionCode: null,
+        },
+    };
+}
+
+function isFiniteNumber(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value);
+}
+
+function optionalString(value: unknown): string | null {
+    return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
