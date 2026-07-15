@@ -1,0 +1,51 @@
+environment: staging
+namespace: vhs-plus-staging
+
+observer:
+    deployment:
+        name: observer
+        replicas: 1
+        port: 8080
+        memoryRequest: 512Mi
+        cpuRequest: 250m
+        memoryLimit: 1Gi
+        cpuLimit: '1'
+    serviceAccount:
+        name: observer-iamserviceaccount
+        roleArn: arn:aws:iam::291847425310:role/IRSA-vhs-plus-staging-observer
+    secretProviderClass:
+        objectName: 'vhs-plus/staging/observer'
+        objectAlias: vhs-plus-staging-observer
+        secrets:
+            databaseUrl: DATABASE_URL
+            network: NETWORK
+            networkId: NETWORK_ID
+            crawlSeeds: CRAWL_SEEDS
+            manifestRpcUrls: MANIFEST_RPC_URLS
+            unlPublishers: UNL_PUBLISHERS
+            streamWsProtocols: STREAM_WS_PROTOCOLS
+            readinessMinConnectedNodes: READINESS_MIN_CONNECTED_NODES
+    startupProbe:
+        failureThreshold: 60
+        periodSeconds: 5
+        timeoutSeconds: 2
+    livenessProbe:
+        failureThreshold: 3
+        periodSeconds: 30
+        timeoutSeconds: 2
+    readinessProbe:
+        failureThreshold: 3
+        periodSeconds: 10
+        timeoutSeconds: 5
+
+migrations:
+    backoffLimit: 0
+    activeDeadlineSeconds: 600
+    memoryRequest: 256Mi
+    cpuRequest: 100m
+    memoryLimit: 512Mi
+    cpuLimit: 500m
+    secretProviderClass:
+        objectAlias: vhs-plus-staging-migrations
+        secrets:
+            databaseUrl: DATABASE_URL

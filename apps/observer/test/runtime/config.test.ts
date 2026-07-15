@@ -178,44 +178,25 @@ describe('config', () => {
         expect(() => loadConfig({ ...baseEnv, NODE_ENV: 'prodution' })).toThrow(/Invalid NODE_ENV/);
     });
 
-    it('enforces explicit verify-full TLS with a CA in production', () => {
+    it('requires explicit TLS in production', () => {
         expect(() => loadConfig({ ...baseEnv, NODE_ENV: 'production' })).toThrow(
-            /POSTGRES_SSL_MODE.*production.*verify-full/,
+            /POSTGRES_SSL_MODE.*production.*require/,
         );
         expect(() => loadConfig({ ...baseEnv, NODE_ENV: 'production', POSTGRES_SSL_MODE: 'disable' })).toThrow(
-            /POSTGRES_SSL_MODE.*production.*verify-full/,
+            /POSTGRES_SSL_MODE.*production.*require/,
         );
-        expect(() => loadConfig({ ...baseEnv, NODE_ENV: 'production', POSTGRES_SSL_MODE: 'require' })).toThrow(
-            /POSTGRES_SSL_MODE.*production.*verify-full/,
-        );
-        expect(() => loadConfig({ ...baseEnv, NODE_ENV: 'production', POSTGRES_SSL_MODE: 'verify-full' })).toThrow(
-            /POSTGRES_SSL_CA.*non-empty/,
-        );
-        expect(() =>
-            loadConfig({
-                ...baseEnv,
-                NODE_ENV: 'production',
-                POSTGRES_SSL_MODE: 'verify-full',
-                POSTGRES_SSL_CA: '   ',
-            }),
-        ).toThrow(/POSTGRES_SSL_CA.*non-empty/);
-
-        expect(
-            loadConfig({
-                ...baseEnv,
-                NODE_ENV: 'production',
-                POSTGRES_SSL_MODE: 'verify-full',
-                POSTGRES_SSL_CA: 'test-ca',
-            }).postgresSsl,
-        ).toEqual({ mode: 'verify-full', ca: 'test-ca' });
+        expect(loadConfig({ ...baseEnv, NODE_ENV: 'production', POSTGRES_SSL_MODE: 'require' }).postgresSsl).toEqual({
+            mode: 'require',
+        });
     });
 
-    it('allows require without certificate verification only outside production', () => {
+    it('supports only disabled or required TLS', () => {
         expect(loadConfig({ ...baseEnv, POSTGRES_SSL_MODE: 'require' }).postgresSsl).toEqual({ mode: 'require' });
         expect(loadConfig({ ...baseEnv, NODE_ENV: 'test', POSTGRES_SSL_MODE: 'require' }).postgresSsl).toEqual({
             mode: 'require',
         });
         expect(() => loadConfig({ ...baseEnv, POSTGRES_SSL_MODE: 'prefer' })).toThrow(/Invalid POSTGRES_SSL_MODE/);
+        expect(() => loadConfig({ ...baseEnv, POSTGRES_SSL_MODE: 'verify-full' })).toThrow(/Invalid POSTGRES_SSL_MODE/);
     });
 
     it('derives probe and geo recency and probe reconcile defaults from the crawl interval', () => {
@@ -831,8 +812,7 @@ describe('config', () => {
             HEALTH_PORT: '9090',
             HEARTBEAT_INTERVAL_MS: '5000',
             DATABASE_URL: 'postgres://u:p@db:5432/obs',
-            POSTGRES_SSL_MODE: 'verify-full',
-            POSTGRES_SSL_CA: 'test-ca',
+            POSTGRES_SSL_MODE: 'require',
             WRITER_MAX_BUFFERED_FACTS: '500',
             WRITER_BATCH_SIZE: '50',
             WRITER_FLUSH_INTERVAL_MS: '250',

@@ -1,0 +1,4 @@
+# Helm templates are Go templates, not plain YAML. Prettier rewrites the
+# unquoted {{ .Values.x }} actions into { { .Values.x } }, which Helm cannot
+# parse, so the chart templates must never be formatted.
+infra/chart/templates

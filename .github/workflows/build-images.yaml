@@ -1,0 +1,49 @@
+name: 'Build images'
+
+on:
+    push:
+        branches:
+            - main
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    build-base:
+        permissions:
+            contents: read
+            packages: write
+        uses: ./.github/workflows/build-base.yaml
+        secrets:
+            TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+        with:
+            push: true
+            tag: ${{ github.sha }}
+
+    build-observer:
+        needs: [build-base]
+        permissions:
+            contents: read
+            packages: write
+        uses: ./.github/workflows/build-observer.yaml
+        secrets:
+            TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+        with:
+            push: true
+            target: release
+            base_image: ${{ github.sha }}
+
+    build-migrations:
+        needs: [build-base]
+        permissions:
+            contents: read
+            packages: write
+        uses: ./.github/workflows/build-migrations.yaml
+        with:
+            push: true
+            target: release
+            base_image: ${{ github.sha }}
