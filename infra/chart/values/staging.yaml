@@ -1,8 +1,5 @@
 environment: staging
 namespace: vhs-plus-staging
-# Registry credential for the private GHCR packages. Clear this once the
-# repository and its packages are public.
-imagePullSecret: regcred
 
 observer:
     deployment:

@@ -45,8 +45,3 @@ and production live in completely separate state files.
 
 Secret values are never managed here. Terraform creates the empty Secrets
 Manager objects; populate them out-of-band following `docs/deployment.md`.
-
-Not managed here: the `vhs-plus-<env>` namespace, its `regcred` registry
-secret, cluster RBAC for the deployment role, and the PostgreSQL database and
-roles. Staging reuses the shared PostgreSQL instance. See the infrastructure
-checklist in `docs/deployment.md`.
