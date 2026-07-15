@@ -8,6 +8,7 @@
         "test": "turbo run test",
         "lint": "turbo run lint",
         "check-types": "turbo run check-types",
+        "format": "prettier --write .",
         "db:generate": "pnpm --filter @vhs-plus/postgres db:generate",
         "db:migrate": "pnpm --filter @vhs-plus/postgres db:migrate",
         "db:migrate:dev": "DATABASE_URL=postgres://vhs:vhs@localhost:55432/vhs_plus pnpm db:migrate",

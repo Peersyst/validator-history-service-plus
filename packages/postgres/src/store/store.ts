@@ -12,7 +12,7 @@ import { createPostgresPublisherUnlStore, type PostgresPublisherUnlStore } from 
 import { createPostgresRetentionStore, type PostgresRetentionStore } from './retention.ts';
 import { SessionOpenBarrier } from './session-barrier.ts';
 import { createPostgresStreamStore, type PostgresStreamStore } from './stream.ts';
-import { assertSupportedPostgresVersion, createDb, type CreateDbOptions } from '../db.ts';
+import { createDb, type CreateDbOptions } from '../db.ts';
 import { createPersistFactBatch } from '../fact-persistence.ts';
 import type { ProbeRollupRuntimeState } from '../repositories/compaction/probe.ts';
 
@@ -72,10 +72,7 @@ export function createPostgresStore(connectionString: string, opts: CreatePostgr
     return {
         // Force the lazy pool to open a connection so startup fails fast on an unreachable DB.
         async ping() {
-            const result = await db.execute<{ readonly serverVersionNum: string }>(
-                sql`select current_setting('server_version_num') as "serverVersionNum"`,
-            );
-            assertSupportedPostgresVersion(result.rows[0]?.serverVersionNum);
+            await db.execute(sql`select 1`);
         },
         persistFactBatch: createPersistFactBatch(db, {
             now,

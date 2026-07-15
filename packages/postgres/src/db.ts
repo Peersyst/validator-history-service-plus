@@ -17,10 +17,7 @@ export interface PostgresPoolOptions {
     readonly maxLifetimeSeconds: number;
 }
 
-export type PostgresSslOptions =
-    | { readonly mode: 'disable' }
-    | { readonly mode: 'require' }
-    | { readonly mode: 'verify-full'; readonly ca: string };
+export type PostgresSslOptions = { readonly mode: 'disable' } | { readonly mode: 'require' };
 
 export const DEFAULT_POSTGRES_POOL_OPTIONS: PostgresPoolOptions = {
     max: 10,
@@ -76,20 +73,6 @@ export function buildPostgresPoolConfig(connectionString: string, opts: CreateDb
     };
 }
 
-/** Reject an unsupported server without reflecting connection data or server banners in the error. */
-export function assertSupportedPostgresVersion(serverVersionNum: unknown): void {
-    if (typeof serverVersionNum !== 'string' || !/^\d+$/.test(serverVersionNum)) {
-        throw new Error('PostgreSQL server version could not be determined');
-    }
-    const parsed = Number(serverVersionNum);
-    if (!Number.isSafeInteger(parsed)) {
-        throw new Error('PostgreSQL server version could not be determined');
-    }
-    if (parsed < 160_000) {
-        throw new Error('PostgreSQL 16 or newer is required');
-    }
-}
-
 /** Construct a Drizzle database handle and its pool shutdown function. */
 export function createDb(connectionString: string, opts: CreateDbOptions = {}): { db: Db; close: () => Promise<void> } {
     const pool = new pg.Pool(buildPostgresPoolConfig(connectionString, opts));
@@ -99,14 +82,7 @@ export function createDb(connectionString: string, opts: CreateDbOptions = {}): 
 }
 
 function toPgSsl(ssl: PostgresSslOptions): PoolConfig['ssl'] {
-    switch (ssl.mode) {
-        case 'disable':
-            return false;
-        case 'require':
-            return { rejectUnauthorized: false };
-        case 'verify-full':
-            return { rejectUnauthorized: true, ca: ssl.ca };
-    }
+    return ssl.mode === 'disable' ? false : { rejectUnauthorized: false };
 }
 
 function removeControlledConnectionParameters(connectionString: string): string {

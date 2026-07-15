@@ -20,7 +20,7 @@ export interface Config {
     postgresQueryTimeoutMs: number; // POSTGRES_QUERY_TIMEOUT_MS (default 30000), client and statement deadline
     postgresIdleInTransactionTimeoutMs: number; // POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS (default 30000)
     postgresMaxLifetimeSeconds: number; // POSTGRES_MAX_LIFETIME_SECONDS (default 300)
-    postgresSsl: PostgresSslOptions; // POSTGRES_SSL_MODE and POSTGRES_SSL_CA
+    postgresSsl: PostgresSslOptions; // POSTGRES_SSL_MODE (default disable, production requires explicit require)
     readinessMinConnectedNodes: number; // READINESS_MIN_CONNECTED_NODES (default 2)
     readinessStreamStaleMs: number; // READINESS_STREAM_STALE_MS (default 120000)
     writerMaxBufferedFacts: number; // WRITER_MAX_BUFFERED_FACTS (default 100000), emergency queue limit before dropping oldest samples
@@ -130,27 +130,14 @@ function parseNodeEnvironment(value: string | undefined): NodeEnvironment {
     throw new Error(`Invalid NODE_ENV '${value}', expected one of: ${NODE_ENVIRONMENTS.join(', ')}`);
 }
 
-function parsePostgresSsl(
-    nodeEnv: NodeEnvironment,
-    modeValue: string | undefined,
-    caValue: string | undefined,
-): PostgresSslOptions {
-    if (nodeEnv === 'production' && modeValue !== 'verify-full') {
-        throw new Error('Invalid POSTGRES_SSL_MODE, production requires explicit verify-full');
+function parsePostgresSsl(nodeEnv: NodeEnvironment, modeValue: string | undefined): PostgresSslOptions {
+    if (nodeEnv === 'production' && modeValue !== 'require') {
+        throw new Error('Invalid POSTGRES_SSL_MODE, production requires explicit require');
     }
 
     const mode = modeValue ?? 'disable';
-    if (mode !== 'disable' && mode !== 'require' && mode !== 'verify-full') {
-        throw new Error(`Invalid POSTGRES_SSL_MODE '${mode}', expected one of: disable, require, verify-full`);
-    }
-    if (mode === 'require') {
-        return { mode };
-    }
-    if (mode === 'verify-full') {
-        if (caValue === undefined || caValue.trim() === '') {
-            throw new Error('Invalid POSTGRES_SSL_CA, verify-full requires a non-empty CA');
-        }
-        return { mode, ca: caValue };
+    if (mode !== 'disable' && mode !== 'require') {
+        throw new Error(`Invalid POSTGRES_SSL_MODE '${mode}', expected one of: disable, require`);
     }
     return { mode };
 }
@@ -747,7 +734,7 @@ function parseRuntimeConfig(
             env.POSTGRES_MAX_LIFETIME_SECONDS,
             300,
         ),
-        postgresSsl: parsePostgresSsl(nodeEnv, env.POSTGRES_SSL_MODE, env.POSTGRES_SSL_CA),
+        postgresSsl: parsePostgresSsl(nodeEnv, env.POSTGRES_SSL_MODE),
         readinessMinConnectedNodes: parsePositiveInt(
             'READINESS_MIN_CONNECTED_NODES',
             env.READINESS_MIN_CONNECTED_NODES,

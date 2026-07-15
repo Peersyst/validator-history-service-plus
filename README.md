@@ -45,7 +45,7 @@ packages/postgres
   repositories, transactions, schema, retention, rollups
         |
         v
-PostgreSQL 16+
+PostgreSQL
   relational history queried directly with SQL
 ```
 
@@ -150,7 +150,7 @@ To recreate the local database from scratch:
 RESET_DB=1 make local-test
 ```
 
-For a non-local deployment, configure at least `DATABASE_URL`, `CRAWL_SEEDS`, and `MANIFEST_RPC_URLS`. PostgreSQL must be version 16 or newer. Production PostgreSQL connections must use explicitly configured certificate verification.
+For a non-local deployment, configure at least `DATABASE_URL`, `CRAWL_SEEDS`, and `MANIFEST_RPC_URLS`. Production PostgreSQL connections must explicitly require TLS.
 
 ## Development
 

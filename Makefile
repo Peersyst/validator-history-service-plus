@@ -35,7 +35,7 @@ typecheck: ## Type-check all packages (turbo)
 	pnpm check-types
 
 format: ## Format all supported files with Prettier
-	pnpm exec prettier --write .
+	pnpm format
 
 generate-migrations: ## Generate Postgres migration files from the Drizzle schema
 	pnpm db:generate

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { sql } from 'drizzle-orm';
 import type { Pool } from 'pg';
-import { assertSupportedPostgresVersion, buildPostgresPoolConfig, createDb, type Db } from '../src/db.ts';
+import { buildPostgresPoolConfig, createDb, type Db } from '../src/db.ts';
 import { describeDb, startTestDb, type TestDb } from './support/pg.ts';
 import { validationPartitionDdl } from '../src/validation-partitioning.ts';
 import { probePartitionDdl } from '../src/probe-partitioning.ts';
@@ -69,40 +69,26 @@ describe('Postgres connection policy', () => {
         );
     });
 
-    it('maps require and verify-full to their intended TLS verification policy', () => {
+    it('requires TLS without certificate verification', () => {
         expect(
             buildPostgresPoolConfig('postgres://example.test/db', {
                 ssl: { mode: 'require' },
             }).ssl,
         ).toEqual({ rejectUnauthorized: false });
-        expect(
-            buildPostgresPoolConfig('postgres://example.test/db', {
-                ssl: { mode: 'verify-full', ca: 'test-ca' },
-            }).ssl,
-        ).toEqual({ rejectUnauthorized: true, ca: 'test-ca' });
     });
 
     it('does not let connection-string SSL or startup options override explicit policy', async () => {
         const { db, close } = createDb(
             'postgres://example.test/db?sslmode=disable&options=-c%20search_path%3Duntrusted',
-            { ssl: { mode: 'verify-full', ca: 'trusted-ca' } },
+            { ssl: { mode: 'require' } },
         );
         try {
-            expect(poolOf(db).options.ssl).toEqual({ rejectUnauthorized: true, ca: 'trusted-ca' });
+            expect(poolOf(db).options.ssl).toEqual({ rejectUnauthorized: false });
             expect(poolOf(db).options.connectionString).toBe('postgres://example.test/db');
             expect(poolOf(db).options.options).toBe('-c search_path=pg_catalog,public');
         } finally {
             await close();
         }
-    });
-
-    it('accepts PostgreSQL 16 and rejects older or malformed server versions safely', () => {
-        expect(() => assertSupportedPostgresVersion('160000')).not.toThrow();
-        expect(() => assertSupportedPostgresVersion('170002')).not.toThrow();
-        expect(() => assertSupportedPostgresVersion('150009')).toThrow('PostgreSQL 16 or newer is required');
-        expect(() => assertSupportedPostgresVersion('not-a-version')).toThrow(
-            'PostgreSQL server version could not be determined',
-        );
     });
 });
 
@@ -148,7 +134,7 @@ describeDb('Postgres connection settings', () => {
         expect(Date.now() - startedAt).toBeLessThan(1_500);
     });
 
-    it('accepts the real PostgreSQL 16 server during the store startup ping', async () => {
+    it('connects to PostgreSQL during the store startup ping', async () => {
         const store = createPostgresStore(h.connectionString);
         try {
             await expect(store.ping()).resolves.toBeUndefined();

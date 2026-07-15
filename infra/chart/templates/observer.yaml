@@ -1,0 +1,130 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+    name: {{ .Values.observer.serviceAccount.name }}
+    namespace: {{ .Values.namespace }}
+    annotations:
+        eks.amazonaws.com/role-arn: {{ .Values.observer.serviceAccount.roleArn | quote }}
+automountServiceAccountToken: true
+---
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+    name: {{ .Values.observer.secretProviderClass.objectAlias }}
+    namespace: {{ .Values.namespace }}
+spec:
+    provider: aws
+    parameters:
+        region: us-east-1
+        objects: |
+            - objectName: {{ .Values.observer.secretProviderClass.objectName }}
+              objectType: secretsmanager
+              jmesPath:
+              {{- range $key, $value := .Values.observer.secretProviderClass.secrets }}
+                - path: {{ $value }}
+                  objectAlias: {{ $value }}
+              {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+    name: '{{ .Values.observer.deployment.name }}-{{ .Values.environment }}'
+    namespace: {{ .Values.namespace }}
+    labels:
+        app: '{{ .Values.observer.deployment.name }}-{{ .Values.environment }}'
+spec:
+    replicas: {{ .Values.observer.deployment.replicas }}
+    revisionHistoryLimit: 2
+    strategy:
+        type: Recreate
+    selector:
+        matchLabels:
+            app: '{{ .Values.observer.deployment.name }}-{{ .Values.environment }}'
+    template:
+        metadata:
+            annotations:
+                timestamp: {{ .Values.timestamp | quote }}
+            labels:
+                app: '{{ .Values.observer.deployment.name }}-{{ .Values.environment }}'
+        spec:
+            serviceAccountName: {{ .Values.observer.serviceAccount.name }}
+            automountServiceAccountToken: true
+            {{- if .Values.imagePullSecret }}
+            imagePullSecrets:
+                - name: {{ .Values.imagePullSecret }}
+            {{- end }}
+            terminationGracePeriodSeconds: 60
+            securityContext:
+                runAsNonRoot: true
+                seccompProfile:
+                    type: RuntimeDefault
+            containers:
+                - name: observer
+                  image: ghcr.io/peersyst/validator-history-service-plus-observer:{{ .Values.tagObserver }}
+                  imagePullPolicy: Always
+                  securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                          drop:
+                              - ALL
+                      readOnlyRootFilesystem: true
+                  ports:
+                      - name: health
+                        containerPort: {{ .Values.observer.deployment.port }}
+                        protocol: TCP
+                  env:
+                      - name: NODE_ENV
+                        value: production
+                      - name: POSTGRES_SSL_MODE
+                        value: require
+                      - name: HEALTH_PORT
+                        value: {{ .Values.observer.deployment.port | quote }}
+                      - name: LOG_LEVEL
+                        value: info
+                      - name: VERSION
+                        value: {{ .Values.tagObserver | quote }}
+                      - name: SECRETS_DIR
+                        value: /mnt/secrets
+                  volumeMounts:
+                      - name: observer-secrets
+                        mountPath: /mnt/secrets
+                        readOnly: true
+                      - name: tmp
+                        mountPath: /tmp
+                  startupProbe:
+                      httpGet:
+                          path: /healthz
+                          port: health
+                      failureThreshold: {{ .Values.observer.startupProbe.failureThreshold }}
+                      periodSeconds: {{ .Values.observer.startupProbe.periodSeconds }}
+                      timeoutSeconds: {{ .Values.observer.startupProbe.timeoutSeconds }}
+                  livenessProbe:
+                      httpGet:
+                          path: /healthz
+                          port: health
+                      failureThreshold: {{ .Values.observer.livenessProbe.failureThreshold }}
+                      periodSeconds: {{ .Values.observer.livenessProbe.periodSeconds }}
+                      timeoutSeconds: {{ .Values.observer.livenessProbe.timeoutSeconds }}
+                  readinessProbe:
+                      httpGet:
+                          path: /readyz
+                          port: health
+                      failureThreshold: {{ .Values.observer.readinessProbe.failureThreshold }}
+                      periodSeconds: {{ .Values.observer.readinessProbe.periodSeconds }}
+                      timeoutSeconds: {{ .Values.observer.readinessProbe.timeoutSeconds }}
+                  resources:
+                      requests:
+                          memory: {{ .Values.observer.deployment.memoryRequest }}
+                          cpu: {{ .Values.observer.deployment.cpuRequest }}
+                      limits:
+                          memory: {{ .Values.observer.deployment.memoryLimit }}
+                          cpu: {{ .Values.observer.deployment.cpuLimit }}
+            volumes:
+                - name: observer-secrets
+                  csi:
+                      driver: secrets-store.csi.k8s.io
+                      readOnly: true
+                      volumeAttributes:
+                          secretProviderClass: {{ .Values.observer.secretProviderClass.objectAlias }}
+                - name: tmp
+                  emptyDir: {}

@@ -1,0 +1,41 @@
+name: 'Manual deploy'
+
+on:
+    workflow_dispatch:
+        inputs:
+            observer_tag:
+                description: 'Observer image tag to deploy'
+                required: true
+                type: string
+            migrations_tag:
+                description: 'Migrations image tag to deploy'
+                required: true
+                type: string
+            environment:
+                description: 'Environment to deploy'
+                required: true
+                type: choice
+                options:
+                    - staging
+                    - production
+                default: staging
+
+permissions:
+    contents: read
+
+concurrency:
+    group: deployment-${{ inputs.environment }}
+    cancel-in-progress: false
+
+jobs:
+    deploy:
+        permissions:
+            contents: read
+            id-token: write
+        uses: ./.github/workflows/deploy.yaml
+        secrets:
+            KUBECONFIG: ${{ secrets.KUBECONFIG }}
+        with:
+            environment: ${{ inputs.environment }}
+            observer_tag: ${{ inputs.observer_tag }}
+            migrations_tag: ${{ inputs.migrations_tag }}
