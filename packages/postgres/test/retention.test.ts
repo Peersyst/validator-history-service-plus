@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, it } from '@jest/globals';
 import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/node-postgres';
 import pg from 'pg';
 import { pruneExpired, retentionPolicies } from '../src/repositories/retention.ts';
 import type { Db } from '../src/db.ts';
@@ -100,6 +101,13 @@ describeDb('time-based row retention', () => {
             set: { rawFloorLedgerIndex },
         });
     }
+
+    it('runs lock-heavy ledger branch retention after independent table policies', () => {
+        const policies = retentionPolicies({ retention: 90, nodePeerListing: 1, hourly: 7, daily: 0 });
+
+        expect(policies.at(-1)?.label).toBe('ledger_branch');
+        expect(policies.findIndex((policy) => policy.label === 'node_peer_listing')).toBeLessThan(policies.length - 1);
+    });
 
     it('deletes rows older than the window, keeps recent rows, and keeps the daily rollup forever at 0', async () => {
         const db = h.db;
@@ -317,27 +325,43 @@ describeDb('time-based row retention', () => {
         }).filter((policy) => policy.label === 'ledger_branch');
 
         const blocker = new pg.Pool({ connectionString: h.connectionString });
-        const client = await blocker.connect();
-        let committed = false;
+        const blockerDb = drizzle(blocker);
+        let releaseTransaction = (): void => undefined;
+        const holdTransaction = new Promise<void>((resolve) => {
+            releaseTransaction = resolve;
+        });
+        let markInserted = (): void => undefined;
+        const inserted = new Promise<void>((resolve) => {
+            markInserted = resolve;
+        });
+        const blockingTransaction = blockerDb.transaction(async (tx) => {
+            await tx.insert(ledgerBranch).values({
+                ledgerIndex: 20,
+                ledgerHash: 'C8'.padStart(64, '0'),
+                closeTime: old,
+                txnCount: 0,
+                firstCorroboratedAt: old,
+            });
+            markInserted();
+            await holdTransaction;
+        });
         try {
-            await client.query('begin');
-            await client.query(
-                `insert into public.ledger_branch
-                    (ledger_index, ledger_hash, close_time, txn_count, first_corroborated_at)
-                 values ($1, $2, $3, $4, $5)`,
-                [20, 'C8'.padStart(64, '0'), old, 0, old],
-            );
-
+            await Promise.race([
+                inserted,
+                blockingTransaction.then(() => {
+                    throw new Error('blocking transaction completed before signaling the insert');
+                }),
+            ]);
             const pruning = pruneExpired(db, ledgerOnly);
             await waitForLedgerRetentionLockWaiter(db);
-            await client.query('commit');
-            committed = true;
+            releaseTransaction();
+            await blockingTransaction;
 
             await expect(pruning).resolves.toEqual([{ label: 'ledger_branch', deleted: 0, keptForever: false }]);
             expect(await db.select().from(ledgerBranch)).toHaveLength(2);
         } finally {
-            if (!committed) await client.query('rollback');
-            client.release();
+            releaseTransaction();
+            await blockingTransaction.catch(() => undefined);
             await blocker.end();
         }
     });

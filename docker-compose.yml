@@ -46,6 +46,7 @@ services:
             dockerfile: docker/observer.Dockerfile
             args:
                 BASE_IMAGE: vhs-plus-base:local
+        command: ['dist/main.js']
         env_file:
             - .env
         environment:

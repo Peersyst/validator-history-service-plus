@@ -1,4 +1,4 @@
-name: 'Build migrations image'
+name: 'Reusable: build migrations image'
 
 on:
     workflow_call:

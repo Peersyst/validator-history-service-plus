@@ -48,7 +48,7 @@ export interface Config {
     rollupHourlyRetentionDays: number; // ROLLUP_HOURLY_RETENTION_DAYS (default 7, floor 2 so the daily aggregation never races the prune)
     rollupDailyRetentionDays: number; // ROLLUP_DAILY_RETENTION_DAYS (default 0, 0 keeps forever)
     retentionDays: number; // RETENTION_DAYS (default 90, 0 keeps forever), row-retention window for the flat ops and operational tables
-    nodePeerListingRetentionDays: number; // NODE_PEER_LISTING_RETENTION_DAYS (default 30, 0 keeps closed intervals forever)
+    nodePeerListingRetentionDays: number; // NODE_PEER_LISTING_RETENTION_DAYS (default 1, 0 keeps closed intervals forever)
     retentionIntervalMs: number; // RETENTION_INTERVAL_MS (default 86400000, daily), row-retention worker cadence
     unlPublishers: readonly ValidatorListPublisherConfig[]; // UNL_PUBLISHERS JSON, defaults to mainnet Ripple and XRPLF
     unlRefreshIntervalMs: number; // UNL_REFRESH_INTERVAL_MS (default 3600000)
@@ -792,12 +792,12 @@ function parseRetentionConfig(env: NodeJS.ProcessEnv, rollupHourlyRetentionDays:
             env.OPS_RETENTION_DAYS,
             90,
         ),
-        // 30 days bounds the largest table (~6M rows steady state) while keeping a month of closed
-        // topology intervals for incident forensics. Open intervals are kept regardless of age.
+        // Closed topology intervals are useful for recent crawl diagnosis but create high churn. Keep one day
+        // by default; open intervals have no superseded_at and remain current regardless of age.
         nodePeerListingRetentionDays: parseNonNegativeInt(
             'NODE_PEER_LISTING_RETENTION_DAYS',
             env.NODE_PEER_LISTING_RETENTION_DAYS,
-            30,
+            1,
         ),
         retentionIntervalMs: parseMilliseconds('RETENTION_INTERVAL_MS', env.RETENTION_INTERVAL_MS, 86400000),
     };

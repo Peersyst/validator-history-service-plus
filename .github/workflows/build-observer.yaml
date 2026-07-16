@@ -1,4 +1,4 @@
-name: 'Build observer image'
+name: 'Reusable: build observer image'
 
 on:
     workflow_call:

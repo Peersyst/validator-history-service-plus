@@ -1,4 +1,4 @@
-name: 'Build base image'
+name: 'Reusable: build base image'
 
 on:
     workflow_call:
