@@ -8,3 +8,6 @@ coverage/
 /.agents/skills
 /logs
 infra/terraform/.terraform*
+infra/terraform/*.tfstate*
+infra/terraform/**/.terraform*
+infra/terraform/**/*.tfstate*

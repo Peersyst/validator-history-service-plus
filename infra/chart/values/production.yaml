@@ -14,13 +14,15 @@ observer:
         name: observer-iamserviceaccount
         roleArn: arn:aws:iam::291847425310:role/IRSA-vhs-plus-production-observer
     secretProviderClass:
-        objectName: 'vhs-plus/production/observer'
+        objectName: 'vhs-plus/prod/observer'
         objectAlias: vhs-plus-production-observer
         secrets:
             databaseUrl: DATABASE_URL
             network: NETWORK
+            networkId: NETWORK_ID
             crawlSeeds: CRAWL_SEEDS
             manifestRpcUrls: MANIFEST_RPC_URLS
+            unlPublishers: UNL_PUBLISHERS
             streamWsProtocols: STREAM_WS_PROTOCOLS
             readinessMinConnectedNodes: READINESS_MIN_CONNECTED_NODES
     startupProbe:
@@ -43,7 +45,3 @@ migrations:
     cpuRequest: 100m
     memoryLimit: 512Mi
     cpuLimit: 500m
-    secretProviderClass:
-        objectAlias: vhs-plus-production-migrations
-        secrets:
-            databaseUrl: DATABASE_URL

@@ -132,8 +132,8 @@ jobs:
                     --set-string tagMigrations="${IMAGE_TAG}"
                   )
 
-                  # The first install creates both IRSA service accounts and both secret
-                  # providers. The migration hook can then use its isolated identity.
+                  # The first install creates the observer's service account and SecretProviderClass.
+                  # The migration hook intentionally reuses both.
                   if ! helm status "${ENVIRONMENT}" --namespace "${namespace}" >/dev/null 2>&1; then
                     helm upgrade "${ENVIRONMENT}" ./ \
                       --install --atomic --wait --timeout 5m \

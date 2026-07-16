@@ -8,7 +8,7 @@ variable "environment" {
 }
 
 variable "project_name" {
-  description = "Project name that needs to match the repository ej: near-mobile -> https://github.com/Peersyst/near-mobile"
+  description = "Project name used for AWS resource naming and tags"
   default     = "vhs-plus"
 }
 

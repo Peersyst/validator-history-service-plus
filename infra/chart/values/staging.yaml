@@ -19,8 +19,10 @@ observer:
         secrets:
             databaseUrl: DATABASE_URL
             network: NETWORK
+            networkId: NETWORK_ID
             crawlSeeds: CRAWL_SEEDS
             manifestRpcUrls: MANIFEST_RPC_URLS
+            unlPublishers: UNL_PUBLISHERS
             streamWsProtocols: STREAM_WS_PROTOCOLS
             readinessMinConnectedNodes: READINESS_MIN_CONNECTED_NODES
     startupProbe:
@@ -43,7 +45,3 @@ migrations:
     cpuRequest: 100m
     memoryLimit: 512Mi
     cpuLimit: 500m
-    secretProviderClass:
-        objectAlias: vhs-plus-staging-migrations
-        secrets:
-            databaseUrl: DATABASE_URL
