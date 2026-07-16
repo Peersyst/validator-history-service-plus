@@ -286,12 +286,15 @@ async function insertHourlyRollups(
                     limit 1
                 ) selected on true
             ),
+            -- selected_lists already carries only ledger indexes from ledger_indexes, so membership must not
+            -- re-join ledger_indexes: the planner estimates that CTE near one row (the HAVING over
+            -- min(close_time) blinds it) while it really holds every in-hour ledger, and the extra join turns
+            -- into a quadratic nested loop that re-runs the UNL list selection per pair.
             expected_membership as (
                 select distinct
-                    ledger_index.ledger_index,
+                    selected.ledger_index,
                     ule.validator_master_key
-                from ledger_indexes ledger_index
-                join selected_lists selected on selected.ledger_index = ledger_index.ledger_index
+                from selected_lists selected
                 join unl_list_entry ule
                     on ule.publisher_id = selected.publisher_id
                     and ule.list_sequence = selected.list_sequence
@@ -299,10 +302,14 @@ async function insertHourlyRollups(
                     select 1
                     from negative_unl nu
                     where nu.validator_master_key = ule.validator_master_key
-                        and nu.disabled_from_index <= ledger_index.ledger_index
-                        and (nu.disabled_to_index is null or ledger_index.ledger_index < nu.disabled_to_index)
+                        and nu.disabled_from_index <= selected.ledger_index
+                        and (nu.disabled_to_index is null or selected.ledger_index < nu.disabled_to_index)
                 )
             ),
+            -- This ledger_indexes join is safe to keep: unlike expected_membership there is no correlated
+            -- lateral downstream to re-run per pair, the planner hashes the small CTE and probes it during
+            -- one partition scan, and on incremental ticks (covered hours much narrower than the present
+            -- window) it keeps out-of-hour pairs from inflating candidates before evidence drops them.
             observed_validators as (
                 select distinct raw_validation.ledger_index, raw_validation.validator_master_key
                 from validation raw_validation

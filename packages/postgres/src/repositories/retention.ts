@@ -98,7 +98,6 @@ export function retentionPolicies(days: RetentionDays): readonly RetentionPolicy
             column: observerStatus.observedAt,
             retentionDays: days.retention,
         },
-        { kind: 'ledger_branch', label: 'ledger_branch', retentionDays: days.retention },
         // crawl_run.finished_at and node_connection_session.closed_at are NULL while the row is open, and a
         // NULL never satisfies `< cutoff`, so the running crawl and every live session are retained with no
         // extra guard. Only closed rows past the window are eligible.
@@ -168,6 +167,9 @@ export function retentionPolicies(days: RetentionDays): readonly RetentionPolicy
             column: nodeProbeRollupDaily.dayStart,
             retentionDays: days.daily,
         },
+        // Branch retention takes the strongest table lock. Run it last so transient compaction contention
+        // cannot prevent independent time-retention policies, especially closed topology intervals.
+        { kind: 'ledger_branch', label: 'ledger_branch', retentionDays: days.retention },
     ];
 }
 
