@@ -1,23 +1,4 @@
-# The migration Job shares the observer's identity and secret. It mounts its
-# own SecretProviderClass so only DATABASE_URL is exposed to the container.
-apiVersion: secrets-store.csi.x-k8s.io/v1
-kind: SecretProviderClass
-metadata:
-    name: {{ .Values.migrations.secretProviderClass.objectAlias }}
-    namespace: {{ .Values.namespace }}
-spec:
-    provider: aws
-    parameters:
-        region: us-east-1
-        objects: |
-            - objectName: {{ .Values.observer.secretProviderClass.objectName }}
-              objectType: secretsmanager
-              jmesPath:
-              {{- range $key, $value := .Values.migrations.secretProviderClass.secrets }}
-                - path: {{ $value }}
-                  objectAlias: {{ $value }}
-              {{- end }}
----
+# The migration Job intentionally uses the observer's SecretProviderClass and secrets.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -26,7 +7,8 @@ metadata:
     annotations:
         helm.sh/hook: pre-upgrade
         helm.sh/hook-weight: '-5'
-        helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+        # Keep the completed pod until the next upgrade so the CSI-synced Secret remains available while the observer starts.
+        helm.sh/hook-delete-policy: before-hook-creation
 spec:
     backoffLimit: {{ .Values.migrations.backoffLimit }}
     activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
@@ -38,12 +20,10 @@ spec:
             restartPolicy: Never
             serviceAccountName: {{ .Values.observer.serviceAccount.name }}
             automountServiceAccountToken: true
-            {{- if .Values.imagePullSecret }}
-            imagePullSecrets:
-                - name: {{ .Values.imagePullSecret }}
-            {{- end }}
             securityContext:
                 runAsNonRoot: true
+                runAsUser: 1000
+                runAsGroup: 1000
                 seccompProfile:
                     type: RuntimeDefault
             containers:
@@ -56,11 +36,18 @@ spec:
                           drop:
                               - ALL
                       readOnlyRootFilesystem: true
+                  command:
+                      - /bin/sh
+                      - -c
+                  args:
+                      - |
+                          set -eu
+                          database_url="$(cat /mnt/secrets/DATABASE_URL)"
+                          export DATABASE_URL="${database_url}"
+                          exec pnpm db:migrate
                   env:
                       - name: NODE_ENV
                         value: production
-                      - name: SECRETS_DIR
-                        value: /mnt/secrets
                   volumeMounts:
                       - name: migrations-secrets
                         mountPath: /mnt/secrets
@@ -80,6 +67,6 @@ spec:
                       driver: secrets-store.csi.k8s.io
                       readOnly: true
                       volumeAttributes:
-                          secretProviderClass: {{ .Values.migrations.secretProviderClass.objectAlias }}
+                          secretProviderClass: {{ .Values.observer.secretProviderClass.objectAlias }}
                 - name: tmp
                   emptyDir: {}

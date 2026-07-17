@@ -28,8 +28,6 @@ docker-data
 */**/.env
 
 docker/*
-!docker/runtime-entrypoint.mjs
-!docker/migration-entrypoint.mjs
 .dockerignore
 
 .git

@@ -1,11 +1,13 @@
-.PHONY: terraform-plan-staging terraform-plan-production \
+.PHONY: terraform-plan-shared terraform-deploy-shared \
+	terraform-plan-staging terraform-plan-production \
 	terraform-deploy-staging terraform-deploy-production \
 	terraform-destroy-staging terraform-destroy-production
 
 SHELL := bash
 
-PROJECT := vhs-plus
-TF      := terraform -chdir=terraform
+PROJECT   := vhs-plus
+TF        := terraform -chdir=terraform
+SHARED_TF := terraform -chdir=terraform/shared
 
 # The Helm chart in infra/chart is deployed by the GitHub Actions workflows,
 # not from this Makefile. This Makefile only owns Terraform.
@@ -15,6 +17,22 @@ define tf_init
 	$(TF) workspace new $(1) || true
 	$(TF) workspace select $(1)
 endef
+
+define tf_init_shared
+	$(SHARED_TF) init -reconfigure -backend-config="key=$(PROJECT)-shared-tfState"
+	$(SHARED_TF) workspace new shared || true
+	$(SHARED_TF) workspace select shared
+endef
+
+terraform-plan-shared:
+	$(call tf_init_shared)
+	$(SHARED_TF) plan
+	rm -rf terraform/shared/.terraform*
+
+terraform-deploy-shared:
+	$(call tf_init_shared)
+	$(SHARED_TF) apply
+	rm -rf terraform/shared/.terraform*
 
 terraform-plan-staging:
 	$(call tf_init,staging)

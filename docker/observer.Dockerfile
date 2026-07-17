@@ -32,7 +32,6 @@ WORKDIR /app
 COPY --from=integration /artifacts/dist /app/dist
 COPY --from=integration /artifacts/node_modules /app/node_modules
 COPY --from=integration /artifacts/package.json /app/package.json
-COPY --from=integration /project/docker/runtime-entrypoint.mjs /app/runtime-entrypoint.mjs
 ENV NODE_ENV=production
 USER nonroot
-CMD [ "runtime-entrypoint.mjs" ]
+CMD [ "dist/main.js" ]

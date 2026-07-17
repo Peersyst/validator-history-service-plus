@@ -24,6 +24,14 @@ spec:
                 - path: {{ $value }}
                   objectAlias: {{ $value }}
               {{- end }}
+    secretObjects:
+        - secretName: {{ .Values.observer.secretProviderClass.objectAlias }}
+          type: Opaque
+          data:
+          {{- range $key, $value := .Values.observer.secretProviderClass.secrets }}
+              - objectName: {{ $value }}
+                key: {{ $value }}
+          {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -49,13 +57,11 @@ spec:
         spec:
             serviceAccountName: {{ .Values.observer.serviceAccount.name }}
             automountServiceAccountToken: true
-            {{- if .Values.imagePullSecret }}
-            imagePullSecrets:
-                - name: {{ .Values.imagePullSecret }}
-            {{- end }}
             terminationGracePeriodSeconds: 60
             securityContext:
                 runAsNonRoot: true
+                runAsUser: 65532
+                runAsGroup: 65532
                 seccompProfile:
                     type: RuntimeDefault
             containers:
@@ -83,8 +89,13 @@ spec:
                         value: info
                       - name: VERSION
                         value: {{ .Values.tagObserver | quote }}
-                      - name: SECRETS_DIR
-                        value: /mnt/secrets
+                      {{- range $key, $value := .Values.observer.secretProviderClass.secrets }}
+                      - name: {{ $value }}
+                        valueFrom:
+                            secretKeyRef:
+                                name: {{ $.Values.observer.secretProviderClass.objectAlias }}
+                                key: {{ $value }}
+                      {{- end }}
                   volumeMounts:
                       - name: observer-secrets
                         mountPath: /mnt/secrets
