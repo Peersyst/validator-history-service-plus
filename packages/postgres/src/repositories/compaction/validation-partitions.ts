@@ -1,109 +1,72 @@
 import { and, count, eq, exists, gt, gte, lt, sql } from 'drizzle-orm';
 import type { Db } from '../../db.ts';
 import { ledgerBranch, ledgerForkValidation, validation } from '../../schema/index.ts';
-import { VALIDATION_PARTITION_LEDGERS, validationPartitionEnd } from '../../validation-partitioning.ts';
+import { VALIDATION_PARTITION_LEDGERS } from '../../validation-partitioning.ts';
 import { loadPartitionLayout } from '../partitions.ts';
 import { advanceValidationRawFloor } from '../validation-retention.ts';
-import { isLockTimeoutError } from './lock-timeout.ts';
 
-interface ValidationPartition {
+// Row and operation types
+//
+export interface ValidationPartition {
     readonly name: string;
     readonly start: number;
+    readonly end: number;
 }
 
-interface ValidationPartitionRetirement {
-    readonly partitionsDropped: number;
-    readonly partitionsSkippedOnLock: number;
+// Write workflows and state transitions
+//
+/** Archive fork evidence, drop one selected partition, and advance the physical floor atomically. */
+export async function retireValidationPartition(db: Db, partition: ValidationPartition): Promise<void> {
+    await archiveForkValidations(db, partition.start, partition.end);
+    await db.execute(sql`set local lock_timeout = '2s'`);
+    await db.execute(sql`drop table ${sql.identifier('public')}.${sql.identifier(partition.name)}`);
+    await advanceValidationRawFloor(db, partition.end);
 }
 
-/**
- * Archive and drop the expired contiguous partition prefix, then advance the raw floor in the same transaction.
- */
-export async function retireValidationPartitions(
-    db: Db,
-    args: {
-        readonly partitions: readonly ValidationPartition[];
-        readonly hotWindowLedgers: number;
-        readonly rawFloorLedgerIndex: number;
-        readonly confirmedPartitions: Set<string> | undefined;
-    },
-): Promise<ValidationPartitionRetirement> {
-    const drop = await dropExpiredPartitions(
-        db,
-        args.partitions,
-        args.hotWindowLedgers,
-        args.rawFloorLedgerIndex,
-        args.confirmedPartitions,
-    );
-    if (drop.rawFloorLedgerIndex > args.rawFloorLedgerIndex) {
-        await advanceValidationRawFloor(db, drop.rawFloorLedgerIndex);
-    }
-    return {
-        partitionsDropped: drop.partitionsDropped,
-        partitionsSkippedOnLock: drop.partitionsSkippedOnLock,
-    };
-}
-
-/** Read the live validation partition layout from the catalog, oldest start first. */
+// Public reads
+//
+/** Read the exact live validation partition bounds from the catalog, oldest start first. */
 export async function loadValidationPartitions(db: Db): Promise<readonly ValidationPartition[]> {
-    const partitions = await loadPartitionLayout(db, 'validation', partitionStartFromBound);
-    return [...partitions].sort((a, b) => a.start - b.start);
+    const partitions = await loadPartitionLayout(db, 'validation', partitionBoundsFromCatalog);
+    return partitions
+        .map((partition) => ({ name: partition.name, ...partition.start }))
+        .sort((a, b) => a.start - b.start);
 }
 
 /**
- * Drop complete partitions beyond keepCount = 2*(W/P), oldest first. Each DROP runs behind a savepoint
- * inside the compaction transaction, with a short lock_timeout: DROP briefly takes ACCESS EXCLUSIVE on
- * the parent, and the savepoint recovers the outer transaction after an expected timeout. On timeout we
- * stop, so the committed raw floor never advances past the last contiguous successful DROP.
+ * Select the oldest classifiable partition without using an observer-owned ledger frontier. One extra
+ * complete partition remains beyond W/P, plus the active partition, because stream admission permits
+ * a small ahead range that can create the next catalog partition before the agreed index reaches it.
  */
-async function dropExpiredPartitions(
-    db: Db,
+export function selectOldestClassifiableValidationPartition(
     partitions: readonly ValidationPartition[],
     hotWindowLedgers: number,
-    initialRawFloorLedgerIndex: number,
-    confirmedPartitions: Set<string> | undefined,
-): Promise<{ partitionsDropped: number; partitionsSkippedOnLock: number; rawFloorLedgerIndex: number }> {
-    const keepCount = 2 * (hotWindowLedgers / VALIDATION_PARTITION_LEDGERS);
-    // The newest partition is active. The rest are complete. Keep the newest keepCount complete ones.
-    const completeCount = partitions.length - 1;
-    const dropCount = completeCount - keepCount;
-    if (dropCount <= 0) {
-        return {
-            partitionsDropped: 0,
-            partitionsSkippedOnLock: 0,
-            rawFloorLedgerIndex: initialRawFloorLedgerIndex,
-        };
-    }
-
-    let partitionsDropped = 0;
-    let partitionsSkippedOnLock = 0;
-    let rawFloorLedgerIndex = initialRawFloorLedgerIndex;
-    await db.execute(sql`set local lock_timeout = '2s'`);
-    for (const partition of partitions.slice(0, dropCount)) {
-        try {
-            await db.transaction(async (savepoint) => {
-                await archiveForkValidations(savepoint, partition.start, validationPartitionEnd(partition.start));
-                await savepoint.execute(sql`drop table ${sql.identifier('public')}.${sql.identifier(partition.name)}`);
-            });
-            confirmedPartitions?.delete(partition.name);
-            partitionsDropped += 1;
-            rawFloorLedgerIndex = validationPartitionEnd(partition.start);
-        } catch (err: unknown) {
-            if (isLockTimeoutError(err)) {
-                partitionsSkippedOnLock += 1;
-                break;
-            }
-            throw err;
-        }
-    }
-    return { partitionsDropped, partitionsSkippedOnLock, rawFloorLedgerIndex };
+    classifiedFloorLedgerIndex: number,
+): ValidationPartition | null {
+    const complete = partitions.slice(0, -1);
+    const keepCompleteCount = partitionCount(hotWindowLedgers) + 1;
+    const classifiableCount = Math.max(0, complete.length - keepCompleteCount);
+    return complete.slice(0, classifiableCount).find((partition) => partition.end > classifiedFloorLedgerIndex) ?? null;
 }
 
-/**
- * Preserve every raw validation at a forked index before its partition is dropped. The source row has
- * already passed the raw table's full-beats-partial merge. The matching conflict rule makes this copy
- * idempotent and still promotes an archived partial if a later full reached the raw row before DROP.
- */
+/** Select only the oldest attached partition when it is both expired and already classified. */
+export function selectOldestDroppableValidationPartition(
+    partitions: readonly ValidationPartition[],
+    hotWindowLedgers: number,
+    classifiedFloorLedgerIndex: number,
+): ValidationPartition | null {
+    const oldest = partitions[0];
+    if (oldest === undefined || partitions.length < 2) return null;
+
+    const completeCount = partitions.length - 1;
+    const keepCompleteCount = 2 * partitionCount(hotWindowLedgers);
+    if (completeCount <= keepCompleteCount || oldest.end > classifiedFloorLedgerIndex) return null;
+    return oldest;
+}
+
+// Private DB helpers
+//
+/** Preserve every validation whose ledger index is forked in the branch-stable retirement snapshot. */
 async function archiveForkValidations(db: Db, fromLedgerIndex: number, toLedgerIndex: number): Promise<void> {
     const forkedIndex = db
         .select({ value: sql`1` })
@@ -158,11 +121,29 @@ async function archiveForkValidations(db: Db, fromLedgerIndex: number, toLedgerI
         });
 }
 
-/** Parse the aligned start ledger index from a partition's `FOR VALUES FROM (...) TO (...)` bound. */
-function partitionStartFromBound(bound: string): number {
-    const match = /FROM \('?(-?\d+)'?\)/.exec(bound);
-    if (match === null) {
+function partitionCount(hotWindowLedgers: number): number {
+    const count = hotWindowLedgers / VALIDATION_PARTITION_LEDGERS;
+    if (!Number.isSafeInteger(count) || count < 0) {
+        throw new Error('validation hot window must be a nonnegative whole number of partitions');
+    }
+    return count;
+}
+
+/** Parse both ledger bounds from a partition's `FOR VALUES FROM (...) TO (...)` catalog expression. */
+function partitionBoundsFromCatalog(bound: string): { readonly start: number; readonly end: number } {
+    const match = /FROM \('?(-?\d+)'?\) TO \('?(-?\d+)'?\)/.exec(bound);
+    if (match?.[1] === undefined || match[2] === undefined) {
         throw new Error(`unparseable validation partition bound: ${bound}`);
     }
-    return Number(match[1]);
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start % VALIDATION_PARTITION_LEDGERS !== 0 ||
+        end - start !== VALIDATION_PARTITION_LEDGERS
+    ) {
+        throw new Error(`invalid validation partition bound: ${bound}`);
+    }
+    return { start, end };
 }

@@ -3,6 +3,8 @@ import { pgTable, text, integer, bigint, timestamp, primaryKey, index, check } f
 import { validator } from './validators.ts';
 import { node } from './nodes.ts';
 
+const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
+
 // The single sanctioned derived-data exception. Raw validations are dropped by partition retention,
 // so the per-validator opportunity classification survives as decomposable counts. Missed and
 // agreement remain derived: missed = opportunity_count - signed_in_window, agreement is their ratio.
@@ -56,6 +58,81 @@ export const validationRollupHourly = pgTable(
         ),
         check(
             'validation_rollup_hourly_classification_consistent',
+            sql`
+                ${t.signedInWindow} <= ${t.opportunityCount}
+                and ${t.signedInWindow} <= ${t.fullInWindowObserved}
+                and ${t.confirmedFullObserved} = ${t.fullInWindowObserved} + ${t.lateFullOnly}
+                and ${t.confirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved}
+                and ${t.unconfirmedFullObserved} + ${t.partialOnly} <= ${t.validationObserved}
+                and ${t.validationObserved}
+                    <= ${t.confirmedFullObserved} + ${t.unconfirmedFullObserved} + ${t.partialOnly}
+                and ${t.arrLt500ms}
+                    + ${t.arrLt1s}
+                    + ${t.arrLt2s}
+                    + ${t.arrLt4s}
+                    + ${t.arrLt8s}
+                    + ${t.arrLt30s}
+                    + ${t.arrGte30s}
+                    = ${t.confirmedFullObserved}
+            `,
+        ),
+    ],
+);
+
+// Internal per-partition contributions let compaction classify one ledger range at a time without
+// publishing incomplete hours. Finalization sums and removes these rows after all contributors close.
+export const validationPartitionRollupHourly = pgTable(
+    'validation_partition_rollup_hourly',
+    {
+        partitionStart: bigint('partition_start', { mode: 'number' }).notNull(),
+        validatorMasterKey: text('validator_master_key')
+            .notNull()
+            .references(() => validator.masterKey),
+        hourStart: timestamp('hour_start', { withTimezone: true }).notNull(),
+        opportunityCount: integer('opportunity_count').notNull(),
+        signedInWindow: integer('signed_in_window').notNull(),
+        fullInWindowObserved: integer('full_in_window_observed').notNull(),
+        lateFullOnly: integer('late_full_only').notNull(),
+        partialOnly: integer('partial_only').notNull(),
+        confirmedFullObserved: integer('confirmed_full_observed').notNull(),
+        unconfirmedFullObserved: integer('unconfirmed_full_observed').notNull(),
+        validationObserved: integer('validation_observed').notNull(),
+        arrLt500ms: integer('arr_lt_500ms').notNull(),
+        arrLt1s: integer('arr_lt_1s').notNull(),
+        arrLt2s: integer('arr_lt_2s').notNull(),
+        arrLt4s: integer('arr_lt_4s').notNull(),
+        arrLt8s: integer('arr_lt_8s').notNull(),
+        arrLt30s: integer('arr_lt_30s').notNull(),
+        arrGte30s: integer('arr_gte_30s').notNull(),
+    },
+    (t) => [
+        primaryKey({ columns: [t.partitionStart, t.validatorMasterKey, t.hourStart] }),
+        check(
+            'validation_partition_rollup_hourly_partition_start_safe_nonneg',
+            sql`${t.partitionStart} >= 0 and ${t.partitionStart} <= ${maxSafeIntegerSql}`,
+        ),
+        check(
+            'validation_partition_rollup_hourly_counts_nonneg',
+            sql`
+                ${t.opportunityCount} >= 0
+                and ${t.signedInWindow} >= 0
+                and ${t.fullInWindowObserved} >= 0
+                and ${t.lateFullOnly} >= 0
+                and ${t.partialOnly} >= 0
+                and ${t.confirmedFullObserved} >= 0
+                and ${t.unconfirmedFullObserved} >= 0
+                and ${t.validationObserved} >= 0
+                and ${t.arrLt500ms} >= 0
+                and ${t.arrLt1s} >= 0
+                and ${t.arrLt2s} >= 0
+                and ${t.arrLt4s} >= 0
+                and ${t.arrLt8s} >= 0
+                and ${t.arrLt30s} >= 0
+                and ${t.arrGte30s} >= 0
+            `,
+        ),
+        check(
+            'validation_partition_rollup_hourly_classification_consistent',
             sql`
                 ${t.signedInWindow} <= ${t.opportunityCount}
                 and ${t.signedInWindow} <= ${t.fullInWindowObserved}

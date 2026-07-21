@@ -1,6 +1,7 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq, sql } from 'drizzle-orm';
 import {
+    applyTestMigrations,
     startTestDb,
     describeDb,
     expectRejectsWithCode,
@@ -15,6 +16,7 @@ import {
     validation,
     validationRollupDaily,
     validationRollupHourly,
+    validationPartitionRollupHourly,
     negativeUnl,
     crawlRun,
     manifest,
@@ -124,6 +126,8 @@ describeDb('schema constraints', () => {
                 to_regclass('public.validation_retention_state') is not null as validation_retention_state,
                 to_regclass('public.validation_rollup_hourly') is not null as validation_rollup_hourly,
                 to_regclass('public.validation_rollup_daily') is not null as validation_rollup_daily,
+                to_regclass('public.validation_partition_rollup_hourly') is not null
+                    as validation_partition_rollup_hourly,
                 pg_get_partkeydef('public.validation'::regclass) = 'RANGE (ledger_index)' as validation_partitioned,
                 pg_get_partkeydef('public.node_probe'::regclass) = 'RANGE (observed_at)' as node_probe_partitioned,
                 not exists (
@@ -144,6 +148,7 @@ describeDb('schema constraints', () => {
                 validation_retention_state: true,
                 validation_rollup_hourly: true,
                 validation_rollup_daily: true,
+                validation_partition_rollup_hourly: true,
                 validation_partitioned: true,
                 node_probe_partitioned: true,
                 amendment_supported_absent: true,
@@ -450,7 +455,7 @@ describeDb('schema constraints', () => {
         );
     });
 
-    it('accepts zero-opportunity observations and rejects inconsistent hourly and daily classifications', async () => {
+    it('accepts zero-opportunity observations and rejects inconsistent rollup classifications', async () => {
         await h.db.insert(validator).values({ masterKey: 'V10', firstSeen: new Date() }).onConflictDoNothing();
         const hourlyBase: typeof validationRollupHourly.$inferInsert = {
             validatorMasterKey: 'V10',
@@ -490,8 +495,13 @@ describeDb('schema constraints', () => {
             arrLt30s: hourlyBase.arrLt30s,
             arrGte30s: hourlyBase.arrGte30s,
         };
+        const partitionBase: typeof validationPartitionRollupHourly.$inferInsert = {
+            ...hourlyBase,
+            partitionStart: 512,
+        };
 
         for (const impossible of [
+            { opportunityCount: -1 },
             { partialOnly: 1, validationObserved: 0 },
             { validationObserved: 1 },
             { partialOnly: 1, unconfirmedFullObserved: 1, validationObserved: 1 },
@@ -513,6 +523,10 @@ describeDb('schema constraints', () => {
             );
             await expectRejectsWithCode(
                 h.db.insert(validationRollupDaily).values({ ...dailyBase, ...impossible }),
+                '23514',
+            );
+            await expectRejectsWithCode(
+                h.db.insert(validationPartitionRollupHourly).values({ ...partitionBase, ...impossible }),
                 '23514',
             );
         }
@@ -542,6 +556,22 @@ describeDb('schema constraints', () => {
             ...dailyBase,
             ...observedWithoutOpportunity,
         });
+        const contribution = {
+            ...partitionBase,
+            ...observedWithoutOpportunity,
+        };
+        await h.db.insert(validationPartitionRollupHourly).values(contribution);
+        await expectRejectsWithCode(h.db.insert(validationPartitionRollupHourly).values(contribution), '23505');
+        for (const partitionStart of [-1, Number.MAX_SAFE_INTEGER + 1]) {
+            await expectRejectsWithCode(
+                h.db.insert(validationPartitionRollupHourly).values({
+                    ...partitionBase,
+                    partitionStart,
+                    hourStart: new Date('2026-04-01T01:00:00.000Z'),
+                }),
+                '23514',
+            );
+        }
     });
 
     it('rejects crawl_run results outside the known set', async () => {
@@ -969,14 +999,72 @@ describeDb('schema constraints', () => {
         );
     });
 
-    it('allows the validation retention sentinel but rejects unsafe raw floor indexes', async () => {
+    it('upgrades a frozen baseline with a nonzero raw floor through the compaction migration', async () => {
+        const upgrade = await startTestDb({ applyMigrations: false });
+        try {
+            await applyTestMigrations(upgrade.db, 0);
+            await upgrade.db.execute(sql`
+                update validation_retention_state
+                set raw_floor_ledger_index = 1024
+            `);
+            expect(
+                await upgrade.db.execute(sql`
+                    select raw_floor_ledger_index::float8 as raw_floor_ledger_index
+                    from validation_retention_state
+                `),
+            ).toMatchObject({ rows: [{ raw_floor_ledger_index: 1024 }] });
+
+            await applyTestMigrations(upgrade.db);
+
+            expect(await upgrade.db.select().from(validationRetentionState)).toEqual([
+                expect.objectContaining({
+                    rawFloorLedgerIndex: 1024,
+                    classifiedFloorLedgerIndex: 1024,
+                }),
+            ]);
+            await expectRejectsWithCode(
+                upgrade.db.execute(sql`
+                    update validation_retention_state
+                    set classified_floor_ledger_index = 512
+                `),
+                '23514',
+            );
+            expect(
+                await upgrade.db.execute(sql`
+                    select convalidated
+                    from pg_constraint
+                    where conname = 'validation_retention_state_floor_order'
+                `),
+            ).toMatchObject({ rows: [{ convalidated: true }] });
+        } finally {
+            await upgrade.stop();
+        }
+    }, 120_000);
+
+    it('enforces validation retention floor ordering, safe bounds, and UTC-hour cursors', async () => {
         await h.db.insert(validationRetentionState).values({ rawFloorLedgerIndex: 0 });
         await h.db.delete(validationRetentionState);
-        await h.db.insert(validationRetentionState).values({ rawFloorLedgerIndex: Number.MAX_SAFE_INTEGER });
+        await h.db.insert(validationRetentionState).values({
+            rawFloorLedgerIndex: Number.MAX_SAFE_INTEGER,
+            classifiedFloorLedgerIndex: Number.MAX_SAFE_INTEGER,
+            nextRollupHourStart: new Date('2026-04-01T01:00:00.000Z'),
+            initialRollupHourStart: new Date('2026-04-01T00:00:00.000Z'),
+        });
         await h.db.delete(validationRetentionState);
 
-        for (const rawFloorLedgerIndex of [-1, Number.MAX_SAFE_INTEGER + 1]) {
-            await expectRejectsWithCode(h.db.insert(validationRetentionState).values({ rawFloorLedgerIndex }), '23514');
+        for (const values of [
+            { rawFloorLedgerIndex: -1, classifiedFloorLedgerIndex: 0 },
+            {
+                rawFloorLedgerIndex: Number.MAX_SAFE_INTEGER + 1,
+                classifiedFloorLedgerIndex: Number.MAX_SAFE_INTEGER + 1,
+            },
+            { rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: -1 },
+            { rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: Number.MAX_SAFE_INTEGER + 1 },
+            { rawFloorLedgerIndex: 513, classifiedFloorLedgerIndex: 512 },
+            { nextRollupHourStart: new Date('2026-04-01T01:00:00.001Z') },
+            { initialRollupHourStart: new Date('2026-04-01T00:01:00.000Z') },
+        ]) {
+            await expectRejectsWithCode(h.db.insert(validationRetentionState).values(values), '23514');
         }
     });
 

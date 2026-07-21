@@ -17,8 +17,8 @@ import {
 import {
     createValidationCompactionTask,
     type ValidationCompactionStore,
+    type ValidationCompactionStep,
     type ValidationCompactionStoreError,
-    type ValidationCompactionSummary,
 } from '../../../src/workers/compaction/validation.ts';
 
 function storeError(message: string): ValidationCompactionStoreError & ProbeCompactionStoreError {
@@ -26,29 +26,12 @@ function storeError(message: string): ValidationCompactionStoreError & ProbeComp
     return Object.assign(new Error(message), { _tag: 'PostgresOperationFailed' });
 }
 
-function validationSummary(
-    overrides: Partial<{
-        readonly hoursRecomputed: number;
-        readonly daysRecomputed: number;
-        readonly partitionsDropped: number;
-        readonly partitionsSkippedOnLock: number;
-        readonly excludedMissingLedgerIndexCount: number;
-        readonly excludedMissingLedgerFirstIndex: LedgerIndex | null;
-        readonly excludedMissingLedgerLastIndex: LedgerIndex | null;
-        readonly excludedInitialUnlLedgerIndexCount: number;
-        readonly excludedInitialUnlFirstIndex: LedgerIndex | null;
-        readonly excludedInitialUnlLastIndex: LedgerIndex | null;
-        readonly excludedInternalUnlLedgerIndexCount: number;
-        readonly excludedInternalUnlFirstIndex: LedgerIndex | null;
-        readonly excludedInternalUnlLastIndex: LedgerIndex | null;
-        readonly kind: 'complete' | 'unl_coverage_required';
-    }> = {},
-): ValidationCompactionSummary {
-    const counters = {
-        hoursRecomputed: 0,
-        daysRecomputed: 0,
-        partitionsDropped: 0,
-        partitionsSkippedOnLock: 0,
+type ProgressedValidationCompactionStep = Extract<ValidationCompactionStep, { readonly kind: 'progressed' }>;
+
+function validationDiagnostics(
+    overrides: Partial<ProgressedValidationCompactionStep['diagnostics']> = {},
+): ProgressedValidationCompactionStep['diagnostics'] {
+    return {
         excludedMissingLedgerIndexCount: 0,
         excludedMissingLedgerFirstIndex: null,
         excludedMissingLedgerLastIndex: null,
@@ -58,12 +41,30 @@ function validationSummary(
         excludedInternalUnlLedgerIndexCount: 0,
         excludedInternalUnlFirstIndex: null,
         excludedInternalUnlLastIndex: null,
+        cutoverSkippedLedgerIndexCount: 0,
+        anomalousBelowCursorLedgerIndexCount: 0,
+        anomalousBelowCursorFirstIndex: null,
+        anomalousBelowCursorLastIndex: null,
         ...overrides,
     };
-    if (counters.kind === 'unl_coverage_required') {
-        return { ...counters, kind: 'unl_coverage_required' };
-    }
-    return { ...counters, kind: 'complete' };
+}
+
+function progressedValidationStep(
+    overrides: Partial<Omit<ProgressedValidationCompactionStep, 'kind' | 'diagnostics'>> & {
+        readonly diagnostics?: Partial<ProgressedValidationCompactionStep['diagnostics']>;
+    } = {},
+): ProgressedValidationCompactionStep {
+    const { diagnostics, ...stepOverrides } = overrides;
+    return {
+        kind: 'progressed',
+        classifiedPartitionStart: null,
+        hoursFinalized: 0,
+        partitionsDropped: 0,
+        dropBlockedPartitionStart: null,
+        hasMore: false,
+        ...stepOverrides,
+        diagnostics: validationDiagnostics(diagnostics),
+    };
 }
 
 function ledgerIndex(value: number): LedgerIndex {
@@ -121,8 +122,8 @@ interface RecordedValidationStore {
 
 function validationRecorder(
     results:
-        | Result<ValidationCompactionSummary, ValidationCompactionStoreError>
-        | readonly Result<ValidationCompactionSummary, ValidationCompactionStoreError>[],
+        | Result<ValidationCompactionStep, ValidationCompactionStoreError>
+        | readonly Result<ValidationCompactionStep, ValidationCompactionStoreError>[],
 ): RecordedValidationStore {
     const calls: RecordedValidationStore['calls'] = [];
     let resultIndex = 0;
@@ -190,7 +191,7 @@ function makeCtx(task: string, logger: Logger) {
 
 describe('createValidationCompactionTask', () => {
     it('exposes an independent validation task shape', () => {
-        const recorded = validationRecorder(Result.ok(validationSummary()));
+        const recorded = validationRecorder(Result.ok({ kind: 'caught_up' }));
         const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
 
         expect(task.name).toBe('validation-compaction');
@@ -198,8 +199,17 @@ describe('createValidationCompactionTask', () => {
         expect(task.runOnStart).toBe(true);
     });
 
-    it('calls only validation compaction with the configured values and logs activity', async () => {
-        const recorded = validationRecorder(Result.ok(validationSummary({ hoursRecomputed: 3 })));
+    it('runs exactly one bounded step when more work remains and logs every progress field', async () => {
+        const firstStep = progressedValidationStep({
+            classifiedPartitionStart: 512,
+            hoursFinalized: 2,
+            partitionsDropped: 1,
+            hasMore: true,
+        });
+        const recorded = validationRecorder([
+            Result.ok(firstStep),
+            Result.ok(progressedValidationStep({ classifiedPartitionStart: 1024 })),
+        ]);
         const logs = recordingLogger();
         const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
 
@@ -212,73 +222,77 @@ describe('createValidationCompactionTask', () => {
             },
         ]);
         expect(logs.logs).toEqual([
-            expect.objectContaining({ level: 'info', message: 'validation compaction complete' }),
-        ]);
-    });
-
-    it('warns and emits one grouped event for missing live ledger branches', async () => {
-        const firstExcluded = ledgerIndex(100);
-        const recorded = validationRecorder(
-            Result.ok(
-                validationSummary({
-                    excludedMissingLedgerIndexCount: 7,
-                    excludedMissingLedgerFirstIndex: firstExcluded,
-                    excludedMissingLedgerLastIndex: ledgerIndex(110),
-                }),
-            ),
-        );
-        const logs = recordingLogger();
-        const facts: Fact[] = [];
-        const task = createValidationCompactionTask({
-            ...validationTaskDeps(recorded.store),
-            writer: { enqueue: (fact: Fact) => facts.push(fact) },
-            now: () => new Date('2026-07-14T12:00:00.000Z'),
-        });
-
-        await task.run(makeCtx(task.name, logs.logger));
-
-        expect(logs.logs).toContainEqual(
-            expect.objectContaining({
-                level: 'warn',
-                message: 'validation compaction excluded ledger indexes',
-                fields: expect.objectContaining({
-                    data: expect.objectContaining({
-                        reason: 'missing_ledger_branch',
-                        count: 7,
-                        firstLedgerIndex: 100,
-                        lastLedgerIndex: 110,
-                    }),
-                }),
-            }),
-        );
-        expect(facts).toEqual([
             {
-                factType: FactType.collectorEvent,
-                payload: {
-                    observedAt: new Date('2026-07-14T12:00:00.000Z'),
-                    kind: 'validation_compaction_indexes_excluded',
-                    subject: 'validation',
-                    ledgerIndex: firstExcluded,
-                    reason: 'missing_ledger_branch',
-                    count: 7,
+                level: 'info',
+                fields: {
+                    module: 'compaction',
+                    data: {
+                        classifiedPartitionStart: 512,
+                        hoursFinalized: 2,
+                        partitionsDropped: 1,
+                        dropBlockedPartitionStart: null,
+                        hasMore: true,
+                    },
                 },
+                message: 'validation compaction progressed',
             },
         ]);
     });
 
-    it('emits distinct diagnostics for every exclusion reason', async () => {
+    it('logs the exact blocked partition without hiding classification progress', async () => {
         const recorded = validationRecorder(
             Result.ok(
-                validationSummary({
-                    excludedMissingLedgerIndexCount: 2,
-                    excludedMissingLedgerFirstIndex: ledgerIndex(100),
-                    excludedMissingLedgerLastIndex: ledgerIndex(101),
-                    excludedInitialUnlLedgerIndexCount: 3,
-                    excludedInitialUnlFirstIndex: ledgerIndex(200),
-                    excludedInitialUnlLastIndex: ledgerIndex(202),
-                    excludedInternalUnlLedgerIndexCount: 2,
-                    excludedInternalUnlFirstIndex: ledgerIndex(300),
-                    excludedInternalUnlLastIndex: ledgerIndex(301),
+                progressedValidationStep({
+                    classifiedPartitionStart: 1024,
+                    hoursFinalized: 1,
+                    dropBlockedPartitionStart: 512,
+                    hasMore: true,
+                }),
+            ),
+        );
+        const logs = recordingLogger();
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(logs.logs).toEqual([
+            {
+                level: 'info',
+                fields: {
+                    module: 'compaction',
+                    data: {
+                        classifiedPartitionStart: 1024,
+                        hoursFinalized: 1,
+                        partitionsDropped: 0,
+                        dropBlockedPartitionStart: 512,
+                        hasMore: true,
+                    },
+                },
+                message: 'validation compaction progressed',
+            },
+            {
+                level: 'warn',
+                fields: { module: 'compaction', data: { dropBlockedPartitionStart: 512 } },
+                message: 'validation compaction partition drop blocked by a reader lock',
+            },
+        ]);
+    });
+
+    it('emits the existing missing-ledger and UNL diagnostics from a progressed step', async () => {
+        const recorded = validationRecorder(
+            Result.ok(
+                progressedValidationStep({
+                    diagnostics: {
+                        excludedMissingLedgerIndexCount: 2,
+                        excludedMissingLedgerFirstIndex: ledgerIndex(100),
+                        excludedMissingLedgerLastIndex: ledgerIndex(101),
+                        excludedInitialUnlLedgerIndexCount: 3,
+                        excludedInitialUnlFirstIndex: ledgerIndex(200),
+                        excludedInitialUnlLastIndex: ledgerIndex(202),
+                        excludedInternalUnlLedgerIndexCount: 2,
+                        excludedInternalUnlFirstIndex: ledgerIndex(300),
+                        excludedInternalUnlLastIndex: ledgerIndex(301),
+                    },
                 }),
             ),
         );
@@ -297,15 +311,126 @@ describe('createValidationCompactionTask', () => {
         ]);
     });
 
-    it('logs debug, not info, for an all-zero summary', async () => {
-        const recorded = validationRecorder(Result.ok(validationSummary()));
+    it('emits a count-only cutover diagnostic and does not warn', async () => {
+        const recorded = validationRecorder(
+            Result.ok(
+                progressedValidationStep({
+                    diagnostics: { cutoverSkippedLedgerIndexCount: 5 },
+                }),
+            ),
+        );
+        const logs = recordingLogger();
+        const facts: Fact[] = [];
+        const task = createValidationCompactionTask({
+            ...validationTaskDeps(recorded.store),
+            writer: { enqueue: (fact: Fact) => facts.push(fact) },
+        });
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(logs.logs.filter((log) => log.level === 'warn')).toEqual([]);
+        expect(logs.logs).toContainEqual({
+            level: 'debug',
+            fields: { module: 'compaction', data: { reason: 'cutover_below_cursor', count: 5 } },
+            message: 'validation compaction skipped cutover ledger indexes',
+        });
+        expect(facts).toEqual([
+            {
+                factType: FactType.collectorEvent,
+                payload: {
+                    observedAt: new Date('2026-07-14T12:00:00.000Z'),
+                    kind: 'validation_compaction_indexes_excluded',
+                    subject: 'validation',
+                    ledgerIndex: null,
+                    reason: 'cutover_below_cursor',
+                    count: 5,
+                },
+            },
+        ]);
+    });
+
+    it('emits and warns on an anomalous below-cursor range', async () => {
+        const firstExcluded = ledgerIndex(400);
+        const lastExcluded = ledgerIndex(406);
+        const recorded = validationRecorder(
+            Result.ok(
+                progressedValidationStep({
+                    diagnostics: {
+                        anomalousBelowCursorLedgerIndexCount: 4,
+                        anomalousBelowCursorFirstIndex: firstExcluded,
+                        anomalousBelowCursorLastIndex: lastExcluded,
+                    },
+                }),
+            ),
+        );
+        const logs = recordingLogger();
+        const facts: Fact[] = [];
+        const task = createValidationCompactionTask({
+            ...validationTaskDeps(recorded.store),
+            writer: { enqueue: (fact: Fact) => facts.push(fact) },
+        });
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(logs.logs).toContainEqual({
+            level: 'warn',
+            fields: {
+                module: 'compaction',
+                data: {
+                    reason: 'anomalous_below_cursor',
+                    count: 4,
+                    firstLedgerIndex: firstExcluded,
+                    lastLedgerIndex: lastExcluded,
+                },
+            },
+            message: 'validation compaction excluded ledger indexes',
+        });
+        expect(facts).toEqual([
+            {
+                factType: FactType.collectorEvent,
+                payload: {
+                    observedAt: new Date('2026-07-14T12:00:00.000Z'),
+                    kind: 'validation_compaction_indexes_excluded',
+                    subject: 'validation',
+                    ledgerIndex: firstExcluded,
+                    reason: 'anomalous_below_cursor',
+                    count: 4,
+                },
+            },
+        ]);
+    });
+
+    it('logs caught-up steps at debug', async () => {
+        const recorded = validationRecorder(Result.ok({ kind: 'caught_up' }));
         const logs = recordingLogger();
         const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
 
         await task.run(makeCtx(task.name, logs.logger));
 
+        expect(recorded.calls).toHaveLength(1);
         expect(logs.logs).toEqual([
-            expect.objectContaining({ level: 'debug', message: 'validation compaction complete' }),
+            {
+                level: 'debug',
+                fields: { module: 'compaction', data: { kind: 'caught_up' } },
+                message: 'validation compaction caught up',
+            },
+        ]);
+    });
+
+    it('warns when validation compaction requires UNL coverage', async () => {
+        const recorded = validationRecorder(Result.ok({ kind: 'unl_coverage_required' }));
+        const logs = recordingLogger();
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(recorded.calls).toHaveLength(1);
+        expect(logs.logs).toEqual([
+            {
+                level: 'warn',
+                fields: { module: 'compaction', data: { kind: 'unl_coverage_required' } },
+                message: 'validation compaction requires UNL coverage',
+            },
         ]);
     });
 
@@ -316,6 +441,7 @@ describe('createValidationCompactionTask', () => {
 
         await expect(task.run(makeCtx(task.name, logs.logger))).resolves.toBeUndefined();
 
+        expect(recorded.calls).toHaveLength(1);
         expect(logs.logs).toEqual([
             expect.objectContaining({
                 level: 'error',
@@ -323,38 +449,6 @@ describe('createValidationCompactionTask', () => {
                 fields: expect.objectContaining({ module: 'compaction' }),
             }),
         ]);
-    });
-
-    it('warns when partitions were skipped on a reader lock', async () => {
-        const recorded = validationRecorder(Result.ok(validationSummary({ partitionsSkippedOnLock: 2 })));
-        const logs = recordingLogger();
-        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
-
-        await task.run(makeCtx(task.name, logs.logger));
-
-        expect(logs.logs).toContainEqual(
-            expect.objectContaining({
-                level: 'warn',
-                message: 'validation compaction skipped partitions held by a reader lock',
-                fields: expect.objectContaining({ data: { partitionsSkippedOnLock: 2 } }),
-            }),
-        );
-    });
-
-    it('warns when validation compaction requires UNL coverage', async () => {
-        const recorded = validationRecorder(Result.ok(validationSummary({ kind: 'unl_coverage_required' })));
-        const logs = recordingLogger();
-        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
-
-        await task.run(makeCtx(task.name, logs.logger));
-
-        expect(logs.logs).toContainEqual(
-            expect.objectContaining({
-                level: 'warn',
-                message: 'validation compaction requires UNL coverage',
-                fields: expect.objectContaining({ data: { kind: 'unl_coverage_required' } }),
-            }),
-        );
     });
 });
 

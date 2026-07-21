@@ -20,6 +20,7 @@ import {
     describeDb,
     dropAllValidationPartitions,
     dropAllProbePartitions,
+    ensureValidationPartition,
     firstRow,
     startTestDb,
     truncateAll,
@@ -235,28 +236,43 @@ describeDb('persist fact batch', () => {
         expect(await h.db.select().from(validation)).toHaveLength(1);
     });
 
-    it('rejects one stale validation batch atomically without recreating a partition below the raw floor', async () => {
+    it('rejects below the classified floor without writing anchors or an attached raw partition', async () => {
         const admissionTime = new Date('2026-06-27T00:00:00.000Z');
-        await h.db.insert(validationRetentionState).values({ rawFloorLedgerIndex: 512 });
+        await ensureValidationPartition(h.db, 10);
+        await h.db.insert(validationRetentionState).values({
+            rawFloorLedgerIndex: 0,
+            classifiedFloorLedgerIndex: 512,
+        });
         const scoped = createPostgresStore(h.connectionString, { now: () => admissionTime });
 
         try {
             await scoped.persistFactBatch({
                 factType: FactType.validation,
-                facts: [validationFact(10), validationFact(11), validationFact(512)],
+                facts: [validationFact(10), validationFact(11)],
+            });
+            expect(await h.db.select().from(validator)).toHaveLength(0);
+            expect(await h.db.select().from(validation)).toHaveLength(0);
+
+            await scoped.persistFactBatch({
+                factType: FactType.validation,
+                facts: [validationFact(512)],
             });
         } finally {
             await scoped.close();
         }
 
+        expect(await h.db.select().from(validator)).toHaveLength(1);
         expect(await h.db.select().from(validation)).toEqual([expect.objectContaining({ ledgerIndex: 512 })]);
         const partitions = await h.db.execute(sql`
             select
-                to_regclass('public.validation_p0') is not null as stale_partition,
-                to_regclass('public.validation_p512') is not null as retained_partition
+                to_regclass('public.validation_p0') is not null as classified_partition,
+                to_regclass('public.validation_p512') is not null as admitted_partition
         `);
         expect(partitions.rows).toEqual([
-            expect.objectContaining({ stale_partition: false, retained_partition: true }),
+            expect.objectContaining({ classified_partition: true, admitted_partition: true }),
+        ]);
+        expect(await h.db.select().from(validationRetentionState)).toEqual([
+            expect.objectContaining({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 512 }),
         ]);
         expect(await h.db.select().from(collectorEvent)).toEqual([
             expect.objectContaining({

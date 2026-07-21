@@ -1,4 +1,7 @@
 import { execSync } from 'node:child_process';
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect } from '@jest/globals';
 import { sql } from 'drizzle-orm';
@@ -10,8 +13,29 @@ import { probePartitionDdl, probePartitionStart } from '../../src/probe-partitio
 
 const migrationsFolder = fileURLToPath(new URL('../../migrations', import.meta.url));
 
-function applyMigrations(db: Db): Promise<void> {
-    return migrate(db, { migrationsFolder });
+export async function applyTestMigrations(db: Db, throughMigrationIndex?: number): Promise<void> {
+    if (throughMigrationIndex === undefined) {
+        await migrate(db, { migrationsFolder });
+        return;
+    }
+
+    const temporaryMigrationsFolder = mkdtempSync(join(tmpdir(), 'vhs-plus-test-migrations-'));
+    try {
+        const journal = JSON.parse(readFileSync(join(migrationsFolder, 'meta/_journal.json'), 'utf8')) as {
+            readonly version: string;
+            readonly dialect: string;
+            readonly entries: ReadonlyArray<{ readonly idx: number; readonly tag: string }>;
+        };
+        const entries = journal.entries.filter((entry) => entry.idx <= throughMigrationIndex);
+        mkdirSync(join(temporaryMigrationsFolder, 'meta'));
+        writeFileSync(join(temporaryMigrationsFolder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries }));
+        for (const entry of entries) {
+            cpSync(join(migrationsFolder, `${entry.tag}.sql`), join(temporaryMigrationsFolder, `${entry.tag}.sql`));
+        }
+        await migrate(db, { migrationsFolder: temporaryMigrationsFolder });
+    } finally {
+        rmSync(temporaryMigrationsFolder, { recursive: true, force: true });
+    }
 }
 
 export function dockerAvailable(): boolean {
@@ -62,18 +86,22 @@ export async function waitForConcurrentLockWait(db: Db): Promise<void> {
     throw new Error('timed out waiting for a concurrent database lock');
 }
 
-export async function startTestDb(): Promise<TestDb> {
+export async function startTestDb(opts: { readonly applyMigrations?: boolean } = {}): Promise<TestDb> {
     const container = await new PostgreSqlContainer('postgres:16-alpine').start();
     const connectionString = container.getConnectionUri();
     try {
-        const migration = createDb(connectionString, { purpose: 'migration' });
-        try {
-            await applyMigrations(migration.db);
-        } finally {
-            await migration.close();
+        if (opts.applyMigrations !== false) {
+            const migration = createDb(connectionString, { purpose: 'migration' });
+            try {
+                await applyTestMigrations(migration.db);
+            } finally {
+                await migration.close();
+            }
         }
 
-        const runtime = createDb(connectionString);
+        const runtime = createDb(connectionString, {
+            purpose: opts.applyMigrations === false ? 'migration' : 'runtime',
+        });
         return {
             db: runtime.db,
             connectionString,
@@ -133,11 +161,14 @@ export async function dropAllValidationPartitions(db: Db): Promise<void> {
         join pg_namespace n on n.oid = p.relnamespace
         where n.nspname = 'public' and p.relname = 'validation'
     `);
-    for (const row of res.rows) {
+    const partitions = res.rows.map((row) => {
         if (typeof row !== 'object' || row === null || !('name' in row) || typeof row.name !== 'string') {
             throw new Error('validation partition catalog query returned an invalid row');
         }
-        await db.execute(sql`drop table ${sql.identifier('public')}.${sql.identifier(row.name)}`);
+        return sql`${sql.identifier('public')}.${sql.identifier(row.name)}`;
+    });
+    if (partitions.length > 0) {
+        await db.execute(sql`drop table ${sql.join(partitions, sql`, `)}`);
     }
 }
 
@@ -154,7 +185,7 @@ export async function ensureProbePartition(db: Db, observedAt: Date): Promise<vo
 // parents. TRUNCATE on the partitioned parents (validation, node_probe) empties every child partition.
 export async function truncateAll(db: Db): Promise<void> {
     await db.execute(sql`TRUNCATE TABLE
-        validation_rollup_hourly, validation_rollup_daily,
+        validation_partition_rollup_hourly, validation_rollup_hourly, validation_rollup_daily,
         node_probe_rollup_hourly, node_probe_rollup_daily,
         validation, validator_status, ledger_fork_validation,
         amendment_vote_entry, amendment_vote, amendment_status, amendment,
