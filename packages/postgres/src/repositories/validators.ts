@@ -33,7 +33,10 @@ import { partitionByPersistedConflict } from './conflict-partition.ts';
 import { recordCollectorEvents } from './ops.ts';
 import { ensurePartitions } from './partitions.ts';
 import { unwrapOrThrow } from './unwrap.ts';
-import { acquireValidationRetentionSharedLock, loadOrInitializeValidationRawFloor } from './validation-retention.ts';
+import {
+    acquireValidationRetentionSharedLock,
+    loadOrInitializeValidationClassifiedFloor,
+} from './validation-retention.ts';
 
 // Row and operation types
 //
@@ -91,23 +94,26 @@ export async function insertValidatorIdentities(db: Db, rows: ValidatorInsert[])
     await db.insert(validator).values(rows).onConflictDoNothing();
 }
 
-/** Admit and merge primitive validation rows behind the shared raw-retention fence. */
+/** Admit and merge primitive validation rows behind the shared classified-history fence. */
 export async function insertValidations(
     db: Db,
     rows: readonly ValidationInsert[],
     opts: ValidationAdmissionOptions,
 ): Promise<void> {
     if (rows.length === 0) return;
-    const confirmed = await db.transaction(async (tx) => {
-        await acquireValidationRetentionSharedLock(tx);
-        const rawFloorLedgerIndex = await loadOrInitializeValidationRawFloor(tx);
-        const admission = admitValidationRows(rows, rawFloorLedgerIndex, opts.observedAt);
-        const newlyConfirmed = await insertRetainedValidations(tx, admission.accepted, opts.confirmedPartitions);
-        if (admission.rejection !== null) {
-            await recordCollectorEvents(tx, [admission.rejection]);
-        }
-        return newlyConfirmed;
-    });
+    const confirmed = await db.transaction(
+        async (tx) => {
+            await acquireValidationRetentionSharedLock(tx);
+            const classifiedFloorLedgerIndex = await loadOrInitializeValidationClassifiedFloor(tx);
+            const admission = admitValidationRows(rows, classifiedFloorLedgerIndex, opts.observedAt);
+            const newlyConfirmed = await insertRetainedValidations(tx, admission.accepted, opts.confirmedPartitions);
+            if (admission.rejection !== null) {
+                await recordCollectorEvents(tx, [admission.rejection]);
+            }
+            return newlyConfirmed;
+        },
+        { isolationLevel: 'read committed' },
+    );
     for (const name of confirmed) {
         opts.confirmedPartitions?.add(name);
     }
@@ -115,27 +121,34 @@ export async function insertValidations(
 
 // Write workflows and state transitions
 //
-/** Persist a writer batch after applying the shared raw-floor admission decision atomically. */
+/** Persist a writer batch after applying the shared classified-floor admission decision atomically. */
 export async function recordValidationObservations(
     db: Db,
     observations: readonly ValidationObservation[],
     opts: ValidationAdmissionOptions,
 ): Promise<void> {
     if (observations.length === 0) return;
-    const confirmed = await db.transaction(async (tx) => {
-        await acquireValidationRetentionSharedLock(tx);
-        const rawFloorLedgerIndex = await loadOrInitializeValidationRawFloor(tx);
-        const acceptedObservations = observations.filter(
-            (observation) => ledgerIndexToNumber(observation.ledgerIndex) >= rawFloorLedgerIndex,
-        );
-        const admission = admitValidationRows(observations.map(toValidationRow), rawFloorLedgerIndex, opts.observedAt);
-        await insertValidatorIdentities(tx, toValidationValidatorAnchors(acceptedObservations));
-        const newlyConfirmed = await insertRetainedValidations(tx, admission.accepted, opts.confirmedPartitions);
-        if (admission.rejection !== null) {
-            await recordCollectorEvents(tx, [admission.rejection]);
-        }
-        return newlyConfirmed;
-    });
+    const confirmed = await db.transaction(
+        async (tx) => {
+            await acquireValidationRetentionSharedLock(tx);
+            const classifiedFloorLedgerIndex = await loadOrInitializeValidationClassifiedFloor(tx);
+            const acceptedObservations = observations.filter(
+                (observation) => ledgerIndexToNumber(observation.ledgerIndex) >= classifiedFloorLedgerIndex,
+            );
+            const admission = admitValidationRows(
+                observations.map(toValidationRow),
+                classifiedFloorLedgerIndex,
+                opts.observedAt,
+            );
+            await insertValidatorIdentities(tx, toValidationValidatorAnchors(acceptedObservations));
+            const newlyConfirmed = await insertRetainedValidations(tx, admission.accepted, opts.confirmedPartitions);
+            if (admission.rejection !== null) {
+                await recordCollectorEvents(tx, [admission.rejection]);
+            }
+            return newlyConfirmed;
+        },
+        { isolationLevel: 'read committed' },
+    );
     for (const name of confirmed) {
         opts.confirmedPartitions?.add(name);
     }
@@ -349,14 +362,14 @@ function mergeValidations(rows: readonly ValidationInsert[]): ValidationInsert[]
 
 function admitValidationRows(
     rows: readonly ValidationInsert[],
-    rawFloorLedgerIndex: number,
+    classifiedFloorLedgerIndex: number,
     observedAt: Date,
 ): { readonly accepted: ValidationInsert[]; readonly rejection: CollectorEvent | null } {
     const accepted: ValidationInsert[] = [];
     let rejectedCount = 0;
     let highestRejectedLedgerIndex = 0;
     for (const row of rows) {
-        if (row.ledgerIndex >= rawFloorLedgerIndex) {
+        if (row.ledgerIndex >= classifiedFloorLedgerIndex) {
             accepted.push(row);
             continue;
         }

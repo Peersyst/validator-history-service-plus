@@ -2,10 +2,26 @@ import { afterAll, afterEach, beforeAll, expect, it } from '@jest/globals';
 import { eq, sql } from 'drizzle-orm';
 import { validationPartitionName } from '../src/validation-partitioning.ts';
 import type { Db } from '../src/db.ts';
+import { acquireValidationRetentionExclusiveLock } from '../src/repositories/validation-retention.ts';
 import * as validationRepository from '../src/repositories/validators.ts';
-import { collectorEvent, validation, validator, validatorStatus } from '../src/schema/index.ts';
+import {
+    collectorEvent,
+    validation,
+    validationRetentionState,
+    validator,
+    validatorStatus,
+} from '../src/schema/index.ts';
 import { ledgerIndex, serverVersion, validatorKey } from './support/repository-fixtures.ts';
-import { describeDb, firstRow, startTestDb, truncateAll, type TestDb } from './support/pg.ts';
+import {
+    deferred,
+    describeDb,
+    ensureValidationPartition,
+    firstRow,
+    startTestDb,
+    truncateAll,
+    waitForConcurrentLockWait,
+    type TestDb,
+} from './support/pg.ts';
 
 const validators = {
     ...validationRepository,
@@ -219,6 +235,69 @@ describeDb('validators', () => {
         expect(await validationPartitionBound(h.db, 0)).toBe("FOR VALUES FROM ('0') TO ('512')");
         expect(await validationPartitionBound(h.db, 512)).toBe("FOR VALUES FROM ('512') TO ('1024')");
         expect(await h.db.select().from(validation)).toHaveLength(2);
+    });
+
+    it('insertValidations reads the classified floor after waiting while the lower raw partition stays attached', async () => {
+        await validators.insertValidatorIdentities(h.db, [{ masterKey: 'V1', firstSeen: new Date() }]);
+        await ensureValidationPartition(h.db, 511);
+        await h.db.insert(validationRetentionState).values({
+            rawFloorLedgerIndex: 0,
+            classifiedFloorLedgerIndex: 0,
+        });
+
+        const classifierReady = deferred();
+        const releaseClassifier = deferred();
+        const classifier = h.db.transaction(async (tx) => {
+            await acquireValidationRetentionExclusiveLock(tx);
+            await tx
+                .update(validationRetentionState)
+                .set({ classifiedFloorLedgerIndex: 512 })
+                .where(eq(validationRetentionState.singleton, true));
+            classifierReady.resolve();
+            await releaseClassifier.promise;
+        });
+        await classifierReady.promise;
+
+        const writer = validators.insertValidations(h.db, [
+            {
+                validatorMasterKey: 'V1',
+                ledgerIndex: 511,
+                ledgerHash: 'A'.repeat(64),
+                status: 'full',
+                arrivalTime: new Date('2026-01-01T00:00:01.000Z'),
+            },
+            {
+                validatorMasterKey: 'V1',
+                ledgerIndex: 512,
+                ledgerHash: 'B'.repeat(64),
+                status: 'full',
+                arrivalTime: new Date('2026-01-01T00:00:02.000Z'),
+            },
+        ]);
+        try {
+            await waitForConcurrentLockWait(h.db);
+            releaseClassifier.resolve();
+            await classifier;
+            await writer;
+        } finally {
+            releaseClassifier.resolve();
+            await classifier.catch(() => undefined);
+            await writer.catch(() => undefined);
+        }
+
+        expect(await validationPartitionBound(h.db, 0)).toBe("FOR VALUES FROM ('0') TO ('512')");
+        expect(await h.db.select().from(validation)).toEqual([expect.objectContaining({ ledgerIndex: 512 })]);
+        expect(await h.db.select().from(validationRetentionState)).toEqual([
+            expect.objectContaining({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 512 }),
+        ]);
+        expect(await h.db.select().from(collectorEvent)).toEqual([
+            expect.objectContaining({
+                kind: 'validation_rejected',
+                ledgerIndex: 511,
+                reason: 'below_raw_floor',
+                count: 1,
+            }),
+        ]);
     });
 
     it('insertValidations replay across a partition boundary stays idempotent and keeps full over partial', async () => {

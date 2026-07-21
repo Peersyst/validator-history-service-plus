@@ -77,8 +77,9 @@ export const ProbeRejectedReason = {
 } as const;
 export type ProbeRejectedReason = (typeof ProbeRejectedReason)[keyof typeof ProbeRejectedReason];
 
-/** Stable persistence rejection when a validation batch arrives below the committed raw floor. */
+/** Stable persistence rejection when a validation batch arrives below the committed admission floor. */
 export const ValidationRejectedReason = {
+    // Persisted compatibility value, admission is now fenced by the classified floor.
     belowRawFloor: 'below_raw_floor',
 } as const;
 export type ValidationRejectedReason = (typeof ValidationRejectedReason)[keyof typeof ValidationRejectedReason];
@@ -87,12 +88,14 @@ export const ValidationCompactionExclusionReason = {
     missingLedgerBranch: 'missing_ledger_branch',
     beforeInitialUnlEligibility: 'before_initial_unl_eligibility',
     internalUnlEligibilityGap: 'internal_unl_eligibility_gap',
+    cutoverBelowCursor: 'cutover_below_cursor',
+    anomalousBelowCursor: 'anomalous_below_cursor',
 } as const;
 export type ValidationCompactionExclusionReason =
     (typeof ValidationCompactionExclusionReason)[keyof typeof ValidationCompactionExclusionReason];
 
 /**
- * Build the aggregate diagnostic payload for one validation batch rejected by the raw-retention fence.
+ * Build the aggregate diagnostic payload for one validation batch rejected by the classified admission fence.
  * `ledgerIndex` is the highest rejected index, the closest stale ledger to the committed floor.
  */
 export function validationRetentionRejection(args: {
@@ -129,12 +132,24 @@ export function makeBackpressureEvent(args: {
 }
 
 /** Build the sample diagnostic for validation ledger indexes deliberately excluded from rollups. */
-export function makeValidationCompactionIndexesExcludedEvent(args: {
-    readonly observedAt: Date;
-    readonly reason: ValidationCompactionExclusionReason;
-    readonly count: number;
-    readonly firstExcludedLedgerIndex: LedgerIndex;
-}): FactForType<typeof FactType.collectorEvent> {
+export function makeValidationCompactionIndexesExcludedEvent(
+    args:
+        | {
+              readonly observedAt: Date;
+              readonly reason: typeof ValidationCompactionExclusionReason.cutoverBelowCursor;
+              readonly count: number;
+              readonly firstExcludedLedgerIndex: null;
+          }
+        | {
+              readonly observedAt: Date;
+              readonly reason: Exclude<
+                  ValidationCompactionExclusionReason,
+                  typeof ValidationCompactionExclusionReason.cutoverBelowCursor
+              >;
+              readonly count: number;
+              readonly firstExcludedLedgerIndex: LedgerIndex;
+          },
+): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind: 'validation_compaction_indexes_excluded',

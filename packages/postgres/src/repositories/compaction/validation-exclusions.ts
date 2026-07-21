@@ -3,17 +3,21 @@ import { and, countDistinct, eq, gte, lt, max, min, notExists } from 'drizzle-or
 import type { Db } from '../../db.ts';
 import { ledgerBranch, validation } from '../../schema/index.ts';
 
+// Row and operation types
+//
 export interface ValidationMissingLedgerExclusions {
     readonly count: number;
     readonly firstLedgerIndex: LedgerIndex | null;
     readonly lastLedgerIndex: LedgerIndex | null;
 }
 
-/** Count validation-bearing indexes that cannot be rolled up because no live ledger branch was recorded. */
+// Public reads
+//
+/** Count validation-bearing indexes in one selected partition that have no recorded ledger branch. */
 export async function loadValidationMissingLedgerExclusions(
     db: Db,
-    oldestPresentStart: number,
-    activeStart: number,
+    partitionStart: number,
+    partitionEnd: number,
 ): Promise<ValidationMissingLedgerExclusions> {
     const [row] = await db
         .select({
@@ -24,8 +28,8 @@ export async function loadValidationMissingLedgerExclusions(
         .from(validation)
         .where(
             and(
-                gte(validation.ledgerIndex, oldestPresentStart),
-                lt(validation.ledgerIndex, activeStart),
+                gte(validation.ledgerIndex, partitionStart),
+                lt(validation.ledgerIndex, partitionEnd),
                 notExists(
                     db
                         .select({ ledgerIndex: ledgerBranch.ledgerIndex })
@@ -44,6 +48,8 @@ export async function loadValidationMissingLedgerExclusions(
     };
 }
 
+// Private row builders and merge rules
+//
 function parseNullableLedgerIndex(value: unknown): LedgerIndex | null {
     if (value === null) return null;
     const parsed = parseLedgerIndex(value);

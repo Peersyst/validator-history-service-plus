@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import pg from 'pg';
 import { pruneExpired, retentionPolicies } from '../src/repositories/retention.ts';
+import { loadOrInitializeValidationRetentionState } from '../src/repositories/validation-retention.ts';
 import type { Db } from '../src/db.ts';
 import {
     collectorEvent,
@@ -95,12 +96,43 @@ describeDb('time-based row retention', () => {
             .values({ ledgerIndex, closeTime, ledgerHash, txnCount: 0, firstCorroboratedAt: closeTime });
     }
 
-    async function seedRawFloor(db: Db, rawFloorLedgerIndex: number): Promise<void> {
-        await db.insert(validationRetentionState).values({ rawFloorLedgerIndex }).onConflictDoUpdate({
-            target: validationRetentionState.singleton,
-            set: { rawFloorLedgerIndex },
-        });
+    async function seedRawFloor(
+        db: Db,
+        rawFloorLedgerIndex: number,
+        classifiedFloorLedgerIndex: number = rawFloorLedgerIndex,
+    ): Promise<void> {
+        await db
+            .insert(validationRetentionState)
+            .values({ rawFloorLedgerIndex, classifiedFloorLedgerIndex })
+            .onConflictDoUpdate({
+                target: validationRetentionState.singleton,
+                set: { rawFloorLedgerIndex, classifiedFloorLedgerIndex },
+            });
     }
+
+    it('repairs and loads the complete validation retention state', async () => {
+        expect(await loadOrInitializeValidationRetentionState(h.db)).toEqual({
+            rawFloorLedgerIndex: 0,
+            classifiedFloorLedgerIndex: 0,
+            nextRollupHourStart: null,
+            initialRollupHourStart: null,
+        });
+
+        const nextRollupHourStart = new Date('2026-04-01T02:00:00.000Z');
+        const initialRollupHourStart = new Date('2026-04-01T01:00:00.000Z');
+        await h.db.update(validationRetentionState).set({
+            rawFloorLedgerIndex: 256,
+            classifiedFloorLedgerIndex: 512,
+            nextRollupHourStart,
+            initialRollupHourStart,
+        });
+        expect(await loadOrInitializeValidationRetentionState(h.db)).toEqual({
+            rawFloorLedgerIndex: 256,
+            classifiedFloorLedgerIndex: 512,
+            nextRollupHourStart,
+            initialRollupHourStart,
+        });
+    });
 
     it('runs lock-heavy ledger branch retention after independent table policies', () => {
         const policies = retentionPolicies({ retention: 90, nodePeerListing: 1, hourly: 7, daily: 0 });
@@ -282,14 +314,14 @@ describeDb('time-based row retention', () => {
         expect(await db.select().from(ledger)).toHaveLength(1);
     });
 
-    it('deletes only old singleton branches below the raw floor and preserves fork evidence', async () => {
+    it('deletes only old singleton branches below the raw floor when the classified floor is higher', async () => {
         const db = h.db;
         const old = new Date(Date.now() - 100 * DAY);
         await seedLedgerBranch(db, 10, old, 10);
         await seedLedgerBranch(db, 11, old, 11);
         await seedLedgerBranch(db, 11, old, 111);
         await seedLedgerBranch(db, 12, old, 12);
-        await seedRawFloor(db, 12);
+        await seedRawFloor(db, 12, 1024);
 
         const ledgerOnly = retentionPolicies({
             retention: 90,

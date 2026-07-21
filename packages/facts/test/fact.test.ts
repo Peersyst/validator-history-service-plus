@@ -290,6 +290,37 @@ describe('fact', () => {
             reason: 'internal_unl_eligibility_gap',
             count: 3,
         });
+
+        const cutoverFact = makeValidationCompactionIndexesExcludedEvent({
+            observedAt,
+            reason: ValidationCompactionExclusionReason.cutoverBelowCursor,
+            count: 5,
+            firstExcludedLedgerIndex: null,
+        });
+        expect(cutoverFact.payload).toEqual({
+            observedAt,
+            kind: 'validation_compaction_indexes_excluded',
+            subject: 'validation',
+            ledgerIndex: null,
+            reason: 'cutover_below_cursor',
+            count: 5,
+        });
+
+        const anomalousFact = makeValidationCompactionIndexesExcludedEvent({
+            observedAt,
+            reason: ValidationCompactionExclusionReason.anomalousBelowCursor,
+            count: 2,
+            firstExcludedLedgerIndex: firstExcluded,
+        });
+        expect(anomalousFact.payload).toMatchObject({
+            ledgerIndex: firstExcluded,
+            reason: 'anomalous_below_cursor',
+            count: 2,
+        });
+        expect(ValidationCompactionExclusionReason).toMatchObject({
+            cutoverBelowCursor: 'cutover_below_cursor',
+            anomalousBelowCursor: 'anomalous_below_cursor',
+        });
     });
 
     it('builds writer flush stalled events keyed by fact type with the failure streak', () => {
