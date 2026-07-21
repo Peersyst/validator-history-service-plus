@@ -49,19 +49,34 @@ function validationDiagnostics(
     };
 }
 
+function classifiedSummary(): Extract<
+    ProgressedValidationCompactionStep['classification'],
+    { readonly kind: 'classified' }
+> {
+    return {
+        kind: 'classified',
+        range: { start: 0, endExclusive: 512 },
+        contributions: {
+            rowCount: 0,
+            distinctValidatorCount: 0,
+            hourStart: null,
+            hourEndExclusive: null,
+        },
+    };
+}
+
 function progressedValidationStep(
     overrides: Partial<Omit<ProgressedValidationCompactionStep, 'kind' | 'diagnostics'>> & {
         readonly diagnostics?: Partial<ProgressedValidationCompactionStep['diagnostics']>;
-    } = {},
+    },
 ): ProgressedValidationCompactionStep {
     const { diagnostics, ...stepOverrides } = overrides;
     return {
         kind: 'progressed',
-        classifiedPartitionStart: null,
-        hoursFinalized: 0,
-        partitionsDropped: 0,
-        dropBlockedPartitionStart: null,
-        hasMore: false,
+        classification: { kind: 'none' },
+        finalization: { kind: 'none' },
+        retirement: { kind: 'none' },
+        backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 0 },
         ...stepOverrides,
         diagnostics: validationDiagnostics(diagnostics),
     };
@@ -199,17 +214,31 @@ describe('createValidationCompactionTask', () => {
         expect(task.runOnStart).toBe(true);
     });
 
-    it('runs exactly one bounded step when more work remains and logs every progress field', async () => {
+    it('runs exactly one bounded step and logs each completed action with exact summaries', async () => {
         const firstStep = progressedValidationStep({
-            classifiedPartitionStart: 512,
-            hoursFinalized: 2,
-            partitionsDropped: 1,
-            hasMore: true,
+            classification: {
+                kind: 'classified',
+                range: { start: 512, endExclusive: 1024 },
+                contributions: {
+                    rowCount: 3,
+                    distinctValidatorCount: 2,
+                    hourStart: new Date('2026-07-14T09:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-07-14T11:00:00.000Z'),
+                },
+            },
+            finalization: {
+                kind: 'finalized',
+                range: {
+                    hourStart: new Date('2026-07-14T08:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-07-14T10:00:00.000Z'),
+                },
+                hourCount: 2,
+                rollups: { rowCount: 4, distinctValidatorCount: 2 },
+            },
+            retirement: { kind: 'retired', range: { start: 0, endExclusive: 512 } },
+            backlog: { classifiablePartitionCount: 1, retirementCandidateCount: 2 },
         });
-        const recorded = validationRecorder([
-            Result.ok(firstStep),
-            Result.ok(progressedValidationStep({ classifiedPartitionStart: 1024 })),
-        ]);
+        const recorded = validationRecorder(Result.ok(firstStep));
         const logs = recordingLogger();
         const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
 
@@ -227,26 +256,75 @@ describe('createValidationCompactionTask', () => {
                 fields: {
                     module: 'compaction',
                     data: {
-                        classifiedPartitionStart: 512,
-                        hoursFinalized: 2,
-                        partitionsDropped: 1,
-                        dropBlockedPartitionStart: null,
-                        hasMore: true,
+                        range: { start: 512, endExclusive: 1024 },
+                        contributions: {
+                            rowCount: 3,
+                            distinctValidatorCount: 2,
+                            hourStart: new Date('2026-07-14T09:00:00.000Z'),
+                            hourEndExclusive: new Date('2026-07-14T11:00:00.000Z'),
+                        },
+                        backlog: { classifiablePartitionCount: 1, retirementCandidateCount: 2 },
                     },
                 },
-                message: 'validation compaction progressed',
+                message: 'validation partition classified',
+            },
+            {
+                level: 'info',
+                fields: {
+                    module: 'compaction',
+                    data: {
+                        range: {
+                            hourStart: new Date('2026-07-14T08:00:00.000Z'),
+                            hourEndExclusive: new Date('2026-07-14T10:00:00.000Z'),
+                        },
+                        hourCount: 2,
+                        rollups: { rowCount: 4, distinctValidatorCount: 2 },
+                        backlog: { classifiablePartitionCount: 1, retirementCandidateCount: 2 },
+                    },
+                },
+                message: 'validation hourly rollups finalized',
+            },
+            {
+                level: 'info',
+                fields: {
+                    module: 'compaction',
+                    data: {
+                        range: { start: 0, endExclusive: 512 },
+                        backlog: { classifiablePartitionCount: 1, retirementCandidateCount: 2 },
+                    },
+                },
+                message: 'validation raw partition dropped',
             },
         ]);
     });
 
-    it('logs the exact blocked partition without hiding classification progress', async () => {
+    it('logs pending contributions as a normal retirement deferral without hiding classification progress', async () => {
         const recorded = validationRecorder(
             Result.ok(
                 progressedValidationStep({
-                    classifiedPartitionStart: 1024,
-                    hoursFinalized: 1,
-                    dropBlockedPartitionStart: 512,
-                    hasMore: true,
+                    classification: {
+                        kind: 'classified',
+                        range: { start: 1024, endExclusive: 1536 },
+                        contributions: {
+                            rowCount: 1,
+                            distinctValidatorCount: 1,
+                            hourStart: new Date('2026-07-14T11:00:00.000Z'),
+                            hourEndExclusive: new Date('2026-07-14T12:00:00.000Z'),
+                        },
+                    },
+                    retirement: {
+                        kind: 'deferred',
+                        range: { start: 512, endExclusive: 1024 },
+                        reason: 'pending_contributions',
+                        pending: {
+                            rowCount: 2,
+                            distinctValidatorCount: 1,
+                            hourCount: 2,
+                            hourStart: new Date('2026-07-14T10:00:00.000Z'),
+                            hourEndExclusive: new Date('2026-07-14T12:00:00.000Z'),
+                        },
+                    },
+                    backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 1 },
                 }),
             ),
         );
@@ -261,19 +339,69 @@ describe('createValidationCompactionTask', () => {
                 fields: {
                     module: 'compaction',
                     data: {
-                        classifiedPartitionStart: 1024,
-                        hoursFinalized: 1,
-                        partitionsDropped: 0,
-                        dropBlockedPartitionStart: 512,
-                        hasMore: true,
+                        range: { start: 1024, endExclusive: 1536 },
+                        contributions: {
+                            rowCount: 1,
+                            distinctValidatorCount: 1,
+                            hourStart: new Date('2026-07-14T11:00:00.000Z'),
+                            hourEndExclusive: new Date('2026-07-14T12:00:00.000Z'),
+                        },
+                        backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 1 },
                     },
                 },
-                message: 'validation compaction progressed',
+                message: 'validation partition classified',
             },
             {
+                level: 'info',
+                fields: {
+                    module: 'compaction',
+                    data: {
+                        range: { start: 512, endExclusive: 1024 },
+                        reason: 'pending_contributions',
+                        pending: {
+                            rowCount: 2,
+                            distinctValidatorCount: 1,
+                            hourCount: 2,
+                            hourStart: new Date('2026-07-14T10:00:00.000Z'),
+                            hourEndExclusive: new Date('2026-07-14T12:00:00.000Z'),
+                        },
+                        backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 1 },
+                    },
+                },
+                message: 'validation raw partition retirement deferred',
+            },
+        ]);
+    });
+
+    it('warns when raw retirement is deferred by the DROP lock timeout', async () => {
+        const recorded = validationRecorder(
+            Result.ok({
+                kind: 'deferred',
+                retirement: {
+                    kind: 'deferred',
+                    range: { start: 0, endExclusive: 512 },
+                    reason: 'drop_lock_timeout',
+                },
+                backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 2 },
+            }),
+        );
+        const logs = recordingLogger();
+        const task = createValidationCompactionTask(validationTaskDeps(recorded.store));
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(logs.logs).toEqual([
+            {
                 level: 'warn',
-                fields: { module: 'compaction', data: { dropBlockedPartitionStart: 512 } },
-                message: 'validation compaction partition drop blocked by a reader lock',
+                fields: {
+                    module: 'compaction',
+                    data: {
+                        range: { start: 0, endExclusive: 512 },
+                        reason: 'drop_lock_timeout',
+                        backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 2 },
+                    },
+                },
+                message: 'validation raw partition retirement deferred',
             },
         ]);
     });
@@ -282,6 +410,7 @@ describe('createValidationCompactionTask', () => {
         const recorded = validationRecorder(
             Result.ok(
                 progressedValidationStep({
+                    classification: classifiedSummary(),
                     diagnostics: {
                         excludedMissingLedgerIndexCount: 2,
                         excludedMissingLedgerFirstIndex: ledgerIndex(100),
@@ -311,10 +440,87 @@ describe('createValidationCompactionTask', () => {
         ]);
     });
 
+    it('preserves committed action logs and exclusion facts when retirement later fails', async () => {
+        const retirementError = storeError('retirement failed');
+        const firstExcluded = ledgerIndex(100);
+        const facts: Fact[] = [];
+        const recorded = validationRecorder(
+            Result.ok({
+                kind: 'partial_failure',
+                classification: {
+                    kind: 'classified',
+                    range: { start: 0, endExclusive: 512 },
+                    contributions: {
+                        rowCount: 1,
+                        distinctValidatorCount: 1,
+                        hourStart: new Date('2026-07-14T11:00:00.000Z'),
+                        hourEndExclusive: new Date('2026-07-14T12:00:00.000Z'),
+                    },
+                },
+                finalization: { kind: 'none' },
+                backlog: { kind: 'unavailable' },
+                diagnostics: validationDiagnostics({
+                    excludedMissingLedgerIndexCount: 1,
+                    excludedMissingLedgerFirstIndex: firstExcluded,
+                    excludedMissingLedgerLastIndex: firstExcluded,
+                }),
+                retirementError,
+            }),
+        );
+        const logs = recordingLogger();
+        const task = createValidationCompactionTask({
+            ...validationTaskDeps(recorded.store),
+            writer: { enqueue: (fact: Fact) => facts.push(fact) },
+        });
+
+        await task.run(makeCtx(task.name, logs.logger));
+
+        expect(logs.logs).toContainEqual({
+            level: 'info',
+            fields: {
+                module: 'compaction',
+                data: {
+                    range: { start: 0, endExclusive: 512 },
+                    contributions: {
+                        rowCount: 1,
+                        distinctValidatorCount: 1,
+                        hourStart: new Date('2026-07-14T11:00:00.000Z'),
+                        hourEndExclusive: new Date('2026-07-14T12:00:00.000Z'),
+                    },
+                    backlog: { kind: 'unavailable' },
+                },
+            },
+            message: 'validation partition classified',
+        });
+        expect(logs.logs).toContainEqual({
+            level: 'error',
+            fields: {
+                module: 'compaction',
+                err: retirementError,
+                data: { step: 'validation-retirement', backlog: { kind: 'unavailable' } },
+            },
+            message: 'validation raw partition retirement failed after committed history work',
+        });
+        expect(facts).toEqual([
+            {
+                factType: FactType.collectorEvent,
+                payload: {
+                    observedAt: new Date('2026-07-14T12:00:00.000Z'),
+                    kind: 'validation_compaction_indexes_excluded',
+                    subject: 'validation',
+                    ledgerIndex: firstExcluded,
+                    reason: 'missing_ledger_branch',
+                    count: 1,
+                },
+            },
+        ]);
+    });
+
     it('emits a count-only cutover diagnostic and does not warn', async () => {
         const recorded = validationRecorder(
             Result.ok(
                 progressedValidationStep({
+                    classification: classifiedSummary(),
                     diagnostics: { cutoverSkippedLedgerIndexCount: 5 },
                 }),
             ),
@@ -355,6 +561,7 @@ describe('createValidationCompactionTask', () => {
         const recorded = validationRecorder(
             Result.ok(
                 progressedValidationStep({
+                    classification: classifiedSummary(),
                     diagnostics: {
                         anomalousBelowCursorLedgerIndexCount: 4,
                         anomalousBelowCursorFirstIndex: firstExcluded,

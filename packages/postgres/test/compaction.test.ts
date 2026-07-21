@@ -7,8 +7,11 @@ import pg from 'pg';
 import { runValidationCompaction, type ValidationCompactionStep } from '../src/repositories/compaction/validation.ts';
 import { buildValidationPartitionContributionQuery } from '../src/repositories/compaction/validation-hourly-rollups.ts';
 import {
+    countClassifiableValidationPartitions,
+    countValidationRetirementCandidates,
+    retireValidationPartition,
     selectOldestClassifiableValidationPartition,
-    selectOldestDroppableValidationPartition,
+    selectOldestValidationRetirementCandidate,
     type ValidationPartition,
 } from '../src/repositories/compaction/validation-partitions.ts';
 import { insertValidations } from '../src/repositories/validators.ts';
@@ -252,8 +255,10 @@ describeDb('bounded validation compaction', () => {
         expect(selectOldestClassifiableValidationPartition(partitions, 1024, 512)).toBeNull();
 
         const retirementBacklog = [...partitions, { name: 'validation_p2560', start: 2560, end: 3072 }];
-        expect(selectOldestDroppableValidationPartition(retirementBacklog, 1024, 0)).toBeNull();
-        expect(selectOldestDroppableValidationPartition(retirementBacklog, 1024, 512)?.start).toBe(0);
+        expect(selectOldestValidationRetirementCandidate(retirementBacklog, 1024, 0)).toBeNull();
+        expect(selectOldestValidationRetirementCandidate(retirementBacklog, 1024, 512)?.start).toBe(0);
+        expect(countClassifiableValidationPartitions(retirementBacklog, 1024, 0)).toBe(2);
+        expect(countValidationRetirementCandidates(retirementBacklog, 1024, 512)).toBe(1);
     });
 
     it('classifies one partition per step, preserves partition/hour geometry, and mixes publisher snapshots', async () => {
@@ -286,10 +291,19 @@ describeDb('bounded validation compaction', () => {
 
         const first = progressed(await runValidationCompaction(db, compactionOpts([PUBLISHER_A])));
         expect(first).toMatchObject({
-            classifiedPartitionStart: 0,
-            hoursFinalized: 0,
-            partitionsDropped: 0,
-            hasMore: false,
+            classification: {
+                kind: 'classified',
+                range: { start: 0, endExclusive: 512 },
+                contributions: {
+                    rowCount: 2,
+                    distinctValidatorCount: 1,
+                    hourStart: new Date('2026-03-01T01:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-03-01T03:00:00.000Z'),
+                },
+            },
+            finalization: { kind: 'none' },
+            retirement: { kind: 'none' },
+            backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 0 },
         });
         expect(
             await db.select().from(validationPartitionRollupHourly).orderBy(validationPartitionRollupHourly.hourStart),
@@ -312,11 +326,29 @@ describeDb('bounded validation compaction', () => {
         await ensureValidationPartition(db, 2560);
         const second = progressed(await runValidationCompaction(db, compactionOpts([PUBLISHER_B])));
         expect(second).toMatchObject({
-            classifiedPartitionStart: 512,
-            hoursFinalized: 2,
-            partitionsDropped: 1,
+            classification: {
+                kind: 'classified',
+                range: { start: 512, endExclusive: 1024 },
+                contributions: {
+                    rowCount: 1,
+                    distinctValidatorCount: 1,
+                    hourStart: new Date('2026-03-01T01:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-03-01T02:00:00.000Z'),
+                },
+            },
+            finalization: {
+                kind: 'finalized',
+                range: {
+                    hourStart: new Date('2026-03-01T01:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-03-01T03:00:00.000Z'),
+                },
+                hourCount: 2,
+                rollups: { rowCount: 3, distinctValidatorCount: 2 },
+            },
+            retirement: { kind: 'retired', range: { start: 0, endExclusive: 512 } },
+            backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 0 },
         });
-        expect(second.classifiedPartitionStart).not.toBe(first.classifiedPartitionStart);
+        expect(second.classification).not.toEqual(first.classification);
         expect(await db.select().from(validationPartitionRollupHourly)).toHaveLength(0);
 
         const rows = await db
@@ -348,6 +380,39 @@ describeDb('bounded validation compaction', () => {
                 nextRollupHourStart: new Date('2026-03-01T03:00:00.000Z'),
             }),
         ]);
+    });
+
+    it('reports zero contributions with null hour bounds and exact empty finalization output', async () => {
+        const db = h.db;
+        await seedDefaultUnl(db, []);
+        await ensurePartitionStarts(db, [0, 512, 1024, 1536, 2048]);
+        await seedLedger(db, 100, '2026-03-01T01:10:00.000Z');
+        await seedLedger(db, 512, '2026-03-01T03:00:00.000Z');
+
+        expect(progressed(await runValidationCompaction(db, compactionOpts()))).toMatchObject({
+            classification: {
+                kind: 'classified',
+                range: { start: 0, endExclusive: 512 },
+                contributions: {
+                    rowCount: 0,
+                    distinctValidatorCount: 0,
+                    hourStart: null,
+                    hourEndExclusive: null,
+                },
+            },
+            finalization: {
+                kind: 'finalized',
+                range: {
+                    hourStart: new Date('2026-03-01T01:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-03-01T03:00:00.000Z'),
+                },
+                hourCount: 2,
+                rollups: { rowCount: 0, distinctValidatorCount: 0 },
+            },
+            retirement: { kind: 'none' },
+            backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 0 },
+        });
+        expect(await db.select().from(validationRollupHourly)).toHaveLength(0);
     });
 
     it('uses exact partition bounds in the production contribution plan and prunes unrelated children', async () => {
@@ -409,7 +474,10 @@ describeDb('bounded validation compaction', () => {
         expect(await db.select().from(validationPartitionRollupHourly)).toHaveLength(0);
         expect(await db.select().from(validationRetentionState)).toHaveLength(0);
         const retried = progressed(await runValidationCompaction(db, compactionOpts()));
-        expect(retried.classifiedPartitionStart).toBe(0);
+        expect(retried.classification).toMatchObject({
+            kind: 'classified',
+            range: { start: 0, endExclusive: 512 },
+        });
         expect(await db.select().from(validationPartitionRollupHourly)).toEqual([
             expect.objectContaining({ partitionStart: 0, opportunityCount: 1, signedInWindow: 1 }),
         ]);
@@ -463,7 +531,18 @@ describeDb('bounded validation compaction', () => {
         expect(await db.select().from(validationRetentionState)).toHaveLength(0);
 
         const retry = progressed(await runValidationCompaction(db, compactionOpts()));
-        expect(retry).toMatchObject({ classifiedPartitionStart: 0, hoursFinalized: 2 });
+        expect(retry).toMatchObject({
+            classification: { kind: 'classified', range: { start: 0, endExclusive: 512 } },
+            finalization: {
+                kind: 'finalized',
+                range: {
+                    hourStart: new Date('2026-03-01T23:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-03-02T01:00:00.000Z'),
+                },
+                hourCount: 2,
+                rollups: { rowCount: 1, distinctValidatorCount: 1 },
+            },
+        });
         expect(await db.select().from(validationPartitionRollupHourly)).toHaveLength(0);
         expect(await db.select().from(validationRollupHourly)).toEqual([
             expect.objectContaining({
@@ -505,7 +584,10 @@ describeDb('bounded validation compaction', () => {
             ledgerIndex: 100,
             arrivalTime: '2026-03-01T01:10:00.300Z',
         });
-        expect(progressed(await runValidationCompaction(db, compactionOpts())).classifiedPartitionStart).toBe(0);
+        expect(progressed(await runValidationCompaction(db, compactionOpts())).classification).toMatchObject({
+            kind: 'classified',
+            range: { start: 0, endExclusive: 512 },
+        });
 
         await seedLedger(db, 100, '2026-03-01T01:10:01.000Z', 'fork100');
         await ensureValidationPartition(db, 2560);
@@ -518,10 +600,22 @@ describeDb('bounded validation compaction', () => {
         try {
             const blocked = progressed(await runValidationCompaction(db, compactionOpts()));
             expect(blocked).toMatchObject({
-                classifiedPartitionStart: 512,
-                partitionsDropped: 0,
-                dropBlockedPartitionStart: 0,
-                hasMore: true,
+                classification: { kind: 'classified', range: { start: 512, endExclusive: 1024 } },
+                finalization: {
+                    kind: 'finalized',
+                    range: {
+                        hourStart: new Date('2026-03-01T01:00:00.000Z'),
+                        hourEndExclusive: new Date('2026-03-01T03:00:00.000Z'),
+                    },
+                    hourCount: 2,
+                    rollups: { rowCount: 1, distinctValidatorCount: 1 },
+                },
+                retirement: {
+                    kind: 'deferred',
+                    range: { start: 0, endExclusive: 512 },
+                    reason: 'drop_lock_timeout',
+                },
+                backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 1 },
             });
             expect(await db.select().from(validationRetentionState)).toEqual([
                 expect.objectContaining({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 1024 }),
@@ -536,9 +630,10 @@ describeDb('bounded validation compaction', () => {
 
         const retired = progressed(await runValidationCompaction(db, compactionOpts()));
         expect(retired).toMatchObject({
-            classifiedPartitionStart: null,
-            partitionsDropped: 1,
-            dropBlockedPartitionStart: null,
+            classification: { kind: 'none' },
+            finalization: { kind: 'none' },
+            retirement: { kind: 'retired', range: { start: 0, endExclusive: 512 } },
+            backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 0 },
         });
         expect(await partitionStarts(db)).not.toContain(0);
         expect(await db.select().from(ledgerForkValidation)).toEqual([
@@ -548,6 +643,313 @@ describeDb('bounded validation compaction', () => {
             expect.objectContaining({ rawFloorLedgerIndex: 512, classifiedFloorLedgerIndex: 1024 }),
         ]);
     }, 30_000);
+
+    it('returns committed history summaries when the later retirement transaction fails unexpectedly', async () => {
+        const db = h.db;
+        await seedValidator(db, 'VAL_A');
+        await seedDefaultUnl(db, ['VAL_A']);
+        await ensurePartitionStarts(db, [0, 512, 1024, 1536, 2048]);
+        await seedLedger(db, 100, '2026-03-01T01:10:00.000Z');
+        await seedLedger(db, 512, '2026-03-01T01:40:00.000Z');
+        await seedLedger(db, 1024, '2026-03-01T03:00:00.000Z');
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 100,
+            arrivalTime: '2026-03-01T01:10:00.300Z',
+        });
+        const confirmedPartitions = new Set(['validation_p0']);
+        const opts = { ...compactionOpts(), confirmedPartitions };
+        expect(progressed(await runValidationCompaction(db, opts)).classification).toMatchObject({
+            kind: 'classified',
+            range: { start: 0, endExclusive: 512 },
+        });
+        await ensureValidationPartition(db, 2560);
+        await db.execute(sql`
+            create function fail_validation_raw_floor_advance() returns trigger language plpgsql as $$
+            begin
+                if new.raw_floor_ledger_index > old.raw_floor_ledger_index then
+                    raise exception 'injected raw floor failure';
+                end if;
+                return new;
+            end $$;
+            create trigger fail_validation_raw_floor_advance
+            before update of raw_floor_ledger_index on validation_retention_state
+            for each row execute function fail_validation_raw_floor_advance()
+        `);
+
+        let step: ValidationCompactionStep | undefined;
+        try {
+            step = await runValidationCompaction(db, opts);
+        } finally {
+            await db.execute(sql`
+                drop trigger fail_validation_raw_floor_advance on validation_retention_state;
+                drop function fail_validation_raw_floor_advance()
+            `);
+        }
+
+        expect(step).toMatchObject({
+            kind: 'partial_failure',
+            classification: {
+                kind: 'classified',
+                range: { start: 512, endExclusive: 1024 },
+                contributions: { rowCount: 1, distinctValidatorCount: 1 },
+            },
+            finalization: {
+                kind: 'finalized',
+                range: {
+                    hourStart: new Date('2026-03-01T01:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-03-01T03:00:00.000Z'),
+                },
+                hourCount: 2,
+                rollups: { rowCount: 1, distinctValidatorCount: 1 },
+            },
+            backlog: { kind: 'unavailable' },
+            retirementError: expect.objectContaining({
+                cause: expect.objectContaining({ message: 'injected raw floor failure' }),
+            }),
+        });
+        expect(await db.select().from(validationPartitionRollupHourly)).toHaveLength(0);
+        expect(await db.select().from(validationRollupHourly)).toEqual([
+            expect.objectContaining({ validatorMasterKey: 'VAL_A', opportunityCount: 2, signedInWindow: 1 }),
+        ]);
+        expect(await partitionStarts(db)).toContain(0);
+        expect(await db.select().from(validationRetentionState)).toEqual([
+            expect.objectContaining({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 1024 }),
+        ]);
+        expect(confirmedPartitions).toContain('validation_p0');
+
+        expect(progressed(await runValidationCompaction(db, opts))).toMatchObject({
+            classification: { kind: 'none' },
+            finalization: { kind: 'none' },
+            retirement: { kind: 'retired', range: { start: 0, endExclusive: 512 } },
+            backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 0 },
+        });
+    });
+
+    it('throws normally when retirement fails without committed history work', async () => {
+        const db = h.db;
+        await seedDefaultUnl(db, []);
+        await ensurePartitionStarts(db, [0, 512, 1024, 1536, 2048, 2560]);
+        await db.delete(validationRetentionState);
+        await db.insert(validationRetentionState).values({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 1024 });
+        await db.execute(sql`
+            create function fail_validation_raw_floor_without_history() returns trigger language plpgsql as $$
+            begin
+                if new.raw_floor_ledger_index > old.raw_floor_ledger_index then
+                    raise exception 'injected retirement-only failure';
+                end if;
+                return new;
+            end $$;
+            create trigger fail_validation_raw_floor_without_history
+            before update of raw_floor_ledger_index on validation_retention_state
+            for each row execute function fail_validation_raw_floor_without_history()
+        `);
+
+        let failure: unknown;
+        try {
+            await runValidationCompaction(db, compactionOpts());
+        } catch (error: unknown) {
+            failure = error;
+        } finally {
+            await db.execute(sql`
+                drop trigger fail_validation_raw_floor_without_history on validation_retention_state;
+                drop function fail_validation_raw_floor_without_history()
+            `);
+        }
+
+        expect(failure).toMatchObject({
+            cause: expect.objectContaining({ message: 'injected retirement-only failure' }),
+        });
+        expect(await partitionStarts(db)).toContain(0);
+        expect(await db.select().from(validationRetentionState)).toEqual([
+            expect.objectContaining({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 1024 }),
+        ]);
+    });
+
+    it('enforces pending-contribution safety at the physical retirement seam', async () => {
+        const db = h.db;
+        await seedValidator(db, 'VAL_A');
+        await ensureValidationPartition(db, 0);
+        await db.delete(validationRetentionState);
+        await db.insert(validationRetentionState).values({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 512 });
+        await db.insert(validationPartitionRollupHourly).values({
+            ...zeroRollup('VAL_A', new Date('2026-03-01T01:00:00.000Z')),
+            partitionStart: 0,
+        });
+
+        const retirement = await db.transaction(async (tx) => {
+            await acquireValidationRetentionExclusiveLock(tx);
+            return retireValidationPartition(tx, { name: 'validation_p0', start: 0, end: 512 });
+        });
+
+        expect(retirement).toEqual({
+            kind: 'deferred',
+            reason: 'pending_contributions',
+            pending: {
+                rowCount: 1,
+                distinctValidatorCount: 1,
+                hourCount: 1,
+                hourStart: new Date('2026-03-01T01:00:00.000Z'),
+                hourEndExclusive: new Date('2026-03-01T02:00:00.000Z'),
+            },
+        });
+        expect(await partitionStarts(db)).toContain(0);
+        expect(await db.select().from(validationRetentionState)).toEqual([
+            expect.objectContaining({ rawFloorLedgerIndex: 0 }),
+        ]);
+    });
+
+    it('does not let newer-partition contributions block an older safe retirement candidate', async () => {
+        const db = h.db;
+        await seedValidator(db, 'VAL_A');
+        await seedDefaultUnl(db, ['VAL_A']);
+        await ensurePartitionStarts(db, [0, 512, 1024, 1536, 2048]);
+        await seedLedger(db, 512, '2026-03-01T01:40:00.000Z');
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 512,
+            arrivalTime: '2026-03-01T01:40:00.300Z',
+        });
+
+        expect(progressed(await runValidationCompaction(db, compactionOpts()))).toMatchObject({
+            classification: {
+                kind: 'classified',
+                range: { start: 0, endExclusive: 512 },
+                contributions: { rowCount: 0 },
+            },
+            finalization: { kind: 'none' },
+            retirement: { kind: 'none' },
+        });
+
+        await ensureValidationPartition(db, 2560);
+        expect(progressed(await runValidationCompaction(db, compactionOpts()))).toMatchObject({
+            classification: {
+                kind: 'classified',
+                range: { start: 512, endExclusive: 1024 },
+                contributions: { rowCount: 1 },
+            },
+            finalization: { kind: 'none' },
+            retirement: { kind: 'retired', range: { start: 0, endExclusive: 512 } },
+            backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 0 },
+        });
+        expect(await partitionStarts(db)).not.toContain(0);
+        expect(await db.select().from(validationPartitionRollupHourly)).toEqual([
+            expect.objectContaining({ partitionStart: 512, validatorMasterKey: 'VAL_A' }),
+        ]);
+    });
+
+    it('defers retirement while exact-partition contributions remain, then finalizes and drops safely', async () => {
+        const db = h.db;
+        await seedValidator(db, 'VAL_A');
+        await seedDefaultUnl(db, ['VAL_A']);
+        await ensurePartitionStarts(db, [0, 512, 1024, 1536, 2048]);
+        await seedLedger(db, 100, '2026-03-01T01:10:00.000Z');
+        await seedLedger(db, 512, '2026-03-01T01:40:00.000Z');
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 100,
+            arrivalTime: '2026-03-01T01:10:00.300Z',
+        });
+        const confirmedPartitions = new Set(['validation_p0']);
+        const opts = { ...compactionOpts(), confirmedPartitions };
+
+        expect(progressed(await runValidationCompaction(db, opts))).toMatchObject({
+            classification: {
+                kind: 'classified',
+                range: { start: 0, endExclusive: 512 },
+                contributions: {
+                    rowCount: 1,
+                    distinctValidatorCount: 1,
+                    hourStart: new Date('2026-03-01T01:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-03-01T02:00:00.000Z'),
+                },
+            },
+            finalization: { kind: 'none' },
+            retirement: { kind: 'none' },
+        });
+
+        await ensureValidationPartition(db, 2560);
+        const deferred = progressed(await runValidationCompaction(db, opts));
+        expect(deferred).toMatchObject({
+            classification: { kind: 'classified', range: { start: 512, endExclusive: 1024 } },
+            finalization: { kind: 'none' },
+            retirement: {
+                kind: 'deferred',
+                range: { start: 0, endExclusive: 512 },
+                reason: 'pending_contributions',
+                pending: {
+                    rowCount: 1,
+                    distinctValidatorCount: 1,
+                    hourCount: 1,
+                    hourStart: new Date('2026-03-01T01:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-03-01T02:00:00.000Z'),
+                },
+            },
+            backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 1 },
+        });
+        const pendingRows = await db.select().from(validationPartitionRollupHourly);
+        const pendingState = await db.select().from(validationRetentionState);
+        const pendingPartitionStarts = await partitionStarts(db);
+        expect(pendingRows).toHaveLength(2);
+        expect(pendingPartitionStarts).toContain(0);
+        expect(pendingState).toEqual([
+            expect.objectContaining({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 1024 }),
+        ]);
+        expect(confirmedPartitions).toContain('validation_p0');
+
+        const retryPool = new pg.Pool({ connectionString: h.connectionString });
+        const retryClient = await retryPool.connect();
+        const retryDb = drizzle(retryClient, { schema });
+        try {
+            expect(await runValidationCompaction(retryDb, opts)).toMatchObject({
+                kind: 'deferred',
+                retirement: {
+                    kind: 'deferred',
+                    range: { start: 0, endExclusive: 512 },
+                    reason: 'pending_contributions',
+                    pending: {
+                        rowCount: 1,
+                        distinctValidatorCount: 1,
+                        hourCount: 1,
+                        hourStart: new Date('2026-03-01T01:00:00.000Z'),
+                        hourEndExclusive: new Date('2026-03-01T02:00:00.000Z'),
+                    },
+                },
+                backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 1 },
+            });
+        } finally {
+            retryClient.release();
+            await retryPool.end();
+        }
+        expect(await db.select().from(validationPartitionRollupHourly)).toEqual(pendingRows);
+        expect(await db.select().from(validationRetentionState)).toEqual(pendingState);
+        expect(await partitionStarts(db)).toEqual(pendingPartitionStarts);
+        expect(confirmedPartitions).toContain('validation_p0');
+
+        await seedLedger(db, 1024, '2026-03-01T02:00:00.000Z');
+        const retired = progressed(await runValidationCompaction(db, opts));
+        expect(retired).toMatchObject({
+            classification: { kind: 'none' },
+            finalization: {
+                kind: 'finalized',
+                range: {
+                    hourStart: new Date('2026-03-01T01:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-03-01T02:00:00.000Z'),
+                },
+                hourCount: 1,
+                rollups: { rowCount: 1, distinctValidatorCount: 1 },
+            },
+            retirement: { kind: 'retired', range: { start: 0, endExclusive: 512 } },
+            backlog: { classifiablePartitionCount: 0, retirementCandidateCount: 0 },
+        });
+        expect(await db.select().from(validationPartitionRollupHourly)).toHaveLength(0);
+        expect(await partitionStarts(db)).not.toContain(0);
+        expect(await db.select().from(validationRetentionState)).toEqual([
+            expect.objectContaining({ rawFloorLedgerIndex: 512, classifiedFloorLedgerIndex: 1024 }),
+        ]);
+        expect(confirmedPartitions).not.toContain('validation_p0');
+        expect(await runValidationCompaction(db, opts)).toEqual({ kind: 'caught_up' });
+    });
 
     it('initializes cutover once, preserves older output, separates below-cursor evidence, and rebuilds midnight', async () => {
         const db = h.db;
@@ -570,8 +972,15 @@ describeDb('bounded validation compaction', () => {
 
         const cutover = progressed(await runValidationCompaction(db, compactionOpts()));
         expect(cutover).toMatchObject({
-            classifiedPartitionStart: 512,
-            hoursFinalized: 2,
+            classification: { kind: 'classified', range: { start: 512, endExclusive: 1024 } },
+            finalization: {
+                kind: 'finalized',
+                range: {
+                    hourStart: new Date('2026-03-01T23:00:00.000Z'),
+                    hourEndExclusive: new Date('2026-03-02T01:00:00.000Z'),
+                },
+                hourCount: 2,
+            },
             diagnostics: {
                 cutoverSkippedLedgerIndexCount: 1,
                 anomalousBelowCursorLedgerIndexCount: 0,
@@ -665,7 +1074,10 @@ describeDb('bounded validation compaction', () => {
         await seedLedger(db, 512, '2026-03-01T03:00:00.000Z');
 
         const step = progressed(await runValidationCompaction(db, compactionOpts()));
-        expect(step).toMatchObject({ classifiedPartitionStart: 0, hoursFinalized: 2 });
+        expect(step).toMatchObject({
+            classification: { kind: 'classified', range: { start: 0, endExclusive: 512 } },
+            finalization: { kind: 'finalized', hourCount: 2 },
+        });
         expect(await db.select().from(validationRollupHourly)).toEqual([
             {
                 ...zeroRollup('VAL_A', new Date('2026-03-01T01:00:00.000Z')),
@@ -791,8 +1203,8 @@ describeDb('bounded validation compaction', () => {
 
         const step = progressed(await runValidationCompaction(db, compactionOpts()));
         expect(step).toMatchObject({
-            classifiedPartitionStart: 0,
-            hoursFinalized: 2,
+            classification: { kind: 'classified', range: { start: 0, endExclusive: 512 } },
+            finalization: { kind: 'finalized', hourCount: 2 },
             diagnostics: {
                 excludedMissingLedgerIndexCount: 1,
                 excludedMissingLedgerFirstIndex: 101,
@@ -830,7 +1242,16 @@ describeDb('bounded validation compaction', () => {
 
         const step = progressed(await runValidationCompaction(db, compactionOpts()));
         expect(step).toMatchObject({
-            classifiedPartitionStart: 0,
+            classification: {
+                kind: 'classified',
+                range: { start: 0, endExclusive: 512 },
+                contributions: {
+                    rowCount: 0,
+                    distinctValidatorCount: 0,
+                    hourStart: null,
+                    hourEndExclusive: null,
+                },
+            },
             diagnostics: {
                 excludedMissingLedgerIndexCount: 1,
                 excludedMissingLedgerFirstIndex: 100,
@@ -868,7 +1289,10 @@ describeDb('bounded validation compaction', () => {
         await beforeClient.query('commit');
         beforeClient.release();
         await beforePool.end();
-        expect(progressed(await compaction).classifiedPartitionStart).toBe(0);
+        expect(progressed(await compaction).classification).toMatchObject({
+            kind: 'classified',
+            range: { start: 0, endExclusive: 512 },
+        });
         expect(await db.select().from(validationRollupHourly)).toEqual([
             expect.objectContaining({
                 validatorMasterKey: 'VAL_A',
@@ -945,7 +1369,10 @@ describeDb('bounded validation compaction', () => {
                 }
                 expect(currentStart - previousStart).toBe(512);
             }
-            if (step.kind === 'progressed') expect(step.partitionsDropped).toBeLessThanOrEqual(1);
+            if (step.kind === 'progressed') {
+                expect(step.backlog.classifiablePartitionCount).toBeGreaterThanOrEqual(0);
+                expect(step.backlog.retirementCandidateCount).toBeGreaterThanOrEqual(0);
+            }
 
             records.push({
                 step,
@@ -960,8 +1387,8 @@ describeDb('bounded validation compaction', () => {
             await recordStep(db, step);
         }
         const committedBeforeRestart = records.flatMap((record) =>
-            record.step.kind === 'progressed' && record.step.classifiedPartitionStart !== null
-                ? [record.step.classifiedPartitionStart]
+            record.step.kind === 'progressed' && record.step.classification.kind === 'classified'
+                ? [record.step.classification.range.start]
                 : [],
         );
 
@@ -973,8 +1400,8 @@ describeDb('bounded validation compaction', () => {
             for (let attempt = 0; attempt < 100; attempt += 1) {
                 const step = await runValidationCompaction(restartDb, compactionOpts());
                 await recordStep(restartDb, step);
-                if (step.kind === 'progressed' && step.classifiedPartitionStart !== null) {
-                    resumedClassifications.push(step.classifiedPartitionStart);
+                if (step.kind === 'progressed' && step.classification.kind === 'classified') {
+                    resumedClassifications.push(step.classification.range.start);
                 }
                 if (step.kind === 'caught_up') break;
                 if (step.kind === 'unl_coverage_required') {
@@ -987,8 +1414,8 @@ describeDb('bounded validation compaction', () => {
         }
 
         const classifiedStarts = records.flatMap((record) =>
-            record.step.kind === 'progressed' && record.step.classifiedPartitionStart !== null
-                ? [record.step.classifiedPartitionStart]
+            record.step.kind === 'progressed' && record.step.classification.kind === 'classified'
+                ? [record.step.classification.range.start]
                 : [],
         );
         expect(classifiedStarts).toEqual(starts.slice(0, 62));
@@ -998,8 +1425,8 @@ describeDb('bounded validation compaction', () => {
             records.some(
                 (record) =>
                     record.step.kind === 'progressed' &&
-                    record.step.classifiedPartitionStart !== null &&
-                    record.step.partitionsDropped === 1,
+                    record.step.classification.kind === 'classified' &&
+                    record.step.retirement.kind === 'retired',
             ),
         ).toBe(true);
         expect(records.some((record) => record.rawFloorLedgerIndex < record.classifiedFloorLedgerIndex)).toBe(true);

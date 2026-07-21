@@ -2,7 +2,7 @@ import { and, count, eq, exists, gt, gte, lt, sql } from 'drizzle-orm';
 import type { Db } from '../../db.ts';
 import { ledgerBranch, ledgerForkValidation, validation } from '../../schema/index.ts';
 import { VALIDATION_PARTITION_LEDGERS } from '../../validation-partitioning.ts';
-import { loadPartitionLayout } from '../partitions.ts';
+import { HOUR_BUCKET_SECONDS, loadPartitionLayout } from '../partitions.ts';
 import { advanceValidationRawFloor } from '../validation-retention.ts';
 
 // Row and operation types
@@ -13,14 +13,41 @@ export interface ValidationPartition {
     readonly end: number;
 }
 
+export interface ValidationPendingContributionSummary {
+    readonly rowCount: number;
+    readonly distinctValidatorCount: number;
+    readonly hourCount: number;
+    readonly hourStart: Date;
+    readonly hourEndExclusive: Date;
+}
+
+export type ValidationPartitionRetirementResult =
+    | {
+          readonly kind: 'deferred';
+          readonly reason: 'pending_contributions';
+          readonly pending: ValidationPendingContributionSummary;
+      }
+    | { readonly kind: 'retired' };
+
 // Write workflows and state transitions
 //
-/** Archive fork evidence, drop one selected partition, and advance the physical floor atomically. */
-export async function retireValidationPartition(db: Db, partition: ValidationPartition): Promise<void> {
+/** Guard pending contributions, then archive, drop, and advance the physical floor atomically. */
+export async function retireValidationPartition(
+    db: Db,
+    partition: ValidationPartition,
+): Promise<ValidationPartitionRetirementResult> {
+    const pending = await loadValidationPendingContributions(db, partition.start);
+    if (pending !== null) {
+        return { kind: 'deferred', reason: 'pending_contributions', pending };
+    }
+
+    // Holding SHARE through archive and DROP prevents a fork from appearing between those operations.
+    await db.execute(sql`lock table public.ledger_branch in share mode`);
     await archiveForkValidations(db, partition.start, partition.end);
     await db.execute(sql`set local lock_timeout = '2s'`);
     await db.execute(sql`drop table ${sql.identifier('public')}.${sql.identifier(partition.name)}`);
     await advanceValidationRawFloor(db, partition.end);
+    return { kind: 'retired' };
 }
 
 // Public reads
@@ -43,29 +70,123 @@ export function selectOldestClassifiableValidationPartition(
     hotWindowLedgers: number,
     classifiedFloorLedgerIndex: number,
 ): ValidationPartition | null {
-    const complete = partitions.slice(0, -1);
-    const keepCompleteCount = partitionCount(hotWindowLedgers) + 1;
-    const classifiableCount = Math.max(0, complete.length - keepCompleteCount);
-    return complete.slice(0, classifiableCount).find((partition) => partition.end > classifiedFloorLedgerIndex) ?? null;
+    return classifiableValidationPartitions(partitions, hotWindowLedgers, classifiedFloorLedgerIndex)[0] ?? null;
 }
 
-/** Select only the oldest attached partition when it is both expired and already classified. */
-export function selectOldestDroppableValidationPartition(
+/** Select the oldest expired, classified partition for the transactional retirement checks. */
+export function selectOldestValidationRetirementCandidate(
     partitions: readonly ValidationPartition[],
     hotWindowLedgers: number,
     classifiedFloorLedgerIndex: number,
 ): ValidationPartition | null {
-    const oldest = partitions[0];
-    if (oldest === undefined || partitions.length < 2) return null;
+    return validationRetirementCandidates(partitions, hotWindowLedgers, classifiedFloorLedgerIndex)[0] ?? null;
+}
 
-    const completeCount = partitions.length - 1;
-    const keepCompleteCount = 2 * partitionCount(hotWindowLedgers);
-    if (completeCount <= keepCompleteCount || oldest.end > classifiedFloorLedgerIndex) return null;
-    return oldest;
+/** Count the exact expired, classified partition backlog from an already loaded catalog snapshot. */
+export function countValidationRetirementCandidates(
+    partitions: readonly ValidationPartition[],
+    hotWindowLedgers: number,
+    classifiedFloorLedgerIndex: number,
+): number {
+    return validationRetirementCandidates(partitions, hotWindowLedgers, classifiedFloorLedgerIndex).length;
+}
+
+/** Count the exact classifiable partition backlog from an already loaded catalog snapshot. */
+export function countClassifiableValidationPartitions(
+    partitions: readonly ValidationPartition[],
+    hotWindowLedgers: number,
+    classifiedFloorLedgerIndex: number,
+): number {
+    return classifiableValidationPartitions(partitions, hotWindowLedgers, classifiedFloorLedgerIndex).length;
 }
 
 // Private DB helpers
 //
+async function loadValidationPendingContributions(
+    db: Db,
+    partitionStart: number,
+): Promise<ValidationPendingContributionSummary | null> {
+    const result = await db.execute(sql`
+        select
+            count(*)::float8 as row_count,
+            count(distinct validator_master_key)::float8 as distinct_validator_count,
+            count(distinct hour_start)::float8 as hour_count,
+            min(hour_start) as hour_start,
+            max(hour_start) + make_interval(secs => ${HOUR_BUCKET_SECONDS}) as hour_end_exclusive
+        from public.validation_partition_rollup_hourly
+        where partition_start = ${partitionStart}
+    `);
+    const row = result.rows[0];
+    const rowCount = pendingCount(row, 'row_count');
+    if (rowCount === 0) return null;
+
+    const pending = {
+        rowCount,
+        distinctValidatorCount: pendingCount(row, 'distinct_validator_count'),
+        hourCount: pendingCount(row, 'hour_count'),
+        hourStart: pendingTimestamp(row, 'hour_start'),
+        hourEndExclusive: pendingTimestamp(row, 'hour_end_exclusive'),
+    };
+    if (
+        pending.distinctValidatorCount === 0 ||
+        pending.distinctValidatorCount > pending.rowCount ||
+        pending.hourCount === 0 ||
+        pending.hourCount > pending.rowCount
+    ) {
+        throw new Error('validation pending contribution query returned an inconsistent summary');
+    }
+    return pending;
+}
+
+function pendingCount(row: unknown, field: string): number {
+    const value = pendingValue(row, field);
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        throw new Error('validation pending contribution query returned an invalid count');
+    }
+    return value;
+}
+
+function pendingTimestamp(row: unknown, field: string): Date {
+    const value = pendingValue(row, field);
+    if (value instanceof Date && Number.isFinite(value.getTime())) return value;
+    if (typeof value === 'string') {
+        const parsed = new Date(value);
+        if (Number.isFinite(parsed.getTime())) return parsed;
+    }
+    throw new Error('validation pending contribution query returned an invalid hour range');
+}
+
+function pendingValue(row: unknown, field: string): unknown {
+    if (typeof row !== 'object' || row === null || !(field in row)) {
+        throw new Error('validation pending contribution query returned an invalid row');
+    }
+    return (row as Record<string, unknown>)[field];
+}
+
+function classifiableValidationPartitions(
+    partitions: readonly ValidationPartition[],
+    hotWindowLedgers: number,
+    classifiedFloorLedgerIndex: number,
+): readonly ValidationPartition[] {
+    const complete = partitions.slice(0, -1);
+    const keepCompleteCount = partitionCount(hotWindowLedgers) + 1;
+    const classifiableCount = Math.max(0, complete.length - keepCompleteCount);
+    return complete.slice(0, classifiableCount).filter((partition) => partition.end > classifiedFloorLedgerIndex);
+}
+
+function validationRetirementCandidates(
+    partitions: readonly ValidationPartition[],
+    hotWindowLedgers: number,
+    classifiedFloorLedgerIndex: number,
+): readonly ValidationPartition[] {
+    if (partitions.length < 2) return [];
+    const complete = partitions.slice(0, -1);
+    const completeCount = partitions.length - 1;
+    const keepCompleteCount = 2 * partitionCount(hotWindowLedgers);
+    const candidateCount = Math.max(0, completeCount - keepCompleteCount);
+    return complete.slice(0, candidateCount).filter((partition) => partition.end <= classifiedFloorLedgerIndex);
+}
+
 /** Preserve every validation whose ledger index is forked in the branch-stable retirement snapshot. */
 async function archiveForkValidations(db: Db, fromLedgerIndex: number, toLedgerIndex: number): Promise<void> {
     const forkedIndex = db

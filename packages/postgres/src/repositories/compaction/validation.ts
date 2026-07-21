@@ -14,15 +14,19 @@ import { loadValidationMissingLedgerExclusions } from './validation-exclusions.t
 import {
     classifyValidationPartition,
     finalizeValidationHours,
+    type ValidationContributionSummary,
     type ValidationPartitionClassificationDiagnostics,
 } from './validation-hourly-rollups.ts';
 import { isLockTimeoutError } from './lock-timeout.ts';
 import {
+    countClassifiableValidationPartitions,
+    countValidationRetirementCandidates,
     loadValidationPartitions,
     retireValidationPartition,
     selectOldestClassifiableValidationPartition,
-    selectOldestDroppableValidationPartition,
+    selectOldestValidationRetirementCandidate,
     type ValidationPartition,
+    type ValidationPendingContributionSummary,
 } from './validation-partitions.ts';
 import {
     ceilToHourUtc,
@@ -49,30 +53,97 @@ export interface ValidationCompactionDiagnostics {
     readonly anomalousBelowCursorLastIndex: LedgerIndex | null;
 }
 
+/** Exact half-open raw-ledger partition range handled by one operation. */
+export interface ValidationPartitionRange {
+    readonly start: number;
+    readonly endExclusive: number;
+}
+
+/** Exact half-open UTC hour range handled by one operation. */
+export interface ValidationHourRange {
+    readonly hourStart: Date;
+    readonly hourEndExclusive: Date;
+}
+
+/** Result of the bounded raw-partition classification operation. */
+export type ValidationClassificationSummary =
+    | { readonly kind: 'none' }
+    | {
+          readonly kind: 'classified';
+          readonly range: ValidationPartitionRange;
+          readonly contributions: ValidationContributionSummary;
+      };
+
+/** Result of publishing a complete contiguous hourly range. */
+export type ValidationFinalizationSummary =
+    | { readonly kind: 'none' }
+    | {
+          readonly kind: 'finalized';
+          readonly range: ValidationHourRange;
+          readonly hourCount: number;
+          readonly rollups: {
+              readonly rowCount: number;
+              readonly distinctValidatorCount: number;
+          };
+      };
+
+/** Result of the independent raw-partition retirement transaction. */
+export type ValidationRetirementSummary =
+    | { readonly kind: 'none' }
+    | { readonly kind: 'retired'; readonly range: ValidationPartitionRange }
+    | {
+          readonly kind: 'deferred';
+          readonly range: ValidationPartitionRange;
+          readonly reason: 'pending_contributions';
+          readonly pending: ValidationPendingContributionSummary;
+      }
+    | {
+          readonly kind: 'deferred';
+          readonly range: ValidationPartitionRange;
+          readonly reason: 'drop_lock_timeout';
+      };
+
+/** Exact work still eligible after this bounded compaction run. */
+export interface ValidationCompactionBacklog {
+    readonly classifiablePartitionCount: number;
+    readonly retirementCandidateCount: number;
+}
+
 export type ValidationCompactionStep =
     | {
           readonly kind: 'progressed';
-          readonly classifiedPartitionStart: number | null;
-          readonly hoursFinalized: number;
-          readonly partitionsDropped: number;
-          readonly dropBlockedPartitionStart: number | null;
-          readonly hasMore: boolean;
+          readonly classification: ValidationClassificationSummary;
+          readonly finalization: ValidationFinalizationSummary;
+          readonly retirement: ValidationRetirementSummary;
+          readonly backlog: ValidationCompactionBacklog;
           readonly diagnostics: ValidationCompactionDiagnostics;
+      }
+    | {
+          readonly kind: 'deferred';
+          readonly retirement: Extract<ValidationRetirementSummary, { readonly kind: 'deferred' }>;
+          readonly backlog: ValidationCompactionBacklog;
+      }
+    | {
+          readonly kind: 'partial_failure';
+          readonly classification: ValidationClassificationSummary;
+          readonly finalization: ValidationFinalizationSummary;
+          readonly backlog: { readonly kind: 'unavailable' };
+          readonly diagnostics: ValidationCompactionDiagnostics;
+          readonly retirementError: unknown;
       }
     | { readonly kind: 'caught_up' }
     | { readonly kind: 'unl_coverage_required' };
 
 interface ClassificationTransactionOutcome {
-    readonly classifiedPartitionStart: number | null;
-    readonly hoursFinalized: number;
-    readonly hasMoreClassifiable: boolean;
+    readonly classification: ValidationClassificationSummary;
+    readonly finalization: ValidationFinalizationSummary;
     readonly diagnostics: ValidationCompactionDiagnostics;
 }
 
 interface RetirementTransactionOutcome {
-    readonly droppedPartition: ValidationPartition | null;
-    readonly dropBlockedPartitionStart: number | null;
-    readonly hasMoreDroppable: boolean;
+    readonly retirement: ValidationRetirementSummary;
+    readonly backlog: ValidationCompactionBacklog;
+    readonly droppedPartitionName: string | null;
 }
 
 // Write workflows and state transitions
@@ -94,28 +165,41 @@ export async function runValidationCompaction(
     }
 
     const classification = await classifyAndFinalizeValidationStep(db, opts);
-    const retirement = await retireValidationStep(db, opts.hotWindowLedgers);
-    if (retirement.droppedPartition !== null) {
-        opts.confirmedPartitions?.delete(retirement.droppedPartition.name);
+    const committedHistory =
+        classification.classification.kind === 'classified' || classification.finalization.kind === 'finalized';
+    let retirement: RetirementTransactionOutcome;
+    try {
+        retirement = await retireValidationStep(db, opts.hotWindowLedgers);
+    } catch (retirementError: unknown) {
+        if (!committedHistory) throw retirementError;
+        return {
+            kind: 'partial_failure',
+            classification: classification.classification,
+            finalization: classification.finalization,
+            backlog: { kind: 'unavailable' },
+            diagnostics: classification.diagnostics,
+            retirementError,
+        };
+    }
+    if (retirement.droppedPartitionName !== null) {
+        opts.confirmedPartitions?.delete(retirement.droppedPartitionName);
     }
 
-    const progressed =
-        classification.classifiedPartitionStart !== null ||
-        classification.hoursFinalized > 0 ||
-        retirement.droppedPartition !== null ||
-        retirement.dropBlockedPartitionStart !== null;
-    if (!progressed) return { kind: 'caught_up' };
+    if (!committedHistory && retirement.retirement.kind === 'deferred') {
+        return {
+            kind: 'deferred',
+            retirement: retirement.retirement,
+            backlog: retirement.backlog,
+        };
+    }
+    if (!committedHistory && retirement.retirement.kind === 'none') return { kind: 'caught_up' };
 
     return {
         kind: 'progressed',
-        classifiedPartitionStart: classification.classifiedPartitionStart,
-        hoursFinalized: classification.hoursFinalized,
-        partitionsDropped: retirement.droppedPartition === null ? 0 : 1,
-        dropBlockedPartitionStart: retirement.dropBlockedPartitionStart,
-        hasMore:
-            classification.hasMoreClassifiable ||
-            retirement.hasMoreDroppable ||
-            retirement.dropBlockedPartitionStart !== null,
+        classification: classification.classification,
+        finalization: classification.finalization,
+        retirement: retirement.retirement,
+        backlog: retirement.backlog,
         diagnostics: classification.diagnostics,
     };
 }
@@ -179,6 +263,7 @@ async function classifyAndFinalizeValidationStep(
                 state.classifiedFloorLedgerIndex,
             );
             let classifiedFloorLedgerIndex = state.classifiedFloorLedgerIndex;
+            let classification: ValidationClassificationSummary = { kind: 'none' };
             let diagnostics = emptyDiagnostics();
             if (partition !== null) {
                 const missing = await loadValidationMissingLedgerExclusions(tx, partition.start, partition.end);
@@ -191,10 +276,15 @@ async function classifyAndFinalizeValidationStep(
                 });
                 await advanceValidationClassifiedFloor(tx, partition.end);
                 classifiedFloorLedgerIndex = Math.max(classifiedFloorLedgerIndex, partition.end);
-                diagnostics = toDiagnostics(missing, classified);
+                classification = {
+                    kind: 'classified',
+                    range: partitionRange(partition),
+                    contributions: classified.contributions,
+                };
+                diagnostics = toDiagnostics(missing, classified.diagnostics);
             }
 
-            let hoursFinalized = 0;
+            let finalization: ValidationFinalizationSummary = { kind: 'none' };
             if (nextRollupHourStart !== null) {
                 const active = partitions.at(-1);
                 if (active !== undefined) {
@@ -205,28 +295,33 @@ async function classifyAndFinalizeValidationStep(
                     );
                     if (frontier !== null) {
                         const finalized = await finalizeValidationHours(tx, nextRollupHourStart, frontier);
-                        hoursFinalized = finalized.hoursFinalized;
-                        if (hoursFinalized > 0) {
+                        if (finalized.hoursFinalized > 0) {
                             await rebuildFinalizedValidationDays(
                                 tx,
                                 nextRollupHourStart,
                                 finalized.nextRollupHourStart,
                             );
                             await advanceValidationRollupCursor(tx, finalized.nextRollupHourStart);
+                            finalization = {
+                                kind: 'finalized',
+                                range: {
+                                    hourStart: nextRollupHourStart,
+                                    hourEndExclusive: finalized.nextRollupHourStart,
+                                },
+                                hourCount: finalized.hoursFinalized,
+                                rollups: {
+                                    rowCount: finalized.rollupRowCount,
+                                    distinctValidatorCount: finalized.distinctValidatorCount,
+                                },
+                            };
                         }
                     }
                 }
             }
 
             return {
-                classifiedPartitionStart: partition?.start ?? null,
-                hoursFinalized,
-                hasMoreClassifiable:
-                    selectOldestClassifiableValidationPartition(
-                        partitions,
-                        opts.hotWindowLedgers,
-                        classifiedFloorLedgerIndex,
-                    ) !== null,
+                classification,
+                finalization,
                 diagnostics,
             };
         },
@@ -235,54 +330,74 @@ async function classifyAndFinalizeValidationStep(
 }
 
 async function retireValidationStep(db: Db, hotWindowLedgers: number): Promise<RetirementTransactionOutcome> {
-    let attemptedPartitionStart: number | null = null;
-    try {
-        return await db.transaction(
-            async (tx) => {
-                await acquireValidationRetentionExclusiveLock(tx);
-                // Retirement needs only a branch-stable snapshot. Holding SHARE through archive and DROP
-                // prevents a fork from appearing between those two operations.
-                await tx.execute(sql`lock table public.ledger_branch in share mode`);
-                const state = await loadOrInitializeValidationRetentionState(tx);
-                const partitions = await loadValidationPartitions(tx);
-                const partition = selectOldestDroppableValidationPartition(
-                    partitions,
-                    hotWindowLedgers,
-                    state.classifiedFloorLedgerIndex,
-                );
-                if (partition === null) {
-                    return {
-                        droppedPartition: null,
-                        dropBlockedPartitionStart: null,
-                        hasMoreDroppable: false,
+    return db.transaction(
+        async (tx) => {
+            await acquireValidationRetentionExclusiveLock(tx);
+            const state = await loadOrInitializeValidationRetentionState(tx);
+            const partitions = await loadValidationPartitions(tx);
+            const partition = selectOldestValidationRetirementCandidate(
+                partitions,
+                hotWindowLedgers,
+                state.classifiedFloorLedgerIndex,
+            );
+
+            let retirement: ValidationRetirementSummary = { kind: 'none' };
+            let droppedPartitionName: string | null = null;
+            if (partition !== null) {
+                try {
+                    const retired = await tx.transaction((retirementTx) =>
+                        retireValidationPartition(retirementTx, partition),
+                    );
+                    if (retired.kind === 'deferred') {
+                        retirement = {
+                            kind: 'deferred',
+                            range: partitionRange(partition),
+                            reason: retired.reason,
+                            pending: retired.pending,
+                        };
+                    } else {
+                        retirement = { kind: 'retired', range: partitionRange(partition) };
+                        droppedPartitionName = partition.name;
+                    }
+                } catch (error: unknown) {
+                    if (!isLockTimeoutError(error)) throw error;
+                    retirement = {
+                        kind: 'deferred',
+                        range: partitionRange(partition),
+                        reason: 'drop_lock_timeout',
                     };
                 }
+            }
 
-                attemptedPartitionStart = partition.start;
-                await retireValidationPartition(tx, partition);
-                return {
-                    droppedPartition: partition,
-                    dropBlockedPartitionStart: null,
-                    hasMoreDroppable:
-                        selectOldestDroppableValidationPartition(
-                            partitions.slice(1),
-                            hotWindowLedgers,
-                            state.classifiedFloorLedgerIndex,
-                        ) !== null,
-                };
-            },
-            { isolationLevel: 'read committed' },
-        );
-    } catch (error: unknown) {
-        if (attemptedPartitionStart !== null && isLockTimeoutError(error)) {
             return {
-                droppedPartition: null,
-                dropBlockedPartitionStart: attemptedPartitionStart,
-                hasMoreDroppable: true,
+                retirement,
+                backlog: await loadValidationCompactionBacklog(tx, hotWindowLedgers),
+                droppedPartitionName,
             };
-        }
-        throw error;
-    }
+        },
+        { isolationLevel: 'read committed' },
+    );
+}
+
+async function loadValidationCompactionBacklog(db: Db, hotWindowLedgers: number): Promise<ValidationCompactionBacklog> {
+    const state = await loadOrInitializeValidationRetentionState(db);
+    const partitions = await loadValidationPartitions(db);
+    return {
+        classifiablePartitionCount: countClassifiableValidationPartitions(
+            partitions,
+            hotWindowLedgers,
+            state.classifiedFloorLedgerIndex,
+        ),
+        retirementCandidateCount: countValidationRetirementCandidates(
+            partitions,
+            hotWindowLedgers,
+            state.classifiedFloorLedgerIndex,
+        ),
+    };
+}
+
+function partitionRange(partition: ValidationPartition): ValidationPartitionRange {
+    return { start: partition.start, endExclusive: partition.end };
 }
 
 function toDiagnostics(

@@ -26,16 +26,91 @@ interface ValidationCompactionDiagnostics {
     readonly anomalousBelowCursorLastIndex: LedgerIndex | null;
 }
 
+interface ValidationPartitionRange {
+    readonly start: number;
+    readonly endExclusive: number;
+}
+
+interface ValidationHourRange {
+    readonly hourStart: Date;
+    readonly hourEndExclusive: Date;
+}
+
+interface ValidationCompactionBacklog {
+    readonly classifiablePartitionCount: number;
+    readonly retirementCandidateCount: number;
+}
+
+interface ValidationPendingContributionSummary {
+    readonly rowCount: number;
+    readonly distinctValidatorCount: number;
+    readonly hourCount: number;
+    readonly hourStart: Date;
+    readonly hourEndExclusive: Date;
+}
+
+type ValidationClassificationSummary =
+    | { readonly kind: 'none' }
+    | {
+          readonly kind: 'classified';
+          readonly range: ValidationPartitionRange;
+          readonly contributions: {
+              readonly rowCount: number;
+              readonly distinctValidatorCount: number;
+              readonly hourStart: Date | null;
+              readonly hourEndExclusive: Date | null;
+          };
+      };
+
+type ValidationFinalizationSummary =
+    | { readonly kind: 'none' }
+    | {
+          readonly kind: 'finalized';
+          readonly range: ValidationHourRange;
+          readonly hourCount: number;
+          readonly rollups: {
+              readonly rowCount: number;
+              readonly distinctValidatorCount: number;
+          };
+      };
+
+type ValidationRetirementSummary =
+    | { readonly kind: 'none' }
+    | { readonly kind: 'retired'; readonly range: ValidationPartitionRange }
+    | {
+          readonly kind: 'deferred';
+          readonly range: ValidationPartitionRange;
+          readonly reason: 'pending_contributions';
+          readonly pending: ValidationPendingContributionSummary;
+      }
+    | {
+          readonly kind: 'deferred';
+          readonly range: ValidationPartitionRange;
+          readonly reason: 'drop_lock_timeout';
+      };
+
 /** The bounded validation-compaction outcome this worker handles. Mirrors the Postgres step structurally. */
 export type ValidationCompactionStep =
     | {
           readonly kind: 'progressed';
-          readonly classifiedPartitionStart: number | null;
-          readonly hoursFinalized: number;
-          readonly partitionsDropped: number;
-          readonly dropBlockedPartitionStart: number | null;
-          readonly hasMore: boolean;
+          readonly classification: ValidationClassificationSummary;
+          readonly finalization: ValidationFinalizationSummary;
+          readonly retirement: ValidationRetirementSummary;
+          readonly backlog: ValidationCompactionBacklog;
           readonly diagnostics: ValidationCompactionDiagnostics;
+      }
+    | {
+          readonly kind: 'deferred';
+          readonly retirement: Extract<ValidationRetirementSummary, { readonly kind: 'deferred' }>;
+          readonly backlog: ValidationCompactionBacklog;
+      }
+    | {
+          readonly kind: 'partial_failure';
+          readonly classification: ValidationClassificationSummary;
+          readonly finalization: ValidationFinalizationSummary;
+          readonly backlog: { readonly kind: 'unavailable' };
+          readonly diagnostics: ValidationCompactionDiagnostics;
+          readonly retirementError: unknown;
       }
     | { readonly kind: 'caught_up' }
     | { readonly kind: 'unl_coverage_required' };
@@ -101,23 +176,48 @@ function logValidationCompactionStep(
         return;
     }
 
-    ctx.logger.info(
-        {
-            module: 'compaction',
-            data: {
-                classifiedPartitionStart: step.classifiedPartitionStart,
-                hoursFinalized: step.hoursFinalized,
-                partitionsDropped: step.partitionsDropped,
-                dropBlockedPartitionStart: step.dropBlockedPartitionStart,
-                hasMore: step.hasMore,
+    if (step.kind === 'deferred') {
+        logValidationRetirement(step.retirement, step.backlog, ctx);
+        return;
+    }
+
+    if (step.classification.kind === 'classified') {
+        ctx.logger.info(
+            {
+                module: 'compaction',
+                data: {
+                    range: step.classification.range,
+                    contributions: step.classification.contributions,
+                    backlog: step.backlog,
+                },
             },
-        },
-        'validation compaction progressed',
-    );
-    if (step.dropBlockedPartitionStart !== null) {
-        ctx.logger.warn(
-            { module: 'compaction', data: { dropBlockedPartitionStart: step.dropBlockedPartitionStart } },
-            'validation compaction partition drop blocked by a reader lock',
+            'validation partition classified',
+        );
+    }
+    if (step.finalization.kind === 'finalized') {
+        ctx.logger.info(
+            {
+                module: 'compaction',
+                data: {
+                    range: step.finalization.range,
+                    hourCount: step.finalization.hourCount,
+                    rollups: step.finalization.rollups,
+                    backlog: step.backlog,
+                },
+            },
+            'validation hourly rollups finalized',
+        );
+    }
+    if (step.kind === 'progressed') {
+        logValidationRetirement(step.retirement, step.backlog, ctx);
+    } else {
+        ctx.logger.error(
+            {
+                module: 'compaction',
+                err: step.retirementError,
+                data: { step: 'validation-retirement', backlog: step.backlog },
+            },
+            'validation raw partition retirement failed after committed history work',
         );
     }
 
@@ -167,6 +267,39 @@ function logValidationCompactionStep(
         deps.writer,
         ctx,
     );
+}
+
+function logValidationRetirement(
+    retirement: ValidationRetirementSummary,
+    backlog: ValidationCompactionBacklog,
+    ctx: TaskContext,
+): void {
+    if (retirement.kind === 'retired') {
+        ctx.logger.info(
+            {
+                module: 'compaction',
+                data: { range: retirement.range, backlog },
+            },
+            'validation raw partition dropped',
+        );
+        return;
+    }
+    if (retirement.kind !== 'deferred') return;
+
+    const fields = {
+        module: 'compaction' as const,
+        data: {
+            range: retirement.range,
+            reason: retirement.reason,
+            ...(retirement.reason === 'pending_contributions' ? { pending: retirement.pending } : {}),
+            backlog,
+        },
+    };
+    if (retirement.reason === 'pending_contributions') {
+        ctx.logger.info(fields, 'validation raw partition retirement deferred');
+    } else {
+        ctx.logger.warn(fields, 'validation raw partition retirement deferred');
+    }
 }
 
 function emitRangedExclusion(

@@ -26,9 +26,26 @@ export interface ValidationPartitionClassificationDiagnostics {
     readonly anomalousBelowCursorLastIndex: LedgerIndex | null;
 }
 
+/** Exact rows produced while classifying one raw partition, before any same-transaction finalization. */
+export interface ValidationContributionSummary {
+    readonly rowCount: number;
+    readonly distinctValidatorCount: number;
+    readonly hourStart: Date | null;
+    readonly hourEndExclusive: Date | null;
+}
+
+/** Contribution and exclusion details returned by one raw-partition classification. */
+export interface ValidationPartitionClassification {
+    readonly contributions: ValidationContributionSummary;
+    readonly diagnostics: ValidationPartitionClassificationDiagnostics;
+}
+
+/** Exact finalized range and published rollup output returned to the compaction workflow. */
 export interface ValidationHourFinalization {
     readonly hoursFinalized: number;
     readonly nextRollupHourStart: Date;
+    readonly rollupRowCount: number;
+    readonly distinctValidatorCount: number;
 }
 
 interface UnlQualificationDiagnostics {
@@ -72,15 +89,16 @@ export async function classifyValidationPartition(
         readonly initialRollupHourStart: Date | null;
         readonly configuredPublisherMasterKeys: readonly PublisherMasterPublicKey[];
     },
-): Promise<ValidationPartitionClassificationDiagnostics> {
+): Promise<ValidationPartitionClassification> {
     const belowCursor = await loadBelowCursorDiagnostics(db, args);
     const qualification = await loadUnlQualification(db, args);
 
     await db
         .delete(validationPartitionRollupHourly)
         .where(eq(validationPartitionRollupHourly.partitionStart, args.partitionStart));
+    let contributions = emptyContributionSummary();
     if (args.nextRollupHourStart !== null) {
-        await insertPartitionContributions(db, {
+        contributions = await insertPartitionContributions(db, {
             partitionStart: args.partitionStart,
             partitionEnd: args.partitionEnd,
             nextRollupHourStart: args.nextRollupHourStart,
@@ -89,13 +107,16 @@ export async function classifyValidationPartition(
     }
 
     return {
-        excludedInitialUnlLedgerIndexCount: qualification.excludedInitialLedgerIndexCount,
-        excludedInitialUnlFirstIndex: qualification.excludedInitialFirstIndex,
-        excludedInitialUnlLastIndex: qualification.excludedInitialLastIndex,
-        excludedInternalUnlLedgerIndexCount: qualification.excludedInternalLedgerIndexCount,
-        excludedInternalUnlFirstIndex: qualification.excludedInternalFirstIndex,
-        excludedInternalUnlLastIndex: qualification.excludedInternalLastIndex,
-        ...belowCursor,
+        contributions,
+        diagnostics: {
+            excludedInitialUnlLedgerIndexCount: qualification.excludedInitialLedgerIndexCount,
+            excludedInitialUnlFirstIndex: qualification.excludedInitialFirstIndex,
+            excludedInitialUnlLastIndex: qualification.excludedInitialLastIndex,
+            excludedInternalUnlLedgerIndexCount: qualification.excludedInternalLedgerIndexCount,
+            excludedInternalUnlFirstIndex: qualification.excludedInternalFirstIndex,
+            excludedInternalUnlLastIndex: qualification.excludedInternalLastIndex,
+            ...belowCursor,
+        },
     };
 }
 
@@ -107,7 +128,7 @@ export async function finalizeValidationHours(
 ): Promise<ValidationHourFinalization> {
     const finalizedEnd = floorToHourUtc(frontier);
     if (finalizedEnd.getTime() <= nextRollupHourStart.getTime()) {
-        return { hoursFinalized: 0, nextRollupHourStart };
+        return { hoursFinalized: 0, nextRollupHourStart, rollupRowCount: 0, distinctValidatorCount: 0 };
     }
 
     await db
@@ -118,44 +139,7 @@ export async function finalizeValidationHours(
                 lt(validationRollupHourly.hourStart, finalizedEnd),
             ),
         );
-    await db.insert(validationRollupHourly).select(
-        db
-            .select({
-                validatorMasterKey: validationPartitionRollupHourly.validatorMasterKey,
-                hourStart: validationPartitionRollupHourly.hourStart,
-                opportunityCount: sumInt(validationPartitionRollupHourly.opportunityCount).as('opportunity_count'),
-                signedInWindow: sumInt(validationPartitionRollupHourly.signedInWindow).as('signed_in_window'),
-                fullInWindowObserved: sumInt(validationPartitionRollupHourly.fullInWindowObserved).as(
-                    'full_in_window_observed',
-                ),
-                lateFullOnly: sumInt(validationPartitionRollupHourly.lateFullOnly).as('late_full_only'),
-                partialOnly: sumInt(validationPartitionRollupHourly.partialOnly).as('partial_only'),
-                confirmedFullObserved: sumInt(validationPartitionRollupHourly.confirmedFullObserved).as(
-                    'confirmed_full_observed',
-                ),
-                unconfirmedFullObserved: sumInt(validationPartitionRollupHourly.unconfirmedFullObserved).as(
-                    'unconfirmed_full_observed',
-                ),
-                validationObserved: sumInt(validationPartitionRollupHourly.validationObserved).as(
-                    'validation_observed',
-                ),
-                arrLt500ms: sumInt(validationPartitionRollupHourly.arrLt500ms).as('arr_lt_500ms'),
-                arrLt1s: sumInt(validationPartitionRollupHourly.arrLt1s).as('arr_lt_1s'),
-                arrLt2s: sumInt(validationPartitionRollupHourly.arrLt2s).as('arr_lt_2s'),
-                arrLt4s: sumInt(validationPartitionRollupHourly.arrLt4s).as('arr_lt_4s'),
-                arrLt8s: sumInt(validationPartitionRollupHourly.arrLt8s).as('arr_lt_8s'),
-                arrLt30s: sumInt(validationPartitionRollupHourly.arrLt30s).as('arr_lt_30s'),
-                arrGte30s: sumInt(validationPartitionRollupHourly.arrGte30s).as('arr_gte_30s'),
-            })
-            .from(validationPartitionRollupHourly)
-            .where(
-                and(
-                    gte(validationPartitionRollupHourly.hourStart, nextRollupHourStart),
-                    lt(validationPartitionRollupHourly.hourStart, finalizedEnd),
-                ),
-            )
-            .groupBy(validationPartitionRollupHourly.validatorMasterKey, validationPartitionRollupHourly.hourStart),
-    );
+    const published = await publishValidationHours(db, nextRollupHourStart, finalizedEnd);
     await db
         .delete(validationPartitionRollupHourly)
         .where(
@@ -168,6 +152,8 @@ export async function finalizeValidationHours(
     return {
         hoursFinalized: (finalizedEnd.getTime() - nextRollupHourStart.getTime()) / MILLIS_PER_HOUR,
         nextRollupHourStart: finalizedEnd,
+        rollupRowCount: published.rowCount,
+        distinctValidatorCount: published.distinctValidatorCount,
     };
 }
 
@@ -321,13 +307,18 @@ async function loadBelowCursorDiagnostics(
     };
 }
 
-async function insertPartitionContributions(db: Db, args: ValidationPartitionContributionArgs): Promise<void> {
-    await db.execute(buildValidationPartitionContributionQuery(args));
+async function insertPartitionContributions(
+    db: Db,
+    args: ValidationPartitionContributionArgs,
+): Promise<ValidationContributionSummary> {
+    const result = await db.execute(buildValidationPartitionContributionQuery(args));
+    return parseContributionSummary(result.rows[0]);
 }
 
 function validationPartitionContributionQuery(args: ValidationPartitionContributionArgs): SQL {
     const configuredPublisherRows = toConfiguredPublisherRows(args.configuredPublisherMasterKeys);
-    return sql`insert into public.validation_partition_rollup_hourly (
+    return sql`with inserted as (
+        insert into public.validation_partition_rollup_hourly (
             partition_start, validator_master_key, hour_start,
             opportunity_count, signed_in_window, full_in_window_observed, late_full_only, partial_only,
             confirmed_full_observed, unconfirmed_full_observed, validation_observed,
@@ -504,11 +495,71 @@ function validationPartitionContributionQuery(args: ValidationPartitionContribut
             sum(arr_lt_30s)::int,
             sum(arr_gte_30s)::int
         from classified
-        group by validator_master_key, hour_start`;
+        group by validator_master_key, hour_start
+        returning validator_master_key, hour_start
+    )
+    select
+        count(*)::float8 as row_count,
+        count(distinct validator_master_key)::float8 as distinct_validator_count,
+        min(hour_start) as hour_start,
+        max(hour_start) + make_interval(secs => ${HOUR_BUCKET_SECONDS}) as hour_end_exclusive
+    from inserted`;
 }
 
-function sumInt(column: unknown) {
-    return sql<number>`sum(${column})::int`;
+async function publishValidationHours(
+    db: Db,
+    hourStart: Date,
+    hourEndExclusive: Date,
+): Promise<{ readonly rowCount: number; readonly distinctValidatorCount: number }> {
+    const result = await db.execute(sql`
+        with published as (
+            insert into public.validation_rollup_hourly (
+                validator_master_key, hour_start,
+                opportunity_count, signed_in_window, full_in_window_observed, late_full_only, partial_only,
+                confirmed_full_observed, unconfirmed_full_observed, validation_observed,
+                arr_lt_500ms, arr_lt_1s, arr_lt_2s, arr_lt_4s, arr_lt_8s, arr_lt_30s, arr_gte_30s
+            )
+            select
+                validator_master_key,
+                hour_start,
+                sum(opportunity_count)::int,
+                sum(signed_in_window)::int,
+                sum(full_in_window_observed)::int,
+                sum(late_full_only)::int,
+                sum(partial_only)::int,
+                sum(confirmed_full_observed)::int,
+                sum(unconfirmed_full_observed)::int,
+                sum(validation_observed)::int,
+                sum(arr_lt_500ms)::int,
+                sum(arr_lt_1s)::int,
+                sum(arr_lt_2s)::int,
+                sum(arr_lt_4s)::int,
+                sum(arr_lt_8s)::int,
+                sum(arr_lt_30s)::int,
+                sum(arr_gte_30s)::int
+            from public.validation_partition_rollup_hourly
+            where hour_start >= ${hourStart}
+                and hour_start < ${hourEndExclusive}
+            group by validator_master_key, hour_start
+            returning validator_master_key
+        )
+        select
+            count(*)::float8 as row_count,
+            count(distinct validator_master_key)::float8 as distinct_validator_count
+        from published
+    `);
+    return {
+        rowCount: finalizationCount(result.rows[0], 'row_count'),
+        distinctValidatorCount: finalizationCount(result.rows[0], 'distinct_validator_count'),
+    };
+}
+
+function finalizationCount(row: unknown, field: string): number {
+    const value = diagnosticValue(row, field);
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        throw new Error('validation finalization query returned an invalid count');
+    }
+    return value;
 }
 
 function emptyBelowCursorDiagnostics(): BelowCursorDiagnostics {
@@ -518,6 +569,53 @@ function emptyBelowCursorDiagnostics(): BelowCursorDiagnostics {
         anomalousBelowCursorFirstIndex: null,
         anomalousBelowCursorLastIndex: null,
     };
+}
+
+function emptyContributionSummary(): ValidationContributionSummary {
+    return {
+        rowCount: 0,
+        distinctValidatorCount: 0,
+        hourStart: null,
+        hourEndExclusive: null,
+    };
+}
+
+function parseContributionSummary(row: unknown): ValidationContributionSummary {
+    const summary = {
+        rowCount: contributionSummaryCount(row, 'row_count'),
+        distinctValidatorCount: contributionSummaryCount(row, 'distinct_validator_count'),
+        hourStart: contributionSummaryTimestamp(row, 'hour_start'),
+        hourEndExclusive: contributionSummaryTimestamp(row, 'hour_end_exclusive'),
+    };
+    const hasAnyHourBound = summary.hourStart !== null || summary.hourEndExclusive !== null;
+    const hasHourRange = summary.hourStart !== null && summary.hourEndExclusive !== null;
+    if (
+        (summary.rowCount === 0 && hasAnyHourBound) ||
+        (summary.rowCount > 0 && !hasHourRange) ||
+        summary.distinctValidatorCount > summary.rowCount
+    ) {
+        throw new Error('validation contribution query returned an inconsistent summary');
+    }
+    return summary;
+}
+
+function contributionSummaryCount(row: unknown, field: string): number {
+    const value = diagnosticValue(row, field);
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        throw new Error('validation contribution query returned an invalid count');
+    }
+    return value;
+}
+
+function contributionSummaryTimestamp(row: unknown, field: string): Date | null {
+    const value = diagnosticValue(row, field);
+    if (value === null) return null;
+    if (value instanceof Date && Number.isFinite(value.getTime())) return value;
+    if (typeof value === 'string') {
+        const parsed = new Date(value);
+        if (Number.isFinite(parsed.getTime())) return parsed;
+    }
+    throw new Error('validation contribution query returned an invalid hour range');
 }
 
 function diagnosticCount(row: unknown, field: string): number {
