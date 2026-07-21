@@ -1,6 +1,6 @@
-import { and, count, eq, exists, gt, gte, lt, sql } from 'drizzle-orm';
+import { and, count, countDistinct, eq, exists, gt, gte, lt, max, min, sql } from 'drizzle-orm';
 import type { Db } from '../../db.ts';
-import { ledgerBranch, ledgerForkValidation, validation } from '../../schema/index.ts';
+import { ledgerBranch, ledgerForkValidation, validation, validationPartitionRollupHourly } from '../../schema/index.ts';
 import { VALIDATION_PARTITION_LEDGERS } from '../../validation-partitioning.ts';
 import { HOUR_BUCKET_SECONDS, loadPartitionLayout } from '../partitions.ts';
 import { advanceValidationRawFloor } from '../validation-retention.ts';
@@ -106,26 +106,30 @@ async function loadValidationPendingContributions(
     db: Db,
     partitionStart: number,
 ): Promise<ValidationPendingContributionSummary | null> {
-    const result = await db.execute(sql`
-        select
-            count(*)::float8 as row_count,
-            count(distinct validator_master_key)::float8 as distinct_validator_count,
-            count(distinct hour_start)::float8 as hour_count,
-            min(hour_start) as hour_start,
-            max(hour_start) + make_interval(secs => ${HOUR_BUCKET_SECONDS}) as hour_end_exclusive
-        from public.validation_partition_rollup_hourly
-        where partition_start = ${partitionStart}
-    `);
-    const row = result.rows[0];
-    const rowCount = pendingCount(row, 'row_count');
+    const [row] = await db
+        .select({
+            rowCount: count(),
+            distinctValidatorCount: countDistinct(validationPartitionRollupHourly.validatorMasterKey),
+            hourCount: countDistinct(validationPartitionRollupHourly.hourStart),
+            hourStart: min(validationPartitionRollupHourly.hourStart),
+            lastHourStart: max(validationPartitionRollupHourly.hourStart),
+        })
+        .from(validationPartitionRollupHourly)
+        .where(eq(validationPartitionRollupHourly.partitionStart, partitionStart));
+    if (row === undefined) {
+        throw new Error('validation pending contribution query returned an invalid row');
+    }
+
+    const rowCount = pendingCount(row.rowCount);
     if (rowCount === 0) return null;
 
+    const lastHourStart = pendingTimestamp(row.lastHourStart);
     const pending = {
         rowCount,
-        distinctValidatorCount: pendingCount(row, 'distinct_validator_count'),
-        hourCount: pendingCount(row, 'hour_count'),
-        hourStart: pendingTimestamp(row, 'hour_start'),
-        hourEndExclusive: pendingTimestamp(row, 'hour_end_exclusive'),
+        distinctValidatorCount: pendingCount(row.distinctValidatorCount),
+        hourCount: pendingCount(row.hourCount),
+        hourStart: pendingTimestamp(row.hourStart),
+        hourEndExclusive: new Date(lastHourStart.getTime() + HOUR_BUCKET_SECONDS * 1_000),
     };
     if (
         pending.distinctValidatorCount === 0 ||
@@ -138,29 +142,20 @@ async function loadValidationPendingContributions(
     return pending;
 }
 
-function pendingCount(row: unknown, field: string): number {
-    const value = pendingValue(row, field);
+function pendingCount(value: unknown): number {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
         throw new Error('validation pending contribution query returned an invalid count');
     }
     return value;
 }
 
-function pendingTimestamp(row: unknown, field: string): Date {
-    const value = pendingValue(row, field);
+function pendingTimestamp(value: unknown): Date {
     if (value instanceof Date && Number.isFinite(value.getTime())) return value;
     if (typeof value === 'string') {
         const parsed = new Date(value);
         if (Number.isFinite(parsed.getTime())) return parsed;
     }
     throw new Error('validation pending contribution query returned an invalid hour range');
-}
-
-function pendingValue(row: unknown, field: string): unknown {
-    if (typeof row !== 'object' || row === null || !(field in row)) {
-        throw new Error('validation pending contribution query returned an invalid row');
-    }
-    return (row as Record<string, unknown>)[field];
 }
 
 function classifiableValidationPartitions(

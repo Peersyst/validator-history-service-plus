@@ -4,116 +4,18 @@ import {
     ValidationCompactionExclusionReason,
     type ValidationCompactionExclusionReason as ValidationCompactionExclusionReasonValue,
 } from '@vhs-plus/facts';
+import type {
+    ValidationCompactionBacklog,
+    ValidationCompactionStep,
+    ValidationRetirementSummary,
+} from '@vhs-plus/postgres';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 
 /** Tagged validation-compaction store failure surfaced by the worker. */
 export type ValidationCompactionStoreError = Error & { readonly _tag: string };
 
-interface ValidationCompactionDiagnostics {
-    readonly excludedMissingLedgerIndexCount: number;
-    readonly excludedMissingLedgerFirstIndex: LedgerIndex | null;
-    readonly excludedMissingLedgerLastIndex: LedgerIndex | null;
-    readonly excludedInitialUnlLedgerIndexCount: number;
-    readonly excludedInitialUnlFirstIndex: LedgerIndex | null;
-    readonly excludedInitialUnlLastIndex: LedgerIndex | null;
-    readonly excludedInternalUnlLedgerIndexCount: number;
-    readonly excludedInternalUnlFirstIndex: LedgerIndex | null;
-    readonly excludedInternalUnlLastIndex: LedgerIndex | null;
-    readonly cutoverSkippedLedgerIndexCount: number;
-    readonly anomalousBelowCursorLedgerIndexCount: number;
-    readonly anomalousBelowCursorFirstIndex: LedgerIndex | null;
-    readonly anomalousBelowCursorLastIndex: LedgerIndex | null;
-}
-
-interface ValidationPartitionRange {
-    readonly start: number;
-    readonly endExclusive: number;
-}
-
-interface ValidationHourRange {
-    readonly hourStart: Date;
-    readonly hourEndExclusive: Date;
-}
-
-interface ValidationCompactionBacklog {
-    readonly classifiablePartitionCount: number;
-    readonly retirementCandidateCount: number;
-}
-
-interface ValidationPendingContributionSummary {
-    readonly rowCount: number;
-    readonly distinctValidatorCount: number;
-    readonly hourCount: number;
-    readonly hourStart: Date;
-    readonly hourEndExclusive: Date;
-}
-
-type ValidationClassificationSummary =
-    | { readonly kind: 'none' }
-    | {
-          readonly kind: 'classified';
-          readonly range: ValidationPartitionRange;
-          readonly contributions: {
-              readonly rowCount: number;
-              readonly distinctValidatorCount: number;
-              readonly hourStart: Date | null;
-              readonly hourEndExclusive: Date | null;
-          };
-      };
-
-type ValidationFinalizationSummary =
-    | { readonly kind: 'none' }
-    | {
-          readonly kind: 'finalized';
-          readonly range: ValidationHourRange;
-          readonly hourCount: number;
-          readonly rollups: {
-              readonly rowCount: number;
-              readonly distinctValidatorCount: number;
-          };
-      };
-
-type ValidationRetirementSummary =
-    | { readonly kind: 'none' }
-    | { readonly kind: 'retired'; readonly range: ValidationPartitionRange }
-    | {
-          readonly kind: 'deferred';
-          readonly range: ValidationPartitionRange;
-          readonly reason: 'pending_contributions';
-          readonly pending: ValidationPendingContributionSummary;
-      }
-    | {
-          readonly kind: 'deferred';
-          readonly range: ValidationPartitionRange;
-          readonly reason: 'drop_lock_timeout';
-      };
-
-/** The bounded validation-compaction outcome this worker handles. Mirrors the Postgres step structurally. */
-export type ValidationCompactionStep =
-    | {
-          readonly kind: 'progressed';
-          readonly classification: ValidationClassificationSummary;
-          readonly finalization: ValidationFinalizationSummary;
-          readonly retirement: ValidationRetirementSummary;
-          readonly backlog: ValidationCompactionBacklog;
-          readonly diagnostics: ValidationCompactionDiagnostics;
-      }
-    | {
-          readonly kind: 'deferred';
-          readonly retirement: Extract<ValidationRetirementSummary, { readonly kind: 'deferred' }>;
-          readonly backlog: ValidationCompactionBacklog;
-      }
-    | {
-          readonly kind: 'partial_failure';
-          readonly classification: ValidationClassificationSummary;
-          readonly finalization: ValidationFinalizationSummary;
-          readonly backlog: { readonly kind: 'unavailable' };
-          readonly diagnostics: ValidationCompactionDiagnostics;
-          readonly retirementError: unknown;
-      }
-    | { readonly kind: 'caught_up' }
-    | { readonly kind: 'unl_coverage_required' };
+export type { ValidationCompactionStep };
 
 /** The narrow validation-compaction surface this worker drives. */
 export interface ValidationCompactionStore {
