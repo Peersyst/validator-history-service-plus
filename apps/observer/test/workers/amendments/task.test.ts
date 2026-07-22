@@ -142,6 +142,7 @@ function feature(overrides: Partial<AmendmentFeatureObservation> = {}): Amendmen
         amendmentId,
         name: 'TestAmendment',
         enabled: true,
+        majorityAt: null,
         ...overrides,
     };
 }
@@ -349,6 +350,20 @@ describe('createAmendmentRefreshTask', () => {
         await task.run(taskContext());
 
         expect(r.snapshots).toEqual([snapshot(amendments)]);
+        expect(r.facts).toEqual([refreshSucceeded(amendments)]);
+    });
+
+    it('passes a non-null source majority timestamp to the store unchanged', async () => {
+        const r = recorder();
+        const majorityAt = new Date('2026-06-23T10:15:30.000Z');
+        const amendments = [feature({ majorityAt })];
+        const fetch = scriptedFetch([{ kind: 'ok', amendments }]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures));
+
+        await task.run(taskContext());
+
+        expect(r.snapshots).toEqual([snapshot(amendments)]);
+        expect(r.snapshots[0]?.amendments[0]?.majorityAt).toBe(majorityAt);
         expect(r.facts).toEqual([refreshSucceeded(amendments)]);
     });
 

@@ -22,6 +22,7 @@ import {
 import type { Db } from '../src/db.ts';
 import * as schema from '../src/schema/index.ts';
 import {
+    equivocationEvidence,
     ledgerBranch,
     ledgerForkValidation,
     negativeUnl,
@@ -53,6 +54,8 @@ function publisherMasterPublicKey(value: string): PublisherMasterPublicKey {
 
 const PUBLISHER_A = publisherMasterPublicKey(`ED${'A'.repeat(64)}`);
 const PUBLISHER_B = publisherMasterPublicKey(`ED${'B'.repeat(64)}`);
+// A reviewed local guardrail for the bounded archive plus partition retirement transaction.
+const EQUIVOCATION_RETIREMENT_BUDGET_MS = 5_000;
 
 function canonicalLedgerHash(value: string): string {
     if (/^[0-9A-F]{64}$/.test(value)) return value;
@@ -83,6 +86,7 @@ async function seedValidation(
         readonly ledgerIndex: number;
         readonly ledgerHash?: string;
         readonly status?: 'full' | 'partial';
+        readonly signingTime?: string;
         readonly arrivalTime: string;
     },
 ): Promise<void> {
@@ -92,6 +96,7 @@ async function seedValidation(
         ledgerIndex: args.ledgerIndex,
         ledgerHash: canonicalLedgerHash(args.ledgerHash ?? `h${args.ledgerIndex}`),
         status: args.status ?? 'full',
+        signingTime: args.signingTime === undefined ? null : new Date(args.signingTime),
         arrivalTime: new Date(args.arrivalTime),
     });
 }
@@ -234,6 +239,7 @@ describeDb('bounded validation compaction', () => {
     }, 120_000);
 
     afterEach(async () => {
+        await h.db.delete(equivocationEvidence);
         await truncateAll(h.db);
         await dropAllValidationPartitions(h.db);
     }, 30_000);
@@ -432,6 +438,275 @@ describeDb('bounded validation compaction', () => {
         expect(relationNames.filter((name) => name !== 'validation_p0')).toEqual([]);
     });
 
+    it('archives every bounded canonical full/full pair atomically before retirement', async () => {
+        const db = h.db;
+        const hashA = 'A'.repeat(64);
+        const hashB = 'B'.repeat(64);
+        const hashC = 'C'.repeat(64);
+        await Promise.all(['VAL_A', 'VAL_B'].map((key) => seedValidator(db, key)));
+        await ensurePartitionStarts(db, [0, 512]);
+        await db.delete(validationRetentionState);
+        await db.insert(validationRetentionState).values({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 512 });
+
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 100,
+            ledgerHash: hashC,
+            signingTime: '2026-03-01T01:00:03.000Z',
+            arrivalTime: '2026-03-01T01:00:01.000Z',
+        });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 100,
+            ledgerHash: hashA,
+            signingTime: '2026-03-01T01:00:01.000Z',
+            arrivalTime: '2026-03-01T01:00:03.000Z',
+        });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 100,
+            ledgerHash: hashB,
+            arrivalTime: '2026-03-01T01:00:02.000Z',
+        });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 101,
+            ledgerHash: hashA,
+            status: 'full',
+            arrivalTime: '2026-03-01T01:01:00.000Z',
+        });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 101,
+            ledgerHash: hashB,
+            status: 'partial',
+            arrivalTime: '2026-03-01T01:01:01.000Z',
+        });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 102,
+            ledgerHash: hashA,
+            status: 'partial',
+            arrivalTime: '2026-03-01T01:02:00.000Z',
+        });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 102,
+            ledgerHash: hashB,
+            status: 'partial',
+            arrivalTime: '2026-03-01T01:02:01.000Z',
+        });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_B',
+            ledgerIndex: 100,
+            ledgerHash: hashA,
+            arrivalTime: '2026-03-01T01:03:00.000Z',
+        });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_B',
+            ledgerIndex: 103,
+            ledgerHash: hashB,
+            arrivalTime: '2026-03-01T01:03:01.000Z',
+        });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 103,
+            ledgerHash: hashA,
+            arrivalTime: '2026-03-01T01:03:02.000Z',
+        });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 600,
+            ledgerHash: hashA,
+            arrivalTime: '2026-03-01T02:00:00.000Z',
+        });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 600,
+            ledgerHash: hashB,
+            arrivalTime: '2026-03-01T02:00:01.000Z',
+        });
+
+        await db.execute(sql`
+            create function fail_equivocation_raw_floor_advance() returns trigger language plpgsql as $$
+            begin
+                if new.raw_floor_ledger_index > old.raw_floor_ledger_index then
+                    raise exception 'injected evidence floor failure';
+                end if;
+                return new;
+            end $$;
+            create trigger fail_equivocation_raw_floor_advance
+            before update of raw_floor_ledger_index on validation_retention_state
+            for each row execute function fail_equivocation_raw_floor_advance()
+        `);
+        let failure: unknown;
+        try {
+            await db.transaction(async (tx) => {
+                await acquireValidationRetentionExclusiveLock(tx);
+                return retireValidationPartition(tx, { name: 'validation_p0', start: 0, end: 512 });
+            });
+        } catch (error: unknown) {
+            failure = error;
+        } finally {
+            await db.execute(sql`
+                drop trigger fail_equivocation_raw_floor_advance on validation_retention_state;
+                drop function fail_equivocation_raw_floor_advance()
+            `);
+        }
+        expect(failure).toBeDefined();
+        expect(await db.select().from(equivocationEvidence)).toEqual([]);
+        expect(await partitionStarts(db)).toContain(0);
+
+        const startedAt = performance.now();
+        const retired = await db.transaction(async (tx) => {
+            await acquireValidationRetentionExclusiveLock(tx);
+            return retireValidationPartition(tx, { name: 'validation_p0', start: 0, end: 512 });
+        });
+        const retirementMs = performance.now() - startedAt;
+
+        expect(retired).toEqual({ kind: 'retired' });
+        expect(retirementMs).toBeLessThan(EQUIVOCATION_RETIREMENT_BUDGET_MS);
+        expect(await partitionStarts(db)).not.toContain(0);
+        expect(await partitionStarts(db)).toContain(512);
+        expect(
+            await db
+                .select()
+                .from(equivocationEvidence)
+                .orderBy(equivocationEvidence.lowerHash, equivocationEvidence.upperHash),
+        ).toEqual([
+            expect.objectContaining({
+                validatorMasterKey: 'VAL_A',
+                ledgerIndex: 100,
+                lowerHash: hashA,
+                upperHash: hashB,
+                lowerSigningTime: new Date('2026-03-01T01:00:01.000Z'),
+                lowerArrivalTime: new Date('2026-03-01T01:00:03.000Z'),
+                upperSigningTime: null,
+                upperArrivalTime: new Date('2026-03-01T01:00:02.000Z'),
+            }),
+            expect.objectContaining({
+                validatorMasterKey: 'VAL_A',
+                ledgerIndex: 100,
+                lowerHash: hashA,
+                upperHash: hashC,
+            }),
+            expect.objectContaining({
+                validatorMasterKey: 'VAL_A',
+                ledgerIndex: 100,
+                lowerHash: hashB,
+                upperHash: hashC,
+            }),
+        ]);
+    }, 30_000);
+
+    it('keeps the evidence join partition-bounded under populated high-multiplicity load', async () => {
+        const db = h.db;
+        const observedAt = new Date('2026-03-01T01:00:00.000Z');
+        const ordinaryValidators = Array.from({ length: 32 }, (_, index) => `VAL_LOAD_${index}`);
+        await db
+            .insert(validator)
+            .values([
+                { masterKey: 'VAL_HIGH', firstSeen: observedAt },
+                ...ordinaryValidators.map((masterKey) => ({ masterKey, firstSeen: observedAt })),
+            ]);
+        await ensurePartitionStarts(db, [0, 512]);
+        // Roughly one full validation from 32 validators for every ledger in both adjacent
+        // 512-ledger partitions makes partition pruning and retirement cost representative.
+        await db.execute(sql`
+            insert into validation (
+                validator_master_key, ledger_index, ledger_hash, status, signing_time, arrival_time
+            )
+            select
+                loaded.master_key,
+                ledger.index,
+                upper(md5(loaded.master_key || ':' || ledger.index::text))
+                    || upper(md5('salt:' || loaded.master_key || ':' || ledger.index::text)),
+                'full',
+                null,
+                ${observedAt}
+            from validator loaded
+            cross join generate_series(1, 1023) ledger(index)
+            where loaded.master_key like 'VAL_LOAD_%'
+        `);
+        const highHashes = Array.from({ length: 32 }, (_, index) => canonicalLedgerHash(`high-${index}`));
+        await db.insert(validation).values(
+            highHashes.flatMap((ledgerHash, index) => [
+                {
+                    validatorMasterKey: 'VAL_HIGH',
+                    ledgerIndex: 300,
+                    ledgerHash,
+                    status: 'full' as const,
+                    signingTime: null,
+                    arrivalTime: new Date(observedAt.getTime() + index),
+                },
+                {
+                    validatorMasterKey: 'VAL_HIGH',
+                    ledgerIndex: 600,
+                    ledgerHash,
+                    status: 'full' as const,
+                    signingTime: null,
+                    arrivalTime: new Date(observedAt.getTime() + index),
+                },
+            ]),
+        );
+        const populated = await db.execute(sql`
+            select tableoid::regclass::text as partition, count(*)::int as count
+            from validation
+            group by tableoid
+            order by partition
+        `);
+        expect(populated.rows).toEqual([
+            { partition: 'validation_p0', count: 16_384 },
+            { partition: 'validation_p512', count: 16_416 },
+        ]);
+
+        const explained = await db.execute(sql`
+            explain (analyze, buffers, format json)
+            select lower_validation.validator_master_key, lower_validation.ledger_index,
+                   lower_validation.ledger_hash, upper_validation.ledger_hash
+            from validation lower_validation
+            join validation upper_validation
+              on upper_validation.validator_master_key = lower_validation.validator_master_key
+             and upper_validation.ledger_index = lower_validation.ledger_index
+             and lower_validation.ledger_hash collate "C" < upper_validation.ledger_hash collate "C"
+            where lower_validation.ledger_index >= 0
+              and lower_validation.ledger_index < 512
+              and upper_validation.ledger_index >= 0
+              and upper_validation.ledger_index < 512
+              and lower_validation.status = 'full'
+              and upper_validation.status = 'full'
+        `);
+        const plan = (explained.rows[0] as { 'QUERY PLAN'?: unknown } | undefined)?.['QUERY PLAN'];
+        const root = Array.isArray(plan) ? (plan[0] as Record<string, unknown> | undefined) : undefined;
+        const executionTime = root?.['Execution Time'];
+        const planningTime = root?.['Planning Time'];
+        expect(typeof executionTime).toBe('number');
+        expect(typeof planningTime).toBe('number');
+        if (typeof executionTime === 'number') {
+            expect(executionTime).toBeLessThan(EQUIVOCATION_RETIREMENT_BUDGET_MS);
+        }
+        expect(JSON.stringify(plan)).toMatch(/"Shared (?:Hit|Read) Blocks":\d+/);
+        const relationNames = [...collectRelationNames(plan)].filter((name) => /^validation_p\d+$/.test(name));
+        expect(relationNames).toContain('validation_p0');
+        expect(relationNames.filter((name) => name !== 'validation_p0')).toEqual([]);
+
+        await db.delete(validationRetentionState);
+        await db.insert(validationRetentionState).values({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 512 });
+        const startedAt = performance.now();
+        await db.transaction(async (tx) => {
+            await acquireValidationRetentionExclusiveLock(tx);
+            await retireValidationPartition(tx, { name: 'validation_p0', start: 0, end: 512 });
+        });
+        const retirementMs = performance.now() - startedAt;
+
+        expect(retirementMs).toBeLessThan(EQUIVOCATION_RETIREMENT_BUDGET_MS);
+        expect(await db.select().from(equivocationEvidence)).toHaveLength((32 * 31) / 2);
+        const retained = await db.execute(sql`
+            select count(*)::int as count from validation where ledger_index >= 512
+        `);
+        expect(retained.rows).toEqual([{ count: 16_416 }]);
+    }, 30_000);
+
     it('rolls classification back after contribution insertion and retries without duplicate counters', async () => {
         const db = h.db;
         await seedValidator(db, 'VAL_A');
@@ -584,6 +859,12 @@ describeDb('bounded validation compaction', () => {
             ledgerIndex: 100,
             arrivalTime: '2026-03-01T01:10:00.300Z',
         });
+        await seedValidation(db, {
+            validatorMasterKey: 'VAL_A',
+            ledgerIndex: 100,
+            ledgerHash: 'other100',
+            arrivalTime: '2026-03-01T01:10:00.400Z',
+        });
         expect(progressed(await runValidationCompaction(db, compactionOpts())).classification).toMatchObject({
             kind: 'classified',
             range: { start: 0, endExclusive: 512 },
@@ -621,6 +902,7 @@ describeDb('bounded validation compaction', () => {
                 expect.objectContaining({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 1024 }),
             ]);
             expect(await db.select().from(ledgerForkValidation)).toHaveLength(0);
+            expect(await db.select().from(equivocationEvidence)).toHaveLength(0);
             expect(await partitionStarts(db)).toContain(0);
         } finally {
             await client.query('rollback');
@@ -638,7 +920,9 @@ describeDb('bounded validation compaction', () => {
         expect(await partitionStarts(db)).not.toContain(0);
         expect(await db.select().from(ledgerForkValidation)).toEqual([
             expect.objectContaining({ validatorMasterKey: 'VAL_A', ledgerIndex: 100, status: 'full' }),
+            expect.objectContaining({ validatorMasterKey: 'VAL_A', ledgerIndex: 100, status: 'full' }),
         ]);
+        expect(await db.select().from(equivocationEvidence)).toHaveLength(1);
         expect(await db.select().from(validationRetentionState)).toEqual([
             expect.objectContaining({ rawFloorLedgerIndex: 512, classifiedFloorLedgerIndex: 1024 }),
         ]);

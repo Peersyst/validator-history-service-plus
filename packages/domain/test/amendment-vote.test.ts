@@ -60,17 +60,20 @@ describe('decideAmendmentVoteSets', () => {
         expect(d.conflicts).toEqual([]);
     });
 
-    it('suppresses a repeated empty vote set across flag ledgers', () => {
+    it('emits a repeated empty vote set at a strictly newer flag ledger', () => {
         const d = decideAmendmentVoteSets(
             [set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1, amendmentIds: [] })],
             latest([['VA', { flagLedgerIndex: 256, amendmentIds: [] }]]),
         );
-        expect(d).toEqual({ voteSets: [], conflicts: [] });
+        expect(d).toEqual({
+            voteSets: [{ validatorMasterKey: 'VA', flagLedgerIndex: 512, changedAt: t1, amendmentIds: [] }],
+            conflicts: [],
+        });
     });
 
-    it('suppresses a repeated non-empty vote set across flag ledgers regardless of order and duplicates', () => {
-        // The persisted latest is {A, B}. A later observation lists the same two ids reordered and
-        // duplicated: canonicalization collapses it to the same set, so nothing is emitted.
+    it('emits a repeated non-empty vote set at a newer flag after canonicalizing order and duplicates', () => {
+        // The persisted latest is {A, B}. The later round is still evidence, while canonicalization
+        // keeps its complete yes set deterministic.
         const d = decideAmendmentVoteSets(
             [
                 set({
@@ -81,7 +84,17 @@ describe('decideAmendmentVoteSets', () => {
             ],
             latest([['VA', { flagLedgerIndex: 256, amendmentIds: [amendmentA, amendmentB] }]]),
         );
-        expect(d).toEqual({ voteSets: [], conflicts: [] });
+        expect(d).toEqual({
+            voteSets: [
+                {
+                    validatorMasterKey: 'VA',
+                    flagLedgerIndex: 512,
+                    changedAt: t1,
+                    amendmentIds: [amendmentA, amendmentB],
+                },
+            ],
+            conflicts: [],
+        });
     });
 
     it('canonicalizes a first non-empty set: order and duplicates do not change the stored vote set', () => {
@@ -190,9 +203,21 @@ describe('decideAmendmentVoteSets', () => {
         expect(d.conflicts).toEqual([{ validatorMasterKey: 'VA', flagLedgerIndex: 256, changedAt: t1 }]);
     });
 
-    it('collapses an in-batch exact duplicate vote set to one write without a conflict', () => {
+    it('collapses an in-batch exact same-flag replay to one write without a conflict', () => {
         const d = decideAmendmentVoteSets([set({ changedAt: t0 }), set({ changedAt: t1 })], latest([]));
         expect(d.voteSets).toHaveLength(1);
+        expect(d.conflicts).toEqual([]);
+    });
+
+    it('emits identical accepted rounds at two strictly increasing flag ledgers', () => {
+        const d = decideAmendmentVoteSets(
+            [set({ flagLedgerIndex: 256 as LedgerIndex }), set({ flagLedgerIndex: 512 as LedgerIndex, changedAt: t1 })],
+            latest([]),
+        );
+        expect(d.voteSets.map((voteSet) => [voteSet.flagLedgerIndex, voteSet.amendmentIds])).toEqual([
+            [256, [amendmentA]],
+            [512, [amendmentA]],
+        ]);
         expect(d.conflicts).toEqual([]);
     });
 

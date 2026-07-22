@@ -26,8 +26,9 @@ export {
 } from './rpc/negative-unl.ts';
 export { fetchFeatureRpc, FeatureRpcError } from './rpc/feature.ts';
 export type { PublicRpcEndpointFetch } from './rpc/rpc.ts';
-export { fetchAndParseValidatorList } from './validator-list.ts';
-export type { ParsedUnlSnapshot, ValidatorListPublisherConfig } from './validator-list.ts';
+export { fetchAndParseValidatorList, ValidatorListFetchError } from './validator-list.ts';
+export type { ParsedUnlSnapshot, ValidatorListFetchReason, ValidatorListPublisherConfig } from './validator-list.ts';
+export { raceOperationWithSignal, type OperationRace } from './abort.ts';
 export type {
     RawLedgerClosedMessage,
     RawManifestMessage,

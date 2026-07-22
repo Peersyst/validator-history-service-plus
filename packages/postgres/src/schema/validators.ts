@@ -38,6 +38,38 @@ export const validation = pgTable(
 // The flag ledger is the durable identity of a version signal, so it keys the row. changed_at stays
 // useful time data but is not identity: two different flag ledgers can share one changed_at and both
 // must survive. A separate one-per-flag unique index would be redundant with this primary key.
+// Permanent canonical pairs of distinct verified full validations seen from one validator for one
+// ledger. Hash ordering makes the pair identity independent of arrival order.
+export const equivocationEvidence = pgTable(
+    'equivocation_evidence',
+    {
+        validatorMasterKey: text('validator_master_key')
+            .notNull()
+            .references(() => validator.masterKey),
+        ledgerIndex: bigint('ledger_index', { mode: 'number' }).notNull(),
+        lowerHash: text('lower_hash').notNull(),
+        upperHash: text('upper_hash').notNull(),
+        lowerSigningTime: timestamp('lower_signing_time', { withTimezone: true }),
+        lowerArrivalTime: timestamp('lower_arrival_time', { withTimezone: true }).notNull(),
+        upperSigningTime: timestamp('upper_signing_time', { withTimezone: true }),
+        upperArrivalTime: timestamp('upper_arrival_time', { withTimezone: true }).notNull(),
+    },
+    (t) => [
+        primaryKey({
+            name: 'equivocation_evidence_pk',
+            columns: [t.validatorMasterKey, t.ledgerIndex, t.lowerHash, t.upperHash],
+        }),
+        index('equivocation_evidence_ledger_brin').using('brin', t.ledgerIndex),
+        check(
+            'equivocation_evidence_ledger_index_safe_positive',
+            sql`${t.ledgerIndex} > 0 and ${t.ledgerIndex} <= ${maxSafeIntegerSql}`,
+        ),
+        check('equivocation_evidence_lower_hash_upper_hex', sql`${t.lowerHash} ~ '^[0-9A-F]{64}$'`),
+        check('equivocation_evidence_upper_hash_upper_hex', sql`${t.upperHash} ~ '^[0-9A-F]{64}$'`),
+        check('equivocation_evidence_hash_order', sql`${t.lowerHash} COLLATE "C" < ${t.upperHash} COLLATE "C"`),
+    ],
+);
+
 export const validatorStatus = pgTable(
     'validator_status',
     {

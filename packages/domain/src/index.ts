@@ -17,6 +17,7 @@ export * from './node-peer-listing.ts';
 export * from './node-probe.ts';
 export * from './observer-status.ts';
 export * from './provenance.ts';
+export * from './unl-probe-outcome.ts';
 export * from './unl-snapshot.ts';
 export * from './validation.ts';
 export * from './validator-status.ts';

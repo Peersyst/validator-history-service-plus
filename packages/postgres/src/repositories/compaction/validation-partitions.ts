@@ -1,6 +1,13 @@
 import { and, count, countDistinct, eq, exists, gt, gte, lt, max, min, sql } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import type { Db } from '../../db.ts';
-import { ledgerBranch, ledgerForkValidation, validation, validationPartitionRollupHourly } from '../../schema/index.ts';
+import {
+    equivocationEvidence,
+    ledgerBranch,
+    ledgerForkValidation,
+    validation,
+    validationPartitionRollupHourly,
+} from '../../schema/index.ts';
 import { VALIDATION_PARTITION_LEDGERS } from '../../validation-partitioning.ts';
 import { HOUR_BUCKET_SECONDS, loadPartitionLayout } from '../partitions.ts';
 import { advanceValidationRawFloor } from '../validation-retention.ts';
@@ -41,8 +48,11 @@ export async function retireValidationPartition(
         return { kind: 'deferred', reason: 'pending_contributions', pending };
     }
 
-    // Holding SHARE through archive and DROP prevents a fork from appearing between those operations.
+    // Holding SHARE through both archives and DROP prevents branch evidence from changing between
+    // those operations. Equivocations do not require fork corroboration, but share the same fenced
+    // retirement snapshot.
     await db.execute(sql`lock table public.ledger_branch in share mode`);
+    await archiveEquivocationEvidence(db, partition.start, partition.end);
     await archiveForkValidations(db, partition.start, partition.end);
     await db.execute(sql`set local lock_timeout = '2s'`);
     await db.execute(sql`drop table ${sql.identifier('public')}.${sql.identifier(partition.name)}`);
@@ -180,6 +190,55 @@ function validationRetirementCandidates(
     const keepCompleteCount = 2 * partitionCount(hotWindowLedgers);
     const candidateCount = Math.max(0, completeCount - keepCompleteCount);
     return complete.slice(0, candidateCount).filter((partition) => partition.end <= classifiedFloorLedgerIndex);
+}
+
+/** Preserve every canonical pair of distinct full validations before its raw partition is dropped. */
+async function archiveEquivocationEvidence(db: Db, fromLedgerIndex: number, toLedgerIndex: number): Promise<void> {
+    const lower = alias(validation, 'lower_validation');
+    const upper = alias(validation, 'upper_validation');
+
+    await db
+        .insert(equivocationEvidence)
+        .select(
+            db
+                .select({
+                    validatorMasterKey: lower.validatorMasterKey,
+                    ledgerIndex: lower.ledgerIndex,
+                    lowerHash: lower.ledgerHash,
+                    upperHash: upper.ledgerHash,
+                    lowerSigningTime: lower.signingTime,
+                    lowerArrivalTime: lower.arrivalTime,
+                    upperSigningTime: upper.signingTime,
+                    upperArrivalTime: upper.arrivalTime,
+                })
+                .from(lower)
+                .innerJoin(
+                    upper,
+                    and(
+                        eq(lower.validatorMasterKey, upper.validatorMasterKey),
+                        eq(lower.ledgerIndex, upper.ledgerIndex),
+                        sql`${lower.ledgerHash} COLLATE "C" < ${upper.ledgerHash} COLLATE "C"`,
+                    ),
+                )
+                .where(
+                    and(
+                        gte(lower.ledgerIndex, fromLedgerIndex),
+                        lt(lower.ledgerIndex, toLedgerIndex),
+                        gte(upper.ledgerIndex, fromLedgerIndex),
+                        lt(upper.ledgerIndex, toLedgerIndex),
+                        eq(lower.status, 'full'),
+                        eq(upper.status, 'full'),
+                    ),
+                ),
+        )
+        .onConflictDoNothing({
+            target: [
+                equivocationEvidence.validatorMasterKey,
+                equivocationEvidence.ledgerIndex,
+                equivocationEvidence.lowerHash,
+                equivocationEvidence.upperHash,
+            ],
+        });
 }
 
 /** Preserve every validation whose ledger index is forked in the branch-stable retirement snapshot. */

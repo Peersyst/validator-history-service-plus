@@ -1,6 +1,10 @@
 import { describe, expect, it } from '@jest/globals';
 import { Result } from '@vhs-plus/domain';
-import { validateAndReadBoundedResponseBody, readBoundedResponseBody } from '../src/response-body.ts';
+import {
+    composeAbortSignalState,
+    validateAndReadBoundedResponseBody,
+    readBoundedResponseBody,
+} from '../src/response-body.ts';
 import { FakeHttpResponseBody, asHttpResponseBody, httpResponse } from './support/http.ts';
 
 function manualBody(): FakeHttpResponseBody {
@@ -98,6 +102,15 @@ describe('validateAndReadBoundedResponseBody', () => {
         expect(body.resumeCalls).toBe(0);
     });
 
+    it('surfaces a failed response-body dump instead of swallowing it', async () => {
+        const cause = new Error('dump failed');
+        const body = new FakeHttpResponseBody([], { autoPump: false, dumpError: cause });
+        const result = await validateAndReadBoundedResponseBody(httpResponse({ statusCode: 503, body }), 16);
+
+        expect(result).toEqual({ kind: 'stream_error', cause });
+        expect(body.dumpCalls).toBe(1);
+    });
+
     it('rejects a streamed body that exceeds the byte bound', async () => {
         const body = manualBody();
         const pending = validateAndReadBoundedResponseBody(httpResponse({ body }), 8);
@@ -116,5 +129,29 @@ describe('validateAndReadBoundedResponseBody', () => {
 
         const result = await pending;
         expect(result).toEqual({ kind: 'stream_error', cause });
+    });
+});
+
+describe('composeAbortSignalState', () => {
+    it('gives an already-signalled caller priority and otherwise freezes the first observed source', async () => {
+        const alreadyCancelled = new AbortController();
+        alreadyCancelled.abort();
+        const preAborted = composeAbortSignalState(1, alreadyCancelled.signal);
+        expect(preAborted.signal.aborted).toBe(true);
+        expect(preAborted.source()).toBe('caller');
+        preAborted.dispose();
+
+        const callerFirstController = new AbortController();
+        const callerFirst = composeAbortSignalState(100, callerFirstController.signal);
+        callerFirstController.abort();
+        expect(callerFirst.source()).toBe('caller');
+        callerFirst.dispose();
+
+        const timeoutFirstController = new AbortController();
+        const timeoutFirst = composeAbortSignalState(1, timeoutFirstController.signal);
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        timeoutFirstController.abort();
+        expect(timeoutFirst.source()).toBe('timeout');
+        timeoutFirst.dispose();
     });
 });

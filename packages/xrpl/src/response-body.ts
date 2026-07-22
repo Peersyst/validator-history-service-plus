@@ -42,6 +42,46 @@ export function composeAbortSignal(timeoutMs: number, signal?: AbortSignal): Abo
     return signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
 }
 
+export type AbortSource = 'caller' | 'timeout';
+
+/** Composed signal plus stable first-signal attribution for callers that persist cancellation outcomes. */
+export interface AbortSignalState {
+    readonly signal: AbortSignal;
+    readonly source: () => AbortSource | null;
+    readonly dispose: () => void;
+}
+
+export function composeAbortSignalState(timeoutMs: number, caller?: AbortSignal): AbortSignalState {
+    const controller = new AbortController();
+    let source: AbortSource | null = null;
+    let timeout: NodeJS.Timeout | undefined;
+    const abort = (nextSource: AbortSource, reason?: unknown) => {
+        if (source !== null) return;
+        source = nextSource;
+        controller.abort(reason);
+    };
+    const onCallerAbort = () => abort('caller', caller?.reason);
+
+    // A caller that was already cancelled wins before a timeout is even armed. Otherwise JavaScript
+    // callback order decides the first observed signal and the guarded setter freezes that result.
+    if (caller?.aborted === true) {
+        abort('caller', caller.reason);
+    } else {
+        caller?.addEventListener('abort', onCallerAbort, { once: true });
+        timeout = setTimeout(() => abort('timeout', new Error('request timeout')), timeoutMs);
+        timeout.unref();
+    }
+
+    return {
+        signal: controller.signal,
+        source: () => source,
+        dispose: () => {
+            if (timeout !== undefined) clearTimeout(timeout);
+            caller?.removeEventListener('abort', onCallerAbort);
+        },
+    };
+}
+
 /** Outcome of bounded response validation and reading, or a reason each caller maps to its own error. */
 export type BoundedBodyResult =
     | { readonly kind: 'ok'; readonly body: Buffer }
@@ -60,12 +100,14 @@ export async function validateAndReadBoundedResponseBody(
     maxBytes: number,
 ): Promise<BoundedBodyResult> {
     if (response.statusCode < 200 || response.statusCode >= 300) {
-        await dumpResponseBody(response.body);
+        const dumped = await dumpBodyOrStreamError(response.body);
+        if (dumped !== null) return dumped;
         return { kind: 'http_error', statusCode: response.statusCode };
     }
     const contentLength = response.headers['content-length'];
     if (typeof contentLength === 'string' && Number(contentLength) > maxBytes) {
-        await dumpResponseBody(response.body);
+        const dumped = await dumpBodyOrStreamError(response.body);
+        if (dumped !== null) return dumped;
         return { kind: 'too_large' };
     }
     const body = await readBoundedResponseBody(response.body, maxBytes);
@@ -108,8 +150,12 @@ export async function readBoundedResponseBody(
             }
             settled = true;
             cleanup();
-            await dumpResponseBody(body);
-            resolve(Result.err({ kind: 'too_large' }));
+            try {
+                await dumpResponseBody(body);
+                resolve(Result.err({ kind: 'too_large' }));
+            } catch (cause: unknown) {
+                resolve(Result.err({ kind: 'stream_error', cause }));
+            }
         };
         const onData = (chunk: Buffer | Uint8Array | string) => {
             const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -133,10 +179,17 @@ export async function readBoundedResponseBody(
     });
 }
 
-export async function dumpResponseBody(body: { readonly dump: () => Promise<void> }): Promise<void> {
+async function dumpBodyOrStreamError(
+    body: HttpResponseBody,
+): Promise<{ readonly kind: 'stream_error'; readonly cause: unknown } | null> {
     try {
-        await body.dump();
-    } catch {
-        return;
+        await dumpResponseBody(body);
+        return null;
+    } catch (cause: unknown) {
+        return { kind: 'stream_error', cause };
     }
+}
+
+export async function dumpResponseBody(body: { readonly dump: () => Promise<void> }): Promise<void> {
+    await body.dump();
 }

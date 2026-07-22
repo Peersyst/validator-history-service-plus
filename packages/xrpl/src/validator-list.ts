@@ -4,11 +4,13 @@ import {
     parseUnlListSequence,
     Result,
     type PublisherMasterPublicKey,
+    type UnlProbeOutcome,
     type UnlSnapshotObservation,
 } from '@vhs-plus/domain';
+import { raceOperationWithSignal } from './abort.ts';
 import { asRecord, parseJsonRecord, toNonEmptyStringOrNull } from './value-parsers.ts';
 import {
-    composeAbortSignal,
+    composeAbortSignalState,
     defaultRequester,
     validateAndReadBoundedResponseBody,
     type HttpRequester,
@@ -19,7 +21,6 @@ import { decodeValidatorManifest, decodeVerifiedPublisherManifest, type Manifest
 import { XrplReasonError } from './reason-error.ts';
 
 export type ValidatorListParseReason =
-    | 'unl_fetch_failed'
     | 'unl_json_invalid'
     | 'unl_publisher_key_mismatch'
     | 'unl_signature_invalid'
@@ -29,6 +30,15 @@ export type ValidatorListParseReason =
     | ManifestDecodeReason;
 
 export class ValidatorListError extends XrplReasonError<ValidatorListParseReason> {}
+
+export type ValidatorListFetchReason = Exclude<UnlProbeOutcome, 'success' | 'expiry' | 'store' | 'internal'>;
+
+export class ValidatorListFetchError extends XrplReasonError<ValidatorListFetchReason> {
+    constructor(reason: ValidatorListFetchReason, message: string, cause?: unknown) {
+        super(reason, message);
+        if (cause !== undefined) this.cause = cause;
+    }
+}
 
 export interface ValidatorListPublisherConfig {
     readonly name: string | null;
@@ -60,29 +70,58 @@ const DEFAULT_MAX_BYTES = 1_000_000;
 export async function fetchAndParseValidatorList(
     opts: FetchValidatorListOptions,
     requester: HttpRequester = defaultRequester,
-): Promise<Result<readonly ParsedUnlSnapshot[], ValidatorListError>> {
+): Promise<Result<readonly ParsedUnlSnapshot[], ValidatorListFetchError>> {
+    const abort = composeAbortSignalState(opts.timeoutMs, opts.signal);
     try {
-        const signal = composeAbortSignal(opts.timeoutMs, opts.signal);
-        const response = await requester(opts.uri, { method: 'GET', signal });
-        const body = await validateAndReadBoundedResponseBody(response, opts.maxBytes ?? DEFAULT_MAX_BYTES);
+        let response: Awaited<ReturnType<HttpRequester>>;
+        try {
+            const requested = await raceOperationWithSignal(
+                requester(opts.uri, { method: 'GET', signal: abort.signal }),
+                abort.signal,
+            );
+            if (requested.kind === 'aborted') {
+                return abortResult(abort.source());
+            }
+            response = requested.value;
+        } catch (cause: unknown) {
+            const aborted = abort.source();
+            if (aborted !== null) return abortResult(aborted);
+            const reason = classifyRequestFailure(cause);
+            return Result.err(new ValidatorListFetchError(reason, 'validator list request failed', cause));
+        }
+
+        const read = await raceOperationWithSignal(
+            validateAndReadBoundedResponseBody(response, opts.maxBytes ?? DEFAULT_MAX_BYTES),
+            abort.signal,
+        );
+        if (read.kind === 'aborted') {
+            return abortResult(abort.source());
+        }
+        const body = read.value;
         if (body.kind === 'http_error') {
-            return Result.err(new ValidatorListError('unl_fetch_failed', `HTTP ${body.statusCode}`));
+            return Result.err(new ValidatorListFetchError('http', `HTTP ${body.statusCode}`));
         }
         if (body.kind === 'too_large') {
-            return Result.err(new ValidatorListError('unl_fetch_failed', 'validator list response is too large'));
+            return Result.err(new ValidatorListFetchError('body', 'validator list response body exceeded the limit'));
         }
         if (body.kind === 'stream_error') {
-            return Result.err(new ValidatorListError('unl_fetch_failed', String(body.cause)));
+            return Result.err(new ValidatorListFetchError('body', 'validator list response body failed', body.cause));
         }
-        return parseValidatorListResponse({
+        const parsed = parseValidatorListResponse({
             json: body.body.toString('utf8'),
             publisherName: opts.name,
             sourceUri: opts.uri,
             publisherPublicKey: opts.publisherPublicKey,
             acceptedAt: opts.acceptedAt,
         });
-    } catch (cause: unknown) {
-        return Result.err(new ValidatorListError('unl_fetch_failed', String(cause)));
+        if (Result.isError(parsed)) {
+            return Result.err(
+                new ValidatorListFetchError(mapVerificationReason(parsed.error.reason), parsed.error.message),
+            );
+        }
+        return Result.ok(parsed.value);
+    } finally {
+        abort.dispose();
     }
 }
 
@@ -308,6 +347,73 @@ function parseValidatorEntries(validators: unknown): Result<UnlSnapshotObservati
         });
     }
     return Result.ok(entries);
+}
+
+function mapVerificationReason(reason: ValidatorListParseReason): 'parse' | 'crypto' {
+    switch (reason) {
+        case 'unl_json_invalid':
+        case 'unsupported_version':
+        case 'invalid_manifest_blob':
+        case 'invalid_manifest_binary':
+        case 'missing_public_key':
+        case 'missing_sequence':
+        case 'missing_signing_key':
+        case 'manifest_revocation_shape_invalid':
+        case 'invalid_domain':
+            return 'parse';
+        case 'unl_publisher_key_mismatch':
+        case 'unl_signature_invalid':
+        case 'manifest_master_mismatch':
+        case 'invalid_public_key':
+        case 'invalid_signature':
+        case 'signature_verification_failed':
+            return 'crypto';
+        default: {
+            const unhandledReason: never = reason;
+            return unhandledReason;
+        }
+    }
+}
+
+function abortResult(
+    source: ReturnType<ReturnType<typeof composeAbortSignalState>['source']>,
+): Result<never, ValidatorListFetchError> {
+    const reason = source === 'caller' ? 'cancel' : 'timeout';
+    return Result.err(new ValidatorListFetchError(reason, `validator list ${reason}`));
+}
+
+const dnsErrorCodes = new Set(['ENOTFOUND', 'EAI_AGAIN']);
+const timeoutErrorCodes = new Set(['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT']);
+const tlsErrorCodes = new Set([
+    'CERT_HAS_EXPIRED',
+    'DEPTH_ZERO_SELF_SIGNED_CERT',
+    'ERR_TLS_CERT_ALTNAME_INVALID',
+    'SELF_SIGNED_CERT_IN_CHAIN',
+    'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+]);
+
+function classifyRequestFailure(cause: unknown): 'dns' | 'tls' | 'timeout' | 'transport' {
+    const seen = new Set<object>();
+    let current: unknown = cause;
+    for (let depth = 0; depth < 8 && typeof current === 'object' && current !== null; depth += 1) {
+        if (seen.has(current)) break;
+        seen.add(current);
+        const record = current as { readonly code?: unknown; readonly cause?: unknown };
+        if (typeof record.code === 'string') {
+            if (dnsErrorCodes.has(record.code)) return 'dns';
+            if (timeoutErrorCodes.has(record.code)) return 'timeout';
+            if (
+                tlsErrorCodes.has(record.code) ||
+                record.code.startsWith('ERR_TLS_') ||
+                record.code.startsWith('ERR_SSL_')
+            ) {
+                return 'tls';
+            }
+        }
+        current = record.cause;
+    }
+    return 'transport';
 }
 
 function parseJsonObject(json: string): Result<Record<string, unknown>, ValidatorListError> {

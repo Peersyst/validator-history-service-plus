@@ -22,6 +22,7 @@ export const amendmentStatus = pgTable(
             .references(() => amendment.amendmentId),
         changedAt: timestamp('changed_at', { withTimezone: true }).notNull(),
         enabled: boolean('enabled').notNull(),
+        majorityAt: timestamp('majority_at', { withTimezone: true }),
     },
     (t) => [primaryKey({ columns: [t.amendmentId, t.changedAt] })],
 );

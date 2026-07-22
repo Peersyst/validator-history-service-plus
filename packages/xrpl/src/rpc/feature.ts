@@ -1,5 +1,6 @@
 import { Result, parseAmendmentId, type AmendmentFeatureObservation } from '@vhs-plus/domain';
 import { XrplReasonError } from '../reason-error.ts';
+import { rippleTimeToDate } from '../time.ts';
 import { asRecord, toNonEmptyStringOrNull } from '../value-parsers.ts';
 import {
     mapRpcTransportError,
@@ -12,6 +13,8 @@ import {
 import { unwrapRpcResult } from './unwrap-result.ts';
 
 export type FeatureRpcReason = 'feature_rpc_failed' | 'feature_rpc_invalid';
+
+const maxNetClockSeconds = 0xffff_ffff;
 
 export class FeatureRpcError extends XrplReasonError<FeatureRpcReason> {}
 
@@ -66,14 +69,31 @@ function parseFeatureResult(
             return invalid('feature entry must include a boolean enabled flag');
         }
 
+        const majorityAt = parseMajorityAt(feature);
+        if (Result.isError(majorityAt)) {
+            return Result.err(majorityAt.error);
+        }
+
         amendments.push({
             amendmentId: amendmentId.value,
             name: toNonEmptyStringOrNull(feature.name),
             enabled: feature.enabled,
+            majorityAt: majorityAt.value,
         });
     }
 
     return Result.ok(amendments);
+}
+
+function parseMajorityAt(feature: Record<string, unknown>): Result<Date | null, FeatureRpcError> {
+    if (!Object.hasOwn(feature, 'majority')) {
+        return Result.ok(null);
+    }
+    const majority = feature.majority;
+    if (typeof majority !== 'number' || !Number.isInteger(majority) || majority < 0 || majority > maxNetClockSeconds) {
+        return invalid('feature majority must be whole XRPL epoch seconds');
+    }
+    return Result.ok(rippleTimeToDate(majority));
 }
 
 function mapFeatureTransportError(error: JsonRpcRootError): FeatureRpcError {

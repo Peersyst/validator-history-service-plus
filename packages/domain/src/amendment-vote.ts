@@ -1,6 +1,6 @@
 // Domain-only rule for complete amendment vote sets. Callers provide the latest persisted complete
-// vote set per validator and this module returns the verdict: complete changed-only vote sets to write
-// and same-flag contradictions to surface. Persistence mechanics stay with the caller.
+// vote set per validator and this module returns every accepted newer round to write plus same-flag
+// contradictions to surface. Persistence mechanics stay with the caller.
 //
 // The unit of change is the whole amendment set one validator signed in one pre-flag full validation,
 // not one amendment. Presence in a written vote set's entries is a yes. Absence from that complete
@@ -10,9 +10,9 @@
 //
 // Deliberate twin: validator-status.ts shares this fold machinery (flag-ledger sort, pending map,
 // same-flag conflict handling without flipping memory, stale fence, accepted-only memory update) with
-// a different payload: a scalar server version there, a canonical amendment set here. The duplication
-// is chosen over a generic helper for readability, so any structural change here must be mirrored
-// there. The two already diverged once, do not let it happen silently again.
+// a different payload: a scalar server version there, a canonical amendment set here. Validator status
+// remains changed-only, while ballots intentionally retain unchanged newer rounds. The twin regression
+// tests pin both the shared skeleton and this deliberate difference.
 import type { AmendmentId } from './values/amendment-id.ts';
 import { ledgerIndexToNumber, type LedgerIndex } from './values/ledger-index.ts';
 import type { ValidatorMasterPublicKey } from './values/validator-public-key.ts';
@@ -55,7 +55,7 @@ export interface AmendmentVoteSetConflict {
     readonly changedAt: Date;
 }
 
-/** Complete changed-only vote sets to write, and same-flag contradictions to surface as conflicts. */
+/** Complete accepted vote rounds to write, and same-flag contradictions to surface as conflicts. */
 export interface AmendmentVoteSetDecision {
     readonly voteSets: readonly AmendmentVoteSetWrite[];
     readonly conflicts: readonly AmendmentVoteSetConflict[];
@@ -65,9 +65,9 @@ export interface AmendmentVoteSetDecision {
  * Decide complete vote sets from observations against the latest known vote set per validator, keyed
  * by canonical validator master key string. Each observed set is canonicalized (duplicates removed,
  * canonical strings sorted) before comparison. A vote set is emitted on the first observation for a
- * validator (even an empty set) or when the complete set actually changed, sets older than the latest
- * evidence for a validator are fenced out as stale, and a contradictory set at the same flag ledger
- * becomes a conflict with first evidence winning. This module owns the whole same-flag
+ * validator (even an empty set) and for every strictly newer flag ledger, sets older than the latest
+ * evidence for a validator are fenced out as stale, exact same-flag replay is inert, and a contradictory
+ * set at the same flag ledger becomes a conflict with first evidence winning. This module owns the whole same-flag
  * first-evidence-wins verdict, including against persisted evidence, because only the layer that owns
  * batch memory can surface the conflict without flipping it.
  */
@@ -131,18 +131,21 @@ export function decideAmendmentVoteSets(
             conflicts.push({ validatorMasterKey: validatorKey, flagLedgerIndex, changedAt: obs.changedAt });
             continue;
         }
-        // An unchanged vote set needs no write: refreshing its flag ledger is not new evidence and is
-        // always accepted. Otherwise only accept the belief update when the write was emitted, so a
-        // conflicting set never flips in-batch memory out of step with emitted history.
+        if (previous !== undefined && flagLedgerIndex === previous.flagLedgerIndex) {
+            // Exact same-flag replay is already recorded evidence. The contradictory branch above owns
+            // the only other same-flag outcome.
+            continue;
+        }
+        // Every strictly newer accepted round is evidence, even when the complete set is unchanged or
+        // empty. Only advance memory when the write was emitted, so a conflicting set never flips
+        // in-batch memory out of step with emitted history.
         const voteSet: AmendmentVoteSetWrite = {
             validatorMasterKey: validatorKey,
             flagLedgerIndex,
             changedAt: obs.changedAt,
             amendmentIds,
         };
-        const accepted =
-            previous !== undefined && previous.canonical === canonical ? true : pushVoteSet(voteSet, canonical);
-        if (accepted) {
+        if (pushVoteSet(voteSet, canonical)) {
             memory.set(validatorKey, { canonical, flagLedgerIndex });
         }
     }
@@ -158,7 +161,11 @@ function canonicalizeAmendmentSet(amendmentIds: readonly AmendmentId[]): {
     canonical: string;
     amendmentIds: AmendmentId[];
 } {
-    const sorted = [...new Set(amendmentIds)].sort();
+    const sorted = [...new Set(amendmentIds)].sort((left, right) => {
+        if (left < right) return -1;
+        if (left > right) return 1;
+        return 0;
+    });
     return { canonical: sorted.join('\0'), amendmentIds: sorted };
 }
 
