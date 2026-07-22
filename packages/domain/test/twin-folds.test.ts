@@ -1,13 +1,8 @@
-// Structural twin guard for the two flag-ledger changelog folds. decideValidatorStatusTransitions and
-// decideAmendmentVoteSets share one skeleton (flag-ledger sort, same-flag first-evidence-wins conflict
-// handling that does not flip in-batch memory, stale fence, accepted-only memory update). Their fold
-// bodies compare a different value (a scalar server version there, a canonical amendment set here), so
-// this file does not compare implementations. It drives both folds through one shared case matrix
-// expressed only in the skeleton semantics and asserts they produce the same verdict, so a silent
-// divergence in the shared skeleton fails CI instead of living only in the twin-warning prose on each
-// fold header. The vote set fold now stores a whole set as one value, so the earlier divergence (a first
-// no-with-no-prior was inert for the old per-amendment vote fold) is gone: a first observation now
-// emits for both folds, which the first-observation cases below pin.
+// Structural guard for the two flag-ledger folds. decideValidatorStatusTransitions and
+// decideAmendmentVoteSets still share flag-ledger sorting, same-flag first-evidence-wins conflicts,
+// stale fencing, and accepted-only memory updates. They intentionally diverge for an unchanged newer
+// value: validator status remains changed-only, while every accepted amendment ballot round is retained.
+// The shared cases below pin both the common skeleton and that deliberate evidence-retention difference.
 import { describe, expect, it } from '@jest/globals';
 import {
     decideAmendmentVoteSets,
@@ -144,47 +139,49 @@ interface Case {
     readonly name: string;
     readonly prior: readonly PriorState[];
     readonly signals: readonly Signal[];
-    readonly expected: NormalizedDecision;
+    readonly expectedStatus: NormalizedDecision;
+    readonly expectedVoteSet?: NormalizedDecision;
 }
 
-// Every case is expressed only in the shared skeleton (prior belief plus flag-ledger signals) so both
-// folds must agree.
+// Cases use one expected verdict when the shared skeleton agrees. The two unchanged-newer cases carry
+// an explicit ballot verdict to document the intentional retention difference.
 const cases: readonly Case[] = [
     {
         name: 'emits a first write with no prior belief (X)',
         prior: [],
         signals: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }],
-        expected: { transitions: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }], conflicts: [] },
+        expectedStatus: { transitions: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }], conflicts: [] },
     },
     {
         name: 'emits a first write with no prior belief (Y)',
         prior: [],
         signals: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 }],
-        expected: { transitions: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 }], conflicts: [] },
+        expectedStatus: { transitions: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 }], conflicts: [] },
     },
     {
         name: 'fences a signal strictly older than the latest evidence',
         prior: [{ marker: 'X', flagLedgerIndex: BASE }],
         signals: [{ marker: 'Y', flagLedgerIndex: STALE, changedAt: t0 }],
-        expected: { transitions: [], conflicts: [] },
+        expectedStatus: { transitions: [], conflicts: [] },
     },
     {
         name: 'reports a same-flag contradiction against persisted evidence, first evidence wins',
         prior: [{ marker: 'X', flagLedgerIndex: BASE }],
         signals: [{ marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 }],
-        expected: { transitions: [], conflicts: [{ flagLedgerIndex: BASE, changedAt: t0 }] },
+        expectedStatus: { transitions: [], conflicts: [{ flagLedgerIndex: BASE, changedAt: t0 }] },
     },
     {
         name: 'emits a write when the belief changed at a newer flag',
         prior: [{ marker: 'X', flagLedgerIndex: BASE }],
         signals: [{ marker: 'Y', flagLedgerIndex: NEW, changedAt: t0 }],
-        expected: { transitions: [{ marker: 'Y', flagLedgerIndex: NEW, changedAt: t0 }], conflicts: [] },
+        expectedStatus: { transitions: [{ marker: 'Y', flagLedgerIndex: NEW, changedAt: t0 }], conflicts: [] },
     },
     {
         name: 'emits nothing when an unchanged belief is refreshed at a newer flag',
         prior: [{ marker: 'X', flagLedgerIndex: BASE }],
         signals: [{ marker: 'X', flagLedgerIndex: NEW, changedAt: t0 }],
-        expected: { transitions: [], conflicts: [] },
+        expectedStatus: { transitions: [], conflicts: [] },
+        expectedVoteSet: { transitions: [{ marker: 'X', flagLedgerIndex: NEW, changedAt: t0 }], conflicts: [] },
     },
     {
         name: 'does not flip in-batch memory to a conflicting belief, so a later genuine change still emits',
@@ -193,7 +190,7 @@ const cases: readonly Case[] = [
             { marker: 'Y', flagLedgerIndex: BASE, changedAt: t0 },
             { marker: 'Y', flagLedgerIndex: NEW, changedAt: t1 },
         ],
-        expected: {
+        expectedStatus: {
             transitions: [{ marker: 'Y', flagLedgerIndex: NEW, changedAt: t1 }],
             conflicts: [{ flagLedgerIndex: BASE, changedAt: t0 }],
         },
@@ -205,48 +202,50 @@ const cases: readonly Case[] = [
             { marker: 'X', flagLedgerIndex: BASE, changedAt: t0 },
             { marker: 'Y', flagLedgerIndex: BASE, changedAt: t1 },
         ],
-        expected: {
+        expectedStatus: {
             transitions: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }],
             conflicts: [{ flagLedgerIndex: BASE, changedAt: t1 }],
         },
     },
     {
-        name: 'updates in-batch memory on an accepted write, so a same-marker refresh emits nothing',
+        name: 'updates in-batch memory while retaining only the ballot refresh at a newer flag',
         prior: [],
         signals: [
             { marker: 'X', flagLedgerIndex: BASE, changedAt: t0 },
             { marker: 'X', flagLedgerIndex: NEW, changedAt: t1 },
         ],
-        expected: { transitions: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }], conflicts: [] },
+        expectedStatus: {
+            transitions: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }],
+            conflicts: [],
+        },
+        expectedVoteSet: {
+            transitions: [
+                { marker: 'X', flagLedgerIndex: BASE, changedAt: t0 },
+                { marker: 'X', flagLedgerIndex: NEW, changedAt: t1 },
+            ],
+            conflicts: [],
+        },
     },
 ];
 
-describe('twin flag-ledger folds share one skeleton', () => {
+describe('flag-ledger folds preserve their shared skeleton and intentional retention difference', () => {
     for (const testCase of cases) {
         it(testCase.name, () => {
             const status = statusFold.decide(testCase.prior, testCase.signals);
             const voteSet = voteSetFold.decide(testCase.prior, testCase.signals);
-            // Both folds must reach the shared expected verdict and therefore agree with each other. If
-            // one skeleton diverges its own assertion fails and names which twin broke.
-            expect(status).toEqual(testCase.expected);
-            expect(voteSet).toEqual(testCase.expected);
+            expect(status).toEqual(testCase.expectedStatus);
+            expect(voteSet).toEqual(testCase.expectedVoteSet ?? testCase.expectedStatus);
         });
     }
 
-    it('carries an accepted belief across calls so a persisted refresh at a newer flag is inert', () => {
-        for (const fold of [statusFold, voteSetFold]) {
-            const first = fold.decide([], [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }]);
-            expect(first).toEqual({
-                transitions: [{ marker: 'X', flagLedgerIndex: BASE, changedAt: t0 }],
-                conflicts: [],
-            });
-            // Feed the accepted belief back as prior state (a persistence round-trip) and re-observe the
-            // same marker at a newer flag: an unchanged value is never new evidence, so the call is inert.
-            const second = fold.decide(
-                [{ marker: 'X', flagLedgerIndex: BASE }],
-                [{ marker: 'X', flagLedgerIndex: NEW, changedAt: t1 }],
-            );
-            expect(second).toEqual({ transitions: [], conflicts: [] });
-        }
+    it('keeps status changed-only while retaining a persisted unchanged ballot at a newer flag', () => {
+        const signal = [{ marker: 'X' as const, flagLedgerIndex: NEW, changedAt: t1 }];
+        const prior = [{ marker: 'X' as const, flagLedgerIndex: BASE }];
+
+        expect(statusFold.decide(prior, signal)).toEqual({ transitions: [], conflicts: [] });
+        expect(voteSetFold.decide(prior, signal)).toEqual({
+            transitions: [{ marker: 'X', flagLedgerIndex: NEW, changedAt: t1 }],
+            conflicts: [],
+        });
     });
 });

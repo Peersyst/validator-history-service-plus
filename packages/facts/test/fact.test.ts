@@ -40,7 +40,8 @@ import {
     makeStreamSubscribeFailedEvent,
     makeStreamSubscribedEvent,
     makeStreamValidationRejectedEvent,
-    makeUnlRefreshSucceededEvent,
+    makeUnlProbeResultEvent,
+    UnlProbeOutcome,
     makeValidationCompactionIndexesExcludedEvent,
     makeWriterFlushStalledEvent,
     FactType,
@@ -160,6 +161,7 @@ describe('fact', () => {
             [FactType.nodeProbe]: 'sample',
             [FactType.observerStatus]: 'sample',
             [FactType.collectorEvent]: 'sample',
+            [FactType.unlProbeResult]: 'changelog',
         });
     });
 
@@ -372,26 +374,58 @@ describe('fact', () => {
         expect(fact.payload).toEqual(payload);
     });
 
-    it('builds UNL refresh success events as sample facts with the accepted entry count', () => {
+    it('builds canonical UNL probe results as dedicated changelog facts', () => {
         const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const subject = 'https://vl.example/validator-list.json';
 
-        const fact = makeUnlRefreshSucceededEvent({
+        expect(Object.isFrozen(UnlProbeOutcome)).toBe(true);
+        expect(Object.values(UnlProbeOutcome)).toEqual([
+            'success',
+            'http',
+            'tls',
+            'dns',
+            'timeout',
+            'transport',
+            'body',
+            'parse',
+            'crypto',
+            'expiry',
+            'cancel',
+            'store',
+            'internal',
+        ]);
+
+        const success = makeUnlProbeResultEvent({
             observedAt,
-            subject: 'https://vl.example/validator-list.json',
+            subject,
+            outcome: UnlProbeOutcome.success,
             count: 7,
         });
+        const failure = makeUnlProbeResultEvent({
+            observedAt,
+            subject,
+            outcome: UnlProbeOutcome.tls,
+        });
 
-        expect(shapeByFactType[fact.factType]).toBe('sample');
-        expect(fact).toEqual({
-            factType: FactType.collectorEvent,
+        expect(shapeByFactType[success.factType]).toBe('changelog');
+        expect(success).toEqual({
+            factType: FactType.unlProbeResult,
             payload: {
                 observedAt,
-                kind: 'unl_refresh_succeeded',
-                subject: 'https://vl.example/validator-list.json',
+                kind: 'unl_probe_result',
+                subject,
                 ledgerIndex: null,
-                reason: null,
+                reason: 'success',
                 count: 7,
             },
+        });
+        expect(failure.payload).toEqual({
+            observedAt,
+            kind: 'unl_probe_result',
+            subject,
+            ledgerIndex: null,
+            reason: 'tls',
+            count: null,
         });
     });
 

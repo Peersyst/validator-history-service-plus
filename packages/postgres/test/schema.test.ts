@@ -14,6 +14,7 @@ import {
     validator,
     validatorStatus,
     validation,
+    equivocationEvidence,
     validationRollupDaily,
     validationRollupHourly,
     validationPartitionRollupHourly,
@@ -24,6 +25,7 @@ import {
     publisherManifest,
     unlList,
     amendment,
+    amendmentStatus,
     amendmentVote,
     amendmentVoteEntry,
     node,
@@ -51,6 +53,7 @@ describeDb('schema constraints', () => {
         await h?.stop();
     });
     afterEach(async () => {
+        await h.db.delete(equivocationEvidence);
         await truncateAll(h.db);
     });
 
@@ -114,6 +117,7 @@ describeDb('schema constraints', () => {
             select
                 to_regclass('public.ledger_branch') is not null as ledger_branch,
                 to_regclass('public.ledger_fork_validation') is not null as ledger_fork_validation,
+                to_regclass('public.equivocation_evidence') is not null as equivocation_evidence,
                 exists (
                     select 1 from pg_views where schemaname = 'public' and viewname = 'ledger'
                 ) as ledger_view,
@@ -133,13 +137,19 @@ describeDb('schema constraints', () => {
                 not exists (
                     select 1 from information_schema.columns
                     where table_schema = 'public' and table_name = 'amendment_status' and column_name = 'supported'
-                ) as amendment_supported_absent
+                ) as amendment_supported_absent,
+                exists (
+                    select 1 from information_schema.columns
+                    where table_schema = 'public' and table_name = 'amendment_status'
+                      and column_name = 'majority_at' and is_nullable = 'YES'
+                ) as amendment_majority_nullable
         `);
 
         expect(result.rows).toEqual([
             {
                 ledger_branch: true,
                 ledger_fork_validation: true,
+                equivocation_evidence: true,
                 ledger_view: true,
                 ledger_fork_view: true,
                 node_peer_listing: true,
@@ -152,6 +162,7 @@ describeDb('schema constraints', () => {
                 validation_partitioned: true,
                 node_probe_partitioned: true,
                 amendment_supported_absent: true,
+                amendment_majority_nullable: true,
             },
         ]);
     });
@@ -292,6 +303,68 @@ describeDb('schema constraints', () => {
             }),
             '23514',
         );
+    });
+
+    it('enforces permanent equivocation evidence pair constraints and indexes', async () => {
+        const observedAt = new Date('2026-04-01T00:00:00.000Z');
+        const masterKey = 'EQUIVOCATION_EVIDENCE_MASTER';
+        const lowerHash = 'A'.repeat(64);
+        const upperHash = 'B'.repeat(64);
+        const valid = {
+            validatorMasterKey: masterKey,
+            ledgerIndex: 1,
+            lowerHash,
+            upperHash,
+            lowerSigningTime: null,
+            lowerArrivalTime: observedAt,
+            upperSigningTime: null,
+            upperArrivalTime: new Date('2026-04-01T00:00:01.000Z'),
+        };
+        await h.db.insert(validator).values({ masterKey, firstSeen: observedAt });
+        await h.db.insert(equivocationEvidence).values(valid);
+
+        await expectRejectsWithCode(h.db.insert(equivocationEvidence).values(valid), '23505');
+        for (const values of [
+            { ...valid, ledgerIndex: 0 },
+            { ...valid, ledgerIndex: 2, lowerHash: 'invalid' },
+            { ...valid, ledgerIndex: 3, upperHash: 'invalid' },
+            { ...valid, ledgerIndex: 4, lowerHash: upperHash, upperHash: lowerHash },
+            { ...valid, ledgerIndex: 5, lowerHash, upperHash: lowerHash },
+        ]) {
+            await expectRejectsWithCode(h.db.insert(equivocationEvidence).values(values), '23514');
+        }
+        await expectRejectsWithCode(
+            h.db.insert(equivocationEvidence).values({
+                ...valid,
+                validatorMasterKey: 'UNKNOWN_EQUIVOCATION_VALIDATOR',
+                ledgerIndex: 6,
+            }),
+            '23503',
+        );
+        await expectRejectsWithCode(
+            h.db.insert(equivocationEvidence).values({
+                ...valid,
+                ledgerIndex: 7,
+                lowerArrivalTime: null as unknown as Date,
+            }),
+            '23502',
+        );
+
+        expect(
+            await h.db.execute(sql`
+                select
+                    exists (
+                        select 1 from pg_indexes
+                        where schemaname = 'public' and tablename = 'equivocation_evidence'
+                          and indexname = 'equivocation_evidence_ledger_brin'
+                          and indexdef like '%USING brin%'
+                    ) as ledger_brin,
+                    pg_get_constraintdef(oid) like '%COLLATE "C"%'
+                        as c_collated_hash_order
+                from pg_constraint
+                where conname = 'equivocation_evidence_hash_order'
+            `),
+        ).toMatchObject({ rows: [{ ledger_brin: true, c_collated_hash_order: true }] });
     });
 
     it('rejects invalid ledger primitives in independent observation tables', async () => {
@@ -1036,6 +1109,29 @@ describeDb('schema constraints', () => {
                     where conname = 'validation_retention_state_floor_order'
                 `),
             ).toMatchObject({ rows: [{ convalidated: true }] });
+        } finally {
+            await upgrade.stop();
+        }
+    }, 120_000);
+
+    it('upgrades migration 0001 rows with nullable majority and a queryable evidence table', async () => {
+        const upgrade = await startTestDb({ applyMigrations: false });
+        try {
+            await applyTestMigrations(upgrade.db, 1);
+            const amendmentId = 'C'.repeat(64);
+            const changedAt = new Date('2026-04-01T00:00:00.000Z');
+            await upgrade.db.insert(amendment).values({ amendmentId, name: 'Legacy Amendment' });
+            await upgrade.db.execute(sql`
+                insert into amendment_status (amendment_id, changed_at, enabled)
+                values (${amendmentId}, ${changedAt}, false)
+            `);
+
+            await applyTestMigrations(upgrade.db);
+
+            expect(await upgrade.db.select().from(amendmentStatus)).toEqual([
+                { amendmentId, changedAt, enabled: false, majorityAt: null },
+            ]);
+            expect(await upgrade.db.select().from(equivocationEvidence)).toEqual([]);
         } finally {
             await upgrade.stop();
         }

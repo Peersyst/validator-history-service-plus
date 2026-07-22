@@ -94,7 +94,7 @@ describe('Drizzle schema loader', () => {
     const baseline = readFileSync(join(migrationsDirectory, '0000_init.sql'), 'utf8');
     const journal = readJsonFile(join(migrationsDirectory, 'meta/_journal.json'));
     const baselineSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0000_snapshot.json'));
-    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0001_snapshot.json'));
+    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0002_snapshot.json'));
     const snapshotTables = (baselineSnapshot as { tables: Record<string, { columns: Record<string, unknown> }> })
         .tables;
     const latestSnapshotTables = (
@@ -106,16 +106,18 @@ describe('Drizzle schema loader', () => {
         join(migrationsDirectory, '0001_bounded_validation_compaction.sql'),
         'utf8',
     );
+    const monitoringEvidenceMigration = readFileSync(join(migrationsDirectory, '0002_monitoring_evidence.sql'), 'utf8');
 
     it('keeps the frozen baseline and ordered forward-migration layout', () => {
         expect(
             readdirSync(migrationsDirectory)
                 .filter((entry) => entry.endsWith('.sql'))
                 .sort(),
-        ).toEqual(['0000_init.sql', '0001_bounded_validation_compaction.sql']);
+        ).toEqual(['0000_init.sql', '0001_bounded_validation_compaction.sql', '0002_monitoring_evidence.sql']);
         expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual([
             '0000_snapshot.json',
             '0001_snapshot.json',
+            '0002_snapshot.json',
             '_journal.json',
         ]);
 
@@ -147,6 +149,18 @@ describe('Drizzle schema loader', () => {
         expect(boundedCompactionMigration.indexOf('SET "classified_floor_ledger_index"')).toBeLessThan(
             boundedCompactionMigration.indexOf('ADD CONSTRAINT "validation_retention_state_floor_order"'),
         );
+    });
+
+    it('keeps the monitoring evidence migration additive and complete', () => {
+        expect(monitoringEvidenceMigration).toContain('CREATE TABLE "equivocation_evidence"');
+        expect(monitoringEvidenceMigration).toContain('ADD COLUMN "majority_at" timestamp with time zone');
+        expect(monitoringEvidenceMigration).toContain('equivocation_evidence_pk');
+        expect(monitoringEvidenceMigration).toContain('equivocation_evidence_ledger_index_safe_positive');
+        expect(monitoringEvidenceMigration).toContain('equivocation_evidence_lower_hash_upper_hex');
+        expect(monitoringEvidenceMigration).toContain('equivocation_evidence_upper_hash_upper_hex');
+        expect(monitoringEvidenceMigration).toContain('equivocation_evidence_hash_order');
+        expect(monitoringEvidenceMigration).toContain('equivocation_evidence_ledger_brin');
+        expect(monitoringEvidenceMigration).not.toContain('DROP ');
     });
 
     it('creates the complete physical catalog and preserved views', () => {
@@ -242,6 +256,7 @@ describe('Drizzle schema loader', () => {
                     tag: '0001_bounded_validation_compaction',
                     breakpoints: true,
                 },
+                { idx: 2, version: '7', tag: '0002_monitoring_evidence', breakpoints: true },
             ],
         });
         expect(baselineSnapshot).toMatchObject({
@@ -306,7 +321,7 @@ describe('Drizzle schema loader', () => {
         );
     });
 
-    it('pins the latest snapshot to the bounded compaction schema', () => {
+    it('pins the latest snapshot to the bounded compaction and monitoring evidence schema', () => {
         expect(latestSnapshot).toMatchObject({
             version: '7',
             dialect: 'postgresql',
@@ -315,7 +330,30 @@ describe('Drizzle schema loader', () => {
                 'public.validation_retention_state': expect.any(Object),
             }),
         });
-        expect(Object.keys(latestSnapshotTables)).toHaveLength(expectedTables.length + 1);
+        expect(Object.keys(latestSnapshotTables)).toHaveLength(expectedTables.length + 2);
+        expect(latestSnapshotTables['public.amendment_status']).toMatchObject({
+            columns: expect.objectContaining({
+                majority_at: expect.objectContaining({ notNull: false }),
+            }),
+        });
+        expect(latestSnapshotTables['public.equivocation_evidence']).toMatchObject({
+            columns: expect.objectContaining({
+                validator_master_key: expect.objectContaining({ notNull: true }),
+                ledger_index: expect.objectContaining({ notNull: true }),
+                lower_hash: expect.objectContaining({ notNull: true }),
+                upper_hash: expect.objectContaining({ notNull: true }),
+                lower_signing_time: expect.objectContaining({ notNull: false }),
+                lower_arrival_time: expect.objectContaining({ notNull: true }),
+                upper_signing_time: expect.objectContaining({ notNull: false }),
+                upper_arrival_time: expect.objectContaining({ notNull: true }),
+            }),
+            checkConstraints: expect.objectContaining({
+                equivocation_evidence_ledger_index_safe_positive: expect.any(Object),
+                equivocation_evidence_lower_hash_upper_hex: expect.any(Object),
+                equivocation_evidence_upper_hash_upper_hex: expect.any(Object),
+                equivocation_evidence_hash_order: expect.any(Object),
+            }),
+        });
         expect(latestSnapshotTables['public.validation_retention_state']).toMatchObject({
             columns: expect.objectContaining({
                 raw_floor_ledger_index: expect.any(Object),
@@ -387,6 +425,8 @@ describe('Drizzle schema loader', () => {
             expect(migrationSql).toContain('CREATE TABLE "validation_retention_state"');
             expect(migrationSql).toContain('CREATE TABLE "ledger_branch"');
             expect(migrationSql).toContain('CREATE TABLE "ledger_fork_validation"');
+            expect(migrationSql).toContain('CREATE TABLE "equivocation_evidence"');
+            expect(migrationSql).toContain('"majority_at" timestamp with time zone');
             expect(migrationSql).toContain('CREATE TABLE "amendment_vote_entry"');
             expect(migrationSql).toContain('CREATE TABLE "node_prune_event"');
             expect(migrationSql).toContain('CREATE TABLE "node_endpoint_change"');

@@ -167,6 +167,16 @@ const amendmentVoteFact = () =>
         amendmentIds: [amendmentId('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')],
     });
 
+const unlProbeResultFact = () =>
+    queuedFact.unlProbeResult({
+        observedAt,
+        kind: 'unl_probe_result',
+        subject: 'https://publisher.example/',
+        ledgerIndex: null,
+        reason: 'tls',
+        count: null,
+    });
+
 const collectorEventFact = () =>
     queuedFact.collectorEvent({
         observedAt,
@@ -294,6 +304,21 @@ describeDb('persist fact batch', () => {
         expect(firstRow(rows).kind).toBe('writer_backpressure');
         expect(firstRow(rows).reason).toBe('buffer_over_capacity');
         expect(firstRow(rows).count).toBe(2);
+    });
+
+    it('routes dedicated UNL probe results to the collector event log without changing their payload', async () => {
+        await persistFactBatch({ factType: FactType.unlProbeResult, facts: [unlProbeResultFact()] });
+
+        expect(await h.db.select().from(collectorEvent)).toEqual([
+            expect.objectContaining({
+                observedAt,
+                kind: 'unl_probe_result',
+                subject: 'https://publisher.example/',
+                ledgerIndex: null,
+                reason: 'tls',
+                count: null,
+            }),
+        ]);
     });
 
     it('routes manifest facts to the manifest write path, creating the validator anchor', async () => {

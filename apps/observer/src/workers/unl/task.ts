@@ -1,18 +1,26 @@
-import { Result, type UnlSnapshotObservation } from '@vhs-plus/domain';
+import { Result } from '@vhs-plus/domain';
 import {
-    IdentityIngestionEventReason,
-    makeIdentityIngestionRejectedEvent,
-    makeUnlRefreshSucceededEvent,
+    makeUnlProbeResultEvent,
+    UnlProbeOutcome,
+    type UnlProbeOutcome as UnlProbeOutcomeValue,
 } from '@vhs-plus/facts';
-import { fetchAndParseValidatorList, type ParsedUnlSnapshot, type ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
+import {
+    fetchAndParseValidatorList,
+    raceOperationWithSignal as raceOperation,
+    type ParsedUnlSnapshot,
+    type ValidatorListFetchReason,
+    type ValidatorListPublisherConfig,
+} from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import { httpUrlLogOrigin } from '../../runtime/url-log.ts';
 import type { FactWriter } from '../../writer/writer.ts';
 import type { ManifestCacheSink } from '../identity/accepted-manifest.ts';
-import type { UnlStore, UnlStoreError } from './store.ts';
+import type { UnlStore } from './store.ts';
 
-export type UnlFetchError = Error & { readonly reason: string };
+export type UnlFetchReason = ValidatorListFetchReason;
+
+export type UnlFetchError = Error & { readonly reason: UnlFetchReason };
 
 export interface FetchUnlSnapshotsOptions extends ValidatorListPublisherConfig {
     readonly timeoutMs: number;
@@ -37,7 +45,10 @@ export interface UnlTaskDeps {
     readonly fetchUnlSnapshots?: FetchUnlSnapshots;
 }
 
-type SnapshotWriteOutcome = 'recorded' | 'rejected' | 'aborted';
+interface ProcessedSnapshots {
+    readonly outcome: typeof UnlProbeOutcome.success | typeof UnlProbeOutcome.expiry | typeof UnlProbeOutcome.store;
+    readonly acceptedEntryCount: number;
+}
 
 export function createUnlTask(opts: UnlTaskDeps): ScheduledTask {
     return {
@@ -70,138 +81,145 @@ async function refreshPublisher(
     fetchUnlSnapshots: FetchUnlSnapshots,
     failures: unknown[],
 ): Promise<void> {
+    // A queued branch cancelled before this point never started its GET and therefore has no result.
+    if (ctx.signal.aborted) return;
+
     const publisherLogId = publisher.name ?? httpUrlLogOrigin(publisher.uri);
+    const attemptStartedAt = opts.now();
+    let outcome: UnlProbeOutcomeValue;
+    let acceptedEntryCount = 0;
+    let branchFailure: unknown;
+
     try {
-        if (ctx.signal.aborted) {
-            return;
-        }
-        const acceptedAt = opts.now();
-        const parsed = await fetchUnlSnapshots({
-            ...publisher,
-            timeoutMs: opts.timeoutMs,
-            acceptedAt,
-            signal: ctx.signal,
-        });
-        if (ctx.signal.aborted) {
-            return;
-        }
-        if (Result.isError(parsed)) {
+        // Branch start is immediately before invoking the GET adapter, after leaving the concurrency queue.
+        const fetched = await raceOperation(
+            fetchUnlSnapshots({
+                ...publisher,
+                timeoutMs: opts.timeoutMs,
+                acceptedAt: attemptStartedAt,
+                signal: ctx.signal,
+            }),
+            ctx.signal,
+        );
+        if (fetched.kind === 'aborted') {
+            outcome = UnlProbeOutcome.cancel;
+        } else if (Result.isError(fetched.value)) {
+            outcome = fetched.value.error.reason;
             opts.logger.warn(
                 {
                     module: 'unl',
-                    err: parsed.error,
-                    data: { publisher: publisherLogId, reason: parsed.error.reason },
+                    err: fetched.value.error,
+                    data: { publisher: publisherLogId, reason: outcome },
                 },
-                'unl fetch failed',
+                'unl probe failed',
             );
-            opts.writer.enqueue(
-                makeIdentityIngestionRejectedEvent({
-                    observedAt: acceptedAt,
-                    subject: publisher.uri,
-                    reason: parsed.error.reason,
-                }),
-            );
-            return;
+        } else {
+            const processed = await processSnapshots(opts, fetched.value.value, publisherLogId, ctx.signal);
+            outcome = processed.outcome;
+            acceptedEntryCount = processed.acceptedEntryCount;
         }
-        let recordedSnapshots = 0;
-        let acceptedEntryCount = 0;
-        let storeRejected = false;
-        for (const { snapshot, expired } of parsed.value) {
-            if (ctx.signal.aborted) {
-                return;
-            }
-            if (expired) {
-                // An expired list is stale evidence, so it is a rejected fetch, not a flagged write: emit
-                // the rejection event and skip both the store write and cache warming for this blob. Other
-                // publishers, and fresh blobs in the same list, are unaffected.
-                const reason = IdentityIngestionEventReason.unlExpiredWhenFetched;
-                opts.logger.warn(
-                    { module: 'unl', data: { publisher: publisherLogId, reason } },
-                    'unl snapshot expired when fetched',
-                );
-                opts.writer.enqueue(
-                    makeIdentityIngestionRejectedEvent({ observedAt: acceptedAt, subject: publisher.uri, reason }),
-                );
-                continue;
-            }
-            const outcome = await writeSnapshot(opts, snapshot, publisher.uri, publisherLogId, acceptedAt, ctx.signal);
-            if (outcome === 'aborted') {
-                return;
-            }
-            if (outcome === 'rejected') {
-                storeRejected = true;
-                continue;
-            }
-            recordedSnapshots++;
-            acceptedEntryCount += snapshot.entries.length;
-        }
-        if (ctx.signal.aborted || storeRejected) {
-            return;
-        }
-        if (parsed.value.length > 0 && recordedSnapshots === 0) {
-            return;
-        }
-        opts.writer.enqueue(
-            makeUnlRefreshSucceededEvent({
-                observedAt: acceptedAt,
-                subject: publisher.uri,
-                count: acceptedEntryCount,
-            }),
-        );
-    } catch (error) {
+    } catch (error: unknown) {
         if (ctx.signal.aborted) {
-            return;
+            outcome = UnlProbeOutcome.cancel;
+        } else {
+            outcome = UnlProbeOutcome.internal;
+            branchFailure = error;
+            opts.logger.error(
+                { module: 'unl', err: error, data: { publisher: publisherLogId, reason: outcome } },
+                'unl publisher processing failed unexpectedly',
+            );
         }
+    }
+
+    // Caller cancellation has the highest precedence, including cancellation observed after the last
+    // external operation but before the one canonical result is enqueued.
+    if (ctx.signal.aborted) outcome = UnlProbeOutcome.cancel;
+
+    try {
+        opts.writer.enqueue(
+            outcome === UnlProbeOutcome.success
+                ? makeUnlProbeResultEvent({
+                      observedAt: attemptStartedAt,
+                      subject: publisher.uri,
+                      outcome,
+                      count: acceptedEntryCount,
+                  })
+                : makeUnlProbeResultEvent({ observedAt: attemptStartedAt, subject: publisher.uri, outcome }),
+        );
+    } catch (error: unknown) {
         failures.push(error);
         opts.logger.error(
-            { module: 'unl', err: error, data: { publisher: publisherLogId } },
-            'unl publisher processing failed unexpectedly',
+            { module: 'unl', err: error, data: { publisher: publisherLogId, reason: outcome } },
+            'unl probe result enqueue failed',
         );
+        return;
     }
+    if (branchFailure !== undefined) failures.push(branchFailure);
 }
 
-async function writeSnapshot(
+async function processSnapshots(
     opts: UnlTaskDeps,
-    snapshot: UnlSnapshotObservation,
-    subject: string,
-    publisherName: string,
-    observedAt: Date,
+    snapshots: readonly ParsedUnlSnapshot[],
+    publisherLogId: string,
     signal: AbortSignal,
-): Promise<SnapshotWriteOutcome> {
-    if (signal.aborted) {
-        return 'aborted';
-    }
-    const written = await opts.store.recordPublisherUnlSnapshot(snapshot);
-    if (signal.aborted) {
-        return 'aborted';
-    }
-    if (Result.isError(written)) {
-        const reason = storeFailureReason(written.error);
-        opts.logger.error(
-            { module: 'unl', err: written.error, data: { publisher: publisherName, reason } },
-            'unl snapshot store failed',
-        );
-        opts.writer.enqueue(makeIdentityIngestionRejectedEvent({ observedAt, subject, reason }));
-        return 'rejected';
-    }
-    opts.logger.info(
-        {
-            module: 'unl',
-            data: {
-                publisher: publisherName,
-                snapshotSequence: snapshot.listSequence,
-                entryCount: snapshot.entries.length,
+): Promise<ProcessedSnapshots> {
+    let acceptedEntryCount = 0;
+    let sawExpiry = false;
+    let sawStoreFailure = false;
+
+    for (const { snapshot, expired } of snapshots) {
+        if (signal.aborted) return { outcome: UnlProbeOutcome.store, acceptedEntryCount };
+        if (expired) {
+            sawExpiry = true;
+            opts.logger.warn(
+                { module: 'unl', data: { publisher: publisherLogId, reason: UnlProbeOutcome.expiry } },
+                'unl snapshot expired when fetched',
+            );
+            continue;
+        }
+
+        const written = await raceOperation(opts.store.recordPublisherUnlSnapshot(snapshot), signal);
+        if (written.kind === 'aborted') {
+            // The caller applies cancellation precedence before finalization. A late store settlement is
+            // observed by raceOperation but cannot warm caches or emit another result.
+            return { outcome: UnlProbeOutcome.store, acceptedEntryCount };
+        }
+        if (signal.aborted) return { outcome: UnlProbeOutcome.store, acceptedEntryCount };
+        if (Result.isError(written.value)) {
+            sawStoreFailure = true;
+            opts.logger.error(
+                {
+                    module: 'unl',
+                    err: written.value.error,
+                    data: { publisher: publisherLogId, reason: UnlProbeOutcome.store },
+                },
+                'unl snapshot store failed',
+            );
+            continue;
+        }
+
+        // Accept then warm. Only manifests the transactional store accepted or confirmed as exact
+        // replays reach identity attribution. A cache exception is an internal branch failure.
+        for (const manifest of written.value.value) {
+            opts.signingKeys.applyManifest(manifest);
+        }
+        acceptedEntryCount += snapshot.entries.length;
+        opts.logger.info(
+            {
+                module: 'unl',
+                data: {
+                    publisher: publisherLogId,
+                    snapshotSequence: snapshot.listSequence,
+                    entryCount: snapshot.entries.length,
+                },
             },
-        },
-        'unl snapshot recorded',
-    );
-    // Accept-then-warm, transactional flavor: Postgres returns only embedded manifests it accepted
-    // or confirmed as exact replays. Rejected evidence can still leave membership persisted, but it
-    // never reaches identity attribution.
-    for (const manifest of written.value) {
-        opts.signingKeys.applyManifest(manifest);
+            'unl snapshot recorded',
+        );
     }
-    return 'recorded';
+
+    if (sawStoreFailure) return { outcome: UnlProbeOutcome.store, acceptedEntryCount };
+    if (sawExpiry) return { outcome: UnlProbeOutcome.expiry, acceptedEntryCount };
+    return { outcome: UnlProbeOutcome.success, acceptedEntryCount };
 }
 
 async function runLimited(tasks: readonly (() => Promise<void>)[], concurrency: number): Promise<void> {
@@ -216,13 +234,4 @@ async function runLimited(tasks: readonly (() => Promise<void>)[], concurrency: 
         }
     }
     await Promise.all(Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker()));
-}
-
-function storeFailureReason(error: UnlStoreError): string {
-    // Both tags are permanent divergent-evidence conflicts for one publisher sequence. They must
-    // not be reported as the transient unlStoreFailed, which reads as a retryable DB failure.
-    if (error._tag === 'UnlSequenceConflict' || error._tag === 'PublisherManifestConflict') {
-        return IdentityIngestionEventReason.unlSequenceConflict;
-    }
-    return IdentityIngestionEventReason.unlStoreFailed;
 }

@@ -31,6 +31,7 @@ const primarySchemaByFactType = {
     [FactType.nodeProbe]: nodeProbe,
     [FactType.observerStatus]: observerStatus,
     [FactType.collectorEvent]: collectorEvent,
+    [FactType.unlProbeResult]: collectorEvent,
 } as const satisfies Readonly<Record<FactType, Table>>;
 
 const widestFactRowColumns = Math.max(
@@ -69,6 +70,7 @@ export function createPersistFactBatch(db: Db, opts: PersistFactBatchOptions): P
                     { observedAt: opts.now(), confirmedPartitions: opts.confirmedPartitions },
                 );
             case FactType.collectorEvent:
+            case FactType.unlProbeResult:
                 return recordCollectorEvents(
                     db,
                     batch.facts.map((f) => f.payload),
