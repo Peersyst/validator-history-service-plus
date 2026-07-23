@@ -24,10 +24,19 @@ import {
     publisher,
     publisherManifest,
     unlList,
+    unlListEntry,
+    unlListCurrent,
+    unlListEntryCurrent,
+    unlValidatorCurrent,
+    manifestCurrent,
     amendment,
     amendmentStatus,
+    amendmentStatusCurrent,
     amendmentVote,
+    amendmentVoteCurrent,
     amendmentVoteEntry,
+    observerStatus,
+    observerStatusCurrent,
     node,
     nodeCoverage,
     nodeEndpointChange,
@@ -266,6 +275,157 @@ describeDb('schema constraints', () => {
             { ledgerIndex: 2, ledgerHash: 'B'.repeat(64), branchCount: 2 },
             { ledgerIndex: 2, ledgerHash: 'C'.repeat(64), branchCount: 2 },
         ]);
+    });
+
+    it('derives the current UNL views from each publisher newest list, expired or not', async () => {
+        const ripple = 'A'.repeat(66);
+        const xrplf = 'B'.repeat(66);
+        const alpha = 'nHAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlpha';
+        const bravo = 'nHBravoBravoBravoBravoBravoBravoBravoBravoBravoBravoBravo';
+        const charlie = 'nHCharlieCharlieCharlieCharlieCharlieCharlieCharlieCharli';
+        const acceptedAt = new Date('2026-04-01T00:00:00.000Z');
+        const expired = new Date('2026-03-01T00:00:00.000Z');
+        const live = new Date('2026-05-01T00:00:00.000Z');
+
+        await h.db.insert(publisher).values([{ publisherId: ripple }, { publisherId: xrplf }]);
+        await h.db.insert(publisherManifest).values([
+            { publisherId: ripple, seq: 1, observedAt: acceptedAt, manifestHex: 'hex' },
+            { publisherId: xrplf, seq: 1, observedAt: acceptedAt, manifestHex: 'hex' },
+        ]);
+        await h.db.insert(validator).values([
+            { masterKey: alpha, firstSeen: acceptedAt },
+            { masterKey: bravo, firstSeen: acceptedAt },
+            { masterKey: charlie, firstSeen: acceptedAt },
+        ]);
+        const listDefaults = {
+            version: 1,
+            sourceUri: 'https://example.test/vl',
+            effectiveTime: null,
+            acceptedAt,
+            blob: 'blob',
+            blobSha256: 'sha',
+            signature: 'sig',
+            publisherManifestSeq: 1,
+        };
+        // The newest ripple list is already expired: the current-list rule still selects it.
+        await h.db.insert(unlList).values([
+            { ...listDefaults, publisherId: ripple, listSequence: 1, expirationTime: live, blobSha256: 'sha-r1' },
+            { ...listDefaults, publisherId: ripple, listSequence: 2, expirationTime: expired, blobSha256: 'sha-r2' },
+            { ...listDefaults, publisherId: xrplf, listSequence: 5, expirationTime: live, blobSha256: 'sha-x5' },
+            { ...listDefaults, publisherId: xrplf, listSequence: 7, expirationTime: live, blobSha256: 'sha-x7' },
+        ]);
+        await h.db.insert(unlListEntry).values([
+            { publisherId: ripple, listSequence: 1, validatorMasterKey: alpha },
+            { publisherId: ripple, listSequence: 2, validatorMasterKey: alpha },
+            { publisherId: ripple, listSequence: 2, validatorMasterKey: bravo },
+            { publisherId: xrplf, listSequence: 5, validatorMasterKey: charlie },
+            { publisherId: xrplf, listSequence: 7, validatorMasterKey: bravo },
+            { publisherId: xrplf, listSequence: 7, validatorMasterKey: charlie },
+        ]);
+
+        expect(
+            (await h.db.select().from(unlListCurrent).orderBy(unlListCurrent.publisherId)).map((row) => ({
+                publisherId: row.publisherId,
+                listSequence: row.listSequence,
+                expirationTime: row.expirationTime,
+            })),
+        ).toEqual([
+            { publisherId: ripple, listSequence: 2, expirationTime: expired },
+            { publisherId: xrplf, listSequence: 7, expirationTime: live },
+        ]);
+        expect(
+            (
+                await h.db
+                    .select()
+                    .from(unlListEntryCurrent)
+                    .orderBy(unlListEntryCurrent.publisherId, unlListEntryCurrent.validatorMasterKey)
+            ).map((row) => ({ publisherId: row.publisherId, validatorMasterKey: row.validatorMasterKey })),
+        ).toEqual([
+            { publisherId: ripple, validatorMasterKey: alpha },
+            { publisherId: ripple, validatorMasterKey: bravo },
+            { publisherId: xrplf, validatorMasterKey: bravo },
+            { publisherId: xrplf, validatorMasterKey: charlie },
+        ]);
+        // bravo appears on both current lists but the trusted set is a distinct union.
+        expect(await h.db.select().from(unlValidatorCurrent).orderBy(unlValidatorCurrent.validatorMasterKey)).toEqual([
+            { validatorMasterKey: alpha },
+            { validatorMasterKey: bravo },
+            { validatorMasterKey: charlie },
+        ]);
+    });
+
+    it('derives manifest_current as the highest-sequence manifest, revocations included', async () => {
+        const alpha = 'nHAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlpha';
+        const bravo = 'nHBravoBravoBravoBravoBravoBravoBravoBravoBravoBravoBravo';
+        const observedAt = new Date('2026-04-01T00:00:00.000Z');
+
+        await h.db.insert(validator).values([
+            { masterKey: alpha, firstSeen: observedAt },
+            { masterKey: bravo, firstSeen: observedAt },
+        ]);
+        await h.db.insert(manifest).values([
+            { masterKey: alpha, seq: 1, observedAt, domain: 'alpha.example', revoked: false },
+            { masterKey: alpha, seq: 5, observedAt, domain: 'alpha-new.example', revoked: false },
+            { masterKey: bravo, seq: 2, observedAt, domain: 'bravo.example', revoked: false },
+            { masterKey: bravo, seq: 4294967295, observedAt, signingKey: null, domain: null, revoked: true },
+        ]);
+
+        expect(
+            (await h.db.select().from(manifestCurrent).orderBy(manifestCurrent.masterKey)).map((row) => ({
+                masterKey: row.masterKey,
+                seq: row.seq,
+                domain: row.domain,
+                revoked: row.revoked,
+            })),
+        ).toEqual([
+            { masterKey: alpha, seq: 5, domain: 'alpha-new.example', revoked: false },
+            { masterKey: bravo, seq: 4294967295, domain: null, revoked: true },
+        ]);
+    });
+
+    it('derives current amendment status by newest change and current votes by highest flag ledger', async () => {
+        const cure = 'C'.repeat(64);
+        const dawn = 'D'.repeat(64);
+        const alpha = 'nHAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlpha';
+        const t1 = new Date('2026-04-01T00:00:00.000Z');
+        const t2 = new Date('2026-04-02T00:00:00.000Z');
+        const t3 = new Date('2026-04-03T00:00:00.000Z');
+
+        await h.db.insert(amendment).values([{ amendmentId: cure }, { amendmentId: dawn }]);
+        await h.db.insert(amendmentStatus).values([
+            { amendmentId: cure, changedAt: t1, enabled: false, majorityAt: null },
+            { amendmentId: cure, changedAt: t2, enabled: false, majorityAt: t2 },
+            { amendmentId: cure, changedAt: t3, enabled: true, majorityAt: t2 },
+            { amendmentId: dawn, changedAt: t1, enabled: false, majorityAt: null },
+        ]);
+        await h.db.insert(validator).values({ masterKey: alpha, firstSeen: t1 });
+        // The newer ballot has an older changed_at on purpose: the current ballot is the one from
+        // the highest flag ledger, not the most recently written row.
+        await h.db.insert(amendmentVote).values([
+            { validatorMasterKey: alpha, flagLedgerIndex: 100, changedAt: t2 },
+            { validatorMasterKey: alpha, flagLedgerIndex: 200, changedAt: t1 },
+        ]);
+
+        expect(await h.db.select().from(amendmentStatusCurrent).orderBy(amendmentStatusCurrent.amendmentId)).toEqual([
+            { amendmentId: cure, changedAt: t3, enabled: true, majorityAt: t2 },
+            { amendmentId: dawn, changedAt: t1, enabled: false, majorityAt: null },
+        ]);
+        expect(await h.db.select().from(amendmentVoteCurrent)).toEqual([
+            { validatorMasterKey: alpha, flagLedgerIndex: 200, changedAt: t1 },
+        ]);
+    });
+
+    it('derives observer_status_current as only the newest heartbeat row', async () => {
+        const older = new Date('2026-04-01T00:00:00.000Z');
+        const newer = new Date('2026-04-01T00:00:30.000Z');
+        await h.db.insert(observerStatus).values([
+            { observedAt: older, connectedNodes: 5 },
+            { observedAt: newer, connectedNodes: 12 },
+        ]);
+
+        const rows = await h.db.select().from(observerStatusCurrent);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ observedAt: newer, connectedNodes: 12 });
     });
 
     it('enforces raw-validation constraints on sparse fork evidence', async () => {

@@ -94,7 +94,7 @@ describe('Drizzle schema loader', () => {
     const baseline = readFileSync(join(migrationsDirectory, '0000_init.sql'), 'utf8');
     const journal = readJsonFile(join(migrationsDirectory, 'meta/_journal.json'));
     const baselineSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0000_snapshot.json'));
-    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0002_snapshot.json'));
+    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0003_snapshot.json'));
     const snapshotTables = (baselineSnapshot as { tables: Record<string, { columns: Record<string, unknown> }> })
         .tables;
     const latestSnapshotTables = (
@@ -107,17 +107,24 @@ describe('Drizzle schema loader', () => {
         'utf8',
     );
     const monitoringEvidenceMigration = readFileSync(join(migrationsDirectory, '0002_monitoring_evidence.sql'), 'utf8');
+    const currentStateViewsMigration = readFileSync(join(migrationsDirectory, '0003_current_state_views.sql'), 'utf8');
 
     it('keeps the frozen baseline and ordered forward-migration layout', () => {
         expect(
             readdirSync(migrationsDirectory)
                 .filter((entry) => entry.endsWith('.sql'))
                 .sort(),
-        ).toEqual(['0000_init.sql', '0001_bounded_validation_compaction.sql', '0002_monitoring_evidence.sql']);
+        ).toEqual([
+            '0000_init.sql',
+            '0001_bounded_validation_compaction.sql',
+            '0002_monitoring_evidence.sql',
+            '0003_current_state_views.sql',
+        ]);
         expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual([
             '0000_snapshot.json',
             '0001_snapshot.json',
             '0002_snapshot.json',
+            '0003_snapshot.json',
             '_journal.json',
         ]);
 
@@ -161,6 +168,38 @@ describe('Drizzle schema loader', () => {
         expect(monitoringEvidenceMigration).toContain('equivocation_evidence_hash_order');
         expect(monitoringEvidenceMigration).toContain('equivocation_evidence_ledger_brin');
         expect(monitoringEvidenceMigration).not.toContain('DROP ');
+    });
+
+    // The seven current-state views are the read contract Grafana dashboards and alert rules
+    // depend on. They must all exist, the migration must stay view-only, and nothing may drop
+    // or redefine earlier schema.
+    const grafanaViewNames = [
+        'amendment_status_current',
+        'amendment_vote_current',
+        'manifest_current',
+        'unl_list_current',
+        'unl_list_entry_current',
+        'unl_validator_current',
+        'observer_status_current',
+    ];
+
+    it('keeps the current-state views migration view-only and complete', () => {
+        for (const view of grafanaViewNames) {
+            expect(currentStateViewsMigration).toContain(`CREATE VIEW "public"."${view}" AS (`);
+        }
+        expect(currentStateViewsMigration.match(/CREATE VIEW /g) ?? []).toHaveLength(grafanaViewNames.length);
+        expect(currentStateViewsMigration).not.toContain('DROP ');
+        expect(currentStateViewsMigration).not.toContain('CREATE TABLE');
+        expect(currentStateViewsMigration).not.toContain('ALTER TABLE');
+        // Self-contained definitions only: a view must never read another view, so migration
+        // statement order can never break creation.
+        for (const view of grafanaViewNames) {
+            const others = grafanaViewNames.filter((name) => name !== view);
+            const definition = currentStateViewsMigration.split(`"${view}" AS (`)[1]?.split(');')[0] ?? '';
+            for (const other of others) {
+                expect(definition).not.toContain(other);
+            }
+        }
     });
 
     it('creates the complete physical catalog and preserved views', () => {
@@ -257,6 +296,7 @@ describe('Drizzle schema loader', () => {
                     breakpoints: true,
                 },
                 { idx: 2, version: '7', tag: '0002_monitoring_evidence', breakpoints: true },
+                { idx: 3, version: '7', tag: '0003_current_state_views', breakpoints: true },
             ],
         });
         expect(baselineSnapshot).toMatchObject({
@@ -329,6 +369,9 @@ describe('Drizzle schema loader', () => {
                 'public.validation_partition_rollup_hourly': expect.any(Object),
                 'public.validation_retention_state': expect.any(Object),
             }),
+            views: expect.objectContaining(
+                Object.fromEntries(grafanaViewNames.map((view) => [`public.${view}`, expect.any(Object)])),
+            ),
         });
         expect(Object.keys(latestSnapshotTables)).toHaveLength(expectedTables.length + 2);
         expect(latestSnapshotTables['public.amendment_status']).toMatchObject({
@@ -434,6 +477,9 @@ describe('Drizzle schema loader', () => {
             expect(migrationSql).toContain('node_endpoint_peer_port_range');
             expect(migrationSql).toContain('CREATE VIEW "public"."ledger"');
             expect(migrationSql).toContain('CREATE VIEW "public"."ledger_fork"');
+            for (const view of grafanaViewNames) {
+                expect(migrationSql).toContain(`CREATE VIEW "public"."${view}"`);
+            }
             expect(migrationSql).not.toContain('CREATE TABLE "ledger" (');
             expect(migrationSql).toContain('"last_observed_at" timestamp with time zone NOT NULL');
             expect(migrationSql).not.toContain('"parent_hash" text');

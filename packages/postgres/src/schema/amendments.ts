@@ -1,5 +1,16 @@
-import { sql } from 'drizzle-orm';
-import { pgTable, text, bigint, boolean, timestamp, primaryKey, foreignKey, index, check } from 'drizzle-orm/pg-core';
+import { desc, sql } from 'drizzle-orm';
+import {
+    pgTable,
+    pgView,
+    text,
+    bigint,
+    boolean,
+    timestamp,
+    primaryKey,
+    foreignKey,
+    index,
+    check,
+} from 'drizzle-orm/pg-core';
 import { validator } from './validators.ts';
 
 const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
@@ -76,4 +87,20 @@ export const amendmentVoteEntry = pgTable(
         }),
         index('amendment_vote_entry_amendment_idx').on(t.amendmentId),
     ],
+);
+
+/** The newest observed status row per amendment: enabled state and any on-chain majority start. */
+export const amendmentStatusCurrent = pgView('amendment_status_current').as((qb) =>
+    qb
+        .selectDistinctOn([amendmentStatus.amendmentId])
+        .from(amendmentStatus)
+        .orderBy(amendmentStatus.amendmentId, desc(amendmentStatus.changedAt)),
+);
+
+/** The newest complete vote-set header per validator: the ballot in force right now. */
+export const amendmentVoteCurrent = pgView('amendment_vote_current').as((qb) =>
+    qb
+        .selectDistinctOn([amendmentVote.validatorMasterKey])
+        .from(amendmentVote)
+        .orderBy(amendmentVote.validatorMasterKey, desc(amendmentVote.flagLedgerIndex)),
 );

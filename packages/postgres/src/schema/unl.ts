@@ -1,5 +1,6 @@
 import {
     pgTable,
+    pgView,
     text,
     bigint,
     integer,
@@ -11,7 +12,7 @@ import {
     index,
     check,
 } from 'drizzle-orm/pg-core';
-import { isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { manifest } from './manifests.ts';
 import { validator } from './validators.ts';
 
@@ -104,6 +105,75 @@ export const unlListEntry = pgTable(
         index('unl_list_entry_validator_idx').on(t.validatorMasterKey),
     ],
 );
+
+// The three *_current views pin one shared reading of "a publisher's current list": the accepted
+// row with the highest list_sequence, regardless of expiry. Grafana dashboards and alert rules
+// read these views instead of re-deriving membership, so changing the rule (for example honoring
+// expiration_time) is one change here, not one per embedded query. Each definition builds its own
+// latest-sequence subquery so the views stay self-contained and generated migrations never depend
+// on view creation order.
+
+/** The current list per publisher. Payload columns (blob, signature) are intentionally omitted. */
+export const unlListCurrent = pgView('unl_list_current').as((qb) =>
+    qb
+        .selectDistinctOn([unlList.publisherId], {
+            publisherId: unlList.publisherId,
+            listSequence: unlList.listSequence,
+            version: unlList.version,
+            sourceUri: unlList.sourceUri,
+            effectiveTime: unlList.effectiveTime,
+            expirationTime: unlList.expirationTime,
+            acceptedAt: unlList.acceptedAt,
+            publisherManifestSeq: unlList.publisherManifestSeq,
+        })
+        .from(unlList)
+        .orderBy(unlList.publisherId, desc(unlList.listSequence)),
+);
+
+/** The entries of each publisher's current list. */
+export const unlListEntryCurrent = pgView('unl_list_entry_current').as((qb) => {
+    // Plain-column subquery on purpose: drizzle serializes an aliased aggregate (max(...).as(...))
+    // unqualified inside the join condition, which is ambiguous against unl_list_entry columns.
+    const latest = qb
+        .selectDistinctOn([unlList.publisherId], {
+            publisherId: unlList.publisherId,
+            listSequence: unlList.listSequence,
+        })
+        .from(unlList)
+        .orderBy(unlList.publisherId, desc(unlList.listSequence))
+        .as('latest');
+    return qb
+        .select({
+            publisherId: unlListEntry.publisherId,
+            listSequence: unlListEntry.listSequence,
+            validatorMasterKey: unlListEntry.validatorMasterKey,
+            validatorManifestSeq: unlListEntry.validatorManifestSeq,
+        })
+        .from(unlListEntry)
+        .innerJoin(
+            latest,
+            and(eq(unlListEntry.publisherId, latest.publisherId), eq(unlListEntry.listSequence, latest.listSequence)),
+        );
+});
+
+/** The observer's current trusted-validator set: the union of every publisher's current list. */
+export const unlValidatorCurrent = pgView('unl_validator_current').as((qb) => {
+    const latest = qb
+        .selectDistinctOn([unlList.publisherId], {
+            publisherId: unlList.publisherId,
+            listSequence: unlList.listSequence,
+        })
+        .from(unlList)
+        .orderBy(unlList.publisherId, desc(unlList.listSequence))
+        .as('latest');
+    return qb
+        .selectDistinct({ validatorMasterKey: unlListEntry.validatorMasterKey })
+        .from(unlListEntry)
+        .innerJoin(
+            latest,
+            and(eq(unlListEntry.publisherId, latest.publisherId), eq(unlListEntry.listSequence, latest.listSequence)),
+        );
+});
 
 // A validator appears at most once in the on-ledger NegativeUNL object, so at most one interval
 // may be open at a time. The partial unique index enforces that rule and lets the writer
