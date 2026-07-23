@@ -1,6 +1,6 @@
 import { Result, parseAmendmentId, type AmendmentFeatureObservation } from '@vhs-plus/domain';
 import { XrplReasonError } from '../reason-error.ts';
-import { rippleTimeToDate } from '../time.ts';
+import { toNetClockDateOrNull } from '../time.ts';
 import { asRecord, toNonEmptyStringOrNull } from '../value-parsers.ts';
 import {
     mapRpcTransportError,
@@ -14,11 +14,12 @@ import { unwrapRpcResult } from './unwrap-result.ts';
 
 export type FeatureRpcReason = 'feature_rpc_failed' | 'feature_rpc_invalid';
 
-const maxNetClockSeconds = 0xffff_ffff;
-
 export class FeatureRpcError extends XrplReasonError<FeatureRpcReason> {}
 
-/** Fetch public amendment feature status from one answering XRPL server. */
+/**
+ * Fetch server-local amendment catalog metadata. Consumers that need authoritative enabled and
+ * majority state must use fetchAmendmentRpc, which reconciles this response with ledger_entry.
+ */
 export async function fetchFeatureRpc(
     args: JsonRpcPostArgs,
     requester?: HttpRequester,
@@ -89,11 +90,11 @@ function parseMajorityAt(feature: Record<string, unknown>): Result<Date | null, 
     if (!Object.hasOwn(feature, 'majority')) {
         return Result.ok(null);
     }
-    const majority = feature.majority;
-    if (typeof majority !== 'number' || !Number.isInteger(majority) || majority < 0 || majority > maxNetClockSeconds) {
+    const majorityAt = toNetClockDateOrNull(feature.majority);
+    if (majorityAt === null) {
         return invalid('feature majority must be whole XRPL epoch seconds');
     }
-    return Result.ok(rippleTimeToDate(majority));
+    return Result.ok(majorityAt);
 }
 
 function mapFeatureTransportError(error: JsonRpcRootError): FeatureRpcError {

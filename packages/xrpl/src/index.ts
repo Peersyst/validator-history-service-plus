@@ -24,6 +24,12 @@ export {
     type NegativeUnlRpcArgs,
     type NegativeUnlRpcSnapshot,
 } from './rpc/negative-unl.ts';
+export {
+    AMENDMENTS_KEYLET_INDEX,
+    AmendmentRpcError,
+    fetchAmendmentRpc,
+    type AmendmentRpcReason,
+} from './rpc/amendment.ts';
 export { fetchFeatureRpc, FeatureRpcError } from './rpc/feature.ts';
 export type { PublicRpcEndpointFetch } from './rpc/rpc.ts';
 export { fetchAndParseValidatorList, ValidatorListFetchError } from './validator-list.ts';

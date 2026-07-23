@@ -221,7 +221,7 @@ export function makeNegativeUnlRefreshSucceededEvent(args: {
     });
 }
 
-/** Build the sample diagnostic fact for one successfully processed amendment feature response. */
+/** Build the sample diagnostic fact for one successfully processed merged amendment-state response. */
 export function makeAmendmentRefreshSucceededEvent(args: {
     readonly observedAt: Date;
     readonly subject: string;

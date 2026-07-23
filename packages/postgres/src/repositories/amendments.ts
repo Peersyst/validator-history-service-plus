@@ -66,7 +66,7 @@ export async function appendAmendmentStatus(db: Db, rows: AmendmentStatusInsert[
 
 // Write workflows and state transitions
 //
-/** Record one feature reply in one transaction: intern all amendments, append changed-only status rows. */
+/** Record one merged amendment snapshot: intern metadata and append changed-only on-ledger status rows. */
 export async function recordFeatureSnapshot(db: Db, snapshot: AmendmentFeatureSnapshotObservation): Promise<void> {
     await db.transaction(async (tx) => {
         const amendmentRows = snapshot.amendments.map((entry) => ({

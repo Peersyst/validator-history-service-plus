@@ -4,7 +4,7 @@ import {
     makeAmendmentRefreshRejectedEvent,
     makeAmendmentRefreshSucceededEvent,
 } from '@vhs-plus/facts';
-import { fetchFeatureRpc, type FeatureRpcError } from '@vhs-plus/xrpl';
+import { fetchAmendmentRpc, type AmendmentRpcError } from '@vhs-plus/xrpl';
 import type { Logger } from '../../runtime/logger.ts';
 import type { ScheduledTask, TaskContext } from '../../runtime/scheduler.ts';
 import { httpUrlLogOrigin } from '../../runtime/url-log.ts';
@@ -12,15 +12,15 @@ import type { FactWriter } from '../../writer/writer.ts';
 import { collectPublicRpcResponses, firstSuccessfulAttempt } from '../rpc-pool.ts';
 import type { AmendmentStore } from './store.ts';
 
-export interface FetchFeaturesArgs {
+export interface FetchAmendmentsArgs {
     readonly url: string;
     readonly timeoutMs: number;
     readonly signal?: AbortSignal;
 }
 
-export type FetchFeatures = (
-    args: FetchFeaturesArgs,
-) => Promise<Result<readonly AmendmentFeatureObservation[], FeatureRpcError>>;
+export type FetchAmendments = (
+    args: FetchAmendmentsArgs,
+) => Promise<Result<readonly AmendmentFeatureObservation[], AmendmentRpcError>>;
 
 export interface AmendmentRefreshTaskDeps {
     readonly rpcUrls: readonly string[];
@@ -30,7 +30,7 @@ export interface AmendmentRefreshTaskDeps {
     readonly store: AmendmentStore;
     readonly logger: Logger;
     readonly now: () => Date;
-    readonly fetchFeatures?: FetchFeatures;
+    readonly fetchAmendments?: FetchAmendments;
 }
 
 export function createAmendmentRefreshTask(deps: AmendmentRefreshTaskDeps): ScheduledTask {
@@ -51,7 +51,7 @@ async function runAmendmentRefresh(deps: AmendmentRefreshTaskDeps, ctx: TaskCont
         urls: deps.rpcUrls,
         timeoutMs: deps.timeoutMs,
         signal: ctx.signal,
-        fetch: deps.fetchFeatures ?? fetchFeatureRpc,
+        fetch: deps.fetchAmendments ?? fetchAmendmentRpc,
         stopAfterFirstSuccess: true,
     });
     if (attempts.kind === 'aborted') {
@@ -60,9 +60,9 @@ async function runAmendmentRefresh(deps: AmendmentRefreshTaskDeps, ctx: TaskCont
 
     const outcome = firstSuccessfulAttempt(attempts.attempts, {
         module: 'amendments',
-        invalidReason: 'feature_rpc_invalid',
+        invalidReason: 'amendment_rpc_invalid',
         logger: deps.logger,
-        failMessage: 'amendment feature fetch failed',
+        failMessage: 'amendment state fetch failed',
     });
     if (outcome.success !== null) {
         await recordSnapshot(
@@ -107,7 +107,7 @@ async function recordSnapshot(
                 err: written.error,
                 data: { endpoint: httpUrlLogOrigin(url), reason: AmendmentRefreshRejectedReason.storeFailed },
             },
-            'amendment feature snapshot store failed',
+            'amendment state snapshot store failed',
         );
         deps.writer.enqueue(
             makeAmendmentRefreshRejectedEvent({
@@ -124,7 +124,7 @@ async function recordSnapshot(
             module: 'amendments',
             data: { endpoint: httpUrlLogOrigin(url), amendmentCount: snapshot.amendments.length },
         },
-        'amendment feature snapshot recorded',
+        'amendment state snapshot recorded',
     );
     deps.writer.enqueue(
         makeAmendmentRefreshSucceededEvent({
