@@ -7,7 +7,7 @@ CREATE TABLE "stream_network_mismatch" (
 	"first_observed_at" timestamp with time zone NOT NULL,
 	"last_observed_at" timestamp with time zone NOT NULL,
 	"recent_until" timestamp with time zone NOT NULL,
-	CONSTRAINT "stream_network_mismatch_network_ids_safe_nonneg" CHECK ("stream_network_mismatch"."expected_network_id" >= 0 and "stream_network_mismatch"."expected_network_id" <= 9007199254740991 and "stream_network_mismatch"."actual_network_id" >= 0 and "stream_network_mismatch"."actual_network_id" <= 9007199254740991),
+	CONSTRAINT "stream_network_mismatch_network_ids_safe_nonneg" CHECK ("stream_network_mismatch"."expected_network_id" >= 0 and "stream_network_mismatch"."expected_network_id" <= 4294967295 and "stream_network_mismatch"."actual_network_id" >= 0 and "stream_network_mismatch"."actual_network_id" <= 4294967295),
 	CONSTRAINT "stream_network_mismatch_different_networks" CHECK ("stream_network_mismatch"."expected_network_id" <> "stream_network_mismatch"."actual_network_id"),
 	CONSTRAINT "stream_network_mismatch_observation_order" CHECK ("stream_network_mismatch"."first_observed_at" <= "stream_network_mismatch"."last_observed_at" and "stream_network_mismatch"."last_observed_at" <= "stream_network_mismatch"."recent_until")
 );

@@ -1,7 +1,7 @@
 import { isIP } from 'node:net';
 import { parsePublisherMasterPublicKey, Result } from '@vhs-plus/domain';
 import { MAX_FACT_ROWS_PER_INSERT, VALIDATION_PARTITION_LEDGERS, type PostgresSslOptions } from '@vhs-plus/postgres';
-import type { CrawlSeed, ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
+import { MAX_XRPL_NETWORK_ID, type CrawlSeed, type ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import { PROBE_PING_JITTER_FRACTION } from '../workers/probe/policy.ts';
 import type { LogLevel } from './logger.ts';
 
@@ -260,7 +260,7 @@ function parseOptionalNonNegativeInt(name: string, value: string | undefined, fa
     return parseDecimalSafeInteger(
         trimmed,
         0,
-        Number.MAX_SAFE_INTEGER,
+        MAX_XRPL_NETWORK_ID,
         `Invalid ${name} '${value}', expected a non-negative integer`,
     );
 }

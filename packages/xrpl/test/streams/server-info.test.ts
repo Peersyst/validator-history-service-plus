@@ -38,23 +38,27 @@ describe('server_info identity protocol', () => {
         expect(nodePublicKeyToString(result.nodePublicKey)).toBe(parsedNodeKey.value);
     });
 
-    it('parses a present network id and rejects a malformed one', () => {
-        expect(
-            parseServerInfoResponse({
-                id: SERVER_INFO_ID,
-                type: 'response',
-                status: 'success',
-                result: { info: { pubkey_node: nodeKeyBase64, network_id: 1 } },
-            }),
-        ).toMatchObject({ kind: 'accepted', networkId: 1 });
-        expect(
-            parseServerInfoResponse({
-                id: SERVER_INFO_ID,
-                type: 'response',
-                status: 'success',
-                result: { info: { pubkey_node: nodeKeyBase64, network_id: '1' } },
-            }),
-        ).toMatchObject({ kind: 'rejected', error: { reason: 'network_id_invalid' } });
+    it('parses UInt32 network ids and rejects malformed or out-of-range values', () => {
+        for (const networkId of [1, 0xffffffff]) {
+            expect(
+                parseServerInfoResponse({
+                    id: SERVER_INFO_ID,
+                    type: 'response',
+                    status: 'success',
+                    result: { info: { pubkey_node: nodeKeyBase64, network_id: networkId } },
+                }),
+            ).toMatchObject({ kind: 'accepted', networkId });
+        }
+        for (const networkId of ['1', 0x100000000]) {
+            expect(
+                parseServerInfoResponse({
+                    id: SERVER_INFO_ID,
+                    type: 'response',
+                    status: 'success',
+                    result: { info: { pubkey_node: nodeKeyBase64, network_id: networkId } },
+                }),
+            ).toMatchObject({ kind: 'rejected', error: { reason: 'network_id_invalid' } });
+        }
     });
 
     it.each([

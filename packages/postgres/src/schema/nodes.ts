@@ -17,6 +17,7 @@ import { isNull, sql } from 'drizzle-orm';
 import type { NodeConnectionCloseReason, ProbeResult } from '@vhs-plus/domain';
 
 const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
+const maxXrplNetworkIdSql = sql.raw('4294967295');
 
 // Schema-local exhaustive mappings pin the persisted vocabulary to the domain unions. A new close
 // reason or probe result must be added to the domain type AND to the coverage object below, or this
@@ -298,7 +299,7 @@ export const streamNetworkMismatch = pgTable(
         index('stream_network_mismatch_recent_until_brin').using('brin', t.recentUntil),
         check(
             'stream_network_mismatch_network_ids_safe_nonneg',
-            sql`${t.expectedNetworkId} >= 0 and ${t.expectedNetworkId} <= ${maxSafeIntegerSql} and ${t.actualNetworkId} >= 0 and ${t.actualNetworkId} <= ${maxSafeIntegerSql}`,
+            sql`${t.expectedNetworkId} >= 0 and ${t.expectedNetworkId} <= ${maxXrplNetworkIdSql} and ${t.actualNetworkId} >= 0 and ${t.actualNetworkId} <= ${maxXrplNetworkIdSql}`,
         ),
         check('stream_network_mismatch_different_networks', sql`${t.expectedNetworkId} <> ${t.actualNetworkId}`),
         check(

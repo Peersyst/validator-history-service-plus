@@ -2445,7 +2445,7 @@
             "checkConstraints": {
                 "stream_network_mismatch_network_ids_safe_nonneg": {
                     "name": "stream_network_mismatch_network_ids_safe_nonneg",
-                    "value": "\"stream_network_mismatch\".\"expected_network_id\" >= 0 and \"stream_network_mismatch\".\"expected_network_id\" <= 9007199254740991 and \"stream_network_mismatch\".\"actual_network_id\" >= 0 and \"stream_network_mismatch\".\"actual_network_id\" <= 9007199254740991"
+                    "value": "\"stream_network_mismatch\".\"expected_network_id\" >= 0 and \"stream_network_mismatch\".\"expected_network_id\" <= 4294967295 and \"stream_network_mismatch\".\"actual_network_id\" >= 0 and \"stream_network_mismatch\".\"actual_network_id\" <= 4294967295"
                 },
                 "stream_network_mismatch_different_networks": {
                     "name": "stream_network_mismatch_different_networks",

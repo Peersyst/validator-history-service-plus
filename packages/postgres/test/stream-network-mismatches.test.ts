@@ -150,6 +150,18 @@ describeDb('stream network mismatch episodes', () => {
             recentUntil: new Date('2026-07-28T01:00:00.000Z'),
         };
 
+        await h.db.insert(streamNetworkMismatch).values([
+            { ...base, expectedNetworkId: 4294967295, actualNetworkId: 1 },
+            { ...base, expectedNetworkId: 0, actualNetworkId: 4294967295 },
+        ]);
+        await expectRejectsWithCode(
+            h.db.insert(streamNetworkMismatch).values({ ...base, expectedNetworkId: 4294967296 }),
+            '23514',
+        );
+        await expectRejectsWithCode(
+            h.db.insert(streamNetworkMismatch).values({ ...base, actualNetworkId: 4294967296 }),
+            '23514',
+        );
         await expectRejectsWithCode(
             h.db.insert(streamNetworkMismatch).values({ ...base, actualNetworkId: -1 }),
             '23514',

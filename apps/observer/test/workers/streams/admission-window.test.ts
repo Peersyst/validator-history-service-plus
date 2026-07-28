@@ -78,7 +78,6 @@ function converterAdmits(ledgerIndex: number, agreedLedgerIndex: number, validat
         arrivalTime,
         deduper: createValidationDeduper(),
         logger: silentLogger,
-        expectedNetworkId: 0,
         agreedLedgerIndex: index(agreedLedgerIndex),
         validationMaxLedgerLag,
         signingKeys,

@@ -20,6 +20,7 @@ export interface EndpointNetworkMismatch {
     readonly endpointUrl: string;
     readonly expectedNetworkId: number;
     readonly actualNetworkId: number;
+    readonly observedAt: Date;
 }
 
 export interface SubscribedEndpoint<Session> {
@@ -55,6 +56,7 @@ interface EndpointAttemptArgs<Session> {
     readonly client: XrplStreamClient;
     readonly expectedNetworkId: number | null;
     readonly logger: Logger;
+    readonly now: () => Date;
     readonly isCurrent: () => boolean;
     readonly onMessage: (session: Session, json: unknown) => void;
     readonly onDisconnect: (session: Session, reason: NodeConnectionCloseReason, closeCode: number | null) => void;
@@ -204,8 +206,8 @@ async function raceEndpointBatch<Session>(
         } else if (failure.kind === 'identity-failed') {
             lastIdentityReason = failure.reason;
         } else if (failure.kind === 'network-mismatch') {
-            const { endpointUrl, expectedNetworkId, actualNetworkId } = failure;
-            networkMismatches.push({ endpointUrl, expectedNetworkId, actualNetworkId });
+            const { endpointUrl, expectedNetworkId, actualNetworkId, observedAt } = failure;
+            networkMismatches.push({ endpointUrl, expectedNetworkId, actualNetworkId, observedAt });
         }
     };
     try {
@@ -284,14 +286,12 @@ async function connectEndpoint<Session>(
             },
         });
         if (outcome.kind !== 'connected') {
-            args.logger.debug(
-                { module: 'streams', data: { node, url, error: outcome.error.message } },
-                'endpoint failed',
-            );
-            if (outcome.kind === 'identity-failed') {
-                return { kind: 'failed', failure: { kind: 'identity-failed', reason: outcome.reason } };
-            }
             if (outcome.kind === 'network-mismatch') {
+                const observedAt = args.now();
+                args.logger.debug(
+                    { module: 'streams', data: { node, url, error: outcome.error.message } },
+                    'endpoint failed',
+                );
                 return {
                     kind: 'failed',
                     failure: {
@@ -299,8 +299,16 @@ async function connectEndpoint<Session>(
                         endpointUrl: url,
                         expectedNetworkId: outcome.expectedNetworkId,
                         actualNetworkId: outcome.actualNetworkId,
+                        observedAt,
                     },
                 };
+            }
+            args.logger.debug(
+                { module: 'streams', data: { node, url, error: outcome.error.message } },
+                'endpoint failed',
+            );
+            if (outcome.kind === 'identity-failed') {
+                return { kind: 'failed', failure: { kind: 'identity-failed', reason: outcome.reason } };
             }
             if (outcome.kind === 'subscribe-failed') {
                 return { kind: 'failed', failure: { kind: 'subscribe-failed' } };

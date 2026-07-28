@@ -95,6 +95,12 @@ const signedManifest = {
     type: 'manifestReceived',
 } as const;
 
+function withoutNetworkId<T extends { readonly network_id?: unknown }>(input: T): Omit<T, 'network_id'> {
+    const { network_id: ignoredNetworkId, ...rest } = input;
+    void ignoredNetworkId;
+    return rest;
+}
+
 function manifestQueueFullError(): WriterQueueFullError {
     return new WriterQueueFullError({
         factType: FactType.manifest,
@@ -306,17 +312,59 @@ describe('message dispatch', () => {
         expect(h.warns[2]?.data).toMatchObject({ node: 'N1', suppressedCount: 9 });
     });
 
-    it('returns a connection-level network mismatch without per-message diagnostics', () => {
+    it.each([
+        { name: 'validation', frame: capturedValidation },
+        { name: 'ledger', frame: capturedLedgerClosed },
+        { name: 'manifest', frame: signedManifest },
+    ])('returns a connection-level network mismatch for a wrong-network $name frame', ({ frame }) => {
         const h = dispatchHarness();
-        const mismatched = { ...capturedValidation, network_id: 1 };
 
-        const outcomes = Array.from({ length: 10 }, () => h.send('N1', mismatched));
-        const malformedOutcome = h.send('N1', { type: 'validationReceived', network_id: 1 });
-
-        expect(outcomes).toEqual(Array.from({ length: 10 }, () => ({ kind: 'network-mismatch', actualNetworkId: 1 })));
-        expect(malformedOutcome).toEqual({ kind: 'network-mismatch', actualNetworkId: 1 });
+        expect(h.send('N1', { ...frame, network_id: 1 })).toEqual({
+            kind: 'network-mismatch',
+            actualNetworkId: 1,
+        });
         expect(h.facts).toHaveLength(0);
         expect(h.warns).toHaveLength(0);
+    });
+
+    it('returns a network mismatch before parsing the rest of a malformed fact-bearing frame', () => {
+        const h = dispatchHarness();
+
+        expect(h.send('N1', { type: 'validationReceived', network_id: 1 })).toEqual({
+            kind: 'network-mismatch',
+            actualNetworkId: 1,
+        });
+        expect(h.facts).toHaveLength(0);
+    });
+
+    it('ingests a validation without network_id', () => {
+        const h = dispatchHarness();
+
+        h.send('N1', capturedLedgerClosed);
+        h.send('N1', withoutNetworkId(capturedValidation));
+
+        expect(h.facts.filter((fact) => fact.factType === 'validation')).toHaveLength(1);
+        expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
+    });
+
+    it('ingests a corroborated ledger without network_id', () => {
+        const h = dispatchHarness();
+        const ledgerWithoutNetworkId = withoutNetworkId(capturedLedgerClosed);
+
+        h.send('N1', ledgerWithoutNetworkId);
+        h.send('N2', ledgerWithoutNetworkId);
+
+        expect(h.facts.filter((fact) => fact.factType === 'ledger_branch')).toHaveLength(1);
+        expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
+    });
+
+    it('ingests a signed manifest without network_id', () => {
+        const h = dispatchHarness();
+
+        h.send('N1', withoutNetworkId(signedManifest));
+
+        expect(h.facts.filter((fact) => fact.factType === 'manifest')).toHaveLength(1);
+        expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
     });
 
     it('uses accepted ledger stream messages as the stale-validation watermark', () => {

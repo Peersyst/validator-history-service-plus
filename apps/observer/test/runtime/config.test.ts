@@ -320,12 +320,14 @@ describe('config', () => {
         expect(config.network).toBe('sidechain');
         expect(config.expectedNetworkId).toBe(21337);
         expect(config.streamValidationMaxLedgerLag).toBe(64);
+        expect(loadConfig({ ...baseEnv, NETWORK_ID: '4294967295' }).expectedNetworkId).toBe(4294967295);
         expect(loadConfig({ ...baseEnv, NETWORK: 'testnet' }).expectedNetworkId).toBeNull();
     });
 
     it('rejects invalid stream filter numbers', () => {
         expect(() => loadConfig({ ...baseEnv, NETWORK_ID: '-1' })).toThrow(/Invalid NETWORK_ID/);
         expect(() => loadConfig({ ...baseEnv, NETWORK_ID: '1.5' })).toThrow(/Invalid NETWORK_ID/);
+        expect(() => loadConfig({ ...baseEnv, NETWORK_ID: '4294967296' })).toThrow(/Invalid NETWORK_ID/);
         expect(() => loadConfig({ ...baseEnv, STREAM_VALIDATION_MAX_LEDGER_LAG: '0' })).toThrow(
             /Invalid STREAM_VALIDATION_MAX_LEDGER_LAG/,
         );

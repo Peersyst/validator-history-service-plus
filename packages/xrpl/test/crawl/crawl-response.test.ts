@@ -125,7 +125,8 @@ describe('parseCrawlServer', () => {
         });
     });
 
-    it('parses a safe numeric network id and maps only usable WS/WSS port descriptors', () => {
+    it('parses a UInt32 network id and maps only usable WS/WSS port descriptors', () => {
+        expect(parseCrawlServer({ pubkey_node: 'n', network_id: 0xffffffff })?.networkId).toBe(0xffffffff);
         expect(
             parseCrawlServer({
                 pubkey_node: 'n',
@@ -152,7 +153,7 @@ describe('parseCrawlServer', () => {
     });
 
     it('turns malformed network ids and server port collections into absent values', () => {
-        for (const networkId of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '0', null]) {
+        for (const networkId of [-1, 1.5, 0x100000000, Number.MAX_SAFE_INTEGER + 1, '0', null]) {
             expect(parseCrawlServer({ pubkey_node: 'n', network_id: networkId })?.networkId).toBeNull();
         }
         for (const ports of [null, 'ports', { 0: { port: 443, protocol: ['wss'] } }]) {

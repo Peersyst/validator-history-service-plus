@@ -400,11 +400,24 @@ describe('parseStreamMessage', () => {
         expect(parseStreamNetworkId({ type: 'ledgerClosed', network_id: '1' })).toBeNull();
     });
 
-    it('accepts only UInt32 JSON numbers for network_id when present', () => {
-        expect(parseStreamMessage({ ...ledgerClosed, network_id: 0 }).kind).toBe('message');
-        expect(parseStreamMessage({ ...ledgerClosed, network_id: 4294967295 }).kind).toBe('message');
+    it.each([
+        { name: 'validation', frame: fullValidation, streamType: 'validationReceived' },
+        { name: 'ledger', frame: ledgerClosed, streamType: 'ledgerClosed' },
+        { name: 'manifest', frame: documentedShapeManifest, streamType: 'manifestReceived' },
+    ])(
+        'accepts the UInt32 maximum and rejects the first out-of-range network_id for $name',
+        ({ frame, streamType }) => {
+            expect(parseStreamMessage({ ...frame, network_id: 0xffffffff }).kind).toBe('message');
+            expect(parseStreamMessage({ ...frame, network_id: 0x100000000 })).toEqual({
+                kind: 'rejected',
+                reason: 'invalid_network_id',
+                streamType,
+            });
+        },
+    );
 
-        for (const bad of ['0', 1.5, -1, 4294967296, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, null]) {
+    it('rejects representative malformed network_id numbers', () => {
+        for (const bad of ['0', 1.5, -1, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, null]) {
             expect(parseStreamMessage({ ...ledgerClosed, network_id: bad })).toEqual({
                 kind: 'rejected',
                 reason: 'invalid_network_id',

@@ -1,4 +1,4 @@
-import type { StreamNetworkMismatchObservation } from '@vhs-plus/domain';
+import { decideStreamNetworkMismatchEpisodeMerge, type StreamNetworkMismatchObservation } from '@vhs-plus/domain';
 import { and, eq, inArray, or, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
 import { streamNetworkMismatch } from '../schema/index.ts';
@@ -161,12 +161,18 @@ function mergeEpisodes(rows: readonly MutableEpisode[]): MutableEpisode[] {
     const merged: MutableEpisode[] = [];
     for (const row of ordered) {
         const previous = merged.at(-1);
-        if (previous === undefined || row.firstObservedAt.getTime() > previous.recentUntil.getTime()) {
+        if (previous === undefined) {
             merged.push({ ...row, existingIds: [...row.existingIds] });
             continue;
         }
-        previous.lastObservedAt = laterDate(previous.lastObservedAt, row.lastObservedAt);
-        previous.recentUntil = laterDate(previous.recentUntil, row.recentUntil);
+        const decision = decideStreamNetworkMismatchEpisodeMerge(previous, row);
+        if (decision.kind === 'separate') {
+            merged.push({ ...row, existingIds: [...row.existingIds] });
+            continue;
+        }
+        previous.firstObservedAt = decision.episode.firstObservedAt;
+        previous.lastObservedAt = decision.episode.lastObservedAt;
+        previous.recentUntil = decision.episode.recentUntil;
         previous.existingIds.push(...row.existingIds);
     }
     return merged;
@@ -196,8 +202,4 @@ function identityKey(identity: MismatchIdentity): string {
         identity.expectedNetworkId,
         identity.actualNetworkId,
     ]);
-}
-
-function laterDate(left: Date, right: Date): Date {
-    return left.getTime() >= right.getTime() ? left : right;
 }

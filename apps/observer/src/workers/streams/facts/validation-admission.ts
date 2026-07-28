@@ -15,7 +15,7 @@ import {
 } from '@vhs-plus/xrpl';
 import type { ValidationDedupKey } from '../deduper.ts';
 import { isLedgerAboveValidationWindow, isLedgerBelowValidationWindow } from '../validation-window.ts';
-import { networkMismatched, reject, VALIDATION_RECEIVED_STREAM_TYPE } from './diagnostics.ts';
+import { reject, VALIDATION_RECEIVED_STREAM_TYPE } from './diagnostics.ts';
 import type { ValidationFactContext } from './validation.ts';
 import { decodeValidationManifest } from './validation-manifest.ts';
 
@@ -33,9 +33,6 @@ export type ValidationAdmissionDecision =
     | { readonly kind: 'stop'; readonly facts: readonly Fact[] };
 
 export function admitValidation(raw: RawValidationMessage, ctx: ValidationFactContext): ValidationAdmissionDecision {
-    if (networkMismatched(raw.networkId, ctx.expectedNetworkId)) {
-        return { kind: 'stop', facts: [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, 'network_id_mismatch')] };
-    }
     const ledgerIndex = parseLedgerIndex(raw.ledgerIndex);
     if (Result.isError(ledgerIndex)) {
         return { kind: 'stop', facts: [reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, 'invalid_ledger_index')] };

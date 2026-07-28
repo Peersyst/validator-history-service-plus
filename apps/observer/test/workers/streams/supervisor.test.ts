@@ -163,6 +163,7 @@ type Behavior =
     | 'subscribe-failed'
     | 'hang'
     | StreamIdentityFailureReason
+    | { readonly kind: 'delayed-connect-failed'; readonly delayMs: number }
     | { readonly kind: 'network-mismatch'; readonly actualNetworkId: number };
 
 interface FakeConnection {
@@ -209,6 +210,19 @@ class FakeStreamClient implements XrplStreamClient {
                     () => resolve({ kind: 'connect-failed', error: new Error('stream connect aborted') }),
                     { once: true },
                 );
+            });
+        }
+        if (typeof behavior === 'object' && behavior.kind === 'delayed-connect-failed') {
+            return new Promise((resolve) => {
+                const onAbort = () => {
+                    clearTimeout(timer);
+                    resolve({ kind: 'connect-failed', error: new Error('stream connect aborted') });
+                };
+                const timer = setTimeout(() => {
+                    args.signal.removeEventListener('abort', onAbort);
+                    resolve({ kind: 'connect-failed', error: new Error('connect refused') });
+                }, behavior.delayMs);
+                args.signal.addEventListener('abort', onAbort, { once: true });
             });
         }
         if (typeof behavior === 'object') {
@@ -652,6 +666,43 @@ describe('stream supervisor', () => {
             ]);
             expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
             expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('preserves mismatch detection time while another endpoint attempt is still pending', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ expectedNetworkId: 0, ports: [6006, 51233] });
+            const mismatchedUrl = 'wss://45.55.10.1:6006';
+            const delayedUrl = 'wss://45.55.10.1:51233';
+            h.client.script(mismatchedUrl, { kind: 'network-mismatch', actualNetworkId: 1 });
+            h.client.script(delayedUrl, { kind: 'delayed-connect-failed', delayMs: 1000 });
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toHaveLength(0);
+
+            await h.tick(1000);
+
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toEqual([
+                {
+                    factType: FactType.streamNetworkMismatch,
+                    payload: {
+                        nodePublicKey: 'N1',
+                        endpointUrl: mismatchedUrl,
+                        expectedNetworkId: 0,
+                        actualNetworkId: 1,
+                        observedAt: new Date('2026-07-01T00:00:00.000Z'),
+                        recentUntil: new Date('2026-07-01T00:00:08.100Z'),
+                    },
+                },
+            ]);
 
             await h.supervisor.stop();
         } finally {

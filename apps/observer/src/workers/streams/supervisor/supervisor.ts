@@ -1,4 +1,5 @@
 import {
+    createStreamNetworkMismatchObservation,
     Result,
     type NodeConnectionCloseReason,
     type NodeConnectionSessionId,
@@ -267,6 +268,7 @@ export class StreamSupervisor implements Component {
             client: this.deps.client,
             expectedNetworkId: this.deps.expectedNetworkId,
             logger: this.deps.logger,
+            now: this.deps.now,
             isCurrent: () => this.candidateState.isCurrentAttempt(attempt),
             onMessage: (session, json) => {
                 const arrivalTime = this.deps.now();
@@ -277,6 +279,7 @@ export class StreamSupervisor implements Component {
                             candidate.nodePublicKey,
                             session.endpointUrl,
                             dispatched.actualNetworkId,
+                            arrivalTime,
                         );
                     } catch (error: unknown) {
                         this.deps.logger.error(
@@ -339,6 +342,7 @@ export class StreamSupervisor implements Component {
                 nodePublicKey,
                 mismatch.endpointUrl,
                 mismatch.actualNetworkId,
+                mismatch.observedAt,
                 mismatch.expectedNetworkId,
             );
         }
@@ -348,13 +352,12 @@ export class StreamSupervisor implements Component {
         nodePublicKey: NodePublicKey,
         endpointUrl: string,
         actualNetworkId: number,
+        observedAt: Date,
         expectedNetworkId: number | null = this.deps.expectedNetworkId,
     ): void {
         if (expectedNetworkId === null) {
             throw new Error('stream network mismatch requires a configured expected network id');
         }
-        const observedAt = this.deps.now();
-        const recentWindowMs = 2 * this.deps.attemptBackoffMaxMs + this.deps.reconcileIntervalMs;
         this.deps.logger.warn(
             {
                 module: 'streams',
@@ -363,14 +366,15 @@ export class StreamSupervisor implements Component {
             'stream endpoint rejected: network id mismatch',
         );
         this.deps.writer.enqueue(
-            queuedFact.streamNetworkMismatch({
-                nodePublicKey,
-                endpointUrl,
-                expectedNetworkId,
-                actualNetworkId,
-                observedAt,
-                recentUntil: new Date(observedAt.getTime() + recentWindowMs),
-            }),
+            queuedFact.streamNetworkMismatch(
+                createStreamNetworkMismatchObservation(
+                    { nodePublicKey, endpointUrl, expectedNetworkId, actualNetworkId, observedAt },
+                    {
+                        attemptBackoffMaxMs: this.deps.attemptBackoffMaxMs,
+                        reconcileIntervalMs: this.deps.reconcileIntervalMs,
+                    },
+                ),
+            ),
         );
     }
 

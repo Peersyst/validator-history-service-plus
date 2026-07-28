@@ -1,10 +1,5 @@
-import {
-    asRecord,
-    toNonNegativeSafeIntegerNumberOrNull,
-    toPortOrNull,
-    toStringArrayOrNull,
-    toStringOrNull,
-} from '../value-parsers.ts';
+import { parseXrplNetworkId } from '../network-id.ts';
+import { asRecord, toPortOrNull, toStringArrayOrNull, toStringOrNull } from '../value-parsers.ts';
 import type { CrawlPeer, CrawlServer, RawCrawl, StreamEndpointAdvertisement } from './types.ts';
 import { normalizeVersion } from './version.ts';
 
@@ -24,7 +19,7 @@ export function parseCrawlServer(server: Record<string, unknown>): CrawlServer |
         completeLedgers: toStringOrNull(server.complete_ledgers),
         serverState: toStringOrNull(server.server_state),
         version: normalizeVersion(toStringOrNull(server.build_version)),
-        networkId: toNonNegativeSafeIntegerNumberOrNull(server.network_id),
+        networkId: parseXrplNetworkId(server.network_id),
         advertisedEndpoints: parseStreamEndpointAdvertisements(server.ports),
     };
 }

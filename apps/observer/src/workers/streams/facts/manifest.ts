@@ -10,20 +10,13 @@ import { decodeValidatorManifest, normalizeStreamManifest, type RawManifestMessa
 import {
     identityIngestionDiscarded,
     MANIFEST_RECEIVED_STREAM_TYPE,
-    networkMismatched,
     reject,
     type RejectionContext,
 } from './diagnostics.ts';
 
-export interface ManifestFactContext extends RejectionContext {
-    readonly expectedNetworkId: number | null;
-}
+export type ManifestFactContext = RejectionContext;
 
 export function manifestToFacts(raw: RawManifestMessage, ctx: ManifestFactContext): readonly Fact[] {
-    if (networkMismatched(raw.networkId, ctx.expectedNetworkId)) {
-        return [reject(ctx, MANIFEST_RECEIVED_STREAM_TYPE, 'network_id_mismatch')];
-    }
-
     let manifestObservation: ManifestObservation;
     if (raw.kind === 'blob') {
         const decoded = decodeValidatorManifest(raw.manifest);

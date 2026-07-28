@@ -1,5 +1,6 @@
 import { parseNodePublicKey, Result, type NodePublicKey } from '@vhs-plus/domain';
-import { asRecord, toNonNegativeSafeIntegerNumberOrNull } from '../value-parsers.ts';
+import { parseXrplNetworkId } from '../network-id.ts';
+import { asRecord } from '../value-parsers.ts';
 
 /** The request id reserved for the pre-subscribe public `server_info` identity check. */
 export const SERVER_INFO_ID = 2;
@@ -65,7 +66,7 @@ export function parseServerInfoResponse(json: unknown, id: number = SERVER_INFO_
     if (Result.isError(nodePublicKey)) {
         return { kind: 'rejected', error: new StreamIdentityError('node_identity_invalid') };
     }
-    const networkId = toNonNegativeSafeIntegerNumberOrNull(info.network_id);
+    const networkId = parseXrplNetworkId(info.network_id);
     if (info.network_id !== undefined && networkId === null) {
         return { kind: 'rejected', error: new StreamIdentityError('network_id_invalid') };
     }

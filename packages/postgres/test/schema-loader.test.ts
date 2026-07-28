@@ -210,7 +210,9 @@ describe('Drizzle schema loader', () => {
         expect(streamNetworkMismatchMigration).toContain('stream_network_mismatch_episode_identity');
         expect(streamNetworkMismatchMigration).toContain('stream_network_mismatch_recent_until_brin');
         expect(streamNetworkMismatchMigration).toContain('stream_network_mismatch_observation_order');
-        expect(streamNetworkMismatchMigration).toContain('stream_network_mismatch_network_ids_safe_nonneg');
+        expect(streamNetworkMismatchMigration).toContain(
+            '"expected_network_id" >= 0 and "stream_network_mismatch"."expected_network_id" <= 4294967295 and "stream_network_mismatch"."actual_network_id" >= 0 and "stream_network_mismatch"."actual_network_id" <= 4294967295',
+        );
         expect(streamNetworkMismatchMigration).toContain('stream_network_mismatch_different_networks');
         expect(streamNetworkMismatchMigration).toContain('CREATE VIEW "public"."stream_network_mismatch_status"');
         expect(streamNetworkMismatchMigration).toContain("'network_mismatch'");
@@ -391,6 +393,12 @@ describe('Drizzle schema loader', () => {
             }),
         });
         expect(Object.keys(latestSnapshotTables)).toHaveLength(expectedTables.length + 3);
+        expect(latestSnapshotTables['public.stream_network_mismatch']?.checkConstraints).toMatchObject({
+            stream_network_mismatch_network_ids_safe_nonneg: {
+                name: 'stream_network_mismatch_network_ids_safe_nonneg',
+                value: '"stream_network_mismatch"."expected_network_id" >= 0 and "stream_network_mismatch"."expected_network_id" <= 4294967295 and "stream_network_mismatch"."actual_network_id" >= 0 and "stream_network_mismatch"."actual_network_id" <= 4294967295',
+            },
+        });
         expect(latestSnapshotTables['public.amendment_status']).toMatchObject({
             columns: expect.objectContaining({
                 majority_at: expect.objectContaining({ notNull: false }),

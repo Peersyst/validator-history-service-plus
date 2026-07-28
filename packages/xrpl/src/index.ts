@@ -14,6 +14,7 @@ export type {
     StreamEndpointAdvertisement,
     StreamEndpointCandidate,
 } from './crawl/types.ts';
+export { MAX_XRPL_NETWORK_ID, parseXrplNetworkId } from './network-id.ts';
 export { rippleTimeToDate } from './time.ts';
 export { decodeValidatorManifest } from './manifest.ts';
 export { fetchManifestRpc, ManifestRpcError } from './manifest-rpc.ts';

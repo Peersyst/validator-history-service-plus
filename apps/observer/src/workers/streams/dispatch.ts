@@ -121,7 +121,6 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             logger: deps.logger,
             logRejection: ({ streamType, reason, message }) =>
                 logRejection(node, streamType, reason, arrivalTime, message),
-            expectedNetworkId: deps.expectedNetworkId,
             agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
             validationMaxLedgerLag: deps.validationMaxLedgerLag,
             signingKeys: deps.signingKeys,
@@ -225,7 +224,6 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
         const conversion = streamLedgerMessageToClose({
             message,
             arrivalTime,
-            expectedNetworkId: deps.expectedNetworkId,
             logger: deps.logger,
             logRejection: ({ streamType, reason, message }) =>
                 logRejection(node, streamType, reason, arrivalTime, message),
@@ -235,11 +233,11 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             return;
         }
 
-        // A normalized ledger close passed network-id and hash validation. Only then does this node's
-        // report count toward index progress and branch quorum. The far-future
-        // signal is checked before the report overwrites the node's prior entry. The agreed index read
-        // here is still the pre-report value the warn line quotes. A network-id or hash rejection produces
-        // only a diagnostic and returned above.
+        // Dispatch already performed network-ID admission, and the converter validated the hash. Only then
+        // does this node's report count toward index progress and branch quorum. The far-future signal is
+        // checked before the report overwrites the node's prior entry. The agreed index read here is still
+        // the pre-report value the warn line quotes. A malformed network ID or invalid hash produces only a
+        // diagnostic before this point.
         if (deps.ledgerQuorum.shouldWarnFarFuture(node, ledgerIndex)) {
             deps.logger.warn(
                 {

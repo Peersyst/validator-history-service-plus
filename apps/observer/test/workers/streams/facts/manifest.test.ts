@@ -113,25 +113,6 @@ describe('stream manifest fact conversion', () => {
         ]);
     });
 
-    it('rejects a verified manifest from another configured network', () => {
-        const { facts } = convert(
-            { type: 'manifestReceived', manifest: signedManifestFixture.manifest, network_id: 1 },
-            createValidationDeduper(),
-            { expectedNetworkId: 0 },
-        );
-
-        expect(facts).toEqual([
-            expect.objectContaining({
-                factType: 'collector_event',
-                payload: expect.objectContaining({
-                    kind: 'stream_message_rejected',
-                    subject: 'manifestReceived',
-                    reason: 'network_id_mismatch',
-                }),
-            }),
-        ]);
-    });
-
     it('keeps verified manifest evidence and diagnoses a parseable divergent outer claim', () => {
         const { facts } = convert(
             {

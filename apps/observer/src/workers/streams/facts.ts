@@ -27,8 +27,6 @@ export function streamMessageToFacts(args: {
         readonly reason: string;
         readonly message: string;
     }) => void;
-    // null is a real runtime state (no configured network filter), not an absent argument.
-    readonly expectedNetworkId: number | null;
     // null before the first quorum forms. Every production caller passes the current agreed index.
     readonly agreedLedgerIndex: LedgerIndex | null;
     readonly validationMaxLedgerLag: number;
