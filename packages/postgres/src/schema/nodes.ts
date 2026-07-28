@@ -30,6 +30,7 @@ const nodeConnectionCloseReasonCoverage = {
     observer_restart: true,
     superseded: true,
     stale: true,
+    network_mismatch: true,
 } as const satisfies Record<NodeConnectionCloseReason, true>;
 const nodeConnectionCloseReasons = Object.keys(nodeConnectionCloseReasonCoverage) as [
     NodeConnectionCloseReason,
@@ -231,7 +232,7 @@ export const nodePeerListingCurrent = pgView('node_peer_listing_current').as((qb
 // by canonical node public key. `endpoint_url` is connection context only, never identity. Open
 // rows have `closed_at`, `close_reason`, and `close_code` all null. Closed rows always carry a
 // reason from the fixed vocabulary: 'close', 'error', 'observer_shutdown', 'observer_restart',
-// 'superseded', 'stale'. The raw WebSocket close code stays a nullable diagnostic.
+// 'superseded', 'stale', 'network_mismatch'. The raw WebSocket close code stays a nullable diagnostic.
 export const nodeConnectionSession = pgTable(
     'node_connection_session',
     {
@@ -259,6 +260,70 @@ export const nodeConnectionSession = pgTable(
             sql`${t.closeReason} is null or ${t.closeReason} in (${nodeConnectionCloseReasonSqlList})`,
         ),
     ],
+);
+
+// Bounded observer-relative episodes for stream endpoints that report another XRPL network. Each
+// retry observation extends the latest episode while it remains inside `recent_until`; a later
+// observation starts another row. The status view derives recent/stale from the DB clock and never
+// claims the remote endpoint was globally repaired.
+export const streamNetworkMismatch = pgTable(
+    'stream_network_mismatch',
+    {
+        id: bigserial('id', { mode: 'number' }).primaryKey(),
+        nodePublicKey: text('node_public_key')
+            .notNull()
+            .references(() => node.publicKey),
+        endpointUrl: text('endpoint_url').notNull(),
+        expectedNetworkId: bigint('expected_network_id', { mode: 'number' }).notNull(),
+        actualNetworkId: bigint('actual_network_id', { mode: 'number' }).notNull(),
+        firstObservedAt: timestamp('first_observed_at', { withTimezone: true }).notNull(),
+        lastObservedAt: timestamp('last_observed_at', { withTimezone: true }).notNull(),
+        recentUntil: timestamp('recent_until', { withTimezone: true }).notNull(),
+    },
+    (t) => [
+        uniqueIndex('stream_network_mismatch_episode_identity').on(
+            t.nodePublicKey,
+            t.endpointUrl,
+            t.expectedNetworkId,
+            t.actualNetworkId,
+            t.firstObservedAt,
+        ),
+        index('stream_network_mismatch_identity_latest').on(
+            t.nodePublicKey,
+            t.endpointUrl,
+            t.expectedNetworkId,
+            t.actualNetworkId,
+            t.lastObservedAt,
+        ),
+        index('stream_network_mismatch_recent_until_brin').using('brin', t.recentUntil),
+        check(
+            'stream_network_mismatch_network_ids_safe_nonneg',
+            sql`${t.expectedNetworkId} >= 0 and ${t.expectedNetworkId} <= ${maxSafeIntegerSql} and ${t.actualNetworkId} >= 0 and ${t.actualNetworkId} <= ${maxSafeIntegerSql}`,
+        ),
+        check('stream_network_mismatch_different_networks', sql`${t.expectedNetworkId} <> ${t.actualNetworkId}`),
+        check(
+            'stream_network_mismatch_observation_order',
+            sql`${t.firstObservedAt} <= ${t.lastObservedAt} and ${t.lastObservedAt} <= ${t.recentUntil}`,
+        ),
+    ],
+);
+
+export const streamNetworkMismatchStatus = pgView('stream_network_mismatch_status').as((qb) =>
+    qb
+        .select({
+            id: streamNetworkMismatch.id,
+            nodePublicKey: streamNetworkMismatch.nodePublicKey,
+            endpointUrl: streamNetworkMismatch.endpointUrl,
+            expectedNetworkId: streamNetworkMismatch.expectedNetworkId,
+            actualNetworkId: streamNetworkMismatch.actualNetworkId,
+            firstObservedAt: streamNetworkMismatch.firstObservedAt,
+            lastObservedAt: streamNetworkMismatch.lastObservedAt,
+            recentUntil: streamNetworkMismatch.recentUntil,
+            status: sql<
+                'recent' | 'stale'
+            >`case when ${streamNetworkMismatch.recentUntil} >= now() then 'recent' else 'stale' end`.as('status'),
+        })
+        .from(streamNetworkMismatch),
 );
 
 // One observer-relative probe (observer -> node RTT) per row. Same pattern as `validation`:

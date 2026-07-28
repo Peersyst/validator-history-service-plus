@@ -196,8 +196,7 @@ function dispatchHarness(
         verifyValidation: options.verifyValidation ?? acceptingVerifier,
     });
 
-    const send = (node: string, json: unknown): void =>
-        dispatch.dispatch(node as NodePublicKey, json, new Date(clock.ms));
+    const send = (node: string, json: unknown) => dispatch.dispatch(node as NodePublicKey, json, new Date(clock.ms));
     const eventsOf = (kind: string) => facts.filter((f) => f.factType === 'collector_event' && f.payload.kind === kind);
 
     return {
@@ -307,22 +306,17 @@ describe('message dispatch', () => {
         expect(h.warns[2]?.data).toMatchObject({ node: 'N1', suppressedCount: 9 });
     });
 
-    it('rate-limits semantic rejection warnings while retaining every collector event', () => {
+    it('returns a connection-level network mismatch without per-message diagnostics', () => {
         const h = dispatchHarness();
         const mismatched = { ...capturedValidation, network_id: 1 };
 
-        for (let i = 0; i < 10; i += 1) {
-            h.send('N1', mismatched);
-        }
+        const outcomes = Array.from({ length: 10 }, () => h.send('N1', mismatched));
+        const malformedOutcome = h.send('N1', { type: 'validationReceived', network_id: 1 });
 
-        expect(h.eventsOf('stream_message_rejected')).toHaveLength(10);
-        expect(h.warns).toHaveLength(1);
-        expect(h.warns[0]?.data).toMatchObject({
-            node: 'N1',
-            streamType: 'validationReceived',
-            reason: 'network_id_mismatch',
-            suppressedCount: 0,
-        });
+        expect(outcomes).toEqual(Array.from({ length: 10 }, () => ({ kind: 'network-mismatch', actualNetworkId: 1 })));
+        expect(malformedOutcome).toEqual({ kind: 'network-mismatch', actualNetworkId: 1 });
+        expect(h.facts).toHaveLength(0);
+        expect(h.warns).toHaveLength(0);
     });
 
     it('uses accepted ledger stream messages as the stale-validation watermark', () => {
@@ -557,15 +551,16 @@ describe('message dispatch', () => {
         // Corroborate an agreed index so the matching-network validation clears the hot-window guard.
         h.send('N1', capturedLedgerClosed);
 
-        // A burst of validations from the wrong network: each is filtered to a rejection with no validation
-        // fact, so the validations-stream heartbeat must stay null.
+        // A burst of validations from the wrong network returns connection-level teardown signals with no
+        // product or diagnostic facts, so the validations-stream heartbeat must stay null.
         const wrongNetwork = { ...capturedValidation, network_id: 21337 };
-        for (let i = 0; i < 5; i++) {
-            h.send('N1', wrongNetwork);
-        }
+        const outcomes = Array.from({ length: 5 }, () => h.send('N1', wrongNetwork));
 
+        expect(outcomes).toEqual(
+            Array.from({ length: 5 }, () => ({ kind: 'network-mismatch', actualNetworkId: 21337 })),
+        );
         expect(h.facts.filter((f) => f.factType === 'validation')).toHaveLength(0);
-        expect(h.eventsOf('stream_message_rejected')).toHaveLength(5);
+        expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
         expect(h.health.snapshot({ observedAt: new Date(), version: 'v' }).validationsStreamLastMsg).toBeNull();
 
         // A matching-network validation ingests and does advance freshness, proving the mark works.

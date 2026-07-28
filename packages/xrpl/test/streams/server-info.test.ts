@@ -31,11 +31,30 @@ describe('server_info identity protocol', () => {
             result: { info: { pubkey_node: nodeKeyBase64 } },
         });
 
-        expect(result).toEqual({ kind: 'accepted', nodePublicKey: parsedNodeKey.value });
+        expect(result).toEqual({ kind: 'accepted', nodePublicKey: parsedNodeKey.value, networkId: null });
         if (result.kind !== 'accepted') {
             throw new Error('expected server_info identity to parse');
         }
         expect(nodePublicKeyToString(result.nodePublicKey)).toBe(parsedNodeKey.value);
+    });
+
+    it('parses a present network id and rejects a malformed one', () => {
+        expect(
+            parseServerInfoResponse({
+                id: SERVER_INFO_ID,
+                type: 'response',
+                status: 'success',
+                result: { info: { pubkey_node: nodeKeyBase64, network_id: 1 } },
+            }),
+        ).toMatchObject({ kind: 'accepted', networkId: 1 });
+        expect(
+            parseServerInfoResponse({
+                id: SERVER_INFO_ID,
+                type: 'response',
+                status: 'success',
+                result: { info: { pubkey_node: nodeKeyBase64, network_id: '1' } },
+            }),
+        ).toMatchObject({ kind: 'rejected', error: { reason: 'network_id_invalid' } });
     });
 
     it.each([

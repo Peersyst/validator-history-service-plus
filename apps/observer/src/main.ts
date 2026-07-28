@@ -150,6 +150,7 @@ function createStreamRuntime(args: {
         logger: args.logger,
         now: args.now,
         endpointDefaults: { protocols: args.config.streamWsProtocols, ports: args.config.streamWsPorts },
+        expectedNetworkId: args.config.expectedNetworkId,
         attemptBackoffBaseMs: args.config.streamAttemptBackoffBaseMs,
         attemptBackoffMaxMs: args.config.streamAttemptBackoffMaxMs,
         reconcileIntervalMs: args.config.streamReconcileIntervalMs,

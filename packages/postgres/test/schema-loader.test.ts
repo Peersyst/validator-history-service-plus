@@ -94,7 +94,7 @@ describe('Drizzle schema loader', () => {
     const baseline = readFileSync(join(migrationsDirectory, '0000_init.sql'), 'utf8');
     const journal = readJsonFile(join(migrationsDirectory, 'meta/_journal.json'));
     const baselineSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0000_snapshot.json'));
-    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0003_snapshot.json'));
+    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0004_snapshot.json'));
     const snapshotTables = (baselineSnapshot as { tables: Record<string, { columns: Record<string, unknown> }> })
         .tables;
     const latestSnapshotTables = (
@@ -108,6 +108,7 @@ describe('Drizzle schema loader', () => {
     );
     const monitoringEvidenceMigration = readFileSync(join(migrationsDirectory, '0002_monitoring_evidence.sql'), 'utf8');
     const currentStateViewsMigration = readFileSync(join(migrationsDirectory, '0003_current_state_views.sql'), 'utf8');
+    const streamNetworkMismatchMigration = readFileSync(join(migrationsDirectory, '0004_odd_champions.sql'), 'utf8');
 
     it('keeps the frozen baseline and ordered forward-migration layout', () => {
         expect(
@@ -119,12 +120,14 @@ describe('Drizzle schema loader', () => {
             '0001_bounded_validation_compaction.sql',
             '0002_monitoring_evidence.sql',
             '0003_current_state_views.sql',
+            '0004_odd_champions.sql',
         ]);
         expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual([
             '0000_snapshot.json',
             '0001_snapshot.json',
             '0002_snapshot.json',
             '0003_snapshot.json',
+            '0004_snapshot.json',
             '_journal.json',
         ]);
 
@@ -200,6 +203,17 @@ describe('Drizzle schema loader', () => {
                 expect(definition).not.toContain(other);
             }
         }
+    });
+
+    it('adds bounded stream mismatch episodes and dashboard status in one forward migration', () => {
+        expect(streamNetworkMismatchMigration).toContain('CREATE TABLE "stream_network_mismatch"');
+        expect(streamNetworkMismatchMigration).toContain('stream_network_mismatch_episode_identity');
+        expect(streamNetworkMismatchMigration).toContain('stream_network_mismatch_recent_until_brin');
+        expect(streamNetworkMismatchMigration).toContain('stream_network_mismatch_observation_order');
+        expect(streamNetworkMismatchMigration).toContain('stream_network_mismatch_network_ids_safe_nonneg');
+        expect(streamNetworkMismatchMigration).toContain('stream_network_mismatch_different_networks');
+        expect(streamNetworkMismatchMigration).toContain('CREATE VIEW "public"."stream_network_mismatch_status"');
+        expect(streamNetworkMismatchMigration).toContain("'network_mismatch'");
     });
 
     it('creates the complete physical catalog and preserved views', () => {
@@ -297,6 +311,7 @@ describe('Drizzle schema loader', () => {
                 },
                 { idx: 2, version: '7', tag: '0002_monitoring_evidence', breakpoints: true },
                 { idx: 3, version: '7', tag: '0003_current_state_views', breakpoints: true },
+                { idx: 4, version: '7', tag: '0004_odd_champions', breakpoints: true },
             ],
         });
         expect(baselineSnapshot).toMatchObject({
@@ -368,12 +383,14 @@ describe('Drizzle schema loader', () => {
             tables: expect.objectContaining({
                 'public.validation_partition_rollup_hourly': expect.any(Object),
                 'public.validation_retention_state': expect.any(Object),
+                'public.stream_network_mismatch': expect.any(Object),
             }),
-            views: expect.objectContaining(
-                Object.fromEntries(grafanaViewNames.map((view) => [`public.${view}`, expect.any(Object)])),
-            ),
+            views: expect.objectContaining({
+                ...Object.fromEntries(grafanaViewNames.map((view) => [`public.${view}`, expect.any(Object)])),
+                'public.stream_network_mismatch_status': expect.any(Object),
+            }),
         });
-        expect(Object.keys(latestSnapshotTables)).toHaveLength(expectedTables.length + 2);
+        expect(Object.keys(latestSnapshotTables)).toHaveLength(expectedTables.length + 3);
         expect(latestSnapshotTables['public.amendment_status']).toMatchObject({
             columns: expect.objectContaining({
                 majority_at: expect.objectContaining({ notNull: false }),
@@ -473,6 +490,8 @@ describe('Drizzle schema loader', () => {
             expect(migrationSql).toContain('CREATE TABLE "amendment_vote_entry"');
             expect(migrationSql).toContain('CREATE TABLE "node_prune_event"');
             expect(migrationSql).toContain('CREATE TABLE "node_endpoint_change"');
+            expect(migrationSql).toContain('CREATE TABLE "stream_network_mismatch"');
+            expect(migrationSql).toContain('CREATE VIEW "public"."stream_network_mismatch_status"');
             expect(migrationSql).toContain('"peer_port" integer NOT NULL');
             expect(migrationSql).toContain('node_endpoint_peer_port_range');
             expect(migrationSql).toContain('CREATE VIEW "public"."ledger"');

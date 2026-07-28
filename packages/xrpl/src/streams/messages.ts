@@ -36,6 +36,24 @@ export type ParseStreamMessageResult =
 /** A stateful stream parser whose internal resources share the parser instance's lifetime. */
 export type StreamMessageParser = (json: unknown) => ParseStreamMessageResult;
 
+/**
+ * Read valid network context before the remaining stream payload is parsed. This lets connection
+ * admission reject a wrong-network frame even when another field in that same frame is malformed.
+ */
+export function parseStreamNetworkId(json: unknown): number | null {
+    const record = asRecord(json);
+    if (
+        record === null ||
+        (record.type !== VALIDATION_MESSAGE_TYPE &&
+            record.type !== MANIFEST_MESSAGE_TYPE &&
+            record.type !== LEDGER_MESSAGE_TYPE)
+    ) {
+        return null;
+    }
+    const parsed = parseOptionalNetworkId(record);
+    return parsed.kind === 'ok' ? parsed.value : null;
+}
+
 type ValidatorSigningPublicKeyParser = typeof parseValidatorSigningPublicKey;
 
 function rejected(reason: string, streamType: string | null): ParseStreamMessageResult {

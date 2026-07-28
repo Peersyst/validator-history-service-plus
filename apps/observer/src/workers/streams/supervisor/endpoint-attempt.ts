@@ -13,13 +13,21 @@ import type { Logger } from '../../../runtime/logger.ts';
 export type EndpointAttemptFailure =
     | { readonly kind: 'connect-failed' }
     | { readonly kind: 'identity-failed'; readonly reason: StreamIdentityFailureReason }
+    | ({ readonly kind: 'network-mismatch' } & EndpointNetworkMismatch)
     | { readonly kind: 'subscribe-failed' };
+
+export interface EndpointNetworkMismatch {
+    readonly endpointUrl: string;
+    readonly expectedNetworkId: number;
+    readonly actualNetworkId: number;
+}
 
 export interface SubscribedEndpoint<Session> {
     readonly url: string;
     readonly preferredIp: string;
     readonly stream: ConnectedXrplStream;
     activate(session: Session): void;
+    deliverPendingMessage(): void;
     readonly pendingDisconnect: { reason: NodeConnectionCloseReason; closeCode: number | null } | null;
 }
 
@@ -28,11 +36,13 @@ export type EndpointAttemptOutcome<Session> =
           readonly kind: 'subscribed';
           readonly endpoint: SubscribedEndpoint<Session>;
           readonly attemptedUrls: number;
+          readonly networkMismatches: readonly EndpointNetworkMismatch[];
       }
     | {
           readonly kind: 'failed';
           readonly failure: EndpointAttemptFailure;
           readonly attemptedUrls: number;
+          readonly networkMismatches: readonly EndpointNetworkMismatch[];
       }
     | { readonly kind: 'cancelled' };
 
@@ -43,6 +53,7 @@ interface EndpointAttemptArgs<Session> {
     readonly previousFailures: number;
     readonly signal: AbortSignal;
     readonly client: XrplStreamClient;
+    readonly expectedNetworkId: number | null;
     readonly logger: Logger;
     readonly isCurrent: () => boolean;
     readonly onMessage: (session: Session, json: unknown) => void;
@@ -80,6 +91,7 @@ export async function attemptSubscribedEndpoint<Session>(
     let attemptedUrls = 0;
     let sawSubscribeStage = false;
     let lastIdentityReason: StreamIdentityFailureReason | null = null;
+    const networkMismatches: EndpointNetworkMismatch[] = [];
 
     for (const urls of urlGroups) {
         for (let offset = 0; offset < urls.length; offset += ENDPOINT_RACE_WIDTH) {
@@ -91,8 +103,9 @@ export async function attemptSubscribedEndpoint<Session>(
             const raced = await raceEndpointBatch(args, batch);
             sawSubscribeStage ||= raced.sawSubscribeStage;
             lastIdentityReason = raced.lastIdentityReason ?? lastIdentityReason;
+            networkMismatches.push(...raced.networkMismatches);
             if (raced.endpoint !== null) {
-                return { kind: 'subscribed', endpoint: raced.endpoint, attemptedUrls };
+                return { kind: 'subscribed', endpoint: raced.endpoint, attemptedUrls, networkMismatches };
             }
         }
     }
@@ -103,14 +116,19 @@ export async function attemptSubscribedEndpoint<Session>(
     return {
         kind: 'failed',
         attemptedUrls,
-        failure: aggregateEndpointFailure(lastIdentityReason, sawSubscribeStage),
+        failure: aggregateEndpointFailure(networkMismatches.at(-1) ?? null, lastIdentityReason, sawSubscribeStage),
+        networkMismatches,
     };
 }
 
 function aggregateEndpointFailure(
+    networkMismatch: EndpointNetworkMismatch | null,
     lastIdentityReason: StreamIdentityFailureReason | null,
     sawSubscribeStage: boolean,
 ): EndpointAttemptFailure {
+    if (networkMismatch !== null) {
+        return { kind: 'network-mismatch', ...networkMismatch };
+    }
     if (lastIdentityReason !== null) {
         return { kind: 'identity-failed', reason: lastIdentityReason };
     }
@@ -159,6 +177,7 @@ async function raceEndpointBatch<Session>(
     readonly endpoint: SubscribedEndpoint<Session> | null;
     readonly sawSubscribeStage: boolean;
     readonly lastIdentityReason: StreamIdentityFailureReason | null;
+    readonly networkMismatches: readonly EndpointNetworkMismatch[];
 }> {
     const controllers = urls.map(() => new AbortController());
     const abortChildren = () => controllers.forEach((controller) => controller.abort());
@@ -175,9 +194,20 @@ async function raceEndpointBatch<Session>(
             ] as const;
         }),
     );
+    const networkMismatches: EndpointNetworkMismatch[] = [];
     let winner: SubscribedEndpoint<Session> | null = null;
     let sawSubscribeStage = false;
     let lastIdentityReason: StreamIdentityFailureReason | null = null;
+    const recordFailure = (failure: EndpointAttemptFailure): void => {
+        if (failure.kind === 'subscribe-failed') {
+            sawSubscribeStage = true;
+        } else if (failure.kind === 'identity-failed') {
+            lastIdentityReason = failure.reason;
+        } else if (failure.kind === 'network-mismatch') {
+            const { endpointUrl, expectedNetworkId, actualNetworkId } = failure;
+            networkMismatches.push({ endpointUrl, expectedNetworkId, actualNetworkId });
+        }
+    };
     try {
         while (pending.size > 0) {
             const settled = await Promise.race(pending.values());
@@ -189,27 +219,17 @@ async function raceEndpointBatch<Session>(
                 });
                 break;
             }
-            if (settled.result.failure.kind === 'subscribe-failed') {
-                sawSubscribeStage = true;
-            }
-            if (settled.result.failure.kind === 'identity-failed') {
-                lastIdentityReason = settled.result.failure.reason;
-            }
+            recordFailure(settled.result.failure);
         }
         const losers = await Promise.all(pending.values());
         for (const loser of losers) {
             if (loser.result.kind === 'subscribed') {
                 loser.result.endpoint.stream.close();
-                continue;
-            }
-            if (loser.result.failure.kind === 'subscribe-failed') {
-                sawSubscribeStage = true;
-            }
-            if (loser.result.failure.kind === 'identity-failed') {
-                lastIdentityReason = loser.result.failure.reason;
+            } else {
+                recordFailure(loser.result.failure);
             }
         }
-        return { endpoint: winner, sawSubscribeStage, lastIdentityReason };
+        return { endpoint: winner, sawSubscribeStage, lastIdentityReason, networkMismatches };
     } finally {
         args.signal.removeEventListener('abort', abortChildren);
     }
@@ -223,19 +243,22 @@ async function connectEndpoint<Session>(
     const node = args.candidate.nodePublicKey;
     const preferredIp = args.candidate.ip;
     let session: Session | undefined;
-    const pending: { disconnect: { reason: NodeConnectionCloseReason; closeCode: number | null } | null } = {
-        disconnect: null,
-    };
+    const pending: {
+        disconnect: { reason: NodeConnectionCloseReason; closeCode: number | null } | null;
+        message: { readonly json: unknown } | null;
+    } = { disconnect: null, message: null };
     try {
         const outcome = await args.client.connect({
             url,
             expectedNodeKey: node,
+            expectedNetworkId: args.expectedNetworkId,
             signal,
             onMessage: (json) => {
                 if (session === undefined) {
+                    pending.message ??= { json };
                     args.logger.debug(
                         { module: 'streams', data: { node, url } },
-                        'dropping stream message before session activation',
+                        'buffering first stream message before session activation',
                     );
                     return;
                 }
@@ -268,6 +291,17 @@ async function connectEndpoint<Session>(
             if (outcome.kind === 'identity-failed') {
                 return { kind: 'failed', failure: { kind: 'identity-failed', reason: outcome.reason } };
             }
+            if (outcome.kind === 'network-mismatch') {
+                return {
+                    kind: 'failed',
+                    failure: {
+                        kind: 'network-mismatch',
+                        endpointUrl: url,
+                        expectedNetworkId: outcome.expectedNetworkId,
+                        actualNetworkId: outcome.actualNetworkId,
+                    },
+                };
+            }
             if (outcome.kind === 'subscribe-failed') {
                 return { kind: 'failed', failure: { kind: 'subscribe-failed' } };
             }
@@ -287,6 +321,13 @@ async function connectEndpoint<Session>(
                 stream,
                 activate(activeSession) {
                     session = activeSession;
+                },
+                deliverPendingMessage() {
+                    const message = pending.message;
+                    pending.message = null;
+                    if (message !== null && session !== undefined) {
+                        args.onMessage(session, message.json);
+                    }
                 },
                 get pendingDisconnect() {
                     return pending.disconnect;

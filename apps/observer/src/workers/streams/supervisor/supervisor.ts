@@ -12,6 +12,7 @@ import {
     makeStreamSessionSupersededEvent,
     makeStreamSubscribedEvent,
     makeStreamSubscribeFailedEvent,
+    queuedFact,
     type FactForType,
 } from '@vhs-plus/facts';
 import type { StreamEndpointCandidate, StreamEndpointDefaults, XrplStreamClient } from '@vhs-plus/xrpl';
@@ -31,7 +32,12 @@ import type { StreamHealth } from '../health.ts';
 import type { StreamStore } from '../store.ts';
 import type { LedgerQuorum } from '../ledger-quorum.ts';
 import { type ActiveStreamSession, type StreamAttemptLease, StreamCandidateState } from './candidate-state.ts';
-import { attemptSubscribedEndpoint, type EndpointAttemptFailure, type SubscribedEndpoint } from './endpoint-attempt.ts';
+import {
+    attemptSubscribedEndpoint,
+    type EndpointAttemptFailure,
+    type EndpointNetworkMismatch,
+    type SubscribedEndpoint,
+} from './endpoint-attempt.ts';
 
 export interface StreamSupervisorDeps {
     readonly writer: FactWriter;
@@ -45,6 +51,7 @@ export interface StreamSupervisorDeps {
     readonly logger: Logger;
     readonly now: () => Date;
     readonly endpointDefaults: StreamEndpointDefaults;
+    readonly expectedNetworkId: number | null;
     readonly attemptBackoffBaseMs: number;
     readonly attemptBackoffMaxMs: number;
     readonly reconcileIntervalMs: number;
@@ -258,11 +265,29 @@ export class StreamSupervisor implements Component {
             previousFailures: attempt.previousFailures,
             signal: attempt.signal,
             client: this.deps.client,
+            expectedNetworkId: this.deps.expectedNetworkId,
             logger: this.deps.logger,
             isCurrent: () => this.candidateState.isCurrentAttempt(attempt),
             onMessage: (session, json) => {
-                session.lastMessageAtMs = this.deps.now().getTime();
-                this.messageDispatch.dispatch(candidate.nodePublicKey, json, this.deps.now());
+                const arrivalTime = this.deps.now();
+                const dispatched = this.messageDispatch.dispatch(candidate.nodePublicKey, json, arrivalTime);
+                if (dispatched.kind === 'network-mismatch') {
+                    try {
+                        this.enqueueNetworkMismatch(
+                            candidate.nodePublicKey,
+                            session.endpointUrl,
+                            dispatched.actualNetworkId,
+                        );
+                    } catch (error: unknown) {
+                        this.deps.logger.error(
+                            { module: 'streams', err: error, data: { node: candidate.nodePublicKey } },
+                            'failed to enqueue stream network mismatch, endpoint still rejected',
+                        );
+                    }
+                    this.handleDisconnect(candidate.nodePublicKey, session, 'network_mismatch', null);
+                    return;
+                }
+                session.lastMessageAtMs = arrivalTime.getTime();
             },
             onDisconnect: (session, reason, closeCode) => {
                 this.handleDisconnect(candidate.nodePublicKey, session, reason, closeCode);
@@ -273,13 +298,21 @@ export class StreamSupervisor implements Component {
         }
         const consecutiveFailures = attempt.previousFailures + 1;
         if (outcome.kind === 'failed') {
+            this.candidateState.fail(attempt, consecutiveFailures, this.deps.now().getTime());
+            this.enqueueNetworkMismatches(candidate.nodePublicKey, outcome.networkMismatches);
             if (this.candidateState.shouldRecordAttemptFailure(consecutiveFailures)) {
                 this.enqueueAttemptFailureDiagnostic(candidate, outcome.failure, outcome.attemptedUrls);
             }
-            this.candidateState.fail(attempt, consecutiveFailures, this.deps.now().getTime());
             return;
         }
 
+        try {
+            this.enqueueNetworkMismatches(candidate.nodePublicKey, outcome.networkMismatches);
+        } catch (error: unknown) {
+            outcome.endpoint.stream.close();
+            this.candidateState.fail(attempt, consecutiveFailures, this.deps.now().getTime());
+            throw error;
+        }
         const activation = await this.activateEndpoint(attempt, outcome.endpoint);
         if (activation === 'active' || activation === 'cancelled') {
             return;
@@ -297,6 +330,50 @@ export class StreamSupervisor implements Component {
         this.candidateState.fail(attempt, consecutiveFailures, this.deps.now().getTime());
     }
 
+    private enqueueNetworkMismatches(
+        nodePublicKey: NodePublicKey,
+        mismatches: readonly EndpointNetworkMismatch[],
+    ): void {
+        for (const mismatch of mismatches) {
+            this.enqueueNetworkMismatch(
+                nodePublicKey,
+                mismatch.endpointUrl,
+                mismatch.actualNetworkId,
+                mismatch.expectedNetworkId,
+            );
+        }
+    }
+
+    private enqueueNetworkMismatch(
+        nodePublicKey: NodePublicKey,
+        endpointUrl: string,
+        actualNetworkId: number,
+        expectedNetworkId: number | null = this.deps.expectedNetworkId,
+    ): void {
+        if (expectedNetworkId === null) {
+            throw new Error('stream network mismatch requires a configured expected network id');
+        }
+        const observedAt = this.deps.now();
+        const recentWindowMs = 2 * this.deps.attemptBackoffMaxMs + this.deps.reconcileIntervalMs;
+        this.deps.logger.warn(
+            {
+                module: 'streams',
+                data: { node: nodePublicKey, endpointUrl, expectedNetworkId, actualNetworkId },
+            },
+            'stream endpoint rejected: network id mismatch',
+        );
+        this.deps.writer.enqueue(
+            queuedFact.streamNetworkMismatch({
+                nodePublicKey,
+                endpointUrl,
+                expectedNetworkId,
+                actualNetworkId,
+                observedAt,
+                recentUntil: new Date(observedAt.getTime() + recentWindowMs),
+            }),
+        );
+    }
+
     private enqueueAttemptFailureDiagnostic(
         candidate: StreamEndpointCandidate,
         failure: EndpointAttemptFailure,
@@ -312,6 +389,9 @@ export class StreamSupervisor implements Component {
                         attemptedUrls,
                     }),
                 );
+                return;
+            case 'network-mismatch':
+                // The dedicated changelog fact above carries endpoint and both network IDs.
                 return;
             case 'subscribe-failed':
                 this.enqueueDiagnostic(
@@ -393,14 +473,15 @@ export class StreamSupervisor implements Component {
             // A subscribed node that never sends a single message goes stale from activation time.
             lastMessageAtMs: this.deps.now().getTime(),
         };
-        endpoint.activate(session);
         if (!this.candidateState.activate(attempt, session, this.deps.now().getTime())) {
             stream.close();
             this.trackSessionClose(node, session.sessionId, 'close', null);
             return 'cancelled';
         }
+        endpoint.activate(session);
         this.deps.health.setConnectedNodes(this.candidateState.activeCount());
         this.enqueueDiagnostic(makeStreamSubscribedEvent({ observedAt: this.deps.now(), nodePublicKey: node }));
+        endpoint.deliverPendingMessage();
         if (endpoint.pendingDisconnect !== null) {
             this.handleDisconnect(
                 node,

@@ -5,6 +5,7 @@ import { recordCorroboratedLedgerBranches } from './repositories/ledgers.ts';
 import { recordAmendmentVoteObservations } from './repositories/amendments.ts';
 import { recordManifestObservations } from './repositories/manifests.ts';
 import { recordNodeProbes } from './repositories/node-probes.ts';
+import { recordStreamNetworkMismatchObservations } from './repositories/stream-network-mismatches.ts';
 import { recordCollectorEvents, recordObserverStatusObservations } from './repositories/ops.ts';
 import { recordValidationObservations, recordValidatorStatusObservations } from './repositories/validators.ts';
 import {
@@ -14,6 +15,7 @@ import {
     manifest,
     nodeProbe,
     observerStatus,
+    streamNetworkMismatch,
     validation,
     validatorStatus,
 } from './schema/index.ts';
@@ -32,6 +34,7 @@ const primarySchemaByFactType = {
     [FactType.observerStatus]: observerStatus,
     [FactType.collectorEvent]: collectorEvent,
     [FactType.unlProbeResult]: collectorEvent,
+    [FactType.streamNetworkMismatch]: streamNetworkMismatch,
 } as const satisfies Readonly<Record<FactType, Table>>;
 
 const widestFactRowColumns = Math.max(
@@ -103,6 +106,11 @@ export function createPersistFactBatch(db: Db, opts: PersistFactBatchOptions): P
                 );
             case FactType.observerStatus:
                 return recordObserverStatusObservations(
+                    db,
+                    batch.facts.map((f) => f.payload),
+                );
+            case FactType.streamNetworkMismatch:
+                return recordStreamNetworkMismatchObservations(
                     db,
                     batch.facts.map((f) => f.payload),
                 );

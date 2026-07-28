@@ -26,12 +26,12 @@ function nodeKey(fill: number): NodePublicKey {
 const EXPECTED_NODE_KEY = nodeKey(2);
 const OTHER_NODE_KEY = nodeKey(3);
 
-function serverInfoSuccessResponse(nodePublicKey: NodePublicKey = EXPECTED_NODE_KEY) {
+function serverInfoSuccessResponse(nodePublicKey: NodePublicKey = EXPECTED_NODE_KEY, networkId: number | null = 0) {
     return {
         id: SERVER_INFO_ID,
         type: 'response',
         status: 'success',
-        result: { info: { pubkey_node: nodePublicKey } },
+        result: { info: { pubkey_node: nodePublicKey, ...(networkId === null ? {} : { network_id: networkId }) } },
     };
 }
 
@@ -74,6 +74,7 @@ function connectWithFake(
         signal?: AbortSignal;
         connectTimeoutMs?: number;
         expectedNodeKey?: NodePublicKey;
+        expectedNetworkId?: number | null;
     } = {},
 ) {
     FakeWebSocket.instances = [];
@@ -85,6 +86,7 @@ function connectWithFake(
     const promise = client.connect({
         url: 'wss://203.0.113.7:51233',
         expectedNodeKey: overrides.expectedNodeKey ?? EXPECTED_NODE_KEY,
+        expectedNetworkId: overrides.expectedNetworkId === undefined ? 0 : overrides.expectedNetworkId,
         signal: overrides.signal ?? new AbortController().signal,
         onMessage: (json) => callbacks.messages.push(json),
         onClose: (event) => callbacks.closes.push(event),
@@ -241,6 +243,16 @@ describe('createXrplStreamClient', () => {
             response: serverInfoSuccessResponse(OTHER_NODE_KEY),
             reason: 'node_identity_mismatch',
         },
+        {
+            name: 'invalid network id',
+            response: {
+                id: SERVER_INFO_ID,
+                type: 'response',
+                status: 'success',
+                result: { info: { pubkey_node: EXPECTED_NODE_KEY, network_id: '1' } },
+            },
+            reason: 'network_id_invalid',
+        },
     ])('$name identity never sends subscribe and terminates the socket', async ({ response, reason }) => {
         const { promise, socket } = connectWithFake();
 
@@ -250,6 +262,31 @@ describe('createXrplStreamClient', () => {
         await expect(promise).resolves.toMatchObject({ kind: 'identity-failed', reason });
         expect(socket.sent).toEqual([buildServerInfoMessage(SERVER_INFO_ID)]);
         expect(socket.terminated).toBe(1);
+    });
+
+    it('rejects a mismatched server_info network before subscribe and reports both ids', async () => {
+        const { promise, socket } = connectWithFake({ expectedNetworkId: 0 });
+
+        socket.emit('open');
+        socket.emit('message', JSON.stringify(serverInfoSuccessResponse(EXPECTED_NODE_KEY, 1)));
+
+        await expect(promise).resolves.toMatchObject({
+            kind: 'network-mismatch',
+            expectedNetworkId: 0,
+            actualNetworkId: 1,
+        });
+        expect(socket.sent).toEqual([buildServerInfoMessage(SERVER_INFO_ID)]);
+        expect(socket.terminated).toBe(1);
+    });
+
+    it('keeps a missing server_info network id compatible', async () => {
+        const { promise, socket } = connectWithFake({ expectedNetworkId: 0 });
+
+        socket.emit('open');
+        socket.emit('message', JSON.stringify(serverInfoSuccessResponse(EXPECTED_NODE_KEY, null)));
+        socket.emit('message', JSON.stringify(subscribeSuccessResponse));
+
+        await expect(promise).resolves.toMatchObject({ kind: 'connected' });
     });
 
     it('keeps identity rejection distinct from subscribe rejection', async () => {

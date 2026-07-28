@@ -5,6 +5,7 @@ import {
     createStreamMessageParser,
     createStreamMessageParserWithSigningKeyParser,
     parseStreamMessage,
+    parseStreamNetworkId,
 } from '../../src/streams/messages.ts';
 import { MAX_RIPPLE_TIME_SECONDS } from '../../src/time.ts';
 import {
@@ -389,6 +390,14 @@ describe('parseStreamMessage', () => {
                 streamType: 'ledgerClosed',
             });
         }
+    });
+
+    it('extracts valid network ids only from fact-bearing stream messages', () => {
+        for (const type of ['validationReceived', 'ledgerClosed', 'manifestReceived']) {
+            expect(parseStreamNetworkId({ type, network_id: 1 })).toBe(1);
+        }
+        expect(parseStreamNetworkId({ type: 'serverStatus', network_id: 1 })).toBeNull();
+        expect(parseStreamNetworkId({ type: 'ledgerClosed', network_id: '1' })).toBeNull();
     });
 
     it('accepts only UInt32 JSON numbers for network_id when present', () => {

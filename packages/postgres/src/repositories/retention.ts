@@ -11,6 +11,7 @@ import {
     nodeProbeRollupHourly,
     nodeState,
     observerStatus,
+    streamNetworkMismatch,
     validationRollupDaily,
     validationRollupHourly,
 } from '../schema/index.ts';
@@ -89,6 +90,13 @@ export function retentionPolicies(days: RetentionDays): readonly RetentionPolicy
             label: 'collector_event',
             table: collectorEvent,
             column: collectorEvent.observedAt,
+            retentionDays: days.retention,
+        },
+        {
+            kind: 'table',
+            label: 'stream_network_mismatch',
+            table: streamNetworkMismatch,
+            column: streamNetworkMismatch.recentUntil,
             retentionDays: days.retention,
         },
         {

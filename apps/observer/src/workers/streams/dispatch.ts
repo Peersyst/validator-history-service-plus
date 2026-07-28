@@ -7,7 +7,12 @@ import {
     queuedFact,
     type FactForType,
 } from '@vhs-plus/facts';
-import { createStreamMessageParser, type StreamName, type XrplStreamMessage } from '@vhs-plus/xrpl';
+import {
+    createStreamMessageParser,
+    parseStreamNetworkId,
+    type StreamName,
+    type XrplStreamMessage,
+} from '@vhs-plus/xrpl';
 import type { AgreedLedgerReporter } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/writer.ts';
@@ -43,8 +48,12 @@ export interface MessageDispatchDeps {
     readonly verifyValidation?: ValidationVerifier;
 }
 
+export type MessageDispatchOutcome =
+    | { readonly kind: 'handled' }
+    | { readonly kind: 'network-mismatch'; readonly actualNetworkId: number };
+
 export interface MessageDispatch {
-    dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): void;
+    dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): MessageDispatchOutcome;
 }
 
 /**
@@ -122,8 +131,16 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
     }
 
     /** The dispatch callback never throws: a throwing handler drops one message, not the socket. */
-    function dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): void {
+    function dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): MessageDispatchOutcome {
         try {
+            const actualNetworkId = parseStreamNetworkId(json);
+            if (
+                actualNetworkId !== null &&
+                deps.expectedNetworkId !== null &&
+                actualNetworkId !== deps.expectedNetworkId
+            ) {
+                return { kind: 'network-mismatch', actualNetworkId };
+            }
             const result = parseStreamMessage(json);
             switch (result.kind) {
                 case 'message': {
@@ -131,7 +148,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                     // uncorroborated far-future report cannot feed the agreed ledger state.
                     if (result.message.type === 'ledger') {
                         dispatchLedgerMessage(node, result.message, arrivalTime);
-                        return;
+                        return { kind: 'handled' };
                     }
                     const facts = toFacts(node, result.message, arrivalTime);
                     // Validation facts are the only family gated here by their relation to the agreed ledger
@@ -161,7 +178,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                     if (ingested) {
                         deps.health.markMessage(streamNameOf(result.message.type), arrivalTime);
                     }
-                    return;
+                    return { kind: 'handled' };
                 }
                 case 'rejected': {
                     logRejection(node, result.streamType, result.reason, arrivalTime, 'stream message rejected');
@@ -172,16 +189,17 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                             reason: result.reason,
                         }),
                     );
-                    return;
+                    return { kind: 'handled' };
                 }
                 case 'ignored':
-                    return;
+                    return { kind: 'handled' };
             }
         } catch (error: unknown) {
             deps.logger.error(
                 { module: 'streams', err: error, data: { node } },
                 'stream message dispatch failed, message dropped',
             );
+            return { kind: 'handled' };
         }
     }
 
