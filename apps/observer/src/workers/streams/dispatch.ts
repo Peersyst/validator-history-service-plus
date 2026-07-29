@@ -9,7 +9,7 @@ import {
 } from '@vhs-plus/facts';
 import {
     createStreamMessageParser,
-    parseStreamNetworkId,
+    streamNetworkMismatchOf,
     type StreamName,
     type XrplStreamMessage,
 } from '@vhs-plus/xrpl';
@@ -132,12 +132,8 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
     /** The dispatch callback never throws: a throwing handler drops one message, not the socket. */
     function dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): MessageDispatchOutcome {
         try {
-            const actualNetworkId = parseStreamNetworkId(json);
-            if (
-                actualNetworkId !== null &&
-                deps.expectedNetworkId !== null &&
-                actualNetworkId !== deps.expectedNetworkId
-            ) {
+            const actualNetworkId = streamNetworkMismatchOf(json, deps.expectedNetworkId);
+            if (actualNetworkId !== null) {
                 return { kind: 'network-mismatch', actualNetworkId };
             }
             const result = parseStreamMessage(json);

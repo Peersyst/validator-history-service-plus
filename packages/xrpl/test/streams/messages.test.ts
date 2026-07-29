@@ -6,6 +6,7 @@ import {
     createStreamMessageParserWithSigningKeyParser,
     parseStreamMessage,
     parseStreamNetworkId,
+    streamNetworkMismatchOf,
 } from '../../src/streams/messages.ts';
 import { MAX_RIPPLE_TIME_SECONDS } from '../../src/time.ts';
 import {
@@ -398,6 +399,20 @@ describe('parseStreamMessage', () => {
         }
         expect(parseStreamNetworkId({ type: 'serverStatus', network_id: 1 })).toBeNull();
         expect(parseStreamNetworkId({ type: 'ledgerClosed', network_id: '1' })).toBeNull();
+    });
+
+    it('reports no mismatch for any frame when network filtering is disabled', () => {
+        expect(streamNetworkMismatchOf({ ...ledgerClosed, network_id: 1 }, null)).toBeNull();
+    });
+
+    it('reports the actual network id only when valid network context contradicts the expected one', () => {
+        expect(streamNetworkMismatchOf({ ...ledgerClosed, network_id: 0 }, 0)).toBeNull();
+        expect(streamNetworkMismatchOf({ ...ledgerClosed, network_id: 1 }, 0)).toBe(1);
+    });
+
+    it('reports no mismatch for a frame without usable network context', () => {
+        expect(streamNetworkMismatchOf('not-json-object', 0)).toBeNull();
+        expect(streamNetworkMismatchOf({ type: 'ledgerClosed', ledger_index: 105308231 }, 0)).toBeNull();
     });
 
     it.each([

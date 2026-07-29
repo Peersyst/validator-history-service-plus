@@ -2,6 +2,7 @@ import type { NodeConnectionCloseReason } from '@vhs-plus/domain';
 import {
     advertisedStreamUrls,
     candidateStreamUrls,
+    streamNetworkMismatchOf,
     type ConnectedXrplStream,
     type StreamEndpointCandidate,
     type StreamEndpointDefaults,
@@ -29,6 +30,7 @@ export interface SubscribedEndpoint<Session> {
     readonly stream: ConnectedXrplStream;
     activate(session: Session): void;
     deliverPendingMessage(): void;
+    takePendingNetworkMismatch(): EndpointNetworkMismatch | null;
     readonly pendingDisconnect: { reason: NodeConnectionCloseReason; closeCode: number | null } | null;
 }
 
@@ -248,7 +250,8 @@ async function connectEndpoint<Session>(
     const pending: {
         disconnect: { reason: NodeConnectionCloseReason; closeCode: number | null } | null;
         message: { readonly json: unknown } | null;
-    } = { disconnect: null, message: null };
+        networkMismatch: EndpointNetworkMismatch | null;
+    } = { disconnect: null, message: null, networkMismatch: null };
     try {
         const outcome = await args.client.connect({
             url,
@@ -257,6 +260,21 @@ async function connectEndpoint<Session>(
             signal,
             onMessage: (json) => {
                 if (session === undefined) {
+                    // Every pre-activation frame is screened, not just the one the buffer keeps: a
+                    // wrong-network frame arriving behind an ordinary one still has to reject the
+                    // endpoint. Only the first mismatch is retained and a mismatch frame is never
+                    // buffered for delivery, so this stays a fixed-size record, not a queue.
+                    const expected = args.expectedNetworkId;
+                    const actual = streamNetworkMismatchOf(json, expected);
+                    if (actual !== null && expected !== null) {
+                        pending.networkMismatch ??= {
+                            endpointUrl: url,
+                            expectedNetworkId: expected,
+                            actualNetworkId: actual,
+                            observedAt: args.now(),
+                        };
+                        return;
+                    }
                     pending.message ??= { json };
                     args.logger.debug(
                         { module: 'streams', data: { node, url } },
@@ -336,6 +354,11 @@ async function connectEndpoint<Session>(
                     if (message !== null && session !== undefined) {
                         args.onMessage(session, message.json);
                     }
+                },
+                takePendingNetworkMismatch() {
+                    const mismatch = pending.networkMismatch;
+                    pending.networkMismatch = null;
+                    return mismatch;
                 },
                 get pendingDisconnect() {
                     return pending.disconnect;

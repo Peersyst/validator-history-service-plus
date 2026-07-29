@@ -195,7 +195,9 @@ function dispatchHarness(
             },
         },
         logger,
-        expectedNetworkId: options.expectedNetworkId ?? 0,
+        // Only an omitted option falls back to network 0. An explicit null must survive so the
+        // disabled-filter path is exercised.
+        expectedNetworkId: options.expectedNetworkId === undefined ? 0 : options.expectedNetworkId,
         validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
         signingKeys: options.signingKeys ?? capturedSigningKeys(),
         manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
@@ -325,6 +327,19 @@ describe('message dispatch', () => {
         });
         expect(h.facts).toHaveLength(0);
         expect(h.warns).toHaveLength(0);
+    });
+
+    it('dispatches a foreign-network frame normally when network filtering is disabled', () => {
+        const h = dispatchHarness({ expectedNetworkId: null });
+
+        // Two independent sources corroborate the branch, which also gives the validation an agreed index.
+        expect(h.send('N1', { ...capturedLedgerClosed, network_id: 1 })).toEqual({ kind: 'handled' });
+        expect(h.send('N2', { ...capturedLedgerClosed, network_id: 1 })).toEqual({ kind: 'handled' });
+        expect(h.send('N1', { ...capturedValidation, network_id: 1 })).toEqual({ kind: 'handled' });
+
+        expect(h.facts.filter((fact) => fact.factType === 'validation')).toHaveLength(1);
+        expect(h.facts.filter((fact) => fact.factType === 'ledger_branch')).toHaveLength(1);
+        expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
     });
 
     it('returns a network mismatch before parsing the rest of a malformed fact-bearing frame', () => {

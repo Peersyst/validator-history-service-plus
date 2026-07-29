@@ -26,6 +26,9 @@ function nodeKey(fill: number): NodePublicKey {
 const EXPECTED_NODE_KEY = nodeKey(2);
 const OTHER_NODE_KEY = nodeKey(3);
 
+/** The captured ledger frame re-stamped with a foreign network id, the only field under test. */
+const otherNetworkLedgerClosed = { ...ledgerClosed, network_id: 1 };
+
 function serverInfoSuccessResponse(nodePublicKey: NodePublicKey = EXPECTED_NODE_KEY, networkId: number | null = 0) {
     return {
         id: SERVER_INFO_ID,
@@ -279,6 +282,19 @@ describe('createXrplStreamClient', () => {
         expect(socket.terminated).toBe(1);
     });
 
+    it('accepts any server_info network when network filtering is disabled', async () => {
+        const { promise, socket } = connectWithFake({ expectedNetworkId: null });
+
+        socket.emit('open');
+        socket.emit('message', JSON.stringify(serverInfoSuccessResponse(EXPECTED_NODE_KEY, 1)));
+        expect(socket.sent).toEqual([buildServerInfoMessage(SERVER_INFO_ID), buildSubscribeMessage(SUBSCRIBE_ID)]);
+
+        socket.emit('message', JSON.stringify(subscribeSuccessResponse));
+
+        await expect(promise).resolves.toMatchObject({ kind: 'connected' });
+        expect(socket.terminated).toBe(0);
+    });
+
     it('keeps a missing server_info network id compatible', async () => {
         const { promise, socket } = connectWithFake({ expectedNetworkId: 0 });
 
@@ -287,6 +303,49 @@ describe('createXrplStreamClient', () => {
         socket.emit('message', JSON.stringify(subscribeSuccessResponse));
 
         await expect(promise).resolves.toMatchObject({ kind: 'connected' });
+    });
+
+    it('rejects a wrong-network frame that arrives between identity and the subscribe acknowledgement', async () => {
+        const { promise, socket } = connectWithFake({ expectedNetworkId: 0 });
+
+        socket.emit('open');
+        socket.emit('message', JSON.stringify(serverInfoSuccessResponse(EXPECTED_NODE_KEY, null)));
+        expect(socket.sent).toEqual([buildServerInfoMessage(SERVER_INFO_ID), buildSubscribeMessage(SUBSCRIBE_ID)]);
+
+        socket.emit('message', JSON.stringify(otherNetworkLedgerClosed));
+        socket.emit('message', JSON.stringify(subscribeSuccessResponse));
+
+        await expect(promise).resolves.toMatchObject({
+            kind: 'network-mismatch',
+            expectedNetworkId: 0,
+            actualNetworkId: 1,
+        });
+        expect(socket.terminated).toBe(1);
+    });
+
+    it('accepts a pre-acknowledgement frame from any network when network filtering is disabled', async () => {
+        const { promise, socket, callbacks } = connectWithFake({ expectedNetworkId: null });
+
+        socket.emit('open');
+        socket.emit('message', JSON.stringify(serverInfoSuccessResponse(EXPECTED_NODE_KEY, null)));
+        socket.emit('message', JSON.stringify(otherNetworkLedgerClosed));
+        socket.emit('message', JSON.stringify(subscribeSuccessResponse));
+
+        await expect(promise).resolves.toMatchObject({ kind: 'connected' });
+        expect(socket.terminated).toBe(0);
+        expect(callbacks.messages).toEqual([]);
+    });
+
+    it('never treats a frame received before identity verification as mismatch evidence', async () => {
+        const { promise, socket } = connectWithFake({ expectedNetworkId: 0 });
+
+        socket.emit('open');
+        socket.emit('message', JSON.stringify(otherNetworkLedgerClosed));
+        socket.emit('message', JSON.stringify(serverInfoSuccessResponse(EXPECTED_NODE_KEY, null)));
+        socket.emit('message', JSON.stringify(subscribeSuccessResponse));
+
+        await expect(promise).resolves.toMatchObject({ kind: 'connected' });
+        expect(socket.terminated).toBe(0);
     });
 
     it('keeps identity rejection distinct from subscribe rejection', async () => {

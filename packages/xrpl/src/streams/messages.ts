@@ -55,6 +55,13 @@ export function parseStreamNetworkId(json: unknown): number | null {
     return parsed.kind === 'ok' ? parsed.value : null;
 }
 
+/** Return a valid contradictory network id, or null when the frame does not establish a mismatch. */
+export function streamNetworkMismatchOf(json: unknown, expectedNetworkId: number | null): number | null {
+    if (expectedNetworkId === null) return null;
+    const actual = parseStreamNetworkId(json);
+    return actual !== null && actual !== expectedNetworkId ? actual : null;
+}
+
 type ValidatorSigningPublicKeyParser = typeof parseValidatorSigningPublicKey;
 
 function rejected(reason: string, streamType: string | null): ParseStreamMessageResult {

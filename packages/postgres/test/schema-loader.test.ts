@@ -108,7 +108,10 @@ describe('Drizzle schema loader', () => {
     );
     const monitoringEvidenceMigration = readFileSync(join(migrationsDirectory, '0002_monitoring_evidence.sql'), 'utf8');
     const currentStateViewsMigration = readFileSync(join(migrationsDirectory, '0003_current_state_views.sql'), 'utf8');
-    const streamNetworkMismatchMigration = readFileSync(join(migrationsDirectory, '0004_odd_champions.sql'), 'utf8');
+    const streamNetworkMismatchMigration = readFileSync(
+        join(migrationsDirectory, '0004_stream_network_mismatch.sql'),
+        'utf8',
+    );
 
     it('keeps the frozen baseline and ordered forward-migration layout', () => {
         expect(
@@ -120,7 +123,7 @@ describe('Drizzle schema loader', () => {
             '0001_bounded_validation_compaction.sql',
             '0002_monitoring_evidence.sql',
             '0003_current_state_views.sql',
-            '0004_odd_champions.sql',
+            '0004_stream_network_mismatch.sql',
         ]);
         expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual([
             '0000_snapshot.json',
@@ -313,7 +316,7 @@ describe('Drizzle schema loader', () => {
                 },
                 { idx: 2, version: '7', tag: '0002_monitoring_evidence', breakpoints: true },
                 { idx: 3, version: '7', tag: '0003_current_state_views', breakpoints: true },
-                { idx: 4, version: '7', tag: '0004_odd_champions', breakpoints: true },
+                { idx: 4, version: '7', tag: '0004_stream_network_mismatch', breakpoints: true },
             ],
         });
         expect(baselineSnapshot).toMatchObject({

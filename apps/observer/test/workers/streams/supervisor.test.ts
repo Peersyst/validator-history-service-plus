@@ -455,6 +455,7 @@ function harness(
             agreedLedgerClears++;
         },
     };
+    const { expectedNetworkId = 0 } = options;
     const messageDispatch = createMessageDispatch({
         writer,
         health,
@@ -462,7 +463,7 @@ function harness(
         ledgerQuorum,
         agreedLedger,
         logger,
-        expectedNetworkId: options.expectedNetworkId ?? 0,
+        expectedNetworkId,
         validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
         signingKeys: options.signingKeys ?? capturedSigningKeys(),
         manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
@@ -481,7 +482,7 @@ function harness(
         logger,
         now: () => new Date(clock.ms),
         endpointDefaults: { protocols: options.protocols ?? ['wss'], ports: options.ports ?? [443] },
-        expectedNetworkId: options.expectedNetworkId ?? 0,
+        expectedNetworkId,
         attemptBackoffBaseMs: options.backoffBaseMs ?? 1000,
         attemptBackoffMaxMs: 4000,
         reconcileIntervalMs,
@@ -761,6 +762,77 @@ describe('stream supervisor', () => {
             expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toHaveLength(1);
             expect(h.errors).toHaveLength(0);
             expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('rejects a wrong-network frame that arrives behind a buffered frame before activation', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ expectedNetworkId: 0 });
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+            h.store.holdOpens();
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) throw new Error('expected subscribed connection');
+
+            // The ordinary frame fills the single-frame buffer, then the wrong-network frame arrives
+            // behind it and must still reject the endpoint before it ever goes active.
+            connection.callbacks.onMessage(signedManifest);
+            connection.callbacks.onMessage({ ...capturedLedgerClosed, network_id: 1 });
+            connection.callbacks.onMessage({ ...capturedLedgerClosed, network_id: 1 });
+            expect(h.facts).toHaveLength(0);
+
+            h.store.releaseOpens();
+            await h.settle();
+
+            expect(connectedNodesOf(h.health)).toBe(0);
+            expect(connection.closeCount).toBe(1);
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toHaveLength(1);
+            expect(h.store.closes).toEqual([expect.objectContaining({ reason: 'network_mismatch', closeCode: null })]);
+            // The buffered ordinary frame is never dispatched on the rejected path.
+            expect(h.facts.filter((fact) => fact.factType === FactType.manifest)).toHaveLength(0);
+            expect(h.eventsOf('stream_subscribed')).toHaveLength(0);
+            expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
+            expect(h.errors).toHaveLength(0);
+
+            // The candidate cools down and retries rather than staying stuck in connecting.
+            await h.tick(1100);
+            expect(h.store.opens).toHaveLength(2);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('keeps a foreign-network session active when network filtering is disabled', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ expectedNetworkId: null });
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) throw new Error('expected subscribed connection');
+
+            connection.callbacks.onMessage({ ...capturedLedgerClosed, network_id: 1 });
+            connection.callbacks.onMessage({ ...capturedValidation, network_id: 1 });
+            await h.settle();
+
+            expect(connectedNodesOf(h.health)).toBe(1);
+            expect(connection.closeCount).toBe(0);
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toHaveLength(0);
+            expect(h.store.closes).toHaveLength(0);
+            expect(h.eventsOf('stream_disconnected')).toHaveLength(0);
 
             await h.supervisor.stop();
         } finally {

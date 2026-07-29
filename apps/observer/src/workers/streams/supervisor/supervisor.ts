@@ -302,7 +302,16 @@ export class StreamSupervisor implements Component {
         const consecutiveFailures = attempt.previousFailures + 1;
         if (outcome.kind === 'failed') {
             this.candidateState.fail(attempt, consecutiveFailures, this.deps.now().getTime());
-            this.enqueueNetworkMismatches(candidate.nodePublicKey, outcome.networkMismatches);
+            try {
+                this.enqueueNetworkMismatches(candidate.nodePublicKey, outcome.networkMismatches);
+            } catch (error: unknown) {
+                // The attempt already failed for its own reason. A rejected mismatch enqueue must not
+                // swallow the attempt-failure diagnostic that still describes why nothing connected.
+                this.deps.logger.error(
+                    { module: 'streams', err: error, data: { node: candidate.nodePublicKey } },
+                    'failed to enqueue stream network mismatch, attempt still failed',
+                );
+            }
             if (this.candidateState.shouldRecordAttemptFailure(consecutiveFailures)) {
                 this.enqueueAttemptFailureDiagnostic(candidate, outcome.failure, outcome.attemptedUrls);
             }
@@ -318,6 +327,12 @@ export class StreamSupervisor implements Component {
         }
         const activation = await this.activateEndpoint(attempt, outcome.endpoint);
         if (activation === 'active' || activation === 'cancelled') {
+            return;
+        }
+        if (activation === 'network-mismatch') {
+            // Same cooldown transition as any other rejected activation, without an attempt-failure
+            // diagnostic: the changelog fact already carries endpoint and both network IDs.
+            this.candidateState.fail(attempt, consecutiveFailures, this.deps.now().getTime());
             return;
         }
         if (this.candidateState.shouldRecordAttemptFailure(consecutiveFailures)) {
@@ -425,7 +440,7 @@ export class StreamSupervisor implements Component {
     private async activateEndpoint(
         attempt: StreamAttemptLease,
         endpoint: SubscribedEndpoint<ActiveStreamSession>,
-    ): Promise<'active' | 'cancelled' | 'session-open-failed'> {
+    ): Promise<'active' | 'cancelled' | 'session-open-failed' | 'network-mismatch'> {
         const node = attempt.candidate.nodePublicKey;
         const { preferredIp, stream, url } = endpoint;
         if (attempt.signal.aborted || !this.candidateState.isCurrentAttempt(attempt)) {
@@ -477,6 +492,30 @@ export class StreamSupervisor implements Component {
             // A subscribed node that never sends a single message goes stale from activation time.
             lastMessageAtMs: this.deps.now().getTime(),
         };
+
+        // One check point suffices because nothing awaits between here and endpoint.activate: any frame
+        // that arrives later is dispatched against the live session instead of being screened here. The
+        // buffered ordinary frame is deliberately never delivered on this path.
+        const mismatch = endpoint.takePendingNetworkMismatch();
+        if (mismatch !== null) {
+            try {
+                this.enqueueNetworkMismatch(
+                    node,
+                    url,
+                    mismatch.actualNetworkId,
+                    mismatch.observedAt,
+                    mismatch.expectedNetworkId,
+                );
+            } catch (error: unknown) {
+                this.deps.logger.error(
+                    { module: 'streams', err: error, data: { node } },
+                    'failed to enqueue stream network mismatch, endpoint still rejected',
+                );
+            }
+            stream.close();
+            this.trackSessionClose(node, session.sessionId, 'network_mismatch', null);
+            return 'network-mismatch';
+        }
         if (!this.candidateState.activate(attempt, session, this.deps.now().getTime())) {
             stream.close();
             this.trackSessionClose(node, session.sessionId, 'close', null);

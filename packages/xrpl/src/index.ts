@@ -47,6 +47,7 @@ export {
     createStreamMessageParser,
     parseStreamMessage,
     parseStreamNetworkId,
+    streamNetworkMismatchOf,
     type StreamMessageParser,
 } from './streams/messages.ts';
 export { verifyValidationSignature, XrplValidationVerifyError } from './streams/validation.ts';

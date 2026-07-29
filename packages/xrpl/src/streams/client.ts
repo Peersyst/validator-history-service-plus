@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import type { NodePublicKey } from '@vhs-plus/domain';
+import { streamNetworkMismatchOf } from './messages.ts';
 import {
     buildServerInfoMessage,
     parseServerInfoResponse,
@@ -241,6 +242,14 @@ class StreamConnectAttempt {
 
     private handlePreSubscribeMessage(json: unknown): void {
         if (this.settled) {
+            return;
+        }
+        // Screen fact frames in the post-identity, pre-subscribe window. Later frames are screened by the
+        // supervisor, while subscribe acknowledgements have no stream type and pass this check.
+        const expected = this.args.expectedNetworkId;
+        const actual = streamNetworkMismatchOf(json, expected);
+        if (actual !== null && expected !== null) {
+            this.fail(new StreamNetworkMismatchError(expected, actual));
             return;
         }
         if (isSubscribeSuccess(json, SUBSCRIBE_ID)) {
