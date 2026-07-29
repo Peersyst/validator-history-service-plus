@@ -14,6 +14,7 @@ export type {
     StreamEndpointAdvertisement,
     StreamEndpointCandidate,
 } from './crawl/types.ts';
+export { MAX_XRPL_NETWORK_ID, parseXrplNetworkId } from './network-id.ts';
 export { rippleTimeToDate } from './time.ts';
 export { decodeValidatorManifest } from './manifest.ts';
 export { fetchManifestRpc, ManifestRpcError } from './manifest-rpc.ts';
@@ -42,13 +43,19 @@ export type {
     StreamName,
     XrplStreamMessage,
 } from './streams/types.ts';
-export { createStreamMessageParser, parseStreamMessage, type StreamMessageParser } from './streams/messages.ts';
+export {
+    createStreamMessageParser,
+    parseStreamMessage,
+    parseStreamNetworkId,
+    streamNetworkMismatchOf,
+    type StreamMessageParser,
+} from './streams/messages.ts';
 export { verifyValidationSignature, XrplValidationVerifyError } from './streams/validation.ts';
 export type { VerifiedValidation } from './streams/validation.ts';
 export { normalizeStreamManifest } from './streams/manifest.ts';
 export { advertisedStreamUrls, candidateStreamUrls } from './streams/endpoints.ts';
 export type { StreamEndpointDefaults } from './streams/endpoints.ts';
-export { createXrplStreamClient, StreamSubscribeError } from './streams/client.ts';
+export { createXrplStreamClient, StreamNetworkMismatchError, StreamSubscribeError } from './streams/client.ts';
 export type { ConnectedXrplStream, XrplStreamClient, XrplStreamConnectOutcome } from './streams/client.ts';
 export { StreamIdentityError } from './streams/server-info.ts';
 export type { StreamIdentityFailureReason } from './streams/server-info.ts';

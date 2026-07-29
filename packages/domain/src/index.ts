@@ -10,6 +10,7 @@ export * from './manifest.ts';
 export * from './negative-unl.ts';
 export * from './node-connection-session.ts';
 export * from './node-coverage.ts';
+export * from './stream-network-mismatch.ts';
 export * from './node-endpoint.ts';
 export * from './node-geo.ts';
 export * from './node-observation.ts';

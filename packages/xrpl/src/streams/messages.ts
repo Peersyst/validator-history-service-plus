@@ -4,6 +4,7 @@ import {
     Result,
     type ValidatorSigningPublicKey,
 } from '@vhs-plus/domain';
+import { parseXrplNetworkId } from '../network-id.ts';
 import { rippleTimeToDate } from '../time.ts';
 import {
     asRecord,
@@ -36,6 +37,31 @@ export type ParseStreamMessageResult =
 /** A stateful stream parser whose internal resources share the parser instance's lifetime. */
 export type StreamMessageParser = (json: unknown) => ParseStreamMessageResult;
 
+/**
+ * Read valid network context before the remaining stream payload is parsed. This lets connection
+ * admission reject a wrong-network frame even when another field in that same frame is malformed.
+ */
+export function parseStreamNetworkId(json: unknown): number | null {
+    const record = asRecord(json);
+    if (
+        record === null ||
+        (record.type !== VALIDATION_MESSAGE_TYPE &&
+            record.type !== MANIFEST_MESSAGE_TYPE &&
+            record.type !== LEDGER_MESSAGE_TYPE)
+    ) {
+        return null;
+    }
+    const parsed = parseOptionalNetworkId(record);
+    return parsed.kind === 'ok' ? parsed.value : null;
+}
+
+/** Return a valid contradictory network id, or null when the frame does not establish a mismatch. */
+export function streamNetworkMismatchOf(json: unknown, expectedNetworkId: number | null): number | null {
+    if (expectedNetworkId === null) return null;
+    const actual = parseStreamNetworkId(json);
+    return actual !== null && actual !== expectedNetworkId ? actual : null;
+}
+
 type ValidatorSigningPublicKeyParser = typeof parseValidatorSigningPublicKey;
 
 function rejected(reason: string, streamType: string | null): ParseStreamMessageResult {
@@ -49,8 +75,8 @@ function parseOptionalNetworkId(record: Record<string, unknown>): ParsedNetworkI
     if (raw === undefined) {
         return { kind: 'ok', value: null };
     }
-    const networkId = toNonNegativeSafeIntegerNumberOrNull(raw);
-    if (networkId === null || networkId > MAX_UINT32) {
+    const networkId = parseXrplNetworkId(raw);
+    if (networkId === null) {
         return { kind: 'rejected' };
     }
     return { kind: 'ok', value: networkId };

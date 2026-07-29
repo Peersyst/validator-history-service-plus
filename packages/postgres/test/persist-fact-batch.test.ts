@@ -36,6 +36,7 @@ import {
     node,
     nodeProbe,
     observerStatus,
+    streamNetworkMismatch,
     validation,
     validationRetentionState,
     validator,
@@ -46,8 +47,8 @@ const observedAt = new Date('2026-06-26T00:00:00.000Z');
 const canonicalLedgerHash = 'A'.repeat(64);
 
 it('derives the insert ceiling from the widest queued fact schema', () => {
-    // The widest queued schemas have seven columns, so 9,362 rows use 65,534 bind parameters.
-    expect(MAX_FACT_ROWS_PER_INSERT).toBe(9_362);
+    // stream_network_mismatch has eight physical columns including its generated id.
+    expect(MAX_FACT_ROWS_PER_INSERT).toBe(8_191);
 });
 
 function ledgerIndex(value: number) {
@@ -206,6 +207,16 @@ const probeFact = () =>
         result: 'success',
     });
 
+const networkMismatchFact = () =>
+    queuedFact.streamNetworkMismatch({
+        nodePublicKey: probeKey(),
+        endpointUrl: 'ws://203.0.113.7:6006',
+        expectedNetworkId: 0,
+        actualNetworkId: 1,
+        observedAt,
+        recentUntil: new Date(observedAt.getTime() + 3_660_000),
+    });
+
 describeDb('persist fact batch', () => {
     let h: TestDb;
     let store: ObserverStore;
@@ -229,6 +240,16 @@ describeDb('persist fact batch', () => {
         } finally {
             await h?.stop();
         }
+    });
+
+    it('routes stream network mismatches to the bounded episode workflow', async () => {
+        await h.db.insert(node).values({ publicKey: probeKey(), firstSeen: observedAt });
+        await persistFactBatch({
+            factType: FactType.streamNetworkMismatch,
+            facts: [networkMismatchFact(), networkMismatchFact()],
+        });
+
+        expect(await h.db.select().from(streamNetworkMismatch)).toHaveLength(1);
     });
 
     it('routes corroborated ledger branch facts to the branch write path', async () => {

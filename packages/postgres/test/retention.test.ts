@@ -15,6 +15,7 @@ import {
     nodePeerListing,
     nodeState,
     observerStatus,
+    streamNetworkMismatch,
     validationRollupDaily,
     validationRollupHourly,
     validationRetentionState,
@@ -155,6 +156,35 @@ describeDb('time-based row retention', () => {
             { observedAt: old, kind: 'test' },
             { observedAt: recent, kind: 'test' },
         ]);
+        await db.insert(streamNetworkMismatch).values([
+            {
+                nodePublicKey: 'NODE_A',
+                endpointUrl: 'ws://old',
+                expectedNetworkId: 0,
+                actualNetworkId: 1,
+                firstObservedAt: old,
+                lastObservedAt: old,
+                recentUntil: new Date(old.getTime() + 3_600_000),
+            },
+            {
+                nodePublicKey: 'NODE_A',
+                endpointUrl: 'ws://recent',
+                expectedNetworkId: 0,
+                actualNetworkId: 1,
+                firstObservedAt: recent,
+                lastObservedAt: recent,
+                recentUntil: new Date(recent.getTime() + 3_600_000),
+            },
+            {
+                nodePublicKey: 'NODE_A',
+                endpointUrl: 'ws://still-recent',
+                expectedNetworkId: 0,
+                actualNetworkId: 1,
+                firstObservedAt: old,
+                lastObservedAt: old,
+                recentUntil: new Date(Date.now() + DAY),
+            },
+        ]);
         // node_state is the one changelog in the retention set: a state flip past the window is pruned.
         await db.insert(nodeState).values([
             { nodePublicKey: 'NODE_A', changedAt: old, serverState: 'full' },
@@ -181,6 +211,7 @@ describeDb('time-based row retention', () => {
         const deleted = Object.fromEntries(outcomes.map((o) => [o.label, o.deleted]));
         expect(deleted.ledger_branch).toBe(1);
         expect(deleted.collector_event).toBe(1);
+        expect(deleted.stream_network_mismatch).toBe(1);
         expect(deleted.observer_status).toBe(1);
         expect(deleted.node_state).toBe(1);
         expect(deleted.validation_rollup_hourly).toBe(1);
@@ -192,6 +223,7 @@ describeDb('time-based row retention', () => {
 
         expect(await db.select().from(ledger)).toHaveLength(1);
         expect(await db.select().from(collectorEvent)).toHaveLength(1);
+        expect(await db.select().from(streamNetworkMismatch)).toHaveLength(2);
         expect(await db.select().from(observerStatus)).toHaveLength(1);
         expect(await db.select().from(nodeState)).toHaveLength(1);
         expect(await db.select().from(validationRollupHourly)).toHaveLength(1);

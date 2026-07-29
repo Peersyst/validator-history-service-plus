@@ -136,6 +136,33 @@ describe('fact', () => {
         expect(shapeByFactType[FactType.ledgerBranch]).toBe('changelog');
     });
 
+    it('constructs a non-droppable stream network mismatch observation', () => {
+        const observedAt = new Date('2026-07-28T00:00:00.000Z');
+        const recentUntil = new Date('2026-07-28T01:01:00.000Z');
+        const nodePublicKey = nodeKey(capturedNodeKey);
+        const fact = queuedFact.streamNetworkMismatch({
+            nodePublicKey,
+            endpointUrl: 'ws://203.0.113.7:6006',
+            expectedNetworkId: 0,
+            actualNetworkId: 1,
+            observedAt,
+            recentUntil,
+        });
+
+        expect(shapeByFactType[FactType.streamNetworkMismatch]).toBe('changelog');
+        expect(fact).toEqual({
+            factType: FactType.streamNetworkMismatch,
+            payload: {
+                nodePublicKey,
+                endpointUrl: 'ws://203.0.113.7:6006',
+                expectedNetworkId: 0,
+                actualNetworkId: 1,
+                observedAt,
+                recentUntil,
+            },
+        });
+    });
+
     it('constructs a validation fact without a caller-provided routing string', () => {
         const fact = queuedFact.validation({
             validatorMasterKey: validatorKey(capturedMasterKey),
@@ -162,6 +189,7 @@ describe('fact', () => {
             [FactType.observerStatus]: 'sample',
             [FactType.collectorEvent]: 'sample',
             [FactType.unlProbeResult]: 'changelog',
+            [FactType.streamNetworkMismatch]: 'changelog',
         });
     });
 

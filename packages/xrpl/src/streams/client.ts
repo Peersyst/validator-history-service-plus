@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import type { NodePublicKey } from '@vhs-plus/domain';
+import { streamNetworkMismatchOf } from './messages.ts';
 import {
     buildServerInfoMessage,
     parseServerInfoResponse,
@@ -24,6 +25,19 @@ export class StreamSubscribeError extends Error {
     }
 }
 
+/** The endpoint reported the expected node identity on a different XRPL network. */
+export class StreamNetworkMismatchError extends Error {
+    readonly _tag = 'StreamNetworkMismatchError' as const;
+
+    constructor(
+        readonly expectedNetworkId: number,
+        readonly actualNetworkId: number,
+    ) {
+        super(`server_info network id ${actualNetworkId} does not match expected ${expectedNetworkId}`);
+        this.name = 'StreamNetworkMismatchError';
+    }
+}
+
 /** One subscribed socket. Closing is fire-and-forget. Outcomes arrive through the connect callbacks. */
 export interface ConnectedXrplStream {
     readonly url: string;
@@ -35,12 +49,19 @@ export type XrplStreamConnectOutcome =
     | { readonly kind: 'connected'; readonly stream: ConnectedXrplStream }
     | { readonly kind: 'connect-failed'; readonly error: Error }
     | { readonly kind: 'identity-failed'; readonly reason: StreamIdentityFailureReason; readonly error: Error }
+    | {
+          readonly kind: 'network-mismatch';
+          readonly expectedNetworkId: number;
+          readonly actualNetworkId: number;
+          readonly error: StreamNetworkMismatchError;
+      }
     | { readonly kind: 'subscribe-failed'; readonly reason: StreamSubscribeError['reason']; readonly error: Error };
 
 /** Inputs and lifecycle callbacks for one expected-node stream connection attempt. */
 export interface XrplStreamConnectArgs {
     readonly url: string;
     readonly expectedNodeKey: NodePublicKey;
+    readonly expectedNetworkId: number | null;
     readonly signal: AbortSignal;
     readonly onMessage: (json: unknown) => void;
     readonly onClose: (event: { readonly code: number; readonly reason: string }) => void;
@@ -78,6 +99,14 @@ export function createXrplStreamClient(opts: XrplStreamClientOptions): XrplStrea
 function toConnectFailure(error: unknown): Exclude<XrplStreamConnectOutcome, { readonly kind: 'connected' }> {
     if (error instanceof StreamIdentityError) {
         return { kind: 'identity-failed', reason: error.reason, error };
+    }
+    if (error instanceof StreamNetworkMismatchError) {
+        return {
+            kind: 'network-mismatch',
+            expectedNetworkId: error.expectedNetworkId,
+            actualNetworkId: error.actualNetworkId,
+            error,
+        };
     }
     if (error instanceof StreamSubscribeError) {
         return { kind: 'subscribe-failed', reason: error.reason, error };
@@ -199,12 +228,28 @@ class StreamConnectAttempt {
             this.fail(new StreamIdentityError('node_identity_mismatch'));
             return;
         }
+        if (
+            response.networkId !== null &&
+            this.args.expectedNetworkId !== null &&
+            response.networkId !== this.args.expectedNetworkId
+        ) {
+            this.fail(new StreamNetworkMismatchError(this.args.expectedNetworkId, response.networkId));
+            return;
+        }
         this.identityVerified = true;
         this.ws.send(buildSubscribeMessage(SUBSCRIBE_ID));
     }
 
     private handlePreSubscribeMessage(json: unknown): void {
         if (this.settled) {
+            return;
+        }
+        // Screen fact frames in the post-identity, pre-subscribe window. Later frames are screened by the
+        // supervisor, while subscribe acknowledgements have no stream type and pass this check.
+        const expected = this.args.expectedNetworkId;
+        const actual = streamNetworkMismatchOf(json, expected);
+        if (actual !== null && expected !== null) {
+            this.fail(new StreamNetworkMismatchError(expected, actual));
             return;
         }
         if (isSubscribeSuccess(json, SUBSCRIBE_ID)) {

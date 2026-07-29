@@ -90,6 +90,9 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
         case 'observer_status':
             calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
+        case 'stream_network_mismatch':
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
+            break;
         default: {
             const unhandledBatch: never = batch;
             throw new Error(`Unhandled fact batch: ${String(unhandledBatch)}`);

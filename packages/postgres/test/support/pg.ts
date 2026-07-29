@@ -190,7 +190,7 @@ export async function truncateAll(db: Db): Promise<void> {
         validation, validator_status, ledger_fork_validation,
         amendment_vote_entry, amendment_vote, amendment_status, amendment,
         node_geo, node_version, node_state, node_coverage, node_prune_event,
-        node_peer_listing, node_connection_session, node_probe,
+        node_peer_listing, node_connection_session, stream_network_mismatch, node_probe,
         node_endpoint_change, node_endpoint,
         unl_list_entry, unl_list, publisher_manifest, publisher,
         negative_unl, manifest, validator, node,

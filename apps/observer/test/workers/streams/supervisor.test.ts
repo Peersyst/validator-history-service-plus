@@ -7,12 +7,13 @@ import {
     type NodePublicKey,
 } from '@vhs-plus/domain';
 import { FactType, type Fact } from '@vhs-plus/facts';
-import type {
-    StreamEndpointAdvertisement,
-    StreamEndpointCandidate,
-    StreamIdentityFailureReason,
-    XrplStreamClient,
-    XrplStreamConnectOutcome,
+import {
+    StreamNetworkMismatchError,
+    type StreamEndpointAdvertisement,
+    type StreamEndpointCandidate,
+    type StreamIdentityFailureReason,
+    type XrplStreamClient,
+    type XrplStreamConnectOutcome,
 } from '@vhs-plus/xrpl';
 import type { AgreedLedgerSnapshot } from '../../../src/runtime/agreed-ledger.ts';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
@@ -156,7 +157,14 @@ function sid(value: number) {
     return result.value;
 }
 
-type Behavior = 'ok' | 'connect-failed' | 'subscribe-failed' | 'hang' | StreamIdentityFailureReason;
+type Behavior =
+    | 'ok'
+    | 'connect-failed'
+    | 'subscribe-failed'
+    | 'hang'
+    | StreamIdentityFailureReason
+    | { readonly kind: 'delayed-connect-failed'; readonly delayMs: number }
+    | { readonly kind: 'network-mismatch'; readonly actualNetworkId: number };
 
 interface FakeConnection {
     readonly url: string;
@@ -202,6 +210,31 @@ class FakeStreamClient implements XrplStreamClient {
                     () => resolve({ kind: 'connect-failed', error: new Error('stream connect aborted') }),
                     { once: true },
                 );
+            });
+        }
+        if (typeof behavior === 'object' && behavior.kind === 'delayed-connect-failed') {
+            return new Promise((resolve) => {
+                const onAbort = () => {
+                    clearTimeout(timer);
+                    resolve({ kind: 'connect-failed', error: new Error('stream connect aborted') });
+                };
+                const timer = setTimeout(() => {
+                    args.signal.removeEventListener('abort', onAbort);
+                    resolve({ kind: 'connect-failed', error: new Error('connect refused') });
+                }, behavior.delayMs);
+                args.signal.addEventListener('abort', onAbort, { once: true });
+            });
+        }
+        if (typeof behavior === 'object') {
+            const expectedNetworkId = args.expectedNetworkId;
+            if (expectedNetworkId === null) {
+                throw new Error('network mismatch test behavior requires an expected network id');
+            }
+            return Promise.resolve({
+                kind: 'network-mismatch',
+                expectedNetworkId,
+                actualNetworkId: behavior.actualNetworkId,
+                error: new StreamNetworkMismatchError(expectedNetworkId, behavior.actualNetworkId),
             });
         }
         if (behavior !== 'ok') {
@@ -422,6 +455,7 @@ function harness(
             agreedLedgerClears++;
         },
     };
+    const { expectedNetworkId = 0 } = options;
     const messageDispatch = createMessageDispatch({
         writer,
         health,
@@ -429,7 +463,7 @@ function harness(
         ledgerQuorum,
         agreedLedger,
         logger,
-        expectedNetworkId: options.expectedNetworkId ?? 0,
+        expectedNetworkId,
         validationMaxLedgerLag: options.validationMaxLedgerLag ?? 256,
         signingKeys: options.signingKeys ?? capturedSigningKeys(),
         manifestBackfill: options.manifestBackfill ?? { enqueue: () => false },
@@ -448,6 +482,7 @@ function harness(
         logger,
         now: () => new Date(clock.ms),
         endpointDefaults: { protocols: options.protocols ?? ['wss'], ports: options.ports ?? [443] },
+        expectedNetworkId,
         attemptBackoffBaseMs: options.backoffBaseMs ?? 1000,
         attemptBackoffMaxMs: 4000,
         reconcileIntervalMs,
@@ -509,6 +544,15 @@ function harness(
             enqueueErrorForTable = { factType, error };
         },
     };
+}
+
+function networkMismatchQueueFullError(): WriterQueueFullError {
+    return new WriterQueueFullError({
+        factType: FactType.streamNetworkMismatch,
+        shape: 'changelog',
+        queuedFacts: 1,
+        maxBufferedFacts: 1,
+    });
 }
 
 function manifestQueueFullError(): WriterQueueFullError {
@@ -588,6 +632,234 @@ describe('stream supervisor', () => {
             expect(h.eventsOf('stream_subscribed')).toHaveLength(1);
             // The attempt succeeded, so no failure diagnostics were written.
             expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('rejects a server_info network mismatch before opening a session and enqueues one changelog fact', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ expectedNetworkId: 0 });
+            const url = 'wss://45.55.10.1:443';
+            h.client.script(url, { kind: 'network-mismatch', actualNetworkId: 1 });
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.store.opens).toHaveLength(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toEqual([
+                {
+                    factType: FactType.streamNetworkMismatch,
+                    payload: {
+                        nodePublicKey: 'N1',
+                        endpointUrl: url,
+                        expectedNetworkId: 0,
+                        actualNetworkId: 1,
+                        observedAt: new Date('2026-07-01T00:00:00.000Z'),
+                        recentUntil: new Date('2026-07-01T00:00:08.100Z'),
+                    },
+                },
+            ]);
+            expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
+            expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('preserves mismatch detection time while another endpoint attempt is still pending', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ expectedNetworkId: 0, ports: [6006, 51233] });
+            const mismatchedUrl = 'wss://45.55.10.1:6006';
+            const delayedUrl = 'wss://45.55.10.1:51233';
+            h.client.script(mismatchedUrl, { kind: 'network-mismatch', actualNetworkId: 1 });
+            h.client.script(delayedUrl, { kind: 'delayed-connect-failed', delayMs: 1000 });
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toHaveLength(0);
+
+            await h.tick(1000);
+
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toEqual([
+                {
+                    factType: FactType.streamNetworkMismatch,
+                    payload: {
+                        nodePublicKey: 'N1',
+                        endpointUrl: mismatchedUrl,
+                        expectedNetworkId: 0,
+                        actualNetworkId: 1,
+                        observedAt: new Date('2026-07-01T00:00:00.000Z'),
+                        recentUntil: new Date('2026-07-01T00:00:08.100Z'),
+                    },
+                },
+            ]);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('does not activate a raced valid endpoint when durable mismatch enqueue is rejected', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ expectedNetworkId: 0, ports: [6006, 51233] });
+            const mismatchedUrl = 'wss://45.55.10.1:6006';
+            const matchingUrl = 'wss://45.55.10.1:51233';
+            h.client.script(mismatchedUrl, { kind: 'network-mismatch', actualNetworkId: 1 });
+            h.client.script(matchingUrl, 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+            h.throwOnTableEnqueue(FactType.streamNetworkMismatch, networkMismatchQueueFullError());
+
+            await h.supervisor.start();
+            await h.settle();
+
+            expect(h.store.opens).toHaveLength(0);
+            expect(connectedNodesOf(h.health)).toBe(0);
+            expect(h.client.connections.find((connection) => connection.url === matchingUrl)?.closeCount).toBe(1);
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toHaveLength(0);
+            expect(h.errors).toEqual([expect.objectContaining({ module: 'streams', data: { node: 'N1' } })]);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('tears down after the first wrong-network frame when server_info omitted network id', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ expectedNetworkId: 0 });
+            const url = 'wss://45.55.10.1:443';
+            h.client.script(url, 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+            h.store.holdOpens();
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) throw new Error('expected subscribed connection');
+
+            connection.callbacks.onMessage({ ...capturedLedgerClosed, network_id: 1 });
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toHaveLength(0);
+            h.store.releaseOpens();
+            await h.settle();
+
+            expect(connection.closeCount).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(0);
+            expect(h.store.closes).toEqual([expect.objectContaining({ reason: 'network_mismatch', closeCode: null })]);
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toHaveLength(1);
+            expect(h.errors).toHaveLength(0);
+            expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('rejects a wrong-network frame that arrives behind a buffered frame before activation', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ expectedNetworkId: 0 });
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+            h.store.holdOpens();
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) throw new Error('expected subscribed connection');
+
+            // The ordinary frame fills the single-frame buffer, then the wrong-network frame arrives
+            // behind it and must still reject the endpoint before it ever goes active.
+            connection.callbacks.onMessage(signedManifest);
+            connection.callbacks.onMessage({ ...capturedLedgerClosed, network_id: 1 });
+            connection.callbacks.onMessage({ ...capturedLedgerClosed, network_id: 1 });
+            expect(h.facts).toHaveLength(0);
+
+            h.store.releaseOpens();
+            await h.settle();
+
+            expect(connectedNodesOf(h.health)).toBe(0);
+            expect(connection.closeCount).toBe(1);
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toHaveLength(1);
+            expect(h.store.closes).toEqual([expect.objectContaining({ reason: 'network_mismatch', closeCode: null })]);
+            // The buffered ordinary frame is never dispatched on the rejected path.
+            expect(h.facts.filter((fact) => fact.factType === FactType.manifest)).toHaveLength(0);
+            expect(h.eventsOf('stream_subscribed')).toHaveLength(0);
+            expect(h.eventsOf('stream_connect_failed')).toHaveLength(0);
+            expect(h.errors).toHaveLength(0);
+
+            // The candidate cools down and retries rather than staying stuck in connecting.
+            await h.tick(1100);
+            expect(h.store.opens).toHaveLength(2);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('keeps a foreign-network session active when network filtering is disabled', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ expectedNetworkId: null });
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) throw new Error('expected subscribed connection');
+
+            connection.callbacks.onMessage({ ...capturedLedgerClosed, network_id: 1 });
+            connection.callbacks.onMessage({ ...capturedValidation, network_id: 1 });
+            await h.settle();
+
+            expect(connectedNodesOf(h.health)).toBe(1);
+            expect(connection.closeCount).toBe(0);
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toHaveLength(0);
+            expect(h.store.closes).toHaveLength(0);
+            expect(h.eventsOf('stream_disconnected')).toHaveLength(0);
+
+            await h.supervisor.stop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('still tears down and logs when fallback mismatch enqueue is rejected', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+        try {
+            const h = harness({ expectedNetworkId: 0 });
+            h.client.script('wss://45.55.10.1:443', 'ok');
+            h.registry.applyCrawlSnapshot([candidate('N1', '45.55.10.1')]);
+
+            await h.supervisor.start();
+            await h.settle();
+            const connection = h.client.connections[0];
+            if (connection === undefined) throw new Error('expected active connection');
+            h.throwOnTableEnqueue(FactType.streamNetworkMismatch, networkMismatchQueueFullError());
+
+            connection.callbacks.onMessage({ ...capturedLedgerClosed, network_id: 1 });
+            await h.settle();
+
+            expect(connection.closeCount).toBe(1);
+            expect(connectedNodesOf(h.health)).toBe(0);
+            expect(h.facts.filter((fact) => fact.factType === FactType.streamNetworkMismatch)).toHaveLength(0);
+            expect(h.errors).toEqual([expect.objectContaining({ module: 'streams', data: { node: 'N1' } })]);
 
             await h.supervisor.stop();
         } finally {
@@ -704,7 +976,7 @@ describe('stream supervisor', () => {
         }
     });
 
-    it('ignores messages between subscribe success and DB session insert, then dispatches facts', async () => {
+    it('buffers the first message between subscribe success and DB session insert', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate'] });
         try {
             const h = harness();
@@ -719,14 +991,13 @@ describe('stream supervisor', () => {
                 throw new Error('expected a connection');
             }
 
-            // Subscribe succeeded but the session row is not inserted yet: the message is dropped
-            // with a debug log only, no collector event.
-            connection.callbacks.onMessage(capturedLedgerClosed);
+            // Subscribe succeeded but the session row is not inserted yet: preserve the first frame
+            // without dispatching it before the durable session exists.
+            connection.callbacks.onMessage(signedManifest);
             expect(h.facts).toHaveLength(0);
 
             h.store.releaseOpens();
             await h.settle();
-            connection.callbacks.onMessage(signedManifest);
 
             expect(h.facts.filter((f) => f.factType === 'manifest')).toHaveLength(1);
             expect(h.eventsOf('stream_message_rejected')).toHaveLength(0);

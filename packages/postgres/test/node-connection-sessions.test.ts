@@ -79,6 +79,18 @@ describeDb('node connection sessions', () => {
         expect(row.closeCode).toBe(1006);
     });
 
+    it('records an observer-detected network mismatch close reason', async () => {
+        const opened = await nodeConnectionSessions.openNodeConnectionSession(h.db, start());
+        await nodeConnectionSessions.closeNodeConnectionSession(h.db, {
+            sessionId: opened.sessionId,
+            closedAt: t('05'),
+            reason: 'network_mismatch',
+            closeCode: null,
+        });
+
+        expect(firstRow(await h.db.select().from(nodeConnectionSession)).closeReason).toBe('network_mismatch');
+    });
+
     it('closeOpenNodeConnectionSessions closes every open session and returns the count', async () => {
         await nodeConnectionSessions.openNodeConnectionSession(h.db, start());
         await nodeConnectionSessions.openNodeConnectionSession(h.db, start({ nodePublicKey: 'NS2' as never }));
