@@ -176,13 +176,16 @@ const unlProbeResultFact = (): FactForType<'unl_probe_result'> =>
 const manifestFact = (seq: number): FactForType<'manifest'> => ({
     factType: 'manifest',
     payload: {
-        evidence: 'claim',
-        masterKey: validatorMasterKey,
-        seq: manifestSeq(seq),
-        observedAt,
-        signingKey: null,
-        domain: null,
-        revoked: false,
+        manifest: {
+            evidence: 'claim',
+            masterKey: validatorMasterKey,
+            seq: manifestSeq(seq),
+            observedAt,
+            signingKey: null,
+            domain: null,
+            revoked: false,
+        },
+        reportingNodePublicKey: null,
     },
 });
 
@@ -380,7 +383,7 @@ describe('writer', () => {
         expect(() => writer.enqueue(manifestFact(3))).toThrow(WriterQueueFullError);
         await writer.flush();
 
-        const manifests = findCall(calls, 'manifest')?.facts.map((f) => f.payload.seq);
+        const manifests = findCall(calls, 'manifest')?.facts.map((f) => f.payload.manifest.seq);
         expect(manifests).toEqual([1, 2]);
         expect(errorCount()).toBe(1);
         expect(calls.some((c) => c.factType === 'collector_event')).toBe(false);
@@ -1034,7 +1037,7 @@ describe('writer', () => {
 
         const persistedManifests = calls
             .filter((c): c is RecordedCallFor<'manifest'> => c.factType === 'manifest')
-            .flatMap((c) => c.facts.map((f) => f.payload.seq));
+            .flatMap((c) => c.facts.map((f) => f.payload.manifest.seq));
         // Every changelog fact is preserved through compaction.
         expect(persistedManifests).toEqual([1, 2, 3, 4, 5]);
     });

@@ -193,7 +193,7 @@ export async function truncateAll(db: Db): Promise<void> {
         node_peer_listing, node_connection_session, stream_network_mismatch, node_probe,
         node_endpoint_change, node_endpoint,
         unl_list_entry, unl_list, publisher_manifest, publisher,
-        negative_unl, manifest, validator, node,
+        negative_unl, manifest_first_relay, manifest, validator, node,
         ledger_branch, observer_status, crawl_run, collector_event,
         validation_retention_state
         RESTART IDENTITY CASCADE`);

@@ -2,11 +2,11 @@ import { describe, expect, it } from '@jest/globals';
 import {
     classifyManifestSequence,
     type ManifestClaimObservation,
-    ManifestSequence,
-    NodePublicKey,
-    ValidatorMasterPublicKey,
-    ValidatorSigningPublicKey,
-    VerifiedManifestObservation,
+    type ManifestSequence,
+    type NodePublicKey,
+    type ValidatorMasterPublicKey,
+    type ValidatorSigningPublicKey,
+    type VerifiedManifestObservation,
 } from '@vhs-plus/domain';
 import { makeStreamSubscribedEvent, type Fact } from '@vhs-plus/facts';
 import { enqueueFactThenWarmCache } from '../../../src/workers/identity/accepted-manifest.ts';
@@ -37,8 +37,8 @@ const manifestClaim = (): ManifestClaimObservation => ({
     revoked: false,
 });
 
-function manifestFact(payload: VerifiedManifestObservation | ManifestClaimObservation): Fact {
-    return { factType: 'manifest', payload };
+function manifestFact(manifest: VerifiedManifestObservation | ManifestClaimObservation): Fact {
+    return { factType: 'manifest', payload: { manifest, reportingNodePublicKey: null } };
 }
 
 function harness() {

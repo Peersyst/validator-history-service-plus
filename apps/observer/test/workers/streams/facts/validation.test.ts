@@ -290,7 +290,13 @@ describe('stream validation fact conversion', () => {
         });
         expect(preQuorum.facts[1]).toMatchObject({
             factType: 'manifest',
-            payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
+            payload: {
+                manifest: {
+                    masterKey: signedManifestFixture.masterKey,
+                    signingKey: signedManifestFixture.signingKey,
+                },
+                reportingNodePublicKey: sourceNode,
+            },
         });
         expect(preQuorum.facts[2]).toMatchObject({ factType: 'validator_status', payload: { flagLedgerIndex: 256 } });
         expect(preQuorum.facts[3]).toMatchObject({ factType: 'amendment_vote', payload: { flagLedgerIndex: 256 } });

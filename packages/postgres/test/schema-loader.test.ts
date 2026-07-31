@@ -94,7 +94,7 @@ describe('Drizzle schema loader', () => {
     const baseline = readFileSync(join(migrationsDirectory, '0000_init.sql'), 'utf8');
     const journal = readJsonFile(join(migrationsDirectory, 'meta/_journal.json'));
     const baselineSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0000_snapshot.json'));
-    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0004_snapshot.json'));
+    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0005_snapshot.json'));
     const snapshotTables = (baselineSnapshot as { tables: Record<string, { columns: Record<string, unknown> }> })
         .tables;
     const latestSnapshotTables = (
@@ -112,6 +112,10 @@ describe('Drizzle schema loader', () => {
         join(migrationsDirectory, '0004_stream_network_mismatch.sql'),
         'utf8',
     );
+    const manifestFirstRelayMigration = readFileSync(
+        join(migrationsDirectory, '0005_manifest_first_relay.sql'),
+        'utf8',
+    );
 
     it('keeps the frozen baseline and ordered forward-migration layout', () => {
         expect(
@@ -124,6 +128,7 @@ describe('Drizzle schema loader', () => {
             '0002_monitoring_evidence.sql',
             '0003_current_state_views.sql',
             '0004_stream_network_mismatch.sql',
+            '0005_manifest_first_relay.sql',
         ]);
         expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual([
             '0000_snapshot.json',
@@ -131,6 +136,7 @@ describe('Drizzle schema loader', () => {
             '0002_snapshot.json',
             '0003_snapshot.json',
             '0004_snapshot.json',
+            '0005_snapshot.json',
             '_journal.json',
         ]);
 
@@ -282,6 +288,21 @@ describe('Drizzle schema loader', () => {
         expect(baseline).toContain('negative_unl_close_time_lifecycle');
     });
 
+    it('adds bounded first-relay evidence without changing canonical manifest history', () => {
+        expect(manifestFirstRelayMigration).toContain('CREATE TABLE "manifest_first_relay"');
+        expect(manifestFirstRelayMigration).toContain('PRIMARY KEY("master_key","seq")');
+        expect(manifestFirstRelayMigration).toContain(
+            'FOREIGN KEY ("reporting_node_public_key") REFERENCES "public"."node"("public_key")',
+        );
+        expect(manifestFirstRelayMigration).toContain(
+            'FOREIGN KEY ("master_key","seq") REFERENCES "public"."manifest"("master_key","seq")',
+        );
+        expect(manifestFirstRelayMigration).toContain(
+            'CREATE INDEX "manifest_first_relay_observed_brin" ON "manifest_first_relay" USING brin',
+        );
+        expect(manifestFirstRelayMigration).not.toContain('ALTER TABLE "manifest" ADD COLUMN');
+    });
+
     it('keeps general catalog backstops and close-reason vocabulary', () => {
         // Preserved catalog backstops from earlier packets.
         expect(baseline).toContain('CREATE TABLE "validation_retention_state"');
@@ -317,6 +338,7 @@ describe('Drizzle schema loader', () => {
                 { idx: 2, version: '7', tag: '0002_monitoring_evidence', breakpoints: true },
                 { idx: 3, version: '7', tag: '0003_current_state_views', breakpoints: true },
                 { idx: 4, version: '7', tag: '0004_stream_network_mismatch', breakpoints: true },
+                { idx: 5, version: '7', tag: '0005_manifest_first_relay', breakpoints: true },
             ],
         });
         expect(baselineSnapshot).toMatchObject({
@@ -395,7 +417,15 @@ describe('Drizzle schema loader', () => {
                 'public.stream_network_mismatch_status': expect.any(Object),
             }),
         });
-        expect(Object.keys(latestSnapshotTables)).toHaveLength(expectedTables.length + 3);
+        expect(Object.keys(latestSnapshotTables)).toHaveLength(expectedTables.length + 4);
+        expect(latestSnapshotTables['public.manifest_first_relay']).toMatchObject({
+            columns: expect.objectContaining({
+                master_key: expect.objectContaining({ notNull: true }),
+                seq: expect.objectContaining({ notNull: true }),
+                reporting_node_public_key: expect.objectContaining({ notNull: true }),
+                first_observed_at: expect.objectContaining({ notNull: true }),
+            }),
+        });
         expect(latestSnapshotTables['public.stream_network_mismatch']?.checkConstraints).toMatchObject({
             stream_network_mismatch_network_ids_safe_nonneg: {
                 name: 'stream_network_mismatch_network_ids_safe_nonneg',

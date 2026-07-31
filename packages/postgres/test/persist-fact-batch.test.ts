@@ -33,6 +33,7 @@ import {
     ledger,
     ledgerBranch,
     manifest,
+    manifestFirstRelay,
     node,
     nodeProbe,
     observerStatus,
@@ -117,13 +118,16 @@ const manifestSeq = (value: number) => {
 
 const manifestFact = () =>
     queuedFact.manifest({
-        evidence: 'claim',
-        masterKey: validatorKey(),
-        seq: manifestSeq(4),
-        observedAt,
-        signingKey: signingKey(),
-        domain: null,
-        revoked: false,
+        manifest: {
+            evidence: 'claim',
+            masterKey: validatorKey(),
+            seq: manifestSeq(4),
+            observedAt,
+            signingKey: signingKey(),
+            domain: null,
+            revoked: false,
+        },
+        reportingNodePublicKey: probeKey(),
     });
 
 const observerStatusFact = () =>
@@ -342,13 +346,22 @@ describeDb('persist fact batch', () => {
         ]);
     });
 
-    it('routes manifest facts to the manifest write path, creating the validator anchor', async () => {
+    it('routes manifest facts to canonical history and observer-relative first-relay evidence', async () => {
         await persistFactBatch({ factType: FactType.manifest, facts: [manifestFact()] });
 
         expect(await h.db.select().from(validator)).toHaveLength(1);
+        expect(await h.db.select().from(node)).toHaveLength(1);
         const rows = await h.db.select().from(manifest);
         expect(rows).toHaveLength(1);
         expect(firstRow(rows).seq).toBe(4);
+        expect(await h.db.select().from(manifestFirstRelay)).toEqual([
+            expect.objectContaining({
+                masterKey: validatorKey(),
+                seq: 4,
+                reportingNodePublicKey: probeKey(),
+                firstObservedAt: observedAt,
+            }),
+        ]);
     });
 
     it('routes validator_status facts to the validator status write path', async () => {

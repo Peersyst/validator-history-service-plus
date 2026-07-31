@@ -24,7 +24,7 @@ interface FactSink {
  */
 export function enqueueFactThenWarmCache(writer: FactSink, cache: ManifestCacheSink, fact: Fact): void {
     writer.enqueue(fact);
-    if (fact.factType === FactType.manifest && fact.payload.evidence === 'verified') {
-        cache.applyManifest(fact.payload);
+    if (fact.factType === FactType.manifest && fact.payload.manifest.evidence === 'verified') {
+        cache.applyManifest(fact.payload.manifest);
     }
 }

@@ -4,6 +4,7 @@ import {
     parseValidatorSigningPublicKey,
     Result,
     type ManifestObservation,
+    type NodePublicKey,
 } from '@vhs-plus/domain';
 import { IdentityIngestionEventReason, queuedFact, type Fact } from '@vhs-plus/facts';
 import { decodeValidatorManifest, normalizeStreamManifest, type RawManifestMessage } from '@vhs-plus/xrpl';
@@ -14,7 +15,9 @@ import {
     type RejectionContext,
 } from './diagnostics.ts';
 
-export type ManifestFactContext = RejectionContext;
+export interface ManifestFactContext extends RejectionContext {
+    readonly node: NodePublicKey;
+}
 
 export function manifestToFacts(raw: RawManifestMessage, ctx: ManifestFactContext): readonly Fact[] {
     let manifestObservation: ManifestObservation;
@@ -32,7 +35,9 @@ export function manifestToFacts(raw: RawManifestMessage, ctx: ManifestFactContex
         // cache only after the writer accepts the fact, and only when the explicit evidence discriminator
         // marks it as signature-verified. Unverified relayed claims must not poison attribution.
         manifestObservation = { ...decoded.value, observedAt: ctx.arrivalTime };
-        const facts: Fact[] = [queuedFact.manifest(manifestObservation)];
+        const facts: Fact[] = [
+            queuedFact.manifest({ manifest: manifestObservation, reportingNodePublicKey: ctx.node }),
+        ];
         const claimedMaster = raw.masterKey === null ? null : parseValidatorMasterPublicKey(raw.masterKey);
         if (
             claimedMaster !== null &&
@@ -96,5 +101,5 @@ export function manifestToFacts(raw: RawManifestMessage, ctx: ManifestFactContex
     manifestObservation = sequence.revoked
         ? { ...claim, seq: sequence.seq, signingKey: null, revoked: true }
         : { ...claim, seq: sequence.seq, signingKey, revoked: false };
-    return [queuedFact.manifest(manifestObservation)];
+    return [queuedFact.manifest({ manifest: manifestObservation, reportingNodePublicKey: ctx.node })];
 }

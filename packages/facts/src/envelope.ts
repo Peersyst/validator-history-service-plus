@@ -3,6 +3,7 @@ import type {
     CorroboratedLedgerBranch,
     ManifestObservation,
     NodeProbeObservation,
+    NodePublicKey,
     ObserverStatusObservation,
     StreamNetworkMismatchObservation,
     ValidationObservation,
@@ -37,10 +38,16 @@ export const FactType = Object.freeze({
 
 export type FactType = (typeof FactType)[keyof typeof FactType];
 
+/** One manifest observation plus the stream node that relayed it, when it came from a stream. */
+export interface ManifestFactPayload {
+    readonly manifest: ManifestObservation;
+    readonly reportingNodePublicKey: NodePublicKey | null;
+}
+
 type FactPayloadByType = {
     readonly [FactType.ledgerBranch]: CorroboratedLedgerBranch;
     readonly [FactType.validation]: ValidationObservation;
-    readonly [FactType.manifest]: ManifestObservation;
+    readonly [FactType.manifest]: ManifestFactPayload;
     readonly [FactType.validatorStatus]: ValidatorStatusObservation;
     readonly [FactType.amendmentVote]: AmendmentVoteSetObservation;
     readonly [FactType.nodeProbe]: NodeProbeObservation;

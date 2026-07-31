@@ -16,8 +16,8 @@ type FactStreamMessage = Exclude<XrplStreamMessage, { readonly type: 'ledger' }>
 /** Convert one parsed stream message into writer facts. Rejections produce collector diagnostics. */
 export function streamMessageToFacts(args: {
     readonly message: FactStreamMessage;
-    // The reporting connection. Only validation conversion uses it, to attribute the pre-quorum drop
-    // diagnostic that replaces the gated validation fact to its source.
+    // The reporting connection. Manifest conversion retains it as observer-relative first-relay
+    // evidence, while validation conversion uses it for source-attributed admission diagnostics.
     readonly node: NodePublicKey;
     readonly arrivalTime: Date;
     readonly deduper: ValidationDeduper;

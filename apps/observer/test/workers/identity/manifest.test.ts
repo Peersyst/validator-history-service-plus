@@ -325,7 +325,10 @@ describe('ManifestBackfillQueue', () => {
         expect(facts).toHaveLength(1);
         expect(facts[0]).toMatchObject({
             factType: 'manifest',
-            payload: { masterKey: masterKeyValue, signingKey: signingKeyValue },
+            payload: {
+                manifest: { masterKey: masterKeyValue, signingKey: signingKeyValue },
+                reportingNodePublicKey: null,
+            },
         });
         expect(cache.resolve(unresolvedSigningKey)?.masterKey).toBe(masterKeyValue);
         await queue.stop();

@@ -1,6 +1,18 @@
 import { MANIFEST_REVOCATION_SEQUENCE } from '@vhs-plus/domain';
 import { desc, isNotNull, sql } from 'drizzle-orm';
-import { pgTable, pgView, text, bigint, boolean, timestamp, primaryKey, index, check } from 'drizzle-orm/pg-core';
+import {
+    pgTable,
+    pgView,
+    text,
+    bigint,
+    boolean,
+    timestamp,
+    primaryKey,
+    foreignKey,
+    index,
+    check,
+} from 'drizzle-orm/pg-core';
+import { node } from './nodes.ts';
 import { validator } from './validators.ts';
 
 const manifestRevocationSequenceSql = sql.raw(String(MANIFEST_REVOCATION_SEQUENCE));
@@ -32,6 +44,31 @@ export const manifest = pgTable(
             'manifest_verified_shape',
             sql`${t.manifestHex} is null or ${t.seq} = ${manifestRevocationSequenceSql} or ${t.signingKey} is not null`,
         ),
+    ],
+);
+
+/**
+ * The first observer-visible stream relay for a manifest identity key. This is connection evidence,
+ * not validator identity and not necessarily the source of the durable candidate when conflicting
+ * evidence exists for the same `(master_key, seq)`. RPC and publisher-list ingestion create no row.
+ */
+export const manifestFirstRelay = pgTable(
+    'manifest_first_relay',
+    {
+        masterKey: text('master_key').notNull(),
+        seq: bigint('seq', { mode: 'number' }).notNull(),
+        reportingNodePublicKey: text('reporting_node_public_key')
+            .notNull()
+            .references(() => node.publicKey),
+        firstObservedAt: timestamp('first_observed_at', { withTimezone: true }).notNull(),
+    },
+    (t) => [
+        primaryKey({ columns: [t.masterKey, t.seq] }),
+        foreignKey({
+            columns: [t.masterKey, t.seq],
+            foreignColumns: [manifest.masterKey, manifest.seq],
+        }),
+        index('manifest_first_relay_observed_brin').using('brin', t.firstObservedAt),
     ],
 );
 

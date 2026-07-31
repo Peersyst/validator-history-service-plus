@@ -12,6 +12,7 @@ import {
     identityRejectionPayload,
     nullSigningKeys,
     signedManifestFixture,
+    sourceNode,
     tamperManifestSignature,
 } from './support.ts';
 
@@ -33,12 +34,15 @@ describe('stream validation identity fact conversion', () => {
         expect(second.facts[0]).toMatchObject({
             factType: 'manifest',
             payload: {
-                masterKey: signedManifestFixture.masterKey,
-                seq: 1,
-                signingKey: signedManifestFixture.signingKey,
-                domain: 'xrp.vet',
-                revoked: false,
-                manifestHex: expect.any(String),
+                manifest: {
+                    masterKey: signedManifestFixture.masterKey,
+                    seq: 1,
+                    signingKey: signedManifestFixture.signingKey,
+                    domain: 'xrp.vet',
+                    revoked: false,
+                    manifestHex: expect.any(String),
+                },
+                reportingNodePublicKey: sourceNode,
             },
         });
         expect(second.warns).toEqual([]);
@@ -111,9 +115,12 @@ describe('stream validation identity fact conversion', () => {
         expect(facts[1]).toMatchObject({
             factType: 'manifest',
             payload: {
-                masterKey: signedManifestFixture.masterKey,
-                signingKey: signedManifestFixture.signingKey,
-                manifestHex: expect.any(String),
+                manifest: {
+                    masterKey: signedManifestFixture.masterKey,
+                    signingKey: signedManifestFixture.signingKey,
+                    manifestHex: expect.any(String),
+                },
+                reportingNodePublicKey: sourceNode,
             },
         });
         expect(warns).toEqual([]);
@@ -273,12 +280,15 @@ describe('stream validation identity fact conversion', () => {
         expect(facts[1]).toMatchObject({
             factType: 'manifest',
             payload: {
-                masterKey: signedManifestFixture.masterKey,
-                seq: 1,
-                signingKey: signedManifestFixture.signingKey,
-                domain: 'xrp.vet',
-                revoked: false,
-                manifestHex: expect.any(String),
+                manifest: {
+                    masterKey: signedManifestFixture.masterKey,
+                    seq: 1,
+                    signingKey: signedManifestFixture.signingKey,
+                    domain: 'xrp.vet',
+                    revoked: false,
+                    manifestHex: expect.any(String),
+                },
+                reportingNodePublicKey: sourceNode,
             },
         });
         expect(enqueued).toEqual([]);
@@ -314,7 +324,13 @@ describe('stream validation identity fact conversion', () => {
         });
         expect(facts[1]).toMatchObject({
             factType: 'manifest',
-            payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
+            payload: {
+                manifest: {
+                    masterKey: signedManifestFixture.masterKey,
+                    signingKey: signedManifestFixture.signingKey,
+                },
+                reportingNodePublicKey: sourceNode,
+            },
         });
         expect(enqueued).toEqual([]);
         expect(warns).toEqual([]);
@@ -347,7 +363,13 @@ describe('stream validation identity fact conversion', () => {
         });
         expect(facts[1]).toMatchObject({
             factType: 'manifest',
-            payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
+            payload: {
+                manifest: {
+                    masterKey: signedManifestFixture.masterKey,
+                    signingKey: signedManifestFixture.signingKey,
+                },
+                reportingNodePublicKey: sourceNode,
+            },
         });
         expect(facts[2]).toMatchObject({
             factType: 'collector_event',

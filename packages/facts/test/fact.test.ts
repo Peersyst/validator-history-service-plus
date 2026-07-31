@@ -599,20 +599,27 @@ describe('fact', () => {
         expect(IdentityIngestionEventReason.negativeUnlConflict).toBe('negative_unl_conflict');
     });
 
-    it('constructs manifest facts as changelog observations', () => {
+    it('constructs manifest facts with observer-relative relay context as changelogs', () => {
+        const reportingNodePublicKey = nodeKey(capturedNodeKey);
         const fact = queuedFact.manifest({
-            evidence: 'claim',
-            masterKey: validatorKey(capturedMasterKey),
-            seq: manifestSeq(4),
-            observedAt: new Date('2026-06-25T00:00:00.000Z'),
-            signingKey: signingKey(capturedSigningKey),
-            domain: 'example.com',
-            revoked: false,
+            manifest: {
+                evidence: 'claim',
+                masterKey: validatorKey(capturedMasterKey),
+                seq: manifestSeq(4),
+                observedAt: new Date('2026-06-25T00:00:00.000Z'),
+                signingKey: signingKey(capturedSigningKey),
+                domain: 'example.com',
+                revoked: false,
+            },
+            reportingNodePublicKey,
         });
 
         expect(fact.factType).toBe(FactType.manifest);
         expect(shapeByFactType[fact.factType]).toBe('changelog');
-        expect(fact.payload.seq).toBe(4);
+        expect(fact.payload).toEqual({
+            manifest: expect.objectContaining({ seq: 4 }),
+            reportingNodePublicKey,
+        });
     });
 
     it('constructs validator status and amendment vote facts as changelogs', () => {
