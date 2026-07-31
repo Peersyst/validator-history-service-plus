@@ -3,7 +3,7 @@ import { getTableColumns, type Table } from 'drizzle-orm';
 import type { Db } from './db.ts';
 import { recordCorroboratedLedgerBranches } from './repositories/ledgers.ts';
 import { recordAmendmentVoteObservations } from './repositories/amendments.ts';
-import { recordManifestObservations } from './repositories/manifests.ts';
+import { recordManifestFacts } from './repositories/manifests.ts';
 import { recordNodeProbes } from './repositories/node-probes.ts';
 import { recordStreamNetworkMismatchObservations } from './repositories/stream-network-mismatches.ts';
 import { recordCollectorEvents, recordObserverStatusObservations } from './repositories/ops.ts';
@@ -79,7 +79,7 @@ export function createPersistFactBatch(db: Db, opts: PersistFactBatchOptions): P
                     batch.facts.map((f) => f.payload),
                 );
             case FactType.manifest:
-                return recordManifestObservations(
+                return recordManifestFacts(
                     db,
                     batch.facts.map((f) => f.payload),
                 );

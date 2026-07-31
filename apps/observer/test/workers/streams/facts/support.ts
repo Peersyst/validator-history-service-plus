@@ -99,7 +99,7 @@ export const signedManifestFixture = {
 
 export const arrivalTime = new Date('2026-07-01T21:00:00.000Z');
 
-// The reporting connection every conversion runs as. Only the pre-quorum drop diagnostic attributes to it.
+// The reporting connection every conversion runs as. Manifest facts and source-specific diagnostics retain it.
 export const sourceNode = 'N1' as NodePublicKey;
 
 function parsed(json: unknown): XrplStreamMessage {

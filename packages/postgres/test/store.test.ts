@@ -111,9 +111,9 @@ function validationFact(
 }
 
 function manifestFact(
-    payload: FactForType<typeof FactType.manifest>['payload'],
+    manifest: FactForType<typeof FactType.manifest>['payload']['manifest'],
 ): FactForType<typeof FactType.manifest> {
-    return queuedFact.manifest(payload);
+    return queuedFact.manifest({ manifest, reportingNodePublicKey: null });
 }
 
 function manifestSeq(value: number) {

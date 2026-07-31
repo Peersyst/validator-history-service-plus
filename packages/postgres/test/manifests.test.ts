@@ -1,13 +1,15 @@
 import { afterAll, afterEach, beforeAll, expect, it } from '@jest/globals';
+import { parseNodePublicKey, Result } from '@vhs-plus/domain';
 import { sql } from 'drizzle-orm';
 import type { Db } from '../src/db.ts';
 import * as manifests from '../src/repositories/manifests.ts';
 import * as validators from '../src/repositories/validators.ts';
-import { collectorEvent, manifest, validator } from '../src/schema/index.ts';
+import { collectorEvent, manifest, manifestFirstRelay, node, validator } from '../src/schema/index.ts';
 import { activeManifestSeq, revocationManifestSeq, signingKey, validatorKey } from './support/repository-fixtures.ts';
 import {
     deferred,
     describeDb,
+    expectRejectsWithCode,
     firstRow,
     startTestDb,
     truncateAll,
@@ -20,6 +22,19 @@ import {
 async function manifestRowVersion(db: Db): Promise<string> {
     const result = await db.execute(sql`select xmin::text as xmin from manifest limit 1`);
     return (result.rows[0] as { xmin: string }).xmin;
+}
+
+async function manifestFirstRelayRowVersion(db: Db, seq: number): Promise<string> {
+    const result = await db.execute(
+        sql`select xmin::text as xmin from manifest_first_relay where seq = ${seq} limit 1`,
+    );
+    return (result.rows[0] as { xmin: string }).xmin;
+}
+
+function nodeKey(value: string) {
+    const result = parseNodePublicKey(value);
+    if (Result.isError(result)) throw result.error;
+    return result.value;
 }
 
 describeDb('manifests', () => {
@@ -896,6 +911,112 @@ describeDb('manifests', () => {
         expect(firstRow(rows).signingKey).toBe('n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc');
         expect(firstRow(rows).domain).toBe('example.com');
         expect(firstRow(rows).revoked).toBe(false);
+        expect(await h.db.select().from(manifestFirstRelay)).toHaveLength(0);
+    });
+
+    it('recordManifestFacts keeps the earliest relay by event time and input order for ties', async () => {
+        const nodeA = nodeKey('n9KhZeFGmuMKLUJNnqu9RWfL3B9jU5zLD9tgEUucPszHabhipWRm');
+        const nodeB = nodeKey('n9KnrJwfYAF7ozjUiMgnvc6HzwTsKpe68LJ6iVf7MDntMTdzXhkK');
+        const earlierAt = new Date('2026-05-01T00:00:01.000Z');
+        const laterAt = new Date('2026-05-01T00:00:02.000Z');
+        const manifestAt = (observedAt: Date, seq = 4) => ({
+            evidence: 'claim' as const,
+            masterKey,
+            seq: activeManifestSeq(seq),
+            observedAt,
+            signingKey: signingKeyValue,
+            domain: 'example.com',
+            revoked: false as const,
+        });
+
+        // Reverse input order proves the in-batch fold chooses event time rather than array position.
+        await manifests.recordManifestFacts(h.db, [
+            { manifest: manifestAt(laterAt), reportingNodePublicKey: nodeB },
+            { manifest: manifestAt(earlierAt), reportingNodePublicKey: nodeA },
+        ]);
+
+        expect(await h.db.select().from(node)).toHaveLength(2);
+        expect(await h.db.select().from(manifestFirstRelay)).toEqual([
+            expect.objectContaining({
+                masterKey,
+                seq: 4,
+                reportingNodePublicKey: nodeA,
+                firstObservedAt: earlierAt,
+            }),
+        ]);
+
+        const beforeLaterObservation = await manifestFirstRelayRowVersion(h.db, 4);
+        await manifests.recordManifestFacts(h.db, [
+            {
+                manifest: manifestAt(new Date('2026-05-01T00:00:03.000Z')),
+                reportingNodePublicKey: nodeB,
+            },
+        ]);
+        expect(await manifestFirstRelayRowVersion(h.db, 4)).toBe(beforeLaterObservation);
+
+        const earliestAt = new Date('2026-05-01T00:00:00.000Z');
+        await manifests.recordManifestFacts(h.db, [
+            { manifest: manifestAt(earliestAt), reportingNodePublicKey: nodeB },
+        ]);
+        expect(await h.db.select().from(manifestFirstRelay)).toEqual([
+            expect.objectContaining({
+                reportingNodePublicKey: nodeB,
+                firstObservedAt: earliestAt,
+            }),
+        ]);
+
+        // Millisecond ties preserve callback order: the first fact in the batch wins, and a later
+        // batch at the same timestamp cannot rewrite that observer-visible first relay.
+        await manifests.recordManifestFacts(h.db, [
+            { manifest: manifestAt(earliestAt, 5), reportingNodePublicKey: nodeB },
+            { manifest: manifestAt(earliestAt, 5), reportingNodePublicKey: nodeA },
+        ]);
+        expect(await h.db.select().from(manifestFirstRelay)).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({ seq: 5, reportingNodePublicKey: nodeB, firstObservedAt: earliestAt }),
+            ]),
+        );
+        const beforeEqualTimeObservation = await manifestFirstRelayRowVersion(h.db, 5);
+        await manifests.recordManifestFacts(h.db, [
+            { manifest: manifestAt(earliestAt, 5), reportingNodePublicKey: nodeA },
+        ]);
+        expect(await manifestFirstRelayRowVersion(h.db, 5)).toBe(beforeEqualTimeObservation);
+    });
+
+    it('manifest first-relay rows require both manifest and reporting-node anchors', async () => {
+        const reportingNodePublicKey = nodeKey('n9KhZeFGmuMKLUJNnqu9RWfL3B9jU5zLD9tgEUucPszHabhipWRm');
+        const observedAt = new Date('2026-05-01T00:00:01.000Z');
+        await h.db.insert(node).values({ publicKey: reportingNodePublicKey, firstSeen: observedAt });
+        await expectRejectsWithCode(
+            h.db.insert(manifestFirstRelay).values({
+                masterKey,
+                seq: 4,
+                reportingNodePublicKey,
+                firstObservedAt: observedAt,
+            }),
+            '23503',
+        );
+
+        await manifests.recordManifestObservations(h.db, [
+            {
+                evidence: 'claim',
+                masterKey,
+                seq: activeManifestSeq(4),
+                observedAt,
+                signingKey: signingKeyValue,
+                domain: null,
+                revoked: false,
+            },
+        ]);
+        await expectRejectsWithCode(
+            h.db.insert(manifestFirstRelay).values({
+                masterKey,
+                seq: 4,
+                reportingNodePublicKey: nodeKey('n9KnrJwfYAF7ozjUiMgnvc6HzwTsKpe68LJ6iVf7MDntMTdzXhkK'),
+                firstObservedAt: observedAt,
+            }),
+            '23503',
+        );
     });
 
     it('recordManifestObservations stores a revocation with a null signing key', async () => {

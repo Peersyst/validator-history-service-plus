@@ -658,7 +658,7 @@ describe('message dispatch', () => {
             signingKeys,
             onAcceptedFact: (fact) => {
                 if (fact.factType === 'manifest') {
-                    acceptedManifestPayload = fact.payload;
+                    acceptedManifestPayload = fact.payload.manifest;
                 }
             },
         });
@@ -764,7 +764,7 @@ describe('message dispatch', () => {
             signingKeys,
             onAcceptedFact: (fact) => {
                 if (fact.factType === 'manifest') {
-                    acceptedManifestPayload = fact.payload;
+                    acceptedManifestPayload = fact.payload.manifest;
                 }
             },
         });
@@ -807,7 +807,10 @@ describe('message dispatch', () => {
             (fact): fact is Extract<Fact, { readonly factType: 'manifest' }> => fact.factType === 'manifest',
         );
         expect(manifestFacts).toHaveLength(1);
-        expect(manifestFacts[0]?.payload.evidence).toBe('claim');
+        expect(manifestFacts[0]?.payload).toMatchObject({
+            manifest: { evidence: 'claim' },
+            reportingNodePublicKey: 'N1',
+        });
         expect(applied).toEqual([]);
     });
 });

@@ -89,7 +89,15 @@ export function admitValidation(raw: RawValidationMessage, ctx: ValidationFactCo
         const validationManifest = decodeValidationManifest(raw, ctx, cachedMasterKey);
         return {
             kind: 'stop',
-            facts: validationManifest.kind === 'verified' ? [queuedFact.manifest(validationManifest.manifest)] : [],
+            facts:
+                validationManifest.kind === 'verified'
+                    ? [
+                          queuedFact.manifest({
+                              manifest: validationManifest.manifest,
+                              reportingNodePublicKey: ctx.node,
+                          }),
+                      ]
+                    : [],
         };
     }
 

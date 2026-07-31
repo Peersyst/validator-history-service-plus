@@ -314,7 +314,11 @@ export class ManifestBackfillQueue implements Component {
             // The shared accept-then-warm helper enqueues before the cache mutation: a
             // WriterQueueFullError skips applyManifest, so the cache never attributes validations to a
             // mapping the writer never accepted.
-            enqueueFactThenWarmCache(this.opts.writer, this.opts.cache, queuedFact.manifest(manifest));
+            enqueueFactThenWarmCache(
+                this.opts.writer,
+                this.opts.cache,
+                queuedFact.manifest({ manifest, reportingNodePublicKey: null }),
+            );
             this.recordSuccess(key);
         } catch (error: unknown) {
             if (signal.aborted) {
