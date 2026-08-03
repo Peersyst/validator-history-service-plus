@@ -1,0 +1,1 @@
+CREATE INDEX "manifest_observed_brin" ON "manifest" USING brin ("observed_at");

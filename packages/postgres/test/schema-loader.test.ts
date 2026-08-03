@@ -94,12 +94,19 @@ describe('Drizzle schema loader', () => {
     const baseline = readFileSync(join(migrationsDirectory, '0000_init.sql'), 'utf8');
     const journal = readJsonFile(join(migrationsDirectory, 'meta/_journal.json'));
     const baselineSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0000_snapshot.json'));
-    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0005_snapshot.json'));
+    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0006_snapshot.json'));
     const snapshotTables = (baselineSnapshot as { tables: Record<string, { columns: Record<string, unknown> }> })
         .tables;
     const latestSnapshotTables = (
         latestSnapshot as {
-            tables: Record<string, { columns: Record<string, unknown>; checkConstraints: Record<string, unknown> }>;
+            tables: Record<
+                string,
+                {
+                    columns: Record<string, unknown>;
+                    indexes: Record<string, unknown>;
+                    checkConstraints: Record<string, unknown>;
+                }
+            >;
         }
     ).tables;
     const boundedCompactionMigration = readFileSync(
@@ -116,6 +123,10 @@ describe('Drizzle schema loader', () => {
         join(migrationsDirectory, '0005_manifest_first_relay.sql'),
         'utf8',
     );
+    const manifestObservedBrinMigration = readFileSync(
+        join(migrationsDirectory, '0006_manifest_observed_brin.sql'),
+        'utf8',
+    );
 
     it('keeps the frozen baseline and ordered forward-migration layout', () => {
         expect(
@@ -129,6 +140,7 @@ describe('Drizzle schema loader', () => {
             '0003_current_state_views.sql',
             '0004_stream_network_mismatch.sql',
             '0005_manifest_first_relay.sql',
+            '0006_manifest_observed_brin.sql',
         ]);
         expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual([
             '0000_snapshot.json',
@@ -137,6 +149,7 @@ describe('Drizzle schema loader', () => {
             '0003_snapshot.json',
             '0004_snapshot.json',
             '0005_snapshot.json',
+            '0006_snapshot.json',
             '_journal.json',
         ]);
 
@@ -303,6 +316,13 @@ describe('Drizzle schema loader', () => {
         expect(manifestFirstRelayMigration).not.toContain('ALTER TABLE "manifest" ADD COLUMN');
     });
 
+    it('adds the manifest observation-time BRIN without changing table shape', () => {
+        expect(manifestObservedBrinMigration).toBe(
+            'CREATE INDEX "manifest_observed_brin" ON "manifest" USING brin ("observed_at");',
+        );
+        expect(manifestObservedBrinMigration).not.toContain('ALTER TABLE');
+    });
+
     it('keeps general catalog backstops and close-reason vocabulary', () => {
         // Preserved catalog backstops from earlier packets.
         expect(baseline).toContain('CREATE TABLE "validation_retention_state"');
@@ -339,6 +359,7 @@ describe('Drizzle schema loader', () => {
                 { idx: 3, version: '7', tag: '0003_current_state_views', breakpoints: true },
                 { idx: 4, version: '7', tag: '0004_stream_network_mismatch', breakpoints: true },
                 { idx: 5, version: '7', tag: '0005_manifest_first_relay', breakpoints: true },
+                { idx: 6, version: '7', tag: '0006_manifest_observed_brin', breakpoints: true },
             ],
         });
         expect(baselineSnapshot).toMatchObject({
@@ -418,6 +439,11 @@ describe('Drizzle schema loader', () => {
             }),
         });
         expect(Object.keys(latestSnapshotTables)).toHaveLength(expectedTables.length + 4);
+        expect(latestSnapshotTables['public.manifest']).toMatchObject({
+            indexes: expect.objectContaining({
+                manifest_observed_brin: expect.objectContaining({ method: 'brin' }),
+            }),
+        });
         expect(latestSnapshotTables['public.manifest_first_relay']).toMatchObject({
             columns: expect.objectContaining({
                 master_key: expect.objectContaining({ notNull: true }),
@@ -532,6 +558,7 @@ describe('Drizzle schema loader', () => {
             expect(migrationSql).toContain('CREATE TABLE "node_prune_event"');
             expect(migrationSql).toContain('CREATE TABLE "node_endpoint_change"');
             expect(migrationSql).toContain('CREATE TABLE "stream_network_mismatch"');
+            expect(migrationSql).toContain('CREATE INDEX "manifest_observed_brin"');
             expect(migrationSql).toContain('CREATE VIEW "public"."stream_network_mismatch_status"');
             expect(migrationSql).toContain('"peer_port" integer NOT NULL');
             expect(migrationSql).toContain('node_endpoint_peer_port_range');

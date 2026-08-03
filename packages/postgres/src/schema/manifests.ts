@@ -34,6 +34,7 @@ export const manifest = pgTable(
     },
     (t) => [
         primaryKey({ columns: [t.masterKey, t.seq] }),
+        index('manifest_observed_brin').using('brin', t.observedAt),
         index('manifest_signing_key_idx').on(t.signingKey).where(isNotNull(t.signingKey)),
         check(
             'manifest_sequence_shape',

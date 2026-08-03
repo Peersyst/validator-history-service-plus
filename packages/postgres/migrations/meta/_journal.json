@@ -43,6 +43,13 @@
             "when": 1785493557747,
             "tag": "0005_manifest_first_relay",
             "breakpoints": true
+        },
+        {
+            "idx": 6,
+            "version": "7",
+            "when": 1785512170269,
+            "tag": "0006_manifest_observed_brin",
+            "breakpoints": true
         }
     ]
 }
