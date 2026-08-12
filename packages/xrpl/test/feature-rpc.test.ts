@@ -8,7 +8,7 @@ import { jsonHttpResponse as responseFor, requesterRouting } from './support/htt
 import { asRecord } from '../src/value-parsers.ts';
 
 // Fixture provenance: feature.json was captured 2026-07-07 with curl against
-// https://s1.ripple.com:51234, method feature, params [{}]. It contains 104 amendments, each with
+// https://s1.ripple.com:51234, method feature, params [{ ledger_index: 'current' }]. It contains 104 amendments, each with
 // a name, enabled boolean, server-local supported boolean, plus a top-level warnings array from Clio.
 // feature-majority.json is an identity- and endpoint-redacted Mainnet response captured 2026-07-22
 // from rippled 3.2.0. Its non-null majority is a JSON integer in whole XRPL NetClock seconds; entries
@@ -184,7 +184,7 @@ describe('fetchFeatureRpc', () => {
 
         expect(routed.calls).toHaveLength(1);
         expect(routed.calls[0]?.url).toBe('http://rpc.test');
-        expect(routed.calls[0]?.body).toEqual({ method: 'feature', params: [{}] });
+        expect(routed.calls[0]?.body).toEqual({ method: 'feature', params: [{ ledger_index: 'current' }] });
     });
 
     it('treats an RPC result.error object as failed', async () => {

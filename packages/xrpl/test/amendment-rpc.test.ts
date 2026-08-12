@@ -137,7 +137,7 @@ describe('fetchAmendmentRpc', () => {
             });
         }
         expect(calls.map((call) => call.body)).toEqual([
-            { method: 'feature', params: [{}] },
+            { method: 'feature', params: [{ ledger_index: 'current' }] },
             {
                 method: 'ledger_entry',
                 params: [{ index: AMENDMENTS_KEYLET_INDEX, ledger_index: 'validated' }],

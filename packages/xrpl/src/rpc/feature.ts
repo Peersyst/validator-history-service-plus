@@ -32,7 +32,10 @@ export async function fetchFeatureRpc(
 }
 
 function featureRequestBody(): JsonRpcRequestBody {
-    return { method: 'feature', params: [{}] };
+    // Public Ripple endpoints can answer through Clio. Ask for the current ledger so Clio forwards
+    // this server-local catalog request to rippled instead of answering from its linked libxrpl,
+    // which can lag the rippled release and omit newly supported amendments.
+    return { method: 'feature', params: [{ ledger_index: 'current' }] };
 }
 
 function parseFeatureResult(
