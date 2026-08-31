@@ -1,5 +1,6 @@
 import { Result, parseAmendmentId, type AmendmentFeatureObservation } from '@vhs-plus/domain';
 import { XrplReasonError } from '../reason-error.ts';
+import { toNetClockDateOrNull } from '../time.ts';
 import { asRecord, toNonEmptyStringOrNull } from '../value-parsers.ts';
 import {
     mapRpcTransportError,
@@ -15,7 +16,10 @@ export type FeatureRpcReason = 'feature_rpc_failed' | 'feature_rpc_invalid';
 
 export class FeatureRpcError extends XrplReasonError<FeatureRpcReason> {}
 
-/** Fetch public amendment feature status from one answering XRPL server. */
+/**
+ * Fetch server-local amendment catalog metadata. Consumers that need authoritative enabled and
+ * majority state must use fetchAmendmentRpc, which reconciles this response with ledger_entry.
+ */
 export async function fetchFeatureRpc(
     args: JsonRpcPostArgs,
     requester?: HttpRequester,
@@ -28,7 +32,10 @@ export async function fetchFeatureRpc(
 }
 
 function featureRequestBody(): JsonRpcRequestBody {
-    return { method: 'feature', params: [{}] };
+    // Public Ripple endpoints can answer through Clio. Ask for the current ledger so Clio forwards
+    // this server-local catalog request to rippled instead of answering from its linked libxrpl,
+    // which can lag the rippled release and omit newly supported amendments.
+    return { method: 'feature', params: [{ ledger_index: 'current' }] };
 }
 
 function parseFeatureResult(
@@ -66,14 +73,31 @@ function parseFeatureResult(
             return invalid('feature entry must include a boolean enabled flag');
         }
 
+        const majorityAt = parseMajorityAt(feature);
+        if (Result.isError(majorityAt)) {
+            return Result.err(majorityAt.error);
+        }
+
         amendments.push({
             amendmentId: amendmentId.value,
             name: toNonEmptyStringOrNull(feature.name),
             enabled: feature.enabled,
+            majorityAt: majorityAt.value,
         });
     }
 
     return Result.ok(amendments);
+}
+
+function parseMajorityAt(feature: Record<string, unknown>): Result<Date | null, FeatureRpcError> {
+    if (!Object.hasOwn(feature, 'majority')) {
+        return Result.ok(null);
+    }
+    const majorityAt = toNetClockDateOrNull(feature.majority);
+    if (majorityAt === null) {
+        return invalid('feature majority must be whole XRPL epoch seconds');
+    }
+    return Result.ok(majorityAt);
 }
 
 function mapFeatureTransportError(error: JsonRpcRootError): FeatureRpcError {

@@ -8,10 +8,17 @@ import { jsonHttpResponse as responseFor, requesterRouting } from './support/htt
 import { asRecord } from '../src/value-parsers.ts';
 
 // Fixture provenance: feature.json was captured 2026-07-07 with curl against
-// https://s1.ripple.com:51234, method feature, params [{}]. It contains 104 amendments, each with
+// https://s1.ripple.com:51234, method feature, params [{ ledger_index: 'current' }]. It contains 104 amendments, each with
 // a name, enabled boolean, server-local supported boolean, plus a top-level warnings array from Clio.
+// feature-majority.json is an identity- and endpoint-redacted Mainnet response captured 2026-07-22
+// from rippled 3.2.0. Its non-null majority is a JSON integer in whole XRPL NetClock seconds; entries
+// without majority omit the field, and the response contains no explicit null majority.
 const here = dirname(fileURLToPath(import.meta.url));
 const featureFixture = JSON.parse(readFileSync(join(here, 'fixtures/feature.json'), 'utf8')) as Record<string, unknown>;
+const majorityFixture = JSON.parse(readFileSync(join(here, 'fixtures/feature-majority.json'), 'utf8')) as Record<
+    string,
+    unknown
+>;
 
 function cloneJson<T>(value: T): T {
     return JSON.parse(JSON.stringify(value)) as T;
@@ -85,6 +92,7 @@ describe('fetchFeatureRpc', () => {
                 amendmentId: first?.amendmentId,
                 name: 'RequireFullyCanonicalSig',
                 enabled: true,
+                majorityAt: null,
             });
 
             const missingNameKey = Object.keys(featuresRecord(body))[1];
@@ -93,6 +101,46 @@ describe('fetchFeatureRpc', () => {
             }
             const missingName = result.value.find((entry) => amendmentIdToString(entry.amendmentId) === missingNameKey);
             expect(missingName?.name).toBeNull();
+        }
+    });
+
+    it('maps the fixture-proven Mainnet majority from XRPL epoch seconds to its exact UTC instant', async () => {
+        const result = await fetchWithBody(cloneJson(majorityFixture));
+
+        expect(Result.isError(result)).toBe(false);
+        if (!Result.isError(result)) {
+            const majority = result.value.find(
+                (entry) =>
+                    amendmentIdToString(entry.amendmentId) ===
+                    '21B8D2F76F68E11E9C077A43BBBC394136E9987E99DDB73966DD68419467E431',
+            );
+            expect(majority).toMatchObject({
+                name: 'fixCleanup3_2_0',
+                enabled: false,
+                majorityAt: new Date('2026-07-15T09:57:00.000Z'),
+            });
+            expect(result.value.filter((entry) => entry.majorityAt !== null)).toHaveLength(1);
+        }
+    });
+
+    it.each([
+        ['explicit null', null],
+        ['numeric string', '837424620'],
+        ['fractional seconds', 837424620.5],
+        ['negative seconds', -1],
+        ['out-of-range NetClock seconds', 0x1_0000_0000],
+        ['millisecond units', 837424620000],
+        ['ISO date string', '2026-07-15T09:57:00.000Z'],
+    ])('rejects a present majority encoded as %s', async (_name, majority) => {
+        const result = await fetchWithBody(
+            featureBody((draft) => {
+                featureEntry(draft, firstFeatureKey(draft)).majority = majority;
+            }),
+        );
+
+        expect(Result.isError(result)).toBe(true);
+        if (Result.isError(result)) {
+            expect(result.error.reason).toBe('feature_rpc_invalid');
         }
     });
 
@@ -136,7 +184,7 @@ describe('fetchFeatureRpc', () => {
 
         expect(routed.calls).toHaveLength(1);
         expect(routed.calls[0]?.url).toBe('http://rpc.test');
-        expect(routed.calls[0]?.body).toEqual({ method: 'feature', params: [{}] });
+        expect(routed.calls[0]?.body).toEqual({ method: 'feature', params: [{ ledger_index: 'current' }] });
     });
 
     it('treats an RPC result.error object as failed', async () => {

@@ -8,6 +8,7 @@ module "rds" {
   environment      = var.environment
   eks_cluster_name = var.eks_cluster_name
 
-  db_name  = "vhs_plus"
-  username = "vhs"
+  db_name           = "vhs_plus"
+  username          = "vhs"
+  instance_class    = "db.t4g.medium"
 }

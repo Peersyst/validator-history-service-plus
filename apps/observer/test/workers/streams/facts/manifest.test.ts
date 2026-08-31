@@ -10,11 +10,12 @@ import {
     identityRejectionPayload,
     signedManifestFixture,
     signedManifestRevocation,
+    sourceNode,
     tamperManifestSignature,
 } from './support.ts';
 
 describe('stream manifest fact conversion', () => {
-    it('converts a verified signed manifest blob into a changelog fact and leaves attribution to the supervisor', () => {
+    it('converts a verified signed manifest blob with its reporting connection without warming the cache', () => {
         const applied: unknown[] = [];
         const signingKeys: SigningKeyResolver & ManifestCacheSink = {
             resolve: () => null,
@@ -37,13 +38,16 @@ describe('stream manifest fact conversion', () => {
         expect(facts[0]).toMatchObject({
             factType: 'manifest',
             payload: {
-                masterKey: signedManifestFixture.masterKey,
-                seq: 1,
-                observedAt: arrivalTime,
-                signingKey: signedManifestFixture.signingKey,
-                domain: 'xrp.vet',
-                revoked: false,
-                manifestHex: expect.any(String),
+                manifest: {
+                    masterKey: signedManifestFixture.masterKey,
+                    seq: 1,
+                    observedAt: arrivalTime,
+                    signingKey: signedManifestFixture.signingKey,
+                    domain: 'xrp.vet',
+                    revoked: false,
+                    manifestHex: expect.any(String),
+                },
+                reportingNodePublicKey: sourceNode,
             },
         });
         // Post-enqueue application is the supervisor's job. The converter only marks verified
@@ -60,13 +64,16 @@ describe('stream manifest fact conversion', () => {
         expect(facts).toEqual([
             expect.objectContaining({
                 factType: 'manifest',
-                payload: expect.objectContaining({
-                    evidence: 'verified',
-                    seq: 0xffffffff,
-                    signingKey: null,
-                    revoked: true,
-                    manifestHex: expect.any(String),
-                }),
+                payload: {
+                    manifest: expect.objectContaining({
+                        evidence: 'verified',
+                        seq: 0xffffffff,
+                        signingKey: null,
+                        revoked: true,
+                        manifestHex: expect.any(String),
+                    }),
+                    reportingNodePublicKey: sourceNode,
+                },
             }),
         ]);
     });
@@ -80,12 +87,15 @@ describe('stream manifest fact conversion', () => {
         expect(facts).toEqual([
             expect.objectContaining({
                 factType: 'manifest',
-                payload: expect.objectContaining({
-                    evidence: 'verified',
-                    masterKey: signedManifestFixture.masterKey,
-                    seq: 1,
-                    signingKey: signedManifestFixture.signingKey,
-                }),
+                payload: {
+                    manifest: expect.objectContaining({
+                        evidence: 'verified',
+                        masterKey: signedManifestFixture.masterKey,
+                        seq: 1,
+                        signingKey: signedManifestFixture.signingKey,
+                    }),
+                    reportingNodePublicKey: sourceNode,
+                },
             }),
         ]);
     });
@@ -104,30 +114,14 @@ describe('stream manifest fact conversion', () => {
         expect(facts).toEqual([
             expect.objectContaining({
                 factType: 'manifest',
-                payload: expect.objectContaining({
-                    evidence: 'verified',
-                    masterKey: signedManifestFixture.masterKey,
-                    seq: 1,
-                }),
-            }),
-        ]);
-    });
-
-    it('rejects a verified manifest from another configured network', () => {
-        const { facts } = convert(
-            { type: 'manifestReceived', manifest: signedManifestFixture.manifest, network_id: 1 },
-            createValidationDeduper(),
-            { expectedNetworkId: 0 },
-        );
-
-        expect(facts).toEqual([
-            expect.objectContaining({
-                factType: 'collector_event',
-                payload: expect.objectContaining({
-                    kind: 'stream_message_rejected',
-                    subject: 'manifestReceived',
-                    reason: 'network_id_mismatch',
-                }),
+                payload: {
+                    manifest: expect.objectContaining({
+                        evidence: 'verified',
+                        masterKey: signedManifestFixture.masterKey,
+                        seq: 1,
+                    }),
+                    reportingNodePublicKey: sourceNode,
+                },
             }),
         ]);
     });
@@ -210,7 +204,13 @@ describe('stream manifest fact conversion', () => {
         expect(facts.map((f) => f.factType)).toEqual(['manifest', 'collector_event']);
         expect(facts[0]).toMatchObject({
             factType: 'manifest',
-            payload: { masterKey: signedManifestFixture.masterKey, signingKey: signedManifestFixture.signingKey },
+            payload: {
+                manifest: {
+                    masterKey: signedManifestFixture.masterKey,
+                    signingKey: signedManifestFixture.signingKey,
+                },
+                reportingNodePublicKey: sourceNode,
+            },
         });
         expect(facts[1]).toMatchObject({
             factType: 'collector_event',
@@ -239,12 +239,15 @@ describe('stream manifest fact conversion', () => {
         expect(facts[0]).toMatchObject({
             factType: 'manifest',
             payload: {
-                masterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
-                seq: 2,
-                observedAt: arrivalTime,
-                signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
-                domain: 'example.com',
-                revoked: false,
+                manifest: {
+                    masterKey: 'nHUZefPLZQ7aAhDJqyAHVoG98Ss1eobdkFRGX6tUiQyWhEuYh5Sf',
+                    seq: 2,
+                    observedAt: arrivalTime,
+                    signingKey: 'n9JqfkBDaNkid4t6uiKnJ7bLcTsQNgx5UyYkFeGpFQk6p8zCyJEc',
+                    domain: 'example.com',
+                    revoked: false,
+                },
+                reportingNodePublicKey: sourceNode,
             },
         });
         expect(applied).toHaveLength(0);
@@ -261,7 +264,10 @@ describe('stream manifest fact conversion', () => {
 
         expect(facts[0]).toMatchObject({
             factType: 'manifest',
-            payload: { seq: 4294967295, signingKey: null, revoked: true },
+            payload: {
+                manifest: { seq: 4294967295, signingKey: null, revoked: true },
+                reportingNodePublicKey: sourceNode,
+            },
         });
     });
 
@@ -272,7 +278,10 @@ describe('stream manifest fact conversion', () => {
 
         expect(facts[0]).toMatchObject({
             factType: 'manifest',
-            payload: { evidence: 'claim', seq: 3, signingKey: null, revoked: false },
+            payload: {
+                manifest: { evidence: 'claim', seq: 3, signingKey: null, revoked: false },
+                reportingNodePublicKey: sourceNode,
+            },
         });
         expect(warns).toHaveLength(0);
     });

@@ -7,6 +7,7 @@ import {
     parseValidatorMasterPublicKey,
     Result,
 } from '@vhs-plus/domain';
+import { makeUnlProbeResultEvent, UnlProbeOutcome } from '@vhs-plus/facts';
 import type { Fact, FactBatch, FactForType, PersistFactBatch } from '@vhs-plus/facts';
 import type { ErrorLogFields, LogFields, Logger } from '../../src/runtime/logger.ts';
 import { Writer, WriterDrainError, WriterNotAcceptingError, WriterQueueFullError } from '../../src/writer/writer.ts';
@@ -71,6 +72,9 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
         case 'collector_event':
             calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
+        case 'unl_probe_result':
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
+            break;
         case 'manifest':
             calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
@@ -84,6 +88,9 @@ function recordBatch(calls: RecordedCall[], batch: FactBatch): void {
             calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         case 'observer_status':
+            calls.push({ factType: batch.factType, facts: [...batch.facts] });
+            break;
+        case 'stream_network_mismatch':
             calls.push({ factType: batch.factType, facts: [...batch.facts] });
             break;
         default: {
@@ -158,17 +165,27 @@ const validationFact = (id: number): FactForType<'validation'> => ({
     },
 });
 
+const unlProbeResultFact = (): FactForType<'unl_probe_result'> =>
+    makeUnlProbeResultEvent({
+        observedAt,
+        subject: 'https://publisher.example/',
+        outcome: UnlProbeOutcome.timeout,
+    });
+
 // Manifest is a changelog table in shapeByFactType, so these facts exercise the never-drop path.
 const manifestFact = (seq: number): FactForType<'manifest'> => ({
     factType: 'manifest',
     payload: {
-        evidence: 'claim',
-        masterKey: validatorMasterKey,
-        seq: manifestSeq(seq),
-        observedAt,
-        signingKey: null,
-        domain: null,
-        revoked: false,
+        manifest: {
+            evidence: 'claim',
+            masterKey: validatorMasterKey,
+            seq: manifestSeq(seq),
+            observedAt,
+            signingKey: null,
+            domain: null,
+            revoked: false,
+        },
+        reportingNodePublicKey: null,
     },
 });
 
@@ -277,6 +294,26 @@ describe('writer', () => {
         expect(findCall(calls, 'ledger_branch')?.facts.map((f) => f.payload.ledgerIndex)).toEqual([2]);
     });
 
+    it('never evicts a UNL result and lets it evict the oldest sample under pressure', async () => {
+        const { persistFactBatch, calls } = recordingPersistFactBatch();
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger,
+            maxBufferedFacts: 2,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+            now: fixedClock(),
+        });
+
+        writer.enqueue(validationFact(1));
+        writer.enqueue(unlProbeResultFact());
+        writer.enqueue(validationFact(2));
+        await writer.flush();
+
+        expect(findCall(calls, 'validation')?.facts.map((fact) => fact.payload.ledgerIndex)).toEqual([2]);
+        expect(findCall(calls, 'unl_probe_result')?.facts).toEqual([unlProbeResultFact()]);
+    });
+
     it('records dropped sample facts as a collector_event', async () => {
         const { persistFactBatch, calls } = recordingPersistFactBatch();
         const writer = new Writer({
@@ -346,10 +383,28 @@ describe('writer', () => {
         expect(() => writer.enqueue(manifestFact(3))).toThrow(WriterQueueFullError);
         await writer.flush();
 
-        const manifests = findCall(calls, 'manifest')?.facts.map((f) => f.payload.seq);
+        const manifests = findCall(calls, 'manifest')?.facts.map((f) => f.payload.manifest.seq);
         expect(manifests).toEqual([1, 2]);
         expect(errorCount()).toBe(1);
         expect(calls.some((c) => c.factType === 'collector_event')).toBe(false);
+    });
+
+    it('fails loudly when a UNL result reaches changelog-only saturation', async () => {
+        const { persistFactBatch, calls } = recordingPersistFactBatch();
+        const writer = new Writer({
+            persistFactBatch,
+            logger: silentLogger,
+            maxBufferedFacts: 2,
+            batchSize: 100,
+            flushIntervalMs: 1000,
+        });
+
+        writer.enqueue(manifestFact(1));
+        writer.enqueue(manifestFact(2));
+        expect(() => writer.enqueue(unlProbeResultFact())).toThrow(WriterQueueFullError);
+        await writer.flush();
+
+        expect(findCall(calls, 'unl_probe_result')).toBeUndefined();
     });
 
     it('drains remaining facts on stop', async () => {
@@ -982,7 +1037,7 @@ describe('writer', () => {
 
         const persistedManifests = calls
             .filter((c): c is RecordedCallFor<'manifest'> => c.factType === 'manifest')
-            .flatMap((c) => c.facts.map((f) => f.payload.seq));
+            .flatMap((c) => c.facts.map((f) => f.payload.manifest.seq));
         // Every changelog fact is preserved through compaction.
         expect(persistedManifests).toEqual([1, 2, 3, 4, 5]);
     });

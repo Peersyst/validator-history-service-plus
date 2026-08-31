@@ -20,6 +20,7 @@ import {
     describeDb,
     dropAllValidationPartitions,
     dropAllProbePartitions,
+    ensureValidationPartition,
     firstRow,
     startTestDb,
     truncateAll,
@@ -32,9 +33,11 @@ import {
     ledger,
     ledgerBranch,
     manifest,
+    manifestFirstRelay,
     node,
     nodeProbe,
     observerStatus,
+    streamNetworkMismatch,
     validation,
     validationRetentionState,
     validator,
@@ -45,8 +48,8 @@ const observedAt = new Date('2026-06-26T00:00:00.000Z');
 const canonicalLedgerHash = 'A'.repeat(64);
 
 it('derives the insert ceiling from the widest queued fact schema', () => {
-    // The widest queued schemas have seven columns, so 9,362 rows use 65,534 bind parameters.
-    expect(MAX_FACT_ROWS_PER_INSERT).toBe(9_362);
+    // stream_network_mismatch has eight physical columns including its generated id.
+    expect(MAX_FACT_ROWS_PER_INSERT).toBe(8_191);
 });
 
 function ledgerIndex(value: number) {
@@ -115,13 +118,16 @@ const manifestSeq = (value: number) => {
 
 const manifestFact = () =>
     queuedFact.manifest({
-        evidence: 'claim',
-        masterKey: validatorKey(),
-        seq: manifestSeq(4),
-        observedAt,
-        signingKey: signingKey(),
-        domain: null,
-        revoked: false,
+        manifest: {
+            evidence: 'claim',
+            masterKey: validatorKey(),
+            seq: manifestSeq(4),
+            observedAt,
+            signingKey: signingKey(),
+            domain: null,
+            revoked: false,
+        },
+        reportingNodePublicKey: probeKey(),
     });
 
 const observerStatusFact = () =>
@@ -166,6 +172,16 @@ const amendmentVoteFact = () =>
         amendmentIds: [amendmentId('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')],
     });
 
+const unlProbeResultFact = () =>
+    queuedFact.unlProbeResult({
+        observedAt,
+        kind: 'unl_probe_result',
+        subject: 'https://publisher.example/',
+        ledgerIndex: null,
+        reason: 'tls',
+        count: null,
+    });
+
 const collectorEventFact = () =>
     queuedFact.collectorEvent({
         observedAt,
@@ -195,6 +211,16 @@ const probeFact = () =>
         result: 'success',
     });
 
+const networkMismatchFact = () =>
+    queuedFact.streamNetworkMismatch({
+        nodePublicKey: probeKey(),
+        endpointUrl: 'ws://203.0.113.7:6006',
+        expectedNetworkId: 0,
+        actualNetworkId: 1,
+        observedAt,
+        recentUntil: new Date(observedAt.getTime() + 3_660_000),
+    });
+
 describeDb('persist fact batch', () => {
     let h: TestDb;
     let store: ObserverStore;
@@ -220,6 +246,16 @@ describeDb('persist fact batch', () => {
         }
     });
 
+    it('routes stream network mismatches to the bounded episode workflow', async () => {
+        await h.db.insert(node).values({ publicKey: probeKey(), firstSeen: observedAt });
+        await persistFactBatch({
+            factType: FactType.streamNetworkMismatch,
+            facts: [networkMismatchFact(), networkMismatchFact()],
+        });
+
+        expect(await h.db.select().from(streamNetworkMismatch)).toHaveLength(1);
+    });
+
     it('routes corroborated ledger branch facts to the branch write path', async () => {
         await persistFactBatch({ factType: FactType.ledgerBranch, facts: [ledgerFact()] });
 
@@ -235,28 +271,43 @@ describeDb('persist fact batch', () => {
         expect(await h.db.select().from(validation)).toHaveLength(1);
     });
 
-    it('rejects one stale validation batch atomically without recreating a partition below the raw floor', async () => {
+    it('rejects below the classified floor without writing anchors or an attached raw partition', async () => {
         const admissionTime = new Date('2026-06-27T00:00:00.000Z');
-        await h.db.insert(validationRetentionState).values({ rawFloorLedgerIndex: 512 });
+        await ensureValidationPartition(h.db, 10);
+        await h.db.insert(validationRetentionState).values({
+            rawFloorLedgerIndex: 0,
+            classifiedFloorLedgerIndex: 512,
+        });
         const scoped = createPostgresStore(h.connectionString, { now: () => admissionTime });
 
         try {
             await scoped.persistFactBatch({
                 factType: FactType.validation,
-                facts: [validationFact(10), validationFact(11), validationFact(512)],
+                facts: [validationFact(10), validationFact(11)],
+            });
+            expect(await h.db.select().from(validator)).toHaveLength(0);
+            expect(await h.db.select().from(validation)).toHaveLength(0);
+
+            await scoped.persistFactBatch({
+                factType: FactType.validation,
+                facts: [validationFact(512)],
             });
         } finally {
             await scoped.close();
         }
 
+        expect(await h.db.select().from(validator)).toHaveLength(1);
         expect(await h.db.select().from(validation)).toEqual([expect.objectContaining({ ledgerIndex: 512 })]);
         const partitions = await h.db.execute(sql`
             select
-                to_regclass('public.validation_p0') is not null as stale_partition,
-                to_regclass('public.validation_p512') is not null as retained_partition
+                to_regclass('public.validation_p0') is not null as classified_partition,
+                to_regclass('public.validation_p512') is not null as admitted_partition
         `);
         expect(partitions.rows).toEqual([
-            expect.objectContaining({ stale_partition: false, retained_partition: true }),
+            expect.objectContaining({ classified_partition: true, admitted_partition: true }),
+        ]);
+        expect(await h.db.select().from(validationRetentionState)).toEqual([
+            expect.objectContaining({ rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: 512 }),
         ]);
         expect(await h.db.select().from(collectorEvent)).toEqual([
             expect.objectContaining({
@@ -280,13 +331,37 @@ describeDb('persist fact batch', () => {
         expect(firstRow(rows).count).toBe(2);
     });
 
-    it('routes manifest facts to the manifest write path, creating the validator anchor', async () => {
+    it('routes dedicated UNL probe results to the collector event log without changing their payload', async () => {
+        await persistFactBatch({ factType: FactType.unlProbeResult, facts: [unlProbeResultFact()] });
+
+        expect(await h.db.select().from(collectorEvent)).toEqual([
+            expect.objectContaining({
+                observedAt,
+                kind: 'unl_probe_result',
+                subject: 'https://publisher.example/',
+                ledgerIndex: null,
+                reason: 'tls',
+                count: null,
+            }),
+        ]);
+    });
+
+    it('routes manifest facts to canonical history and observer-relative first-relay evidence', async () => {
         await persistFactBatch({ factType: FactType.manifest, facts: [manifestFact()] });
 
         expect(await h.db.select().from(validator)).toHaveLength(1);
+        expect(await h.db.select().from(node)).toHaveLength(1);
         const rows = await h.db.select().from(manifest);
         expect(rows).toHaveLength(1);
         expect(firstRow(rows).seq).toBe(4);
+        expect(await h.db.select().from(manifestFirstRelay)).toEqual([
+            expect.objectContaining({
+                masterKey: validatorKey(),
+                seq: 4,
+                reportingNodePublicKey: probeKey(),
+                firstObservedAt: observedAt,
+            }),
+        ]);
     });
 
     it('routes validator_status facts to the validator status write path', async () => {

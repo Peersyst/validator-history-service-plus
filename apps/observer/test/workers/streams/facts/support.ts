@@ -99,7 +99,7 @@ export const signedManifestFixture = {
 
 export const arrivalTime = new Date('2026-07-01T21:00:00.000Z');
 
-// The reporting connection every conversion runs as. Only the pre-quorum drop diagnostic attributes to it.
+// The reporting connection every conversion runs as. Manifest facts and source-specific diagnostics retain it.
 export const sourceNode = 'N1' as NodePublicKey;
 
 function parsed(json: unknown): XrplStreamMessage {
@@ -165,8 +165,8 @@ export function identityRejectionPayload(args: Parameters<typeof identityIngesti
     });
 }
 
-// The converter requires all five wiring inputs. Production always passes them. Only expectedNetworkId
-// and agreedLedgerIndex are genuinely nullable at runtime (no configured network filter, no quorum yet).
+// The converter requires all wiring inputs. Production always passes them. agreedLedgerIndex is genuinely
+// nullable at runtime before quorum forms.
 export const nullSigningKeys: SigningKeyResolver = { resolve: () => null };
 const capturedSigningKeys = new SigningKeyResolverCache();
 capturedSigningKeys.seed([
@@ -182,7 +182,6 @@ capturedSigningKeys.seed([
 const decliningManifestBackfill: ManifestBackfill = { enqueue: () => false };
 
 export type ConvertOverrides = {
-    readonly expectedNetworkId?: number | null;
     readonly agreedLedgerIndex?: number | null;
     readonly validationMaxLedgerLag?: number;
     readonly signingKeys?: SigningKeyResolver;
@@ -203,7 +202,6 @@ const ADMITTING_MAX_LAG = 105308231;
 function makeConvertContext(overrides: ConvertOverrides = {}) {
     const agreedLedgerIndex = 'agreedLedgerIndex' in overrides ? overrides.agreedLedgerIndex : ADMITTING_AGREED_INDEX;
     return {
-        expectedNetworkId: overrides.expectedNetworkId ?? null,
         agreedLedgerIndex:
             agreedLedgerIndex === null || agreedLedgerIndex === undefined ? null : index(agreedLedgerIndex),
         validationMaxLedgerLag: overrides.validationMaxLedgerLag ?? ADMITTING_MAX_LAG,
@@ -226,19 +224,12 @@ export function convert(json: unknown, deduper = createValidationDeduper(), over
     return { facts, warns: logs.warns, deduper };
 }
 
-export function convertLedger(json: unknown, expectedNetworkId: number | null = null) {
+export function convertLedger(json: unknown) {
     const logs = recordingLogger();
     const result = streamLedgerMessageToClose({
         message: parsedLedgerMessage(json),
         arrivalTime,
-        expectedNetworkId,
         logger: logs.logger,
     });
     return { result, warns: logs.warns };
-}
-
-export function withoutNetworkId<T extends { readonly network_id?: unknown }>(input: T): Omit<T, 'network_id'> {
-    const { network_id: ignoredNetworkId, ...rest } = input;
-    void ignoredNetworkId;
-    return rest;
 }

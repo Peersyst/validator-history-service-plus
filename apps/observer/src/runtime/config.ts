@@ -1,7 +1,7 @@
 import { isIP } from 'node:net';
 import { parsePublisherMasterPublicKey, Result } from '@vhs-plus/domain';
 import { MAX_FACT_ROWS_PER_INSERT, VALIDATION_PARTITION_LEDGERS, type PostgresSslOptions } from '@vhs-plus/postgres';
-import type { CrawlSeed, ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
+import { MAX_XRPL_NETWORK_ID, type CrawlSeed, type ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
 import { PROBE_PING_JITTER_FRACTION } from '../workers/probe/policy.ts';
 import type { LogLevel } from './logger.ts';
 
@@ -51,7 +51,7 @@ export interface Config {
     nodePeerListingRetentionDays: number; // NODE_PEER_LISTING_RETENTION_DAYS (default 1, 0 keeps closed intervals forever)
     retentionIntervalMs: number; // RETENTION_INTERVAL_MS (default 86400000, daily), row-retention worker cadence
     unlPublishers: readonly ValidatorListPublisherConfig[]; // UNL_PUBLISHERS JSON, defaults to mainnet Ripple and XRPLF
-    unlRefreshIntervalMs: number; // UNL_REFRESH_INTERVAL_MS (default 3600000)
+    unlRefreshIntervalMs: number; // UNL_REFRESH_INTERVAL_MS (default 180000)
     unlFetchTimeoutMs: number; // UNL_FETCH_TIMEOUT_MS (default 10000)
     unlFetchConcurrency: number; // UNL_FETCH_CONCURRENCY (default 4)
     manifestRpcUrls: readonly string[]; // MANIFEST_RPC_URLS comma-separated, mandatory
@@ -260,7 +260,7 @@ function parseOptionalNonNegativeInt(name: string, value: string | undefined, fa
     return parseDecimalSafeInteger(
         trimmed,
         0,
-        Number.MAX_SAFE_INTEGER,
+        MAX_XRPL_NETWORK_ID,
         `Invalid ${name} '${value}', expected a non-negative integer`,
     );
 }
@@ -411,6 +411,15 @@ function parseHttpUrl(value: string, errorMessage: string): string {
     }
 }
 
+function parseUnlPublisherUri(value: string): string {
+    const uri = parseHttpUrl(value, 'Invalid UNL_PUBLISHERS entry, uri must be an HTTP or HTTPS URL');
+    const parsed = new URL(uri);
+    if (parsed.username !== '' || parsed.password !== '' || uri.includes('?') || uri.includes('#')) {
+        throw new Error('Invalid UNL_PUBLISHERS entry, uri must not include userinfo, query, or fragment');
+    }
+    return uri;
+}
+
 function parseUnlPublisherConfig(value: unknown): ValidatorListPublisherConfig {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
         throw new Error('Invalid UNL_PUBLISHERS entry, expected an object');
@@ -422,7 +431,7 @@ function parseUnlPublisherConfig(value: unknown): ValidatorListPublisherConfig {
     if (typeof record.uri !== 'string' || record.uri.trim() === '') {
         throw new Error('Invalid UNL_PUBLISHERS entry, uri must be a non-empty string');
     }
-    const uri = parseHttpUrl(record.uri, 'Invalid UNL_PUBLISHERS entry, uri must be an HTTP or HTTPS URL');
+    const uri = parseUnlPublisherUri(record.uri);
     const publisherPublicKey = parsePublisherMasterPublicKey(record.publisherPublicKey);
     if (Result.isError(publisherPublicKey)) {
         throw new Error(`Invalid UNL_PUBLISHERS entry, publisherPublicKey ${publisherPublicKey.error.reason}`);
@@ -809,7 +818,7 @@ function parseLedgerStateConfig(
 ): LedgerStateConfig {
     return {
         unlPublishers,
-        unlRefreshIntervalMs: parseMilliseconds('UNL_REFRESH_INTERVAL_MS', env.UNL_REFRESH_INTERVAL_MS, 3600000),
+        unlRefreshIntervalMs: parseMilliseconds('UNL_REFRESH_INTERVAL_MS', env.UNL_REFRESH_INTERVAL_MS, 180000),
         unlFetchTimeoutMs: parseMilliseconds('UNL_FETCH_TIMEOUT_MS', env.UNL_FETCH_TIMEOUT_MS, 10000),
         unlFetchConcurrency: parsePositiveInt('UNL_FETCH_CONCURRENCY', env.UNL_FETCH_CONCURRENCY, 4),
         manifestRpcUrls: parseManifestRpcUrls(env.MANIFEST_RPC_URLS),

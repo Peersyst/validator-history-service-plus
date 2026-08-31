@@ -66,7 +66,7 @@ export async function appendAmendmentStatus(db: Db, rows: AmendmentStatusInsert[
 
 // Write workflows and state transitions
 //
-/** Record one feature reply in one transaction: intern all amendments, append changed-only status rows. */
+/** Record one merged amendment snapshot: intern metadata and append changed-only on-ledger status rows. */
 export async function recordFeatureSnapshot(db: Db, snapshot: AmendmentFeatureSnapshotObservation): Promise<void> {
     await db.transaction(async (tx) => {
         const amendmentRows = snapshot.amendments.map((entry) => ({
@@ -85,9 +85,9 @@ export async function recordFeatureSnapshot(db: Db, snapshot: AmendmentFeatureSn
 
 /**
  * Apply one batch of observed complete amendment vote sets. The domain decides
- * ({@link decideAmendmentVoteSets}): the first vote set for a validator is stored even when empty, an
- * unchanged later set writes nothing, a changed later set writes one new header plus its yes entries,
- * stale sets are fenced, and same-flag contradictions come back as conflicts. This only executes the
+ * ({@link decideAmendmentVoteSets}): the first vote set for a validator is stored even when empty,
+ * every strictly newer accepted round writes one new header plus its complete yes entries, stale sets
+ * are fenced, and same-flag contradictions come back as conflicts. This only executes the
  * verdict. The header and its entries commit together, so a failed entry chunk rolls the header back.
  * Chunking keeps every insert under the Postgres bind-parameter cap. Conflicting evidence is recorded
  * as a collector event instead of failing the batch: the writer retries a failed group forever, so a
@@ -115,7 +115,7 @@ export async function recordAmendmentVoteObservations(
         const latest = await loadLatestAmendmentVoteSets(tx, observations);
         const decision = decideAmendmentVoteSets(observations, latest);
         // Headers first, then entries: the entry composite foreign key requires its header row. The
-        // domain only emits vote sets at a new flag ledger, so onConflictDoNothing here just keeps a
+        // domain emits every accepted new flag ledger, so onConflictDoNothing here just keeps a
         // replay idempotent and stops any conflicting insert from throwing and wedging the writer's
         // forever-retrying group. First observation wins, matching this table's first-evidence-wins
         // semantics. The same-flag contradictions the domain already surfaced become collector events.
@@ -148,11 +148,17 @@ async function loadLatestAmendmentStatus(
         .selectDistinctOn([amendmentStatus.amendmentId], {
             amendmentId: amendmentStatus.amendmentId,
             enabled: amendmentStatus.enabled,
+            majorityAt: amendmentStatus.majorityAt,
         })
         .from(amendmentStatus)
         .where(inArray(amendmentStatus.amendmentId, ids))
         .orderBy(amendmentStatus.amendmentId, desc(amendmentStatus.changedAt));
-    return new Map(rows.map((row) => [unwrapOrThrow(parseAmendmentId(row.amendmentId)), { enabled: row.enabled }]));
+    return new Map(
+        rows.map((row) => [
+            unwrapOrThrow(parseAmendmentId(row.amendmentId)),
+            { enabled: row.enabled, majorityAt: row.majorityAt },
+        ]),
+    );
 }
 
 /**
@@ -226,6 +232,7 @@ function toAmendmentStatusRow(transition: AmendmentStatusTransition): AmendmentS
         amendmentId: amendmentIdToString(transition.amendmentId),
         changedAt: transition.changedAt,
         enabled: transition.enabled,
+        majorityAt: transition.majorityAt,
     };
 }
 

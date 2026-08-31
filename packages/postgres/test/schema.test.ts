@@ -1,6 +1,7 @@
 import { it, expect, beforeAll, afterAll, afterEach } from '@jest/globals';
 import { eq, sql } from 'drizzle-orm';
 import {
+    applyTestMigrations,
     startTestDb,
     describeDb,
     expectRejectsWithCode,
@@ -13,17 +14,29 @@ import {
     validator,
     validatorStatus,
     validation,
+    equivocationEvidence,
     validationRollupDaily,
     validationRollupHourly,
+    validationPartitionRollupHourly,
     negativeUnl,
     crawlRun,
     manifest,
     publisher,
     publisherManifest,
     unlList,
+    unlListEntry,
+    unlListCurrent,
+    unlListEntryCurrent,
+    unlValidatorCurrent,
+    manifestCurrent,
     amendment,
+    amendmentStatus,
+    amendmentStatusCurrent,
     amendmentVote,
+    amendmentVoteCurrent,
     amendmentVoteEntry,
+    observerStatus,
+    observerStatusCurrent,
     node,
     nodeCoverage,
     nodeEndpointChange,
@@ -49,6 +62,7 @@ describeDb('schema constraints', () => {
         await h?.stop();
     });
     afterEach(async () => {
+        await h.db.delete(equivocationEvidence);
         await truncateAll(h.db);
     });
 
@@ -112,6 +126,7 @@ describeDb('schema constraints', () => {
             select
                 to_regclass('public.ledger_branch') is not null as ledger_branch,
                 to_regclass('public.ledger_fork_validation') is not null as ledger_fork_validation,
+                to_regclass('public.equivocation_evidence') is not null as equivocation_evidence,
                 exists (
                     select 1 from pg_views where schemaname = 'public' and viewname = 'ledger'
                 ) as ledger_view,
@@ -124,18 +139,26 @@ describeDb('schema constraints', () => {
                 to_regclass('public.validation_retention_state') is not null as validation_retention_state,
                 to_regclass('public.validation_rollup_hourly') is not null as validation_rollup_hourly,
                 to_regclass('public.validation_rollup_daily') is not null as validation_rollup_daily,
+                to_regclass('public.validation_partition_rollup_hourly') is not null
+                    as validation_partition_rollup_hourly,
                 pg_get_partkeydef('public.validation'::regclass) = 'RANGE (ledger_index)' as validation_partitioned,
                 pg_get_partkeydef('public.node_probe'::regclass) = 'RANGE (observed_at)' as node_probe_partitioned,
                 not exists (
                     select 1 from information_schema.columns
                     where table_schema = 'public' and table_name = 'amendment_status' and column_name = 'supported'
-                ) as amendment_supported_absent
+                ) as amendment_supported_absent,
+                exists (
+                    select 1 from information_schema.columns
+                    where table_schema = 'public' and table_name = 'amendment_status'
+                      and column_name = 'majority_at' and is_nullable = 'YES'
+                ) as amendment_majority_nullable
         `);
 
         expect(result.rows).toEqual([
             {
                 ledger_branch: true,
                 ledger_fork_validation: true,
+                equivocation_evidence: true,
                 ledger_view: true,
                 ledger_fork_view: true,
                 node_peer_listing: true,
@@ -144,9 +167,11 @@ describeDb('schema constraints', () => {
                 validation_retention_state: true,
                 validation_rollup_hourly: true,
                 validation_rollup_daily: true,
+                validation_partition_rollup_hourly: true,
                 validation_partitioned: true,
                 node_probe_partitioned: true,
                 amendment_supported_absent: true,
+                amendment_majority_nullable: true,
             },
         ]);
     });
@@ -252,6 +277,157 @@ describeDb('schema constraints', () => {
         ]);
     });
 
+    it('derives the current UNL views from each publisher newest list, expired or not', async () => {
+        const ripple = 'A'.repeat(66);
+        const xrplf = 'B'.repeat(66);
+        const alpha = 'nHAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlpha';
+        const bravo = 'nHBravoBravoBravoBravoBravoBravoBravoBravoBravoBravoBravo';
+        const charlie = 'nHCharlieCharlieCharlieCharlieCharlieCharlieCharlieCharli';
+        const acceptedAt = new Date('2026-04-01T00:00:00.000Z');
+        const expired = new Date('2026-03-01T00:00:00.000Z');
+        const live = new Date('2026-05-01T00:00:00.000Z');
+
+        await h.db.insert(publisher).values([{ publisherId: ripple }, { publisherId: xrplf }]);
+        await h.db.insert(publisherManifest).values([
+            { publisherId: ripple, seq: 1, observedAt: acceptedAt, manifestHex: 'hex' },
+            { publisherId: xrplf, seq: 1, observedAt: acceptedAt, manifestHex: 'hex' },
+        ]);
+        await h.db.insert(validator).values([
+            { masterKey: alpha, firstSeen: acceptedAt },
+            { masterKey: bravo, firstSeen: acceptedAt },
+            { masterKey: charlie, firstSeen: acceptedAt },
+        ]);
+        const listDefaults = {
+            version: 1,
+            sourceUri: 'https://example.test/vl',
+            effectiveTime: null,
+            acceptedAt,
+            blob: 'blob',
+            blobSha256: 'sha',
+            signature: 'sig',
+            publisherManifestSeq: 1,
+        };
+        // The newest ripple list is already expired: the current-list rule still selects it.
+        await h.db.insert(unlList).values([
+            { ...listDefaults, publisherId: ripple, listSequence: 1, expirationTime: live, blobSha256: 'sha-r1' },
+            { ...listDefaults, publisherId: ripple, listSequence: 2, expirationTime: expired, blobSha256: 'sha-r2' },
+            { ...listDefaults, publisherId: xrplf, listSequence: 5, expirationTime: live, blobSha256: 'sha-x5' },
+            { ...listDefaults, publisherId: xrplf, listSequence: 7, expirationTime: live, blobSha256: 'sha-x7' },
+        ]);
+        await h.db.insert(unlListEntry).values([
+            { publisherId: ripple, listSequence: 1, validatorMasterKey: alpha },
+            { publisherId: ripple, listSequence: 2, validatorMasterKey: alpha },
+            { publisherId: ripple, listSequence: 2, validatorMasterKey: bravo },
+            { publisherId: xrplf, listSequence: 5, validatorMasterKey: charlie },
+            { publisherId: xrplf, listSequence: 7, validatorMasterKey: bravo },
+            { publisherId: xrplf, listSequence: 7, validatorMasterKey: charlie },
+        ]);
+
+        expect(
+            (await h.db.select().from(unlListCurrent).orderBy(unlListCurrent.publisherId)).map((row) => ({
+                publisherId: row.publisherId,
+                listSequence: row.listSequence,
+                expirationTime: row.expirationTime,
+            })),
+        ).toEqual([
+            { publisherId: ripple, listSequence: 2, expirationTime: expired },
+            { publisherId: xrplf, listSequence: 7, expirationTime: live },
+        ]);
+        expect(
+            (
+                await h.db
+                    .select()
+                    .from(unlListEntryCurrent)
+                    .orderBy(unlListEntryCurrent.publisherId, unlListEntryCurrent.validatorMasterKey)
+            ).map((row) => ({ publisherId: row.publisherId, validatorMasterKey: row.validatorMasterKey })),
+        ).toEqual([
+            { publisherId: ripple, validatorMasterKey: alpha },
+            { publisherId: ripple, validatorMasterKey: bravo },
+            { publisherId: xrplf, validatorMasterKey: bravo },
+            { publisherId: xrplf, validatorMasterKey: charlie },
+        ]);
+        // bravo appears on both current lists but the trusted set is a distinct union.
+        expect(await h.db.select().from(unlValidatorCurrent).orderBy(unlValidatorCurrent.validatorMasterKey)).toEqual([
+            { validatorMasterKey: alpha },
+            { validatorMasterKey: bravo },
+            { validatorMasterKey: charlie },
+        ]);
+    });
+
+    it('derives manifest_current as the highest-sequence manifest, revocations included', async () => {
+        const alpha = 'nHAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlpha';
+        const bravo = 'nHBravoBravoBravoBravoBravoBravoBravoBravoBravoBravoBravo';
+        const observedAt = new Date('2026-04-01T00:00:00.000Z');
+
+        await h.db.insert(validator).values([
+            { masterKey: alpha, firstSeen: observedAt },
+            { masterKey: bravo, firstSeen: observedAt },
+        ]);
+        await h.db.insert(manifest).values([
+            { masterKey: alpha, seq: 1, observedAt, domain: 'alpha.example', revoked: false },
+            { masterKey: alpha, seq: 5, observedAt, domain: 'alpha-new.example', revoked: false },
+            { masterKey: bravo, seq: 2, observedAt, domain: 'bravo.example', revoked: false },
+            { masterKey: bravo, seq: 4294967295, observedAt, signingKey: null, domain: null, revoked: true },
+        ]);
+
+        expect(
+            (await h.db.select().from(manifestCurrent).orderBy(manifestCurrent.masterKey)).map((row) => ({
+                masterKey: row.masterKey,
+                seq: row.seq,
+                domain: row.domain,
+                revoked: row.revoked,
+            })),
+        ).toEqual([
+            { masterKey: alpha, seq: 5, domain: 'alpha-new.example', revoked: false },
+            { masterKey: bravo, seq: 4294967295, domain: null, revoked: true },
+        ]);
+    });
+
+    it('derives current amendment status by newest change and current votes by highest flag ledger', async () => {
+        const cure = 'C'.repeat(64);
+        const dawn = 'D'.repeat(64);
+        const alpha = 'nHAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlphaAlpha';
+        const t1 = new Date('2026-04-01T00:00:00.000Z');
+        const t2 = new Date('2026-04-02T00:00:00.000Z');
+        const t3 = new Date('2026-04-03T00:00:00.000Z');
+
+        await h.db.insert(amendment).values([{ amendmentId: cure }, { amendmentId: dawn }]);
+        await h.db.insert(amendmentStatus).values([
+            { amendmentId: cure, changedAt: t1, enabled: false, majorityAt: null },
+            { amendmentId: cure, changedAt: t2, enabled: false, majorityAt: t2 },
+            { amendmentId: cure, changedAt: t3, enabled: true, majorityAt: t2 },
+            { amendmentId: dawn, changedAt: t1, enabled: false, majorityAt: null },
+        ]);
+        await h.db.insert(validator).values({ masterKey: alpha, firstSeen: t1 });
+        // The newer ballot has an older changed_at on purpose: the current ballot is the one from
+        // the highest flag ledger, not the most recently written row.
+        await h.db.insert(amendmentVote).values([
+            { validatorMasterKey: alpha, flagLedgerIndex: 100, changedAt: t2 },
+            { validatorMasterKey: alpha, flagLedgerIndex: 200, changedAt: t1 },
+        ]);
+
+        expect(await h.db.select().from(amendmentStatusCurrent).orderBy(amendmentStatusCurrent.amendmentId)).toEqual([
+            { amendmentId: cure, changedAt: t3, enabled: true, majorityAt: t2 },
+            { amendmentId: dawn, changedAt: t1, enabled: false, majorityAt: null },
+        ]);
+        expect(await h.db.select().from(amendmentVoteCurrent)).toEqual([
+            { validatorMasterKey: alpha, flagLedgerIndex: 200, changedAt: t1 },
+        ]);
+    });
+
+    it('derives observer_status_current as only the newest heartbeat row', async () => {
+        const older = new Date('2026-04-01T00:00:00.000Z');
+        const newer = new Date('2026-04-01T00:00:30.000Z');
+        await h.db.insert(observerStatus).values([
+            { observedAt: older, connectedNodes: 5 },
+            { observedAt: newer, connectedNodes: 12 },
+        ]);
+
+        const rows = await h.db.select().from(observerStatusCurrent);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ observedAt: newer, connectedNodes: 12 });
+    });
+
     it('enforces raw-validation constraints on sparse fork evidence', async () => {
         const observedAt = new Date('2026-04-01T00:00:00.000Z');
         const masterKey = 'FORK_VALIDATION_MASTER';
@@ -287,6 +463,68 @@ describeDb('schema constraints', () => {
             }),
             '23514',
         );
+    });
+
+    it('enforces permanent equivocation evidence pair constraints and indexes', async () => {
+        const observedAt = new Date('2026-04-01T00:00:00.000Z');
+        const masterKey = 'EQUIVOCATION_EVIDENCE_MASTER';
+        const lowerHash = 'A'.repeat(64);
+        const upperHash = 'B'.repeat(64);
+        const valid = {
+            validatorMasterKey: masterKey,
+            ledgerIndex: 1,
+            lowerHash,
+            upperHash,
+            lowerSigningTime: null,
+            lowerArrivalTime: observedAt,
+            upperSigningTime: null,
+            upperArrivalTime: new Date('2026-04-01T00:00:01.000Z'),
+        };
+        await h.db.insert(validator).values({ masterKey, firstSeen: observedAt });
+        await h.db.insert(equivocationEvidence).values(valid);
+
+        await expectRejectsWithCode(h.db.insert(equivocationEvidence).values(valid), '23505');
+        for (const values of [
+            { ...valid, ledgerIndex: 0 },
+            { ...valid, ledgerIndex: 2, lowerHash: 'invalid' },
+            { ...valid, ledgerIndex: 3, upperHash: 'invalid' },
+            { ...valid, ledgerIndex: 4, lowerHash: upperHash, upperHash: lowerHash },
+            { ...valid, ledgerIndex: 5, lowerHash, upperHash: lowerHash },
+        ]) {
+            await expectRejectsWithCode(h.db.insert(equivocationEvidence).values(values), '23514');
+        }
+        await expectRejectsWithCode(
+            h.db.insert(equivocationEvidence).values({
+                ...valid,
+                validatorMasterKey: 'UNKNOWN_EQUIVOCATION_VALIDATOR',
+                ledgerIndex: 6,
+            }),
+            '23503',
+        );
+        await expectRejectsWithCode(
+            h.db.insert(equivocationEvidence).values({
+                ...valid,
+                ledgerIndex: 7,
+                lowerArrivalTime: null as unknown as Date,
+            }),
+            '23502',
+        );
+
+        expect(
+            await h.db.execute(sql`
+                select
+                    exists (
+                        select 1 from pg_indexes
+                        where schemaname = 'public' and tablename = 'equivocation_evidence'
+                          and indexname = 'equivocation_evidence_ledger_brin'
+                          and indexdef like '%USING brin%'
+                    ) as ledger_brin,
+                    pg_get_constraintdef(oid) like '%COLLATE "C"%'
+                        as c_collated_hash_order
+                from pg_constraint
+                where conname = 'equivocation_evidence_hash_order'
+            `),
+        ).toMatchObject({ rows: [{ ledger_brin: true, c_collated_hash_order: true }] });
     });
 
     it('rejects invalid ledger primitives in independent observation tables', async () => {
@@ -450,7 +688,7 @@ describeDb('schema constraints', () => {
         );
     });
 
-    it('accepts zero-opportunity observations and rejects inconsistent hourly and daily classifications', async () => {
+    it('accepts zero-opportunity observations and rejects inconsistent rollup classifications', async () => {
         await h.db.insert(validator).values({ masterKey: 'V10', firstSeen: new Date() }).onConflictDoNothing();
         const hourlyBase: typeof validationRollupHourly.$inferInsert = {
             validatorMasterKey: 'V10',
@@ -490,8 +728,13 @@ describeDb('schema constraints', () => {
             arrLt30s: hourlyBase.arrLt30s,
             arrGte30s: hourlyBase.arrGte30s,
         };
+        const partitionBase: typeof validationPartitionRollupHourly.$inferInsert = {
+            ...hourlyBase,
+            partitionStart: 512,
+        };
 
         for (const impossible of [
+            { opportunityCount: -1 },
             { partialOnly: 1, validationObserved: 0 },
             { validationObserved: 1 },
             { partialOnly: 1, unconfirmedFullObserved: 1, validationObserved: 1 },
@@ -513,6 +756,10 @@ describeDb('schema constraints', () => {
             );
             await expectRejectsWithCode(
                 h.db.insert(validationRollupDaily).values({ ...dailyBase, ...impossible }),
+                '23514',
+            );
+            await expectRejectsWithCode(
+                h.db.insert(validationPartitionRollupHourly).values({ ...partitionBase, ...impossible }),
                 '23514',
             );
         }
@@ -542,6 +789,22 @@ describeDb('schema constraints', () => {
             ...dailyBase,
             ...observedWithoutOpportunity,
         });
+        const contribution = {
+            ...partitionBase,
+            ...observedWithoutOpportunity,
+        };
+        await h.db.insert(validationPartitionRollupHourly).values(contribution);
+        await expectRejectsWithCode(h.db.insert(validationPartitionRollupHourly).values(contribution), '23505');
+        for (const partitionStart of [-1, Number.MAX_SAFE_INTEGER + 1]) {
+            await expectRejectsWithCode(
+                h.db.insert(validationPartitionRollupHourly).values({
+                    ...partitionBase,
+                    partitionStart,
+                    hourStart: new Date('2026-04-01T01:00:00.000Z'),
+                }),
+                '23514',
+            );
+        }
     });
 
     it('rejects crawl_run results outside the known set', async () => {
@@ -969,14 +1232,95 @@ describeDb('schema constraints', () => {
         );
     });
 
-    it('allows the validation retention sentinel but rejects unsafe raw floor indexes', async () => {
+    it('upgrades a frozen baseline with a nonzero raw floor through the compaction migration', async () => {
+        const upgrade = await startTestDb({ applyMigrations: false });
+        try {
+            await applyTestMigrations(upgrade.db, 0);
+            await upgrade.db.execute(sql`
+                update validation_retention_state
+                set raw_floor_ledger_index = 1024
+            `);
+            expect(
+                await upgrade.db.execute(sql`
+                    select raw_floor_ledger_index::float8 as raw_floor_ledger_index
+                    from validation_retention_state
+                `),
+            ).toMatchObject({ rows: [{ raw_floor_ledger_index: 1024 }] });
+
+            await applyTestMigrations(upgrade.db);
+
+            expect(await upgrade.db.select().from(validationRetentionState)).toEqual([
+                expect.objectContaining({
+                    rawFloorLedgerIndex: 1024,
+                    classifiedFloorLedgerIndex: 1024,
+                }),
+            ]);
+            await expectRejectsWithCode(
+                upgrade.db.execute(sql`
+                    update validation_retention_state
+                    set classified_floor_ledger_index = 512
+                `),
+                '23514',
+            );
+            expect(
+                await upgrade.db.execute(sql`
+                    select convalidated
+                    from pg_constraint
+                    where conname = 'validation_retention_state_floor_order'
+                `),
+            ).toMatchObject({ rows: [{ convalidated: true }] });
+        } finally {
+            await upgrade.stop();
+        }
+    }, 120_000);
+
+    it('upgrades migration 0001 rows with nullable majority and a queryable evidence table', async () => {
+        const upgrade = await startTestDb({ applyMigrations: false });
+        try {
+            await applyTestMigrations(upgrade.db, 1);
+            const amendmentId = 'C'.repeat(64);
+            const changedAt = new Date('2026-04-01T00:00:00.000Z');
+            await upgrade.db.insert(amendment).values({ amendmentId, name: 'Legacy Amendment' });
+            await upgrade.db.execute(sql`
+                insert into amendment_status (amendment_id, changed_at, enabled)
+                values (${amendmentId}, ${changedAt}, false)
+            `);
+
+            await applyTestMigrations(upgrade.db);
+
+            expect(await upgrade.db.select().from(amendmentStatus)).toEqual([
+                { amendmentId, changedAt, enabled: false, majorityAt: null },
+            ]);
+            expect(await upgrade.db.select().from(equivocationEvidence)).toEqual([]);
+        } finally {
+            await upgrade.stop();
+        }
+    }, 120_000);
+
+    it('enforces validation retention floor ordering, safe bounds, and UTC-hour cursors', async () => {
         await h.db.insert(validationRetentionState).values({ rawFloorLedgerIndex: 0 });
         await h.db.delete(validationRetentionState);
-        await h.db.insert(validationRetentionState).values({ rawFloorLedgerIndex: Number.MAX_SAFE_INTEGER });
+        await h.db.insert(validationRetentionState).values({
+            rawFloorLedgerIndex: Number.MAX_SAFE_INTEGER,
+            classifiedFloorLedgerIndex: Number.MAX_SAFE_INTEGER,
+            nextRollupHourStart: new Date('2026-04-01T01:00:00.000Z'),
+            initialRollupHourStart: new Date('2026-04-01T00:00:00.000Z'),
+        });
         await h.db.delete(validationRetentionState);
 
-        for (const rawFloorLedgerIndex of [-1, Number.MAX_SAFE_INTEGER + 1]) {
-            await expectRejectsWithCode(h.db.insert(validationRetentionState).values({ rawFloorLedgerIndex }), '23514');
+        for (const values of [
+            { rawFloorLedgerIndex: -1, classifiedFloorLedgerIndex: 0 },
+            {
+                rawFloorLedgerIndex: Number.MAX_SAFE_INTEGER + 1,
+                classifiedFloorLedgerIndex: Number.MAX_SAFE_INTEGER + 1,
+            },
+            { rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: -1 },
+            { rawFloorLedgerIndex: 0, classifiedFloorLedgerIndex: Number.MAX_SAFE_INTEGER + 1 },
+            { rawFloorLedgerIndex: 513, classifiedFloorLedgerIndex: 512 },
+            { nextRollupHourStart: new Date('2026-04-01T01:00:00.001Z') },
+            { initialRollupHourStart: new Date('2026-04-01T00:01:00.000Z') },
+        ]) {
+            await expectRejectsWithCode(h.db.insert(validationRetentionState).values(values), '23514');
         }
     });
 

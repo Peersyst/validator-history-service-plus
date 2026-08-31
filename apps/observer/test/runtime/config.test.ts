@@ -58,7 +58,7 @@ describe('config', () => {
         expect(config.nodePeerListingRetentionDays).toBe(1);
         expect(config.retentionIntervalMs).toBe(86400000);
         expect(config.unlPublishers.map((publisher) => publisher.name)).toEqual(['Ripple', 'XRPLF']);
-        expect(config.unlRefreshIntervalMs).toBe(3600000);
+        expect(config.unlRefreshIntervalMs).toBe(180000);
         expect(config.unlFetchTimeoutMs).toBe(10000);
         expect(config.unlFetchConcurrency).toBe(4);
         expect(config.manifestRpcUrls).toEqual(['https://rpc.example/']);
@@ -320,12 +320,14 @@ describe('config', () => {
         expect(config.network).toBe('sidechain');
         expect(config.expectedNetworkId).toBe(21337);
         expect(config.streamValidationMaxLedgerLag).toBe(64);
+        expect(loadConfig({ ...baseEnv, NETWORK_ID: '4294967295' }).expectedNetworkId).toBe(4294967295);
         expect(loadConfig({ ...baseEnv, NETWORK: 'testnet' }).expectedNetworkId).toBeNull();
     });
 
     it('rejects invalid stream filter numbers', () => {
         expect(() => loadConfig({ ...baseEnv, NETWORK_ID: '-1' })).toThrow(/Invalid NETWORK_ID/);
         expect(() => loadConfig({ ...baseEnv, NETWORK_ID: '1.5' })).toThrow(/Invalid NETWORK_ID/);
+        expect(() => loadConfig({ ...baseEnv, NETWORK_ID: '4294967296' })).toThrow(/Invalid NETWORK_ID/);
         expect(() => loadConfig({ ...baseEnv, STREAM_VALIDATION_MAX_LEDGER_LAG: '0' })).toThrow(
             /Invalid STREAM_VALIDATION_MAX_LEDGER_LAG/,
         );
@@ -617,6 +619,33 @@ describe('config', () => {
 
         expect(config.manifestRpcUrls).toEqual(['http://rpc.example/', 'https://secure-rpc.example/path']);
         expect(config.unlPublishers[0]?.uri).toBe('https://publisher.example/');
+    });
+
+    it('rejects UNL publisher userinfo, query, and fragment without disclosure', () => {
+        const unsafeUris = [
+            'https://user:password@publisher.example/list',
+            'https://publisher.example/list?token=query-secret',
+            'https://publisher.example/list#fragment-secret',
+        ];
+        const failures: string[] = [];
+        for (const uri of unsafeUris) {
+            try {
+                loadConfig({
+                    ...baseEnv,
+                    UNL_PUBLISHERS: JSON.stringify([
+                        { name: 'Custom', uri, publisherPublicKey: 'ed' + '1'.repeat(64) },
+                    ]),
+                });
+            } catch (error: unknown) {
+                failures.push(String(error));
+            }
+        }
+
+        expect(failures).toHaveLength(unsafeUris.length);
+        expect(failures.every((message) => message.includes('must not include userinfo, query, or fragment'))).toBe(
+            true,
+        );
+        expect(JSON.stringify(failures)).not.toMatch(/password|query-secret|fragment-secret/);
     });
 
     it('rejects malformed or unsupported public HTTP URLs', () => {

@@ -36,6 +36,31 @@ describeDb('ops', () => {
         expect(firstRow(rows).kind).toBe('ws_reconnect');
     });
 
+    it('recordCollectorEvents preserves canonical UNL result fields', async () => {
+        const observedAt = new Date('2026-04-01T00:00:00.000Z');
+        await ops.recordCollectorEvents(h.db, [
+            {
+                observedAt,
+                kind: 'unl_probe_result',
+                subject: 'https://publisher.example/',
+                ledgerIndex: null,
+                reason: 'success',
+                count: 3,
+            },
+        ]);
+
+        expect(await h.db.select().from(collectorEvent)).toEqual([
+            expect.objectContaining({
+                observedAt,
+                kind: 'unl_probe_result',
+                subject: 'https://publisher.example/',
+                ledgerIndex: null,
+                reason: 'success',
+                count: 3,
+            }),
+        ]);
+    });
+
     it('recordObserverStatusObservations appends heartbeat samples first-write-wins', async () => {
         const observedAt = new Date('2026-05-01T00:00:03.000Z');
         const sample = {

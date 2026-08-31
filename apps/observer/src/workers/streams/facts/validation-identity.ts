@@ -27,7 +27,12 @@ export function resolveValidationIdentity(
         ctx.deduper.evict(dedupKey);
         const facts: Fact[] = [];
         if (validationManifest.kind === 'verified') {
-            facts.push(queuedFact.manifest(validationManifest.manifest));
+            facts.push(
+                queuedFact.manifest({
+                    manifest: validationManifest.manifest,
+                    reportingNodePublicKey: ctx.node,
+                }),
+            );
         } else if (validationManifest.kind === 'rejected') {
             facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, validationManifest.reason));
         }
@@ -57,7 +62,12 @@ export function resolveValidationIdentity(
 
     const facts: Fact[] = [];
     if (validationManifest.kind === 'verified') {
-        facts.push(queuedFact.manifest(validationManifest.manifest));
+        facts.push(
+            queuedFact.manifest({
+                manifest: validationManifest.manifest,
+                reportingNodePublicKey: ctx.node,
+            }),
+        );
     } else if (validationManifest.kind === 'rejected') {
         facts.push(reject(ctx, VALIDATION_RECEIVED_STREAM_TYPE, validationManifest.reason));
     }

@@ -19,7 +19,6 @@ export interface ValidationFactContext {
         readonly reason: string;
         readonly message: string;
     }) => void;
-    readonly expectedNetworkId: number | null;
     readonly agreedLedgerIndex: LedgerIndex | null;
     readonly validationMaxLedgerLag: number;
     readonly signingKeys: SigningKeyResolver;

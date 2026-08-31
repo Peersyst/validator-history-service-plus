@@ -111,9 +111,9 @@ function validationFact(
 }
 
 function manifestFact(
-    payload: FactForType<typeof FactType.manifest>['payload'],
+    manifest: FactForType<typeof FactType.manifest>['payload']['manifest'],
 ): FactForType<typeof FactType.manifest> {
-    return queuedFact.manifest(payload);
+    return queuedFact.manifest({ manifest, reportingNodePublicKey: null });
 }
 
 function manifestSeq(value: number) {
@@ -210,6 +210,7 @@ function featureSnapshot(over: Partial<AmendmentFeatureSnapshotObservation> = {}
                 amendmentId: amendmentId(amendmentIdValue),
                 name: 'Known Feature',
                 enabled: false,
+                majorityAt: null,
             },
         ],
         ...over,
@@ -336,6 +337,37 @@ describeDb('observer store', () => {
         expect(firstRow(rows).kind).toBe('writer_backpressure');
         expect(firstRow(rows).reason).toBe('buffer_over_capacity');
         expect(firstRow(rows).count).toBe(7);
+    });
+
+    it('persists dedicated UNL probe result facts through the store facade', async () => {
+        const observedAt = new Date('2026-01-01T00:00:06.000Z');
+        await store.persistFactBatch({
+            factType: FactType.unlProbeResult,
+            facts: [
+                {
+                    factType: FactType.unlProbeResult,
+                    payload: {
+                        observedAt,
+                        kind: 'unl_probe_result',
+                        subject: 'https://publisher.example/',
+                        ledgerIndex: null,
+                        reason: 'cancel',
+                        count: null,
+                    },
+                },
+            ],
+        });
+
+        expect(await h.db.select().from(collectorEvent)).toEqual([
+            expect.objectContaining({
+                observedAt,
+                kind: 'unl_probe_result',
+                subject: 'https://publisher.example/',
+                ledgerIndex: null,
+                reason: 'cancel',
+                count: null,
+            }),
+        ]);
     });
 
     it('loadSigningKeyResolverSnapshot includes the latest revoked row as a signing-key-less fence', async () => {

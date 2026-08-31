@@ -1,4 +1,4 @@
-import type { CrawlIncompleteReason, LedgerIndex, NodePublicKey } from '@vhs-plus/domain';
+import { UnlProbeOutcome, type CrawlIncompleteReason, type LedgerIndex, type NodePublicKey } from '@vhs-plus/domain';
 import { type FactType, queuedFact, type FactForType } from './envelope.ts';
 
 /** Diagnostic event a collector (or the writer itself) records so ingestion health is queryable. */
@@ -14,16 +14,15 @@ export interface CollectorEvent {
 /**
  * Stable collector-event reasons owned by the observer and persistence layers: store conflicts,
  * off-cadence flag signals, and similar observer-internal outcomes.
- * Reason vocabularies produced by xrpl wire parsing are not owned here. They live in that layer's
- * closed, compiler-checked unions (ValidatorListParseReason, ManifestDecodeReason) and flow through
- * the open `reason` field unchanged, so a rename there cannot silently diverge from a facts mirror.
+ * Most wire-parser reason vocabularies are not owned here and flow through the open `reason` field.
+ * UNL probes are the exception: their closed cross-layer outcome vocabulary is owned by
+ * @vhs-plus/domain and re-exported below because one canonical retained fact covers adapter, store,
+ * lifecycle, and worker outcomes.
  */
 export const IdentityIngestionEventReason = {
     manifestMasterMismatch: 'manifest_master_mismatch',
     manifestClaimMismatch: 'manifest_claim_mismatch',
-    unlSequenceConflict: 'unl_sequence_conflict',
     negativeUnlConflict: 'negative_unl_conflict',
-    unlExpiredWhenFetched: 'unl_expired_when_fetched',
     invalidAmendmentId: 'invalid_amendment_id',
     invalidServerVersion: 'invalid_server_version',
     offCadenceFlagSignal: 'off_cadence_flag_signal',
@@ -31,7 +30,6 @@ export const IdentityIngestionEventReason = {
     manifestConflict: 'manifest_conflict',
     validatorStatusConflict: 'validator_status_conflict',
     amendmentVoteConflict: 'amendment_vote_conflict',
-    unlStoreFailed: 'unl_store_failed',
 } as const;
 
 export const NegativeUnlReadRejectedReason = {
@@ -77,8 +75,9 @@ export const ProbeRejectedReason = {
 } as const;
 export type ProbeRejectedReason = (typeof ProbeRejectedReason)[keyof typeof ProbeRejectedReason];
 
-/** Stable persistence rejection when a validation batch arrives below the committed raw floor. */
+/** Stable persistence rejection when a validation batch arrives below the committed admission floor. */
 export const ValidationRejectedReason = {
+    // Persisted compatibility value, admission is now fenced by the classified floor.
     belowRawFloor: 'below_raw_floor',
 } as const;
 export type ValidationRejectedReason = (typeof ValidationRejectedReason)[keyof typeof ValidationRejectedReason];
@@ -87,12 +86,14 @@ export const ValidationCompactionExclusionReason = {
     missingLedgerBranch: 'missing_ledger_branch',
     beforeInitialUnlEligibility: 'before_initial_unl_eligibility',
     internalUnlEligibilityGap: 'internal_unl_eligibility_gap',
+    cutoverBelowCursor: 'cutover_below_cursor',
+    anomalousBelowCursor: 'anomalous_below_cursor',
 } as const;
 export type ValidationCompactionExclusionReason =
     (typeof ValidationCompactionExclusionReason)[keyof typeof ValidationCompactionExclusionReason];
 
 /**
- * Build the aggregate diagnostic payload for one validation batch rejected by the raw-retention fence.
+ * Build the aggregate diagnostic payload for one validation batch rejected by the classified admission fence.
  * `ledgerIndex` is the highest rejected index, the closest stale ledger to the committed floor.
  */
 export function validationRetentionRejection(args: {
@@ -129,12 +130,24 @@ export function makeBackpressureEvent(args: {
 }
 
 /** Build the sample diagnostic for validation ledger indexes deliberately excluded from rollups. */
-export function makeValidationCompactionIndexesExcludedEvent(args: {
-    readonly observedAt: Date;
-    readonly reason: ValidationCompactionExclusionReason;
-    readonly count: number;
-    readonly firstExcludedLedgerIndex: LedgerIndex;
-}): FactForType<typeof FactType.collectorEvent> {
+export function makeValidationCompactionIndexesExcludedEvent(
+    args:
+        | {
+              readonly observedAt: Date;
+              readonly reason: typeof ValidationCompactionExclusionReason.cutoverBelowCursor;
+              readonly count: number;
+              readonly firstExcludedLedgerIndex: null;
+          }
+        | {
+              readonly observedAt: Date;
+              readonly reason: Exclude<
+                  ValidationCompactionExclusionReason,
+                  typeof ValidationCompactionExclusionReason.cutoverBelowCursor
+              >;
+              readonly count: number;
+              readonly firstExcludedLedgerIndex: LedgerIndex;
+          },
+): FactForType<typeof FactType.collectorEvent> {
     return collectorEventFact({
         observedAt: args.observedAt,
         kind: 'validation_compaction_indexes_excluded',
@@ -164,13 +177,31 @@ export function makeWriterFlushStalledEvent(args: {
     });
 }
 
-/** Build the sample diagnostic fact for one successfully processed UNL publisher response. */
-export function makeUnlRefreshSucceededEvent(args: {
-    readonly observedAt: Date;
-    readonly subject: string;
-    readonly count: number;
-}): FactForType<typeof FactType.collectorEvent> {
-    return refreshSucceededEvent('unl_refresh_succeeded', args);
+export { UnlProbeOutcome };
+
+/** Build the canonical non-dropping result for one started UNL publisher branch. */
+export function makeUnlProbeResultEvent(
+    args:
+        | {
+              readonly observedAt: Date;
+              readonly subject: string;
+              readonly outcome: typeof UnlProbeOutcome.success;
+              readonly count: number;
+          }
+        | {
+              readonly observedAt: Date;
+              readonly subject: string;
+              readonly outcome: Exclude<UnlProbeOutcome, typeof UnlProbeOutcome.success>;
+          },
+): FactForType<typeof FactType.unlProbeResult> {
+    return queuedFact.unlProbeResult({
+        observedAt: args.observedAt,
+        kind: 'unl_probe_result',
+        subject: args.subject,
+        ledgerIndex: null,
+        reason: args.outcome,
+        count: args.outcome === UnlProbeOutcome.success ? args.count : null,
+    });
 }
 
 /** Build the sample diagnostic fact for one successfully processed NegativeUNL response. */
@@ -190,7 +221,7 @@ export function makeNegativeUnlRefreshSucceededEvent(args: {
     });
 }
 
-/** Build the sample diagnostic fact for one successfully processed amendment feature response. */
+/** Build the sample diagnostic fact for one successfully processed merged amendment-state response. */
 export function makeAmendmentRefreshSucceededEvent(args: {
     readonly observedAt: Date;
     readonly subject: string;
@@ -280,7 +311,7 @@ export function makeProbeRejectedEvent(args: {
  * wire-parse unions stay in packages/xrpl and flow through verbatim, so a rename there cannot
  * silently diverge from a mirror here. Observer and persistence reasons are pooled in
  * `IdentityIngestionEventReason` because facts is the one contract layer both depend on, and some
- * (e.g. `unlSequenceConflict`) genuinely straddle the observer/postgres seam.
+ * (for example manifest conflicts) genuinely straddle the observer/Postgres seam.
  */
 export function identityIngestionRejection(args: {
     readonly observedAt: Date;

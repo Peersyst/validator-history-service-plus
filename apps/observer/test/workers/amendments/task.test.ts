@@ -11,9 +11,9 @@ import {
     makeAmendmentRefreshSucceededEvent,
     type Fact,
 } from '@vhs-plus/facts';
-import { FeatureRpcError } from '@vhs-plus/xrpl';
+import { AmendmentRpcError } from '@vhs-plus/xrpl';
 import type { ErrorLogFields, LogFields, Logger } from '../../../src/runtime/logger.ts';
-import { createAmendmentRefreshTask, type FetchFeatures } from '../../../src/workers/amendments/task.ts';
+import { createAmendmentRefreshTask, type FetchAmendments } from '../../../src/workers/amendments/task.ts';
 import type { AmendmentStore, AmendmentStoreError } from '../../../src/workers/amendments/store.ts';
 import { silentLogger } from '../../support/logger.ts';
 
@@ -24,9 +24,9 @@ const amendmentId = 'A'.repeat(64) as AmendmentId;
 
 const now = (): Date => new Date(observedAt);
 
-type FeatureRpcReason = ConstructorParameters<typeof FeatureRpcError>[0];
+type AmendmentRpcReason = ConstructorParameters<typeof AmendmentRpcError>[0];
 
-type FeatureFetchStep =
+type AmendmentFetchStep =
     | {
           readonly kind: 'ok';
           readonly amendments: readonly AmendmentFeatureObservation[];
@@ -34,7 +34,7 @@ type FeatureFetchStep =
       }
     | {
           readonly kind: 'error';
-          readonly reason: FeatureRpcReason;
+          readonly reason: AmendmentRpcReason;
           readonly abort?: AbortController;
       };
 
@@ -101,7 +101,7 @@ function recorder() {
 
 function baseDeps(
     r: ReturnType<typeof recorder>,
-    fetchFeatures: FetchFeatures,
+    fetchAmendments: FetchAmendments,
     rpcUrls: readonly string[] = [primaryUrl],
 ) {
     return {
@@ -112,29 +112,29 @@ function baseDeps(
         store: r.store,
         logger: silentLogger,
         now,
-        fetchFeatures,
+        fetchAmendments,
     };
 }
 
-function scriptedFetch(steps: readonly FeatureFetchStep[]): {
-    readonly fetchFeatures: FetchFeatures;
-    readonly calls: Array<Parameters<FetchFeatures>[0]>;
+function scriptedFetch(steps: readonly AmendmentFetchStep[]): {
+    readonly fetchAmendments: FetchAmendments;
+    readonly calls: Array<Parameters<FetchAmendments>[0]>;
 } {
     const queue = [...steps];
-    const calls: Array<Parameters<FetchFeatures>[0]> = [];
-    const fetchFeatures: FetchFeatures = async (args) => {
+    const calls: Array<Parameters<FetchAmendments>[0]> = [];
+    const fetchAmendments: FetchAmendments = async (args) => {
         calls.push(args);
         const step = queue.shift();
         if (step === undefined) {
-            throw new Error('unexpected feature fetch');
+            throw new Error('unexpected amendment fetch');
         }
         step.abort?.abort();
         if (step.kind === 'error') {
-            return Result.err(new FeatureRpcError(step.reason, step.reason));
+            return Result.err(new AmendmentRpcError(step.reason, step.reason));
         }
         return Result.ok(step.amendments);
     };
-    return { fetchFeatures, calls };
+    return { fetchAmendments, calls };
 }
 
 function feature(overrides: Partial<AmendmentFeatureObservation> = {}): AmendmentFeatureObservation {
@@ -142,6 +142,7 @@ function feature(overrides: Partial<AmendmentFeatureObservation> = {}): Amendmen
         amendmentId,
         name: 'TestAmendment',
         enabled: true,
+        majorityAt: null,
         ...overrides,
     };
 }
@@ -163,7 +164,7 @@ function refreshSucceeded(amendments: readonly AmendmentFeatureObservation[], su
 
 describe('createAmendmentRefreshTask', () => {
     it('exposes a one-argument worker fetch contract', () => {
-        const argumentCount: 1 = 1 as Parameters<FetchFeatures>['length'];
+        const argumentCount: 1 = 1 as Parameters<FetchAmendments>['length'];
 
         expect(argumentCount).toBe(1);
     });
@@ -172,7 +173,7 @@ describe('createAmendmentRefreshTask', () => {
         const r = recorder();
         const fetch = scriptedFetch([]);
         const task = createAmendmentRefreshTask({
-            ...baseDeps(r, fetch.fetchFeatures, []),
+            ...baseDeps(r, fetch.fetchAmendments, []),
             rpcUrls: [],
         });
 
@@ -184,16 +185,16 @@ describe('createAmendmentRefreshTask', () => {
         expect(r.snapshots).toEqual([]);
     });
 
-    it('warns on a failed url and stores the first valid feature response from the pool', async () => {
+    it('warns on a failed url and stores the first valid amendment response from the pool', async () => {
         const r = recorder();
         const logs = recordingLogger();
         const amendments = [feature()];
         const fetch = scriptedFetch([
-            { kind: 'error', reason: 'feature_rpc_failed' },
+            { kind: 'error', reason: 'amendment_rpc_failed' },
             { kind: 'ok', amendments },
         ]);
         const task = createAmendmentRefreshTask({
-            ...baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]),
+            ...baseDeps(r, fetch.fetchAmendments, [primaryUrl, secondaryUrl]),
             logger: logs.logger,
         });
         const ctx = taskContext();
@@ -207,7 +208,7 @@ describe('createAmendmentRefreshTask', () => {
         expect(logs.warns).toEqual([
             expect.objectContaining({
                 module: 'amendments',
-                data: { endpoint: primaryUrl, reason: 'feature_rpc_failed' },
+                data: { endpoint: primaryUrl, reason: 'amendment_rpc_failed' },
             }),
         ]);
         expect(r.facts).toEqual([refreshSucceeded(amendments, secondaryUrl)]);
@@ -221,11 +222,11 @@ describe('createAmendmentRefreshTask', () => {
         const logs = recordingLogger();
         const successRecorder = recorder();
         const successFetch = scriptedFetch([
-            { kind: 'error', reason: 'feature_rpc_failed' },
+            { kind: 'error', reason: 'amendment_rpc_failed' },
             { kind: 'ok', amendments },
         ]);
         const successTask = createAmendmentRefreshTask({
-            ...baseDeps(successRecorder, successFetch.fetchFeatures, [failedUrl, successfulUrl]),
+            ...baseDeps(successRecorder, successFetch.fetchAmendments, [failedUrl, successfulUrl]),
             logger: logs.logger,
         });
 
@@ -235,7 +236,7 @@ describe('createAmendmentRefreshTask', () => {
         failureRecorder.failNextStore(new StoreError());
         const failureFetch = scriptedFetch([{ kind: 'ok', amendments }]);
         const failureTask = createAmendmentRefreshTask({
-            ...baseDeps(failureRecorder, failureFetch.fetchFeatures, [successfulUrl]),
+            ...baseDeps(failureRecorder, failureFetch.fetchAmendments, [successfulUrl]),
             logger: logs.logger,
         });
 
@@ -247,7 +248,7 @@ describe('createAmendmentRefreshTask', () => {
         expect(JSON.stringify(logs)).not.toMatch(/password|credential|failed-secret|success-secret/);
     });
 
-    it('stores the first successful feature response without reading later urls', async () => {
+    it('stores the first successful amendment response without reading later urls', async () => {
         const r = recorder();
         const first = [feature({ name: 'First Catalog' })];
         const later = [feature({ name: 'Later Catalog' })];
@@ -255,7 +256,7 @@ describe('createAmendmentRefreshTask', () => {
             { kind: 'ok', amendments: first },
             { kind: 'ok', amendments: later },
         ]);
-        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchAmendments, [primaryUrl, secondaryUrl]));
 
         await task.run(taskContext());
 
@@ -264,7 +265,7 @@ describe('createAmendmentRefreshTask', () => {
         expect(r.facts).toEqual([refreshSucceeded(first)]);
     });
 
-    it('does not emit success while the feature snapshot store write is still in flight', async () => {
+    it('does not emit success while the amendment snapshot store write is still in flight', async () => {
         const r = recorder();
         const amendments = [feature()];
         const fetch = scriptedFetch([{ kind: 'ok', amendments }]);
@@ -285,7 +286,7 @@ describe('createAmendmentRefreshTask', () => {
             },
         };
         const task = createAmendmentRefreshTask({
-            ...baseDeps(r, fetch.fetchFeatures),
+            ...baseDeps(r, fetch.fetchAmendments),
             store,
         });
 
@@ -301,10 +302,10 @@ describe('createAmendmentRefreshTask', () => {
     it('emits one fetch_failed event when every url has a transport failure', async () => {
         const r = recorder();
         const fetch = scriptedFetch([
-            { kind: 'error', reason: 'feature_rpc_failed' },
-            { kind: 'error', reason: 'feature_rpc_failed' },
+            { kind: 'error', reason: 'amendment_rpc_failed' },
+            { kind: 'error', reason: 'amendment_rpc_failed' },
         ]);
-        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchAmendments, [primaryUrl, secondaryUrl]));
 
         await task.run(taskContext());
 
@@ -322,10 +323,10 @@ describe('createAmendmentRefreshTask', () => {
     it('attributes a whole-pool invalid response event to the last invalid answering url', async () => {
         const r = recorder();
         const fetch = scriptedFetch([
-            { kind: 'error', reason: 'feature_rpc_invalid' },
-            { kind: 'error', reason: 'feature_rpc_failed' },
+            { kind: 'error', reason: 'amendment_rpc_invalid' },
+            { kind: 'error', reason: 'amendment_rpc_failed' },
         ]);
-        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchAmendments, [primaryUrl, secondaryUrl]));
 
         await task.run(taskContext());
 
@@ -344,7 +345,7 @@ describe('createAmendmentRefreshTask', () => {
         const r = recorder();
         const amendments = [feature({ enabled: false })];
         const fetch = scriptedFetch([{ kind: 'ok', amendments }]);
-        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures));
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchAmendments));
 
         await task.run(taskContext());
 
@@ -352,10 +353,24 @@ describe('createAmendmentRefreshTask', () => {
         expect(r.facts).toEqual([refreshSucceeded(amendments)]);
     });
 
-    it('emits success with zero amendments for an empty feature response', async () => {
+    it('passes a non-null on-ledger majority timestamp to the store unchanged', async () => {
+        const r = recorder();
+        const majorityAt = new Date('2026-06-23T10:15:30.000Z');
+        const amendments = [feature({ majorityAt })];
+        const fetch = scriptedFetch([{ kind: 'ok', amendments }]);
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchAmendments));
+
+        await task.run(taskContext());
+
+        expect(r.snapshots).toEqual([snapshot(amendments)]);
+        expect(r.snapshots[0]?.amendments[0]?.majorityAt).toBe(majorityAt);
+        expect(r.facts).toEqual([refreshSucceeded(amendments)]);
+    });
+
+    it('emits success with zero amendments for an empty merged response', async () => {
         const r = recorder();
         const fetch = scriptedFetch([{ kind: 'ok', amendments: [] }]);
-        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures));
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchAmendments));
 
         await task.run(taskContext());
 
@@ -363,14 +378,14 @@ describe('createAmendmentRefreshTask', () => {
         expect(r.facts).toEqual([refreshSucceeded([])]);
     });
 
-    it('emits success again when an unchanged feature response is durably replayed', async () => {
+    it('emits success again when an unchanged amendment response is durably replayed', async () => {
         const r = recorder();
         const amendments = [feature()];
         const fetch = scriptedFetch([
             { kind: 'ok', amendments },
             { kind: 'ok', amendments },
         ]);
-        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures));
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchAmendments));
 
         await task.run(taskContext());
         await task.run(taskContext());
@@ -379,12 +394,12 @@ describe('createAmendmentRefreshTask', () => {
         expect(r.facts).toEqual([refreshSucceeded(amendments), refreshSucceeded(amendments)]);
     });
 
-    it('emits store_failed when the feature snapshot cannot be recorded', async () => {
+    it('emits store_failed when the amendment snapshot cannot be recorded', async () => {
         const r = recorder();
         const amendments = [feature()];
         r.failNextStore(new StoreError());
         const fetch = scriptedFetch([{ kind: 'ok', amendments }]);
-        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures));
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchAmendments));
 
         await task.run(taskContext());
 
@@ -402,10 +417,10 @@ describe('createAmendmentRefreshTask', () => {
         const r = recorder();
         const controller = new AbortController();
         const fetch = scriptedFetch([
-            { kind: 'error', reason: 'feature_rpc_failed', abort: controller },
+            { kind: 'error', reason: 'amendment_rpc_failed', abort: controller },
             { kind: 'ok', amendments: [feature()] },
         ]);
-        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchAmendments, [primaryUrl, secondaryUrl]));
 
         await task.run(taskContext(controller.signal));
 
@@ -421,7 +436,7 @@ describe('createAmendmentRefreshTask', () => {
             { kind: 'ok', amendments: [feature()], abort: controller },
             { kind: 'ok', amendments: [feature({ name: 'Later Feature' })] },
         ]);
-        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchFeatures, [primaryUrl, secondaryUrl]));
+        const task = createAmendmentRefreshTask(baseDeps(r, fetch.fetchAmendments, [primaryUrl, secondaryUrl]));
 
         await task.run(taskContext(controller.signal));
 
@@ -443,7 +458,7 @@ describe('createAmendmentRefreshTask', () => {
             },
         };
         const task = createAmendmentRefreshTask({
-            ...baseDeps(r, fetch.fetchFeatures),
+            ...baseDeps(r, fetch.fetchAmendments),
             store,
         });
 

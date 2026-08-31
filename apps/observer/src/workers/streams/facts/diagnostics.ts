@@ -22,10 +22,6 @@ export interface RejectionContext {
     }) => void;
 }
 
-export function networkMismatched(actual: number | null, expected: number | null): boolean {
-    return actual !== null && expected !== null && actual !== expected;
-}
-
 export function reject(
     ctx: RejectionContext,
     streamType: string,

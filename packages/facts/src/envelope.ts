@@ -3,7 +3,9 @@ import type {
     CorroboratedLedgerBranch,
     ManifestObservation,
     NodeProbeObservation,
+    NodePublicKey,
     ObserverStatusObservation,
+    StreamNetworkMismatchObservation,
     ValidationObservation,
     ValidatorStatusObservation,
 } from '@vhs-plus/domain';
@@ -30,19 +32,29 @@ export const FactType = Object.freeze({
     nodeProbe: 'node_probe',
     observerStatus: 'observer_status',
     collectorEvent: 'collector_event',
+    unlProbeResult: 'unl_probe_result',
+    streamNetworkMismatch: 'stream_network_mismatch',
 } as const);
 
 export type FactType = (typeof FactType)[keyof typeof FactType];
 
+/** One manifest observation plus the stream node that relayed it, when it came from a stream. */
+export interface ManifestFactPayload {
+    readonly manifest: ManifestObservation;
+    readonly reportingNodePublicKey: NodePublicKey | null;
+}
+
 type FactPayloadByType = {
     readonly [FactType.ledgerBranch]: CorroboratedLedgerBranch;
     readonly [FactType.validation]: ValidationObservation;
-    readonly [FactType.manifest]: ManifestObservation;
+    readonly [FactType.manifest]: ManifestFactPayload;
     readonly [FactType.validatorStatus]: ValidatorStatusObservation;
     readonly [FactType.amendmentVote]: AmendmentVoteSetObservation;
     readonly [FactType.nodeProbe]: NodeProbeObservation;
     readonly [FactType.observerStatus]: ObserverStatusObservation;
     readonly [FactType.collectorEvent]: CollectorEvent;
+    readonly [FactType.unlProbeResult]: CollectorEvent;
+    readonly [FactType.streamNetworkMismatch]: StreamNetworkMismatchObservation;
 };
 
 /** The one retention shape of each semantic fact type. Callers cannot provide or override it. */
@@ -55,6 +67,8 @@ export const shapeByFactType = Object.freeze({
     [FactType.nodeProbe]: 'sample',
     [FactType.observerStatus]: 'sample',
     [FactType.collectorEvent]: 'sample',
+    [FactType.unlProbeResult]: 'changelog',
+    [FactType.streamNetworkMismatch]: 'changelog',
 } as const satisfies Readonly<Record<FactType, FactShape>>);
 
 type FactEnvelope<Type extends FactType, Payload> = {
@@ -103,6 +117,8 @@ export const queuedFact = Object.freeze({
     nodeProbe: (payload) => fact(FactType.nodeProbe, payload),
     observerStatus: (payload) => fact(FactType.observerStatus, payload),
     collectorEvent: (payload) => fact(FactType.collectorEvent, payload),
+    unlProbeResult: (payload) => fact(FactType.unlProbeResult, payload),
+    streamNetworkMismatch: (payload) => fact(FactType.streamNetworkMismatch, payload),
 } satisfies QueuedFactFactory);
 
 function fact<Type extends FactType>(factType: Type, payload: FactPayloadByType[Type]): FactForType<Type> {

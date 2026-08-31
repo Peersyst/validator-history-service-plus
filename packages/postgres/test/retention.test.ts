@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import pg from 'pg';
 import { pruneExpired, retentionPolicies } from '../src/repositories/retention.ts';
+import { loadOrInitializeValidationRetentionState } from '../src/repositories/validation-retention.ts';
 import type { Db } from '../src/db.ts';
 import {
     collectorEvent,
@@ -14,6 +15,7 @@ import {
     nodePeerListing,
     nodeState,
     observerStatus,
+    streamNetworkMismatch,
     validationRollupDaily,
     validationRollupHourly,
     validationRetentionState,
@@ -95,12 +97,43 @@ describeDb('time-based row retention', () => {
             .values({ ledgerIndex, closeTime, ledgerHash, txnCount: 0, firstCorroboratedAt: closeTime });
     }
 
-    async function seedRawFloor(db: Db, rawFloorLedgerIndex: number): Promise<void> {
-        await db.insert(validationRetentionState).values({ rawFloorLedgerIndex }).onConflictDoUpdate({
-            target: validationRetentionState.singleton,
-            set: { rawFloorLedgerIndex },
-        });
+    async function seedRawFloor(
+        db: Db,
+        rawFloorLedgerIndex: number,
+        classifiedFloorLedgerIndex: number = rawFloorLedgerIndex,
+    ): Promise<void> {
+        await db
+            .insert(validationRetentionState)
+            .values({ rawFloorLedgerIndex, classifiedFloorLedgerIndex })
+            .onConflictDoUpdate({
+                target: validationRetentionState.singleton,
+                set: { rawFloorLedgerIndex, classifiedFloorLedgerIndex },
+            });
     }
+
+    it('repairs and loads the complete validation retention state', async () => {
+        expect(await loadOrInitializeValidationRetentionState(h.db)).toEqual({
+            rawFloorLedgerIndex: 0,
+            classifiedFloorLedgerIndex: 0,
+            nextRollupHourStart: null,
+            initialRollupHourStart: null,
+        });
+
+        const nextRollupHourStart = new Date('2026-04-01T02:00:00.000Z');
+        const initialRollupHourStart = new Date('2026-04-01T01:00:00.000Z');
+        await h.db.update(validationRetentionState).set({
+            rawFloorLedgerIndex: 256,
+            classifiedFloorLedgerIndex: 512,
+            nextRollupHourStart,
+            initialRollupHourStart,
+        });
+        expect(await loadOrInitializeValidationRetentionState(h.db)).toEqual({
+            rawFloorLedgerIndex: 256,
+            classifiedFloorLedgerIndex: 512,
+            nextRollupHourStart,
+            initialRollupHourStart,
+        });
+    });
 
     it('runs lock-heavy ledger branch retention after independent table policies', () => {
         const policies = retentionPolicies({ retention: 90, nodePeerListing: 1, hourly: 7, daily: 0 });
@@ -122,6 +155,35 @@ describeDb('time-based row retention', () => {
         await db.insert(collectorEvent).values([
             { observedAt: old, kind: 'test' },
             { observedAt: recent, kind: 'test' },
+        ]);
+        await db.insert(streamNetworkMismatch).values([
+            {
+                nodePublicKey: 'NODE_A',
+                endpointUrl: 'ws://old',
+                expectedNetworkId: 0,
+                actualNetworkId: 1,
+                firstObservedAt: old,
+                lastObservedAt: old,
+                recentUntil: new Date(old.getTime() + 3_600_000),
+            },
+            {
+                nodePublicKey: 'NODE_A',
+                endpointUrl: 'ws://recent',
+                expectedNetworkId: 0,
+                actualNetworkId: 1,
+                firstObservedAt: recent,
+                lastObservedAt: recent,
+                recentUntil: new Date(recent.getTime() + 3_600_000),
+            },
+            {
+                nodePublicKey: 'NODE_A',
+                endpointUrl: 'ws://still-recent',
+                expectedNetworkId: 0,
+                actualNetworkId: 1,
+                firstObservedAt: old,
+                lastObservedAt: old,
+                recentUntil: new Date(Date.now() + DAY),
+            },
         ]);
         // node_state is the one changelog in the retention set: a state flip past the window is pruned.
         await db.insert(nodeState).values([
@@ -149,6 +211,7 @@ describeDb('time-based row retention', () => {
         const deleted = Object.fromEntries(outcomes.map((o) => [o.label, o.deleted]));
         expect(deleted.ledger_branch).toBe(1);
         expect(deleted.collector_event).toBe(1);
+        expect(deleted.stream_network_mismatch).toBe(1);
         expect(deleted.observer_status).toBe(1);
         expect(deleted.node_state).toBe(1);
         expect(deleted.validation_rollup_hourly).toBe(1);
@@ -160,6 +223,7 @@ describeDb('time-based row retention', () => {
 
         expect(await db.select().from(ledger)).toHaveLength(1);
         expect(await db.select().from(collectorEvent)).toHaveLength(1);
+        expect(await db.select().from(streamNetworkMismatch)).toHaveLength(2);
         expect(await db.select().from(observerStatus)).toHaveLength(1);
         expect(await db.select().from(nodeState)).toHaveLength(1);
         expect(await db.select().from(validationRollupHourly)).toHaveLength(1);
@@ -282,14 +346,14 @@ describeDb('time-based row retention', () => {
         expect(await db.select().from(ledger)).toHaveLength(1);
     });
 
-    it('deletes only old singleton branches below the raw floor and preserves fork evidence', async () => {
+    it('deletes only old singleton branches below the raw floor when the classified floor is higher', async () => {
         const db = h.db;
         const old = new Date(Date.now() - 100 * DAY);
         await seedLedgerBranch(db, 10, old, 10);
         await seedLedgerBranch(db, 11, old, 11);
         await seedLedgerBranch(db, 11, old, 111);
         await seedLedgerBranch(db, 12, old, 12);
-        await seedRawFloor(db, 12);
+        await seedRawFloor(db, 12, 1024);
 
         const ledgerOnly = retentionPolicies({
             retention: 90,

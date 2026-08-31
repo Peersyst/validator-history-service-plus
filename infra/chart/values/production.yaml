@@ -1,5 +1,6 @@
 environment: production
 namespace: vhs-plus-production
+priorityClassName: priority-production
 
 observer:
     deployment:

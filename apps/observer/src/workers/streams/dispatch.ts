@@ -7,7 +7,12 @@ import {
     queuedFact,
     type FactForType,
 } from '@vhs-plus/facts';
-import { createStreamMessageParser, type StreamName, type XrplStreamMessage } from '@vhs-plus/xrpl';
+import {
+    createStreamMessageParser,
+    streamNetworkMismatchOf,
+    type StreamName,
+    type XrplStreamMessage,
+} from '@vhs-plus/xrpl';
 import type { AgreedLedgerReporter } from '../../runtime/agreed-ledger.ts';
 import type { Logger } from '../../runtime/logger.ts';
 import type { FactWriter } from '../../writer/writer.ts';
@@ -43,8 +48,12 @@ export interface MessageDispatchDeps {
     readonly verifyValidation?: ValidationVerifier;
 }
 
+export type MessageDispatchOutcome =
+    | { readonly kind: 'handled' }
+    | { readonly kind: 'network-mismatch'; readonly actualNetworkId: number };
+
 export interface MessageDispatch {
-    dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): void;
+    dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): MessageDispatchOutcome;
 }
 
 /**
@@ -112,7 +121,6 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             logger: deps.logger,
             logRejection: ({ streamType, reason, message }) =>
                 logRejection(node, streamType, reason, arrivalTime, message),
-            expectedNetworkId: deps.expectedNetworkId,
             agreedLedgerIndex: deps.ledgerQuorum.agreedLedgerIndex(),
             validationMaxLedgerLag: deps.validationMaxLedgerLag,
             signingKeys: deps.signingKeys,
@@ -122,8 +130,12 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
     }
 
     /** The dispatch callback never throws: a throwing handler drops one message, not the socket. */
-    function dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): void {
+    function dispatch(node: NodePublicKey, json: unknown, arrivalTime: Date): MessageDispatchOutcome {
         try {
+            const actualNetworkId = streamNetworkMismatchOf(json, deps.expectedNetworkId);
+            if (actualNetworkId !== null) {
+                return { kind: 'network-mismatch', actualNetworkId };
+            }
             const result = parseStreamMessage(json);
             switch (result.kind) {
                 case 'message': {
@@ -131,7 +143,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                     // uncorroborated far-future report cannot feed the agreed ledger state.
                     if (result.message.type === 'ledger') {
                         dispatchLedgerMessage(node, result.message, arrivalTime);
-                        return;
+                        return { kind: 'handled' };
                     }
                     const facts = toFacts(node, result.message, arrivalTime);
                     // Validation facts are the only family gated here by their relation to the agreed ledger
@@ -161,7 +173,7 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                     if (ingested) {
                         deps.health.markMessage(streamNameOf(result.message.type), arrivalTime);
                     }
-                    return;
+                    return { kind: 'handled' };
                 }
                 case 'rejected': {
                     logRejection(node, result.streamType, result.reason, arrivalTime, 'stream message rejected');
@@ -172,16 +184,17 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
                             reason: result.reason,
                         }),
                     );
-                    return;
+                    return { kind: 'handled' };
                 }
                 case 'ignored':
-                    return;
+                    return { kind: 'handled' };
             }
         } catch (error: unknown) {
             deps.logger.error(
                 { module: 'streams', err: error, data: { node } },
                 'stream message dispatch failed, message dropped',
             );
+            return { kind: 'handled' };
         }
     }
 
@@ -207,7 +220,6 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
         const conversion = streamLedgerMessageToClose({
             message,
             arrivalTime,
-            expectedNetworkId: deps.expectedNetworkId,
             logger: deps.logger,
             logRejection: ({ streamType, reason, message }) =>
                 logRejection(node, streamType, reason, arrivalTime, message),
@@ -217,11 +229,11 @@ export function createMessageDispatch(deps: MessageDispatchDeps): MessageDispatc
             return;
         }
 
-        // A normalized ledger close passed network-id and hash validation. Only then does this node's
-        // report count toward index progress and branch quorum. The far-future
-        // signal is checked before the report overwrites the node's prior entry. The agreed index read
-        // here is still the pre-report value the warn line quotes. A network-id or hash rejection produces
-        // only a diagnostic and returned above.
+        // Dispatch already performed network-ID admission, and the converter validated the hash. Only then
+        // does this node's report count toward index progress and branch quorum. The far-future signal is
+        // checked before the report overwrites the node's prior entry. The agreed index read here is still
+        // the pre-report value the warn line quotes. A malformed network ID or invalid hash produces only a
+        // diagnostic before this point.
         if (deps.ledgerQuorum.shouldWarnFarFuture(node, ledgerIndex)) {
             deps.logger.warn(
                 {

@@ -40,7 +40,8 @@ import {
     makeStreamSubscribeFailedEvent,
     makeStreamSubscribedEvent,
     makeStreamValidationRejectedEvent,
-    makeUnlRefreshSucceededEvent,
+    makeUnlProbeResultEvent,
+    UnlProbeOutcome,
     makeValidationCompactionIndexesExcludedEvent,
     makeWriterFlushStalledEvent,
     FactType,
@@ -135,6 +136,33 @@ describe('fact', () => {
         expect(shapeByFactType[FactType.ledgerBranch]).toBe('changelog');
     });
 
+    it('constructs a non-droppable stream network mismatch observation', () => {
+        const observedAt = new Date('2026-07-28T00:00:00.000Z');
+        const recentUntil = new Date('2026-07-28T01:01:00.000Z');
+        const nodePublicKey = nodeKey(capturedNodeKey);
+        const fact = queuedFact.streamNetworkMismatch({
+            nodePublicKey,
+            endpointUrl: 'ws://203.0.113.7:6006',
+            expectedNetworkId: 0,
+            actualNetworkId: 1,
+            observedAt,
+            recentUntil,
+        });
+
+        expect(shapeByFactType[FactType.streamNetworkMismatch]).toBe('changelog');
+        expect(fact).toEqual({
+            factType: FactType.streamNetworkMismatch,
+            payload: {
+                nodePublicKey,
+                endpointUrl: 'ws://203.0.113.7:6006',
+                expectedNetworkId: 0,
+                actualNetworkId: 1,
+                observedAt,
+                recentUntil,
+            },
+        });
+    });
+
     it('constructs a validation fact without a caller-provided routing string', () => {
         const fact = queuedFact.validation({
             validatorMasterKey: validatorKey(capturedMasterKey),
@@ -160,6 +188,8 @@ describe('fact', () => {
             [FactType.nodeProbe]: 'sample',
             [FactType.observerStatus]: 'sample',
             [FactType.collectorEvent]: 'sample',
+            [FactType.unlProbeResult]: 'changelog',
+            [FactType.streamNetworkMismatch]: 'changelog',
         });
     });
 
@@ -290,6 +320,37 @@ describe('fact', () => {
             reason: 'internal_unl_eligibility_gap',
             count: 3,
         });
+
+        const cutoverFact = makeValidationCompactionIndexesExcludedEvent({
+            observedAt,
+            reason: ValidationCompactionExclusionReason.cutoverBelowCursor,
+            count: 5,
+            firstExcludedLedgerIndex: null,
+        });
+        expect(cutoverFact.payload).toEqual({
+            observedAt,
+            kind: 'validation_compaction_indexes_excluded',
+            subject: 'validation',
+            ledgerIndex: null,
+            reason: 'cutover_below_cursor',
+            count: 5,
+        });
+
+        const anomalousFact = makeValidationCompactionIndexesExcludedEvent({
+            observedAt,
+            reason: ValidationCompactionExclusionReason.anomalousBelowCursor,
+            count: 2,
+            firstExcludedLedgerIndex: firstExcluded,
+        });
+        expect(anomalousFact.payload).toMatchObject({
+            ledgerIndex: firstExcluded,
+            reason: 'anomalous_below_cursor',
+            count: 2,
+        });
+        expect(ValidationCompactionExclusionReason).toMatchObject({
+            cutoverBelowCursor: 'cutover_below_cursor',
+            anomalousBelowCursor: 'anomalous_below_cursor',
+        });
     });
 
     it('builds writer flush stalled events keyed by fact type with the failure streak', () => {
@@ -341,26 +402,58 @@ describe('fact', () => {
         expect(fact.payload).toEqual(payload);
     });
 
-    it('builds UNL refresh success events as sample facts with the accepted entry count', () => {
+    it('builds canonical UNL probe results as dedicated changelog facts', () => {
         const observedAt = new Date('2026-06-26T00:00:00.000Z');
+        const subject = 'https://vl.example/validator-list.json';
 
-        const fact = makeUnlRefreshSucceededEvent({
+        expect(Object.isFrozen(UnlProbeOutcome)).toBe(true);
+        expect(Object.values(UnlProbeOutcome)).toEqual([
+            'success',
+            'http',
+            'tls',
+            'dns',
+            'timeout',
+            'transport',
+            'body',
+            'parse',
+            'crypto',
+            'expiry',
+            'cancel',
+            'store',
+            'internal',
+        ]);
+
+        const success = makeUnlProbeResultEvent({
             observedAt,
-            subject: 'https://vl.example/validator-list.json',
+            subject,
+            outcome: UnlProbeOutcome.success,
             count: 7,
         });
+        const failure = makeUnlProbeResultEvent({
+            observedAt,
+            subject,
+            outcome: UnlProbeOutcome.tls,
+        });
 
-        expect(shapeByFactType[fact.factType]).toBe('sample');
-        expect(fact).toEqual({
-            factType: FactType.collectorEvent,
+        expect(shapeByFactType[success.factType]).toBe('changelog');
+        expect(success).toEqual({
+            factType: FactType.unlProbeResult,
             payload: {
                 observedAt,
-                kind: 'unl_refresh_succeeded',
-                subject: 'https://vl.example/validator-list.json',
+                kind: 'unl_probe_result',
+                subject,
                 ledgerIndex: null,
-                reason: null,
+                reason: 'success',
                 count: 7,
             },
+        });
+        expect(failure.payload).toEqual({
+            observedAt,
+            kind: 'unl_probe_result',
+            subject,
+            ledgerIndex: null,
+            reason: 'tls',
+            count: null,
         });
     });
 
@@ -506,20 +599,27 @@ describe('fact', () => {
         expect(IdentityIngestionEventReason.negativeUnlConflict).toBe('negative_unl_conflict');
     });
 
-    it('constructs manifest facts as changelog observations', () => {
+    it('constructs manifest facts with observer-relative relay context as changelogs', () => {
+        const reportingNodePublicKey = nodeKey(capturedNodeKey);
         const fact = queuedFact.manifest({
-            evidence: 'claim',
-            masterKey: validatorKey(capturedMasterKey),
-            seq: manifestSeq(4),
-            observedAt: new Date('2026-06-25T00:00:00.000Z'),
-            signingKey: signingKey(capturedSigningKey),
-            domain: 'example.com',
-            revoked: false,
+            manifest: {
+                evidence: 'claim',
+                masterKey: validatorKey(capturedMasterKey),
+                seq: manifestSeq(4),
+                observedAt: new Date('2026-06-25T00:00:00.000Z'),
+                signingKey: signingKey(capturedSigningKey),
+                domain: 'example.com',
+                revoked: false,
+            },
+            reportingNodePublicKey,
         });
 
         expect(fact.factType).toBe(FactType.manifest);
         expect(shapeByFactType[fact.factType]).toBe('changelog');
-        expect(fact.payload.seq).toBe(4);
+        expect(fact.payload).toEqual({
+            manifest: expect.objectContaining({ seq: 4 }),
+            reportingNodePublicKey,
+        });
     });
 
     it('constructs validator status and amendment vote facts as changelogs', () => {

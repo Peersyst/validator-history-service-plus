@@ -1,6 +1,17 @@
 import type { CrawlRunResult } from '@vhs-plus/domain';
-import { isNull, sql } from 'drizzle-orm';
-import { pgTable, text, bigint, bigserial, integer, timestamp, index, uniqueIndex, check } from 'drizzle-orm/pg-core';
+import { desc, isNull, sql } from 'drizzle-orm';
+import {
+    pgTable,
+    pgView,
+    text,
+    bigint,
+    bigserial,
+    integer,
+    timestamp,
+    index,
+    uniqueIndex,
+    check,
+} from 'drizzle-orm/pg-core';
 
 // Keep the schema loadable by drizzle-kit without requiring a CommonJS-compatible runtime export from domain.
 const maxSafeIntegerSql = sql.raw(String(Number.MAX_SAFE_INTEGER));
@@ -66,4 +77,12 @@ export const collectorEvent = pgTable(
             sql`${t.ledgerIndex} is null or (${t.ledgerIndex} > 0 and ${t.ledgerIndex} <= ${maxSafeIntegerSql})`,
         ),
     ],
+);
+
+/**
+ * The observer's most recent heartbeat row. Grafana alert rules gate network judgments on this
+ * view so an observer outage never masquerades as a network problem.
+ */
+export const observerStatusCurrent = pgView('observer_status_current').as((qb) =>
+    qb.select().from(observerStatus).orderBy(desc(observerStatus.observedAt)).limit(1),
 );

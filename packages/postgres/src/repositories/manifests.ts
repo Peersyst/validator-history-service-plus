@@ -1,6 +1,7 @@
 import {
     compareManifestCandidates,
     manifestSequenceToNumber,
+    nodePublicKeyToString,
     parseValidatorSigningPublicKey,
     validatorMasterPublicKeyToString,
     validatorSigningPublicKeyToString,
@@ -8,10 +9,11 @@ import {
     type ManifestObservation,
     type ValidatorSigningPublicKey,
 } from '@vhs-plus/domain';
-import { IdentityIngestionEventReason, identityIngestionRejection } from '@vhs-plus/facts';
+import { IdentityIngestionEventReason, identityIngestionRejection, type ManifestFactPayload } from '@vhs-plus/facts';
 import { and, desc, inArray, isNotNull, sql } from 'drizzle-orm';
 import type { Db } from '../db.ts';
-import { manifest } from '../schema/index.ts';
+import { manifest, manifestFirstRelay } from '../schema/index.ts';
+import { insertNodeIdentities, toNodeAnchors, type NodeInsert } from './node-identities.ts';
 import { recordCollectorEvents } from './ops.ts';
 import { unwrapOrThrow } from './unwrap.ts';
 import { insertValidatorIdentities, toValidatorAnchors, type ValidatorInsert } from './validators.ts';
@@ -19,6 +21,7 @@ import { insertValidatorIdentities, toValidatorAnchors, type ValidatorInsert } f
 // Row and operation types
 //
 export type ManifestInsert = typeof manifest.$inferInsert;
+export type ManifestFirstRelayInsert = typeof manifestFirstRelay.$inferInsert;
 
 export interface ReconcileManifestsResult {
     readonly accepted: readonly ManifestInsert[];
@@ -56,6 +59,52 @@ export function toManifestValidatorAnchors(ms: readonly ManifestObservation[]): 
     return toValidatorAnchors(ms.map((m) => ({ validatorMasterKey: m.masterKey, observedAt: m.observedAt })));
 }
 
+/** Persistence projection: reporting stream nodes implied by attributed manifest facts. */
+export function toManifestReportingNodeAnchors(facts: readonly ManifestFactPayload[]): NodeInsert[] {
+    return toNodeAnchors(
+        facts.flatMap((fact) =>
+            fact.reportingNodePublicKey === null
+                ? []
+                : [{ nodePublicKey: fact.reportingNodePublicKey, observedAt: fact.manifest.observedAt }],
+        ),
+    );
+}
+
+/** Persistence projection: one candidate first-relay row per stream-attributed manifest fact. */
+export function toManifestFirstRelayRows(facts: readonly ManifestFactPayload[]): ManifestFirstRelayInsert[] {
+    return facts.flatMap((fact) =>
+        fact.reportingNodePublicKey === null
+            ? []
+            : [
+                  {
+                      masterKey: validatorMasterPublicKeyToString(fact.manifest.masterKey),
+                      seq: manifestSequenceToNumber(fact.manifest.seq),
+                      reportingNodePublicKey: nodePublicKeyToString(fact.reportingNodePublicKey),
+                      firstObservedAt: fact.manifest.observedAt,
+                  },
+              ],
+    );
+}
+
+// Primitive writes
+//
+/** Keep the earliest observer-visible stream relay per manifest identity key. */
+export async function upsertManifestFirstRelays(db: Db, rows: ManifestFirstRelayInsert[]): Promise<void> {
+    const folded = foldManifestFirstRelayRows(rows);
+    if (folded.length === 0) return;
+    await db
+        .insert(manifestFirstRelay)
+        .values(folded)
+        .onConflictDoUpdate({
+            target: [manifestFirstRelay.masterKey, manifestFirstRelay.seq],
+            set: {
+                reportingNodePublicKey: sql`excluded.reporting_node_public_key`,
+                firstObservedAt: sql`excluded.first_observed_at`,
+            },
+            setWhere: sql`excluded.first_observed_at < ${manifestFirstRelay.firstObservedAt}`,
+        });
+}
+
 // Write workflows and state transitions
 //
 /**
@@ -80,15 +129,29 @@ export async function reconcileManifests(db: Db, rows: ManifestInsert[]): Promis
 }
 
 /**
- * Apply one batch of stream manifests: anchor validator identities, then reconcile the manifest
- * changelog rows. Replay stays idempotent on the `(master_key, seq)` primary key, and revocation
- * manifests store `signing_key = null` with `revoked = true`.
+ * Apply one batch of manifest observations without stream relay context: anchor validator identities,
+ * then reconcile the changelog rows. Replay stays idempotent on the `(master_key, seq)` primary key,
+ * and revocation manifests store `signing_key = null` with `revoked = true`.
  */
 export async function recordManifestObservations(db: Db, observations: readonly ManifestObservation[]): Promise<void> {
-    if (observations.length === 0) return;
+    return recordManifestFacts(
+        db,
+        observations.map((manifestObservation) => ({ manifest: manifestObservation, reportingNodePublicKey: null })),
+    );
+}
+
+/**
+ * Apply queued manifest facts atomically: anchor validator and reporting-node identities, reconcile
+ * canonical manifest history, then retain the first observer-visible stream relay per identity key.
+ */
+export async function recordManifestFacts(db: Db, facts: readonly ManifestFactPayload[]): Promise<void> {
+    if (facts.length === 0) return;
+    const observations = facts.map((fact) => fact.manifest);
     await db.transaction(async (tx) => {
         await insertValidatorIdentities(tx, toManifestValidatorAnchors(observations));
+        await insertNodeIdentities(tx, toManifestReportingNodeAnchors(facts));
         await reconcileManifests(tx, observations.map(toManifestRow));
+        await upsertManifestFirstRelays(tx, toManifestFirstRelayRows(facts));
     });
 }
 
@@ -240,6 +303,19 @@ async function loadManifestRows(db: Db, candidates: readonly ManifestInsert[]): 
 
 // Private row builders and merge rules
 //
+/** Fold the earliest relay per `(masterKey, seq)`, preserving callback order for millisecond ties. */
+function foldManifestFirstRelayRows(rows: readonly ManifestFirstRelayInsert[]): ManifestFirstRelayInsert[] {
+    const folded = new Map<string, ManifestFirstRelayInsert>();
+    for (const row of rows) {
+        const key = manifestRowKey(row.masterKey, row.seq);
+        const existing = folded.get(key);
+        if (existing === undefined || row.firstObservedAt < existing.firstObservedAt) {
+            folded.set(key, row);
+        }
+    }
+    return Array.from(folded.values());
+}
+
 /**
  * Fold one candidate per `(masterKey, seq)` for the conflict-safe upsert. Each pair merges through
  * `mergeManifestRow`, the same rule the persisted-row merge uses, so an in-batch winner and a

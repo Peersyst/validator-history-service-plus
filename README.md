@@ -80,7 +80,7 @@ The schema uses several storage shapes:
 - **Intervals:** open and closed periods for connection sessions and observed topology relationships.
 - **Current state:** updated only where the fact itself represents current state, such as directly observed node ledger coverage.
 - **Rollups:** decomposable hourly and daily summaries for long-range validation and probe trends after hot raw data expires.
-- **Views:** query-oriented projections such as `ledger`, `ledger_fork`, and `node_peer_listing_current`.
+- **Views:** query-oriented projections such as `ledger`, `ledger_fork`, and `node_peer_listing_current`, plus the `*_current` vocabulary views (`unl_list_current`, `unl_list_entry_current`, `unl_validator_current`, `manifest_current`, `amendment_status_current`, `amendment_vote_current`, `observer_status_current`) that pin one shared definition of current UNL membership, identity, amendment state, and observer heartbeat for external SQL consumers such as Grafana.
 
 Representative table families:
 
