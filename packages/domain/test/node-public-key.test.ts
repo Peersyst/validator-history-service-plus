@@ -1,12 +1,13 @@
 import { describe, expect, it } from '@jest/globals';
 import {
     InvalidNodePublicKeyError,
+    nodePublicKeyToBytes,
     nodePublicKeyToString,
     parseNodePublicKey,
     Result,
     type InvalidNodePublicKeyReason,
 } from '../src/index.ts';
-import { encodeNodePublic } from 'ripple-address-codec';
+import { codec, encodeNodePublic } from 'ripple-address-codec';
 
 function expectInvalidNodePublicKey(input: unknown, reason: InvalidNodePublicKeyReason): void {
     const result = parseNodePublicKey(input);
@@ -29,6 +30,7 @@ describe('parseNodePublicKey', () => {
             throw result.error;
         }
         expect(nodePublicKeyToString(result.value)).toBe(canonicalBase58);
+        expect(nodePublicKeyToBytes(result.value)).toEqual(keyBytes);
     });
 
     it('normalizes a base64-encoded node public key to canonical base58', () => {
@@ -37,6 +39,44 @@ describe('parseNodePublicKey', () => {
             throw result.error;
         }
         expect(nodePublicKeyToString(result.value)).toBe(canonicalBase58);
+    });
+
+    it.each([0x00, 0xed])('normalizes ML-DSA-44 encodings with first byte %s to one full identity', (firstByte) => {
+        const bytes = Buffer.from(Array.from({ length: 1312 }, (_, i) => (firstByte + i * 37) % 256));
+        const base58 = codec.encode(bytes, { versions: [0x1c], expectedLength: bytes.length });
+        for (const encoded of [base58, bytes.toString('base64')]) {
+            const result = parseNodePublicKey(encoded);
+            if (Result.isError(result)) throw result.error;
+            expect(nodePublicKeyToString(result.value)).toBe(base58);
+            expect(Buffer.from(nodePublicKeyToBytes(result.value))).toEqual(bytes);
+        }
+    });
+
+    it('rejects unsupported lengths, bad checksums, and non-node token types for long keys', () => {
+        for (const length of [1311, 1313, 1952, 2592]) {
+            const bytes = Buffer.alloc(length, 2);
+            expectInvalidNodePublicKey(bytes.toString('base64'), 'undecodable');
+            expectInvalidNodePublicKey(
+                codec.encode(bytes, { versions: [0x1c], expectedLength: length }),
+                'undecodable',
+            );
+        }
+        const bytes = Buffer.alloc(1312, 2);
+        const base58 = codec.encode(bytes, { versions: [0x1c], expectedLength: bytes.length });
+        expectInvalidNodePublicKey(`${base58.slice(0, -1)}${base58.endsWith('r') ? 'p' : 'r'}`, 'undecodable');
+        expectInvalidNodePublicKey(
+            codec.encode(bytes, { versions: [0x23], expectedLength: bytes.length }),
+            'undecodable',
+        );
+        expectInvalidNodePublicKey('r'.repeat(100_000), 'undecodable');
+    });
+
+    it('rejects non-canonical base64 padding bits on ML-DSA-44 keys', () => {
+        const base64 = Buffer.alloc(1312, 2).toString('base64');
+        const nonCanonical = `${base64.slice(0, -4)}Ah==`;
+        expect(Buffer.from(nonCanonical, 'base64')).toEqual(Buffer.from(base64, 'base64'));
+        expectInvalidNodePublicKey(nonCanonical, 'undecodable');
+        expectInvalidNodePublicKey(base64.slice(0, -2), 'undecodable');
     });
 
     it('rejects a base64 peer key with invalid characters', () => {

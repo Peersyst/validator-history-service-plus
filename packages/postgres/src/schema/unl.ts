@@ -3,6 +3,7 @@ import {
     pgView,
     text,
     bigint,
+    bigserial,
     integer,
     boolean,
     timestamp,
@@ -25,7 +26,12 @@ export const publisher = pgTable(
         uri: text('uri'),
         name: text('name'),
     },
-    (t) => [check('publisher_id_upper_hex', sql`${t.publisherId} ~ '^[0-9A-F]{66}$'`)],
+    (t) => [
+        check(
+            'publisher_id_upper_hex',
+            sql`length(${t.publisherId}) in (66, 2624) and ${t.publisherId} ~ '^[0-9A-F]+$'`,
+        ),
+    ],
 );
 
 export const publisherManifest = pgTable(
@@ -70,7 +76,7 @@ export const unlList = pgTable(
             columns: [t.publisherId, t.publisherManifestSeq],
             foreignColumns: [publisherManifest.publisherId, publisherManifest.seq],
         }),
-        uniqueIndex('unl_list_blob_unique').on(t.publisherId, t.blobSha256),
+        uniqueIndex('unl_list_blob_unique').on(sql`sha256(${t.publisherId}::bytea)`, t.blobSha256),
         index('unl_list_window_idx').on(t.publisherId, t.effectiveTime, t.expirationTime),
         check('unl_list_version_check', sql`${t.version} in (1, 2)`),
         check(
@@ -83,6 +89,7 @@ export const unlList = pgTable(
 export const unlListEntry = pgTable(
     'unl_list_entry',
     {
+        id: bigserial('id', { mode: 'number' }).primaryKey(),
         publisherId: text('publisher_id').notNull(),
         listSequence: bigint('list_sequence', { mode: 'number' }).notNull(),
         validatorMasterKey: text('validator_master_key')
@@ -93,7 +100,12 @@ export const unlListEntry = pgTable(
         validatorManifestSeq: bigint('validator_manifest_seq', { mode: 'number' }),
     },
     (t) => [
-        primaryKey({ columns: [t.publisherId, t.listSequence, t.validatorMasterKey] }),
+        // Keep full identity and FK values; the digest bounds this compound index for ML-DSA keys.
+        uniqueIndex('unl_list_entry_identity').on(
+            t.publisherId,
+            t.listSequence,
+            sql`sha256(${t.validatorMasterKey}::bytea)`,
+        ),
         foreignKey({
             columns: [t.publisherId, t.listSequence],
             foreignColumns: [unlList.publisherId, unlList.listSequence],

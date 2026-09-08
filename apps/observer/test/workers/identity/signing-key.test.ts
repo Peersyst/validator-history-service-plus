@@ -1,6 +1,8 @@
 import { describe, expect, it } from '@jest/globals';
 import {
     classifyManifestSequence,
+    decodePublicKey,
+    encodePublicKey,
     parseManifestSequence,
     parseValidatorMasterPublicKey,
     parseValidatorSigningPublicKey,
@@ -62,6 +64,40 @@ function manifest(
 }
 
 describe('SigningKeyResolverCache', () => {
+    it('seeds ML-DSA keys and preserves rotation and revocation rules across algorithms', () => {
+        const longKey = (byte: number) => {
+            const decoded = decodePublicKey(Buffer.alloc(1312, byte).toString('hex'), 'hex');
+            if (Result.isError(decoded)) throw decoded.error;
+            return encodePublicKey(decoded.value, 'base58');
+        };
+        const owner = masterKey(longKey(0x11));
+        const first = signingKey(longKey(0x22));
+        const next = signingKey(signingKeyOneValue);
+        const cache = new SigningKeyResolverCache();
+        expect(
+            cache.seed([
+                {
+                    masterKey: owner,
+                    signingKey: first,
+                    seq: 1,
+                    domain: null,
+                    revoked: false,
+                    manifestHex: 'AA',
+                },
+            ]),
+        ).toBe(0);
+        expect(cache.resolve(first)).toEqual({ masterKey: owner });
+        cache.applyManifest(manifest(2, next, owner));
+        expect(cache.resolve(first)).toBeNull();
+        expect(cache.resolve(next)).toEqual({ masterKey: owner });
+        cache.applyManifest(manifest(3, first, owner));
+        expect(cache.resolve(next)).toBeNull();
+        expect(cache.resolve(first)).toEqual({ masterKey: owner });
+        cache.applyManifest(manifest(0xffffffff, null, owner));
+        cache.applyManifest(manifest(3, first, owner));
+        expect(cache.resolve(first)).toBeNull();
+    });
+
     it('seeds valid snapshot rows and skips invalid rows without throwing', () => {
         const cache = new SigningKeyResolverCache();
         const firstSigningKey = signingKey(signingKeyOneValue);

@@ -50,6 +50,13 @@
             "when": 1785512170269,
             "tag": "0006_manifest_observed_brin",
             "breakpoints": true
+        },
+        {
+            "idx": 7,
+            "version": "7",
+            "when": 1788889692742,
+            "tag": "0007_ml_dsa_key_roles",
+            "breakpoints": true
         }
     ]
 }

@@ -30,5 +30,6 @@ export * from './values/manifest-sequence.ts';
 export * from './values/node-connection-session-id.ts';
 export * from './values/node-public-key.ts';
 export * from './values/publisher-public-key.ts';
+export * from './values/public-key.ts';
 export * from './values/validator-public-key.ts';
 export * from './values/xrpl-server-version.ts';

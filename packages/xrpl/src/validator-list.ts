@@ -64,7 +64,8 @@ export interface FetchValidatorListOptions extends ValidatorListPublisherConfig 
     readonly signal?: AbortSignal;
 }
 
-const DEFAULT_MAX_BYTES = 1_000_000;
+// ML-DSA keys and embedded manifests can push a validator list past the former 1 MB limit.
+const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 
 /** Fetch one HTTPS validator-list response from a configured public list site. */
 export async function fetchAndParseValidatorList(

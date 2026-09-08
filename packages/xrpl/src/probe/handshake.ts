@@ -4,8 +4,7 @@
 // and the shared value is `sha512Half(mix)`. `ripple-keypairs.sign` for secp256k1 hashes its message
 // with `sha512Half` before signing, so signing `mix` reproduces rippled's `signDigest(sharedValue)`.
 import { createHash } from 'node:crypto';
-import { parseNodePublicKey, Result, type NodePublicKey } from '@vhs-plus/domain';
-import { decodeNodePublic } from 'ripple-address-codec';
+import { nodePublicKeyToBytes, parseNodePublicKey, Result, type NodePublicKey } from '@vhs-plus/domain';
 import { sign } from 'ripple-keypairs';
 import { verifySafely } from '../keys.ts';
 
@@ -117,15 +116,14 @@ function verifyServerSignature(
     if (isAllZero(mix)) {
         return false;
     }
-    let publicKeyHex: string;
-    let signatureHex: string;
     try {
-        publicKeyHex = Buffer.from(decodeNodePublic(serverPublicKey)).toString('hex');
-        signatureHex = Buffer.from(signatureBase64, 'base64').toString('hex');
+        const publicKeyBytes = Buffer.from(nodePublicKeyToBytes(serverPublicKey));
+        const signature = Buffer.from(signatureBase64, 'base64');
+        if (signature.toString('base64') !== signatureBase64) return false;
+        return verifySafely(mix.toString('hex'), signature.toString('hex'), publicKeyBytes.toString('hex'), 'peer');
     } catch {
         return false;
     }
-    return verifySafely(mix.toString('hex'), signatureHex, publicKeyHex);
 }
 
 /** `mix = SHA512(finished) XOR SHA512(peerFinished)` (64 bytes). Shared by signing and verifying. */

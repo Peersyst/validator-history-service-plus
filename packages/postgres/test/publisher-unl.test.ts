@@ -1,20 +1,42 @@
+import { createHash } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, expect, it } from '@jest/globals';
-import type { UnlSnapshotObservation } from '@vhs-plus/domain';
+import {
+    decodePublicKey,
+    encodePublicKey,
+    parseNodePublicKey,
+    parsePublisherSigningPublicKey,
+    Result,
+    type UnlSnapshotObservation,
+} from '@vhs-plus/domain';
 import { eq } from 'drizzle-orm';
 import { PublisherManifestConflictError, UnlSequenceConflictError } from '../src/errors.ts';
 import * as manifests from '../src/repositories/manifests.ts';
 import * as publisherUnlRepository from '../src/repositories/publisher-unl.ts';
+import { recordValidationObservations, recordValidatorStatusObservations } from '../src/repositories/validators.ts';
+import { recordAmendmentVoteObservations } from '../src/repositories/amendments.ts';
+import { recordNegativeUnlSnapshot } from '../src/repositories/negative-unl.ts';
 import {
     collectorEvent,
+    amendmentVoteEntry,
     manifest,
+    manifestFirstRelay,
+    negativeUnl,
+    validation,
+    validatorStatus,
     publisher,
     publisherManifest,
     unlList,
     unlListEntry,
+    unlListEntryCurrent,
+    unlValidatorCurrent,
     validator,
 } from '../src/schema/index.ts';
 import {
     activeManifestSeq,
+    amendmentId,
+    ledgerHash,
+    ledgerIndex,
+    serverVersion,
     manifestSeq,
     publisherKey,
     signingKey,
@@ -86,6 +108,131 @@ describeDb('publisher UNL', () => {
     afterAll(async () => {
         await h?.stop();
     });
+
+    it('keeps full ML-DSA keys through UNL and validator fact workflows', async () => {
+        const hex = (label: string) =>
+            createHash('shake256', { outputLength: 1312 }).update(label).digest('hex').toUpperCase();
+        const base58 = (label: string) => {
+            const decoded = decodePublicKey(hex(label), 'hex');
+            if (Result.isError(decoded)) throw decoded.error;
+            return encodePublicKey(decoded.value, 'base58');
+        };
+        const publisherId = publisherKey(hex('publisher'));
+        const publisherSigning = parsePublisherSigningPublicKey(hex('publisher signing'));
+        if (Result.isError(publisherSigning)) throw publisherSigning.error;
+        const masterKey = validatorKey(base58('validator'));
+        const validatorSigning = signingKey(base58('validator signing'));
+        const base = unlSnapshot('https://publisher.example/vl.json');
+        const snapshot: UnlSnapshotObservation = {
+            ...base,
+            publisherPublicKey: publisherId,
+            publisherManifest: {
+                ...base.publisherManifest,
+                publisherPublicKey: publisherId,
+                signingKey: publisherSigning.value,
+            },
+            entries: [
+                {
+                    validatorMasterKey: masterKey,
+                    manifest: {
+                        evidence: 'verified',
+                        masterKey,
+                        signingKey: validatorSigning,
+                        seq: activeManifestSeq(1),
+                        revoked: false,
+                        domain: 'validator.example',
+                        manifestHex: 'AB'.repeat(8000),
+                    },
+                },
+            ],
+        };
+        await publisherUnlRepository.recordPublisherUnlSnapshot(h.db, snapshot);
+        await publisherUnlRepository.recordPublisherUnlSnapshot(h.db, snapshot);
+        expect(await h.db.select().from(publisher)).toEqual([
+            { publisherId, name: base.publisherName, uri: base.sourceUri },
+        ]);
+        expect(await h.db.select().from(publisherManifest)).toMatchObject([
+            { publisherId, signingKey: publisherSigning.value },
+        ]);
+        expect(await h.db.select().from(manifest)).toMatchObject([
+            { masterKey, signingKey: validatorSigning, manifestHex: 'AB'.repeat(8000) },
+        ]);
+        expect(await manifests.loadSigningKeyResolverSnapshot(h.db)).toMatchObject([
+            { masterKey, signingKey: validatorSigning, seq: 1 },
+        ]);
+        expect(await h.db.select().from(unlListEntryCurrent)).toEqual([
+            { publisherId, listSequence: 1, validatorMasterKey: masterKey, validatorManifestSeq: 1 },
+        ]);
+        expect(await h.db.select().from(unlValidatorCurrent)).toEqual([{ validatorMasterKey: masterKey }]);
+        expect(await h.db.select().from(unlListEntry)).toHaveLength(1);
+        await expect(
+            publisherUnlRepository.recordPublisherUnlSnapshot(h.db, { ...snapshot, listSequence: unlListSeq(2) }),
+        ).rejects.toThrow(UnlSequenceConflictError);
+        expect(await h.db.select().from(unlList)).toHaveLength(1);
+
+        const validations = ['A', 'B'].map((hash) => ({
+            validatorMasterKey: masterKey,
+            ledgerIndex: ledgerIndex(90000127),
+            ledgerHash: ledgerHash(hash.repeat(64)),
+            status: 'full' as const,
+            signingTime: base.acceptedAt,
+            arrivalTime: base.acceptedAt,
+        }));
+        await recordValidationObservations(h.db, validations, { observedAt: base.acceptedAt });
+        await recordValidationObservations(h.db, validations, { observedAt: base.acceptedAt });
+        expect(await h.db.select().from(validation)).toMatchObject([
+            { validatorMasterKey: masterKey, status: 'full' },
+            { validatorMasterKey: masterKey, status: 'full' },
+        ]);
+        await recordValidatorStatusObservations(h.db, [
+            {
+                validatorMasterKey: masterKey,
+                flagLedgerIndex: ledgerIndex(90000128),
+                changedAt: base.acceptedAt,
+                version: serverVersion('1745990418282389504'),
+            },
+        ]);
+        await recordAmendmentVoteObservations(h.db, [
+            {
+                validatorMasterKey: masterKey,
+                flagLedgerIndex: ledgerIndex(90000128),
+                changedAt: base.acceptedAt,
+                amendmentIds: [amendmentId('D'.repeat(64))],
+            },
+        ]);
+        expect(await h.db.select().from(validatorStatus)).toMatchObject([{ masterKey }]);
+        expect(await h.db.select().from(amendmentVoteEntry)).toMatchObject([
+            { validatorMasterKey: masterKey, amendmentId: 'D'.repeat(64) },
+        ]);
+        await recordNegativeUnlSnapshot(h.db, {
+            ledgerIndex: ledgerIndex(90000128),
+            ledgerCloseTime: base.acceptedAt,
+            observedAt: base.acceptedAt,
+            entries: [{ validatorMasterKey: masterKey, firstLedgerSequence: ledgerIndex(90000100) }],
+        });
+        await recordNegativeUnlSnapshot(h.db, {
+            ledgerIndex: ledgerIndex(90000384),
+            ledgerCloseTime: base.acceptedAt,
+            observedAt: base.acceptedAt,
+            entries: [],
+        });
+        expect(await h.db.select().from(negativeUnl)).toMatchObject([
+            { validatorMasterKey: masterKey, disabledToIndex: 90000384 },
+        ]);
+        const relay = parseNodePublicKey(base58('relay node'));
+        if (Result.isError(relay)) throw relay.error;
+        const entry = snapshot.entries[0];
+        if (entry?.manifest == null) throw new Error('Expected validator manifest');
+        await manifests.recordManifestFacts(h.db, [
+            {
+                manifest: { ...entry.manifest, observedAt: base.acceptedAt },
+                reportingNodePublicKey: relay.value,
+            },
+        ]);
+        expect(await h.db.select().from(manifestFirstRelay)).toMatchObject([
+            { masterKey, reportingNodePublicKey: relay.value },
+        ]);
+    }, 30_000);
 
     it('upsertPublishers updates non-null uri and name on conflict', async () => {
         await publisherUnlRepository.upsertPublishers(h.db, [{ publisherId: publisherIdA, uri: 'a', name: 'one' }]);

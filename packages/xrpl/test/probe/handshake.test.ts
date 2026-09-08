@@ -8,6 +8,7 @@ import {
     type HandshakeKeypair,
 } from '../../src/probe/handshake.ts';
 import { generateProbeKeypair } from '../../src/probe/keypair.ts';
+import { createSigningKey } from '../signing.ts';
 
 const finished = Buffer.from(Array.from({ length: 12 }, (_, i) => i + 1));
 const peerFinished = Buffer.from(Array.from({ length: 12 }, (_, i) => 12 - i));
@@ -25,6 +26,21 @@ function peerIdentity(): { keypair: HandshakeKeypair; base58: string; canonicalK
     const { keypair, nodePublicKeyBase58 } = generateProbeKeypair();
     const signature = computeSessionSignature({ finished, peerFinished, keypair });
     return { keypair, base58: nodePublicKeyBase58, canonicalKey: nodeKey(nodePublicKeyBase58), signature };
+}
+
+function mlDsaResponse() {
+    const key = createSigningKey('ml-dsa-44');
+    // Independently calculated SHA512Half(SHA512(finished) XOR SHA512(peerFinished)).
+    const sharedValueHex = '6d51aea95f591d61c4ebc0efbf53882a2032e63fd3228b1e96cce7840beccde5';
+    return {
+        expectedKey: nodeKey(key.base58),
+        finished: Buffer.from(finished),
+        peerFinished: Buffer.from(peerFinished),
+        responseHead: response('HTTP/1.1 101 Switching Protocols', {
+            'Public-Key': key.base58,
+            'Session-Signature': Buffer.from(key.sign(sharedValueHex), 'hex').toString('base64'),
+        }),
+    };
 }
 
 function response(statusLine: string, headers: Record<string, string>): string {
@@ -87,6 +103,28 @@ describe('buildUpgradeRequest', () => {
 });
 
 describe('parseHandshakeResponse', () => {
+    it('verifies a generated ML-DSA-44 peer signature over the TLS shared value', () => {
+        const args = mlDsaResponse();
+        expect(parseHandshakeResponse(args)).toEqual({ kind: 'accepted', serverPublicKey: args.expectedKey });
+    });
+
+    it.each(['changed_tls', 'zero_mix', 'wrong_identity', 'changed_signature', 'invalid_base64'])(
+        'rejects an ML-DSA-44 handshake with %s',
+        (failure) => {
+            const args = mlDsaResponse();
+            if (failure === 'changed_tls') args.finished[0] = (args.finished[0] ?? 0) ^ 1;
+            if (failure === 'zero_mix') args.peerFinished = args.finished;
+            if (failure === 'wrong_identity') args.expectedKey = peerIdentity().canonicalKey;
+            if (failure === 'changed_signature') {
+                args.responseHead = args.responseHead.replace(/(Session-Signature: )[^\r]+/i, '$1AA==');
+            }
+            if (failure === 'invalid_base64') {
+                args.responseHead = args.responseHead.replace(/(Session-Signature: )/i, '$1!');
+            }
+            expect(parseHandshakeResponse(args)).toEqual({ kind: 'rejected', reason: 'identity_mismatch' });
+        },
+    );
+
     it('accepts a 101 with the matching key and a valid signature', () => {
         const { canonicalKey, base58, signature } = peerIdentity();
         const outcome = parseHandshakeResponse({

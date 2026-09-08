@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { encodeNodePublic } from 'ripple-address-codec';
+import { codec, encodeNodePublic } from 'ripple-address-codec';
 import {
     InvalidValidatorPublicKeyError,
     parseValidatorMasterPublicKey,
@@ -47,6 +47,27 @@ describe('validator public key parsers', () => {
             throw result.error;
         }
         expect(validatorSigningPublicKeyToString(result.value)).toBe(capturedSigningKey);
+    });
+
+    it('accepts ML-DSA-44 master and signing keys without changing their full identity', () => {
+        const bytes = Buffer.from(Array.from({ length: 1312 }, (_, i) => i % 256));
+        const base58 = codec.encode(bytes, { versions: [0x1c], expectedLength: bytes.length });
+        expect(parseValidatorMasterPublicKey(bytes.toString('hex'), 'hex')).toEqual(
+            parseValidatorMasterPublicKey(base58),
+        );
+        expect(parseValidatorSigningPublicKey(bytes.toString('hex'), 'hex')).toEqual(
+            parseValidatorSigningPublicKey(base58),
+        );
+        const parsers: readonly ((input: unknown) => Result<string, InvalidValidatorPublicKeyError>)[] = [
+            parseValidatorMasterPublicKey,
+            parseValidatorSigningPublicKey,
+        ];
+        for (const parse of parsers) {
+            const result = parse(base58);
+            if (Result.isError(result)) throw result.error;
+            expect(result.value).toBe(base58);
+            expectInvalidValidatorPublicKey(parse, bytes.toString('base64'), 'undecodable');
+        }
     });
 
     it('keeps validator master and signing key brands apart at compile time', () => {

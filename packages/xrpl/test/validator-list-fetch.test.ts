@@ -66,6 +66,32 @@ describe('fetchAndParseValidatorList closed outcomes', () => {
         expect(streamed.dumpStartedAfterChunks).toBe(2);
     });
 
+    it('allows larger lists to reach verification but retains a bounded default body size', async () => {
+        const options = {
+            name: null,
+            uri: 'https://publisher.example/vl.json',
+            publisherPublicKey,
+            timeoutMs: 1000,
+            acceptedAt: new Date('2026-09-08T00:00:00Z'),
+        };
+        const body = new FakeBody([Buffer.from(`${' '.repeat(1_000_000)}{"public_key":"invalid"}`)]);
+        await expectReason(fetchAndParseValidatorList(options, requesterReturning(responseFor({ body }))), 'crypto');
+        const oversized = new FakeBody([]);
+        await expectReason(
+            fetchAndParseValidatorList(
+                options,
+                requesterReturning(
+                    responseFor({
+                        body: oversized,
+                        contentLength: String(10 * 1024 * 1024 + 1),
+                    }),
+                ),
+            ),
+            'body',
+        );
+        expect(oversized.dumpCalls).toBe(1);
+    });
+
     it('classifies failed cleanup and body stream failures as body', async () => {
         const failedDump = new FakeBody([Buffer.alloc(4), Buffer.alloc(4)], {
             dumpError: new Error('cleanup failed'),

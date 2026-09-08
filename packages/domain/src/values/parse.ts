@@ -57,16 +57,14 @@ export function parseValidated<V, E>(input: unknown, validate: (input: unknown) 
     return error !== null ? Result.err(error) : Result.ok(input as V);
 }
 
-/** The only uppercase fixed-length hex widths current parsers need: 64 (amendment id) and 66 (publisher key). */
+/** Fixed-width identifiers use this parser. Public keys use the algorithm-aware codec. */
 const uppercaseHexPattern = {
     64: /^[0-9A-F]{64}$/,
-    66: /^[0-9A-F]{66}$/,
 } as const;
 
 /**
- * Validate and normalize an unknown value as uppercase fixed-length hexadecimal. This is
- * container/list identifier validation, not XRPL key canonicalization: callers owning extra
- * canonical checks (for example a key-prefix byte) keep them after this ladder.
+ * Validate and normalize an unknown identifier as uppercase fixed-length hexadecimal.
+ * Public-key encoding and algorithm checks belong to the public-key codec.
  */
 export function parseUppercaseHex<E>(
     input: unknown,

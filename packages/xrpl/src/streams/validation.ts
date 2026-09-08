@@ -48,8 +48,7 @@ export interface VerifiedValidation {
  * pipeline keys on (signing key, ledger index, ledger hash, full flag): the signature covers the
  * blob, not the outer JSON, so a relayer can still edit the envelope, and any drift is field_mismatch.
  *
- * Pure: no IO, no clock, no cache. Both secp256k1 and ed25519 signing keys are supported, the same
- * as manifest verification.
+ * Pure: no IO, no clock, no cache. Key algorithms are handled by the shared signature verifier.
  */
 export function verifyValidationSignature(
     raw: RawValidationMessage,
@@ -84,7 +83,7 @@ export function verifyValidationSignature(
     if (signingPayloadHex === null) {
         return Result.err(new XrplValidationVerifyError('undecodable', 'failed to re-encode validation signing data'));
     }
-    if (!verifySafely(signingPayloadHex, signatureHex, signingPubKeyHex)) {
+    if (!verifySafely(signingPayloadHex, signatureHex, signingPubKeyHex, 'validation')) {
         return Result.err(new XrplValidationVerifyError('signature_invalid', 'validation signature failed'));
     }
 
