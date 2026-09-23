@@ -320,11 +320,16 @@ describe('createNegativeUnlTask', () => {
             { kind: 'error', reason: 'negative_unl_rpc_failed' },
             { kind: 'error', reason: 'negative_unl_rpc_failed' },
         ]);
+        let nowMs = observedAt.getTime();
         const task = createNegativeUnlTask(
-            baseDeps(r, fetch.fetchNegativeUnl, { rpcUrls: [primaryUrl, secondaryUrl] }),
+            baseDeps(r, fetch.fetchNegativeUnl, {
+                rpcUrls: [primaryUrl, secondaryUrl],
+                now: () => new Date(nowMs),
+            }),
         );
 
         await task.run(taskContext());
+        nowMs += 60_000;
         await task.run(taskContext());
 
         // Both runs exercise both passes over both URLs against the same still-pending target 257.
@@ -337,7 +342,60 @@ describe('createNegativeUnlTask', () => {
             ledgerIndex: index(257),
             count: 4,
         });
-        expect(r.facts).toEqual([rejected, rejected]);
+        expect(r.facts).toEqual([
+            rejected,
+            makeNegativeUnlReadRejectedEvent({
+                observedAt: new Date(nowMs),
+                subject: null,
+                reason: NegativeUnlReadRejectedReason.targetUnavailableAfterRetry,
+                ledgerIndex: index(257),
+                count: 4,
+            }),
+        ]);
+    });
+
+    it('backs off failed runs exponentially up to five minutes and resets after an endpoint answers', async () => {
+        const r = recorder();
+        const logs = recordingLogger();
+        let nowMs = observedAt.getTime();
+        const backoffsMs = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000, 300_000];
+        const failedRun: NegativeUnlFetchStep[] = [
+            { kind: 'error', reason: 'negative_unl_rpc_failed' },
+            { kind: 'error', reason: 'negative_unl_rpc_failed' },
+        ];
+        const fetch = scriptedFetch([
+            ...backoffsMs.flatMap(() => failedRun),
+            { kind: 'ok', snapshot: rpcSnapshot(257) },
+            ...failedRun,
+        ]);
+        const clock = fakeAgreedLedger(agreedLedgerSnapshot(257));
+        const task = createNegativeUnlTask(
+            baseDeps(r, fetch.fetchNegativeUnl, {
+                agreedLedger: clock.agreedLedger,
+                now: () => new Date(nowMs),
+                logger: logs.logger,
+            }),
+        );
+        const loggedBackoffs = () =>
+            logs.warns.flatMap((fields) => (fields.data?.backoffMs === undefined ? [] : [fields.data.backoffMs]));
+
+        await task.run(taskContext());
+        for (const backoffMs of backoffsMs) {
+            const callCount = fetch.calls.length;
+            nowMs += backoffMs - 1;
+            await task.run(taskContext());
+            expect(fetch.calls).toHaveLength(callCount);
+            nowMs += 1;
+            await task.run(taskContext());
+            expect(fetch.calls.length).toBeGreaterThan(callCount);
+        }
+
+        expect(loggedBackoffs()).toEqual(backoffsMs);
+        expect(r.snapshots).toHaveLength(1);
+
+        clock.setCurrent(agreedLedgerSnapshot(513));
+        await task.run(taskContext());
+        expect(loggedBackoffs()).toEqual([...backoffsMs, 1_000]);
     });
 
     it('records the still-pending target on a later run once endpoints recover', async () => {
@@ -350,16 +408,21 @@ describe('createNegativeUnlTask', () => {
             { kind: 'error', reason: 'negative_unl_rpc_failed' },
             { kind: 'ok', snapshot },
         ]);
+        let nowMs = observedAt.getTime();
         const task = createNegativeUnlTask(
-            baseDeps(r, fetch.fetchNegativeUnl, { rpcUrls: [primaryUrl, secondaryUrl] }),
+            baseDeps(r, fetch.fetchNegativeUnl, {
+                rpcUrls: [primaryUrl, secondaryUrl],
+                now: () => new Date(nowMs),
+            }),
         );
 
         await task.run(taskContext());
+        nowMs += 60_000;
         await task.run(taskContext());
 
         // First run: two failed passes (four calls). Second run: primary recovers on the first call.
         expect(fetch.calls.map((call) => call.ledgerIndex)).toEqual([257, 257, 257, 257, 257]);
-        expect(r.snapshots).toEqual([observed(snapshot)]);
+        expect(r.snapshots).toEqual([observed(snapshot, new Date(nowMs))]);
         expect(r.facts).toEqual([
             makeNegativeUnlReadRejectedEvent({
                 observedAt,
@@ -368,7 +431,7 @@ describe('createNegativeUnlTask', () => {
                 ledgerIndex: index(257),
                 count: 4,
             }),
-            refreshSucceeded(snapshot),
+            refreshSucceeded(snapshot, primaryUrl, new Date(nowMs)),
         ]);
     });
 
@@ -381,9 +444,13 @@ describe('createNegativeUnlTask', () => {
             { kind: 'ok', snapshot: later },
         ]);
         const clock = fakeAgreedLedger(agreedLedgerSnapshot(257));
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, { agreedLedger: clock.agreedLedger }));
+        let nowMs = observedAt.getTime();
+        const task = createNegativeUnlTask(
+            baseDeps(r, fetch.fetchNegativeUnl, { agreedLedger: clock.agreedLedger, now: () => new Date(nowMs) }),
+        );
 
         await task.run(taskContext());
+        nowMs += 1_000;
         clock.setCurrent(agreedLedgerSnapshot(513));
         await task.run(taskContext());
         clock.setCurrent(agreedLedgerSnapshot(257));
@@ -391,7 +458,7 @@ describe('createNegativeUnlTask', () => {
 
         // The obsolete 257 target is not revisited once 513 is recorded, even if the agreed ledger regresses.
         expect(fetch.calls.map((call) => call.ledgerIndex)).toEqual([257, 257, 513]);
-        expect(r.snapshots).toEqual([observed(later)]);
+        expect(r.snapshots).toEqual([observed(later, new Date(nowMs))]);
     });
 
     it('attributes a skipped target to the last invalid source across both passes', async () => {
@@ -428,14 +495,18 @@ describe('createNegativeUnlTask', () => {
             { kind: 'ok', snapshot: later },
         ]);
         const clock = fakeAgreedLedger(agreedLedgerSnapshot(257));
-        const task = createNegativeUnlTask(baseDeps(r, fetch.fetchNegativeUnl, { agreedLedger: clock.agreedLedger }));
+        let nowMs = observedAt.getTime();
+        const task = createNegativeUnlTask(
+            baseDeps(r, fetch.fetchNegativeUnl, { agreedLedger: clock.agreedLedger, now: () => new Date(nowMs) }),
+        );
 
         await task.run(taskContext());
+        nowMs += 1_000;
         clock.setCurrent(agreedLedgerSnapshot(513));
         await task.run(taskContext());
 
         expect(fetch.calls.map((call) => call.ledgerIndex)).toEqual([257, 257, 513]);
-        expect(r.snapshots).toEqual([observed(later)]);
+        expect(r.snapshots).toEqual([observed(later, new Date(nowMs))]);
     });
 
     it('uses only the latest logical target when the agreed ledger is already far ahead', async () => {

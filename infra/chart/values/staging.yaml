@@ -27,6 +27,7 @@ observer:
             streamWsPorts: STREAM_WS_PORTS
             streamWsProtocols: STREAM_WS_PROTOCOLS
             readinessMinConnectedNodes: READINESS_MIN_CONNECTED_NODES
+            ledgerMinCorroboratingSources: LEDGER_MIN_CORROBORATING_SOURCES
     startupProbe:
         failureThreshold: 60
         periodSeconds: 5
