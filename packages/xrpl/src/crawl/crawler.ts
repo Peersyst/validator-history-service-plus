@@ -23,7 +23,6 @@ import type {
 
 type SeedStatus = 'reached' | CrawlIncompleteReason;
 type Endpoint = { readonly host: string; readonly port: number };
-type VisitOrigin = 'seed' | 'peer';
 
 /**
  * Recursively walk `/crawl` from the seeds. Cycle prevention is by normalized key. Out-of-range and
@@ -45,8 +44,8 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
     let failedFetches = 0;
 
     // Keep one preferred public IP per node key: a direct crawl IP wins over a listed IP, and the
-    // latest sighting wins within the same source strength. Configured seed hosts never become
-    // candidates by themselves. Only crawl-discovered public IPs do.
+    // latest sighting wins within the same source strength. Hostname seeds never become candidates
+    // by themselves because there is no resolved IP to key them on.
     const recordCandidate = (
         key: NodePublicKey,
         ip: string,
@@ -144,7 +143,7 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
         return children;
     };
 
-    const visit = async (host: string, port: number | undefined, origin: VisitOrigin): Promise<SeedStatus> => {
+    const visit = async (host: string, port: number | undefined): Promise<SeedStatus> => {
         const res = await semaphore.run(() => deps.fetchCrawl(host, port, deps.signal));
         if (!res.ok) {
             failedFetches++;
@@ -184,27 +183,23 @@ export async function crawl(seeds: readonly CrawlSeed[], deps: CrawlDeps): Promi
                 observedAt: at,
             });
         }
-        if (origin === 'peer') {
-            // Peer-origin hosts came through reachableEndpoint, so they are public IPs discovered
-            // by this crawl. Seed hosts are configuration, not discovery, and are never candidates.
-            recordCandidate(selfKey, host, 'direct', res.node.thisNode.advertisedEndpoints);
-        }
-        // A first-hand-reached node at a public IP is directly probeable. Peer-origin hosts are always
-        // public IPs (reachableEndpoint gated them). A seed-origin host is recorded only when the seed
-        // literal is itself a public IP: there is no DNS resolver here, so a hostname seed has no IP to
-        // store until it is rediscovered as a peer. Direct endpoints stay separate from stream
-        // candidates, so a public-IP seed being a probe target does not make it a stream candidate.
+        // A first-hand-reached node at a public IP is a stream candidate and directly probeable, whether
+        // the host came from a seed or a peer listing: its node key came from this exact IP. Peer-origin
+        // hosts are always public IPs (reachableEndpoint gated them). A seed-origin host qualifies only
+        // when the seed literal is itself a public IP: there is no DNS resolver here, so a hostname seed
+        // has no IP to store until it is rediscovered as a peer.
         if (isPublicIp(host)) {
+            recordCandidate(selfKey, host, 'direct', res.node.thisNode.advertisedEndpoints);
             recordDirectEndpoint(selfKey, host, res.peerPort);
         }
 
         // The semaphore slot is already released, so awaiting the children cannot deadlock.
         const children = scanPeers(res.node, at);
-        await Promise.all(children.map((c) => visit(c.host, c.port, 'peer')));
+        await Promise.all(children.map((c) => visit(c.host, c.port)));
         return 'reached';
     };
 
-    const seedStatuses = await Promise.all(seeds.map((s) => visit(s.host, s.port, 'seed')));
+    const seedStatuses = await Promise.all(seeds.map((s) => visit(s.host, s.port)));
 
     return {
         observations: [...observations.values()],
