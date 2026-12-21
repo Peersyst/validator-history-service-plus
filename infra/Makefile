@@ -8,18 +8,19 @@ SHELL := bash
 PROJECT   := vhs-plus
 TF        := terraform -chdir=terraform
 SHARED_TF := terraform -chdir=terraform/shared
+TF_BUCKET := -backend-config="bucket=$${STATE_BUCKET:?Set STATE_BUCKET}"
 
 # The Helm chart in infra/chart is deployed by the GitHub Actions workflows,
 # not from this Makefile. This Makefile only owns Terraform.
 
 define tf_init
-	$(TF) init -reconfigure -backend-config="key=$(PROJECT)-$(1)-tfState"
+	$(TF) init -reconfigure $(TF_BUCKET) -backend-config="key=$(PROJECT)-$(1)-tfState"
 	$(TF) workspace new $(1) || true
 	$(TF) workspace select $(1)
 endef
 
 define tf_init_shared
-	$(SHARED_TF) init -reconfigure -backend-config="key=$(PROJECT)-shared-tfState"
+	$(SHARED_TF) init -reconfigure $(TF_BUCKET) -backend-config="key=$(PROJECT)-shared-tfState"
 	$(SHARED_TF) workspace new shared || true
 	$(SHARED_TF) workspace select shared
 endef

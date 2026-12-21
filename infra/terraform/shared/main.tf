@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.3"
+  required_version = ">= 1.11"
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -7,11 +7,8 @@ terraform {
     }
   }
   backend "s3" {
-    bucket         = "peersyst-terraform-state"
-    region         = "us-east-1"
-    encrypt        = "true"
-    acl            = "bucket-owner-full-control"
-    dynamodb_table = "peersyst-terraform-lock"
+    encrypt      = true
+    use_lockfile = true
   }
 }
 
@@ -28,10 +25,13 @@ provider "aws" {
 }
 
 data "aws_eks_cluster" "this" {
-  name = var.eks_cluster_name
+  count = local.deployment_count
+  name  = var.eks_cluster_name
 }
 
 locals {
+  deployment_count = var.enable_github_actions ? 1 : 0
+
   allowed_deployment_namespaces = [
     "${var.project_name}-staging",
     "${var.project_name}-production",

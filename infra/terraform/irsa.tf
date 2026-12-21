@@ -3,7 +3,7 @@
 # rights anyway and a separate, more privileged migration credential would not
 # add a real boundary.
 module "observer_irsa" {
-  source = "git::ssh://git@github.com/Peersyst/peersyst-infra.git//tf-modules/irsa?ref=main"
+  source = "./modules/irsa"
 
   project_name = var.project_name
   environment  = var.environment

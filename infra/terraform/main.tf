@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.3"
+  required_version = ">= 1.11"
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -11,11 +11,8 @@ terraform {
     }
   }
   backend "s3" {
-    bucket         = "peersyst-terraform-state"
-    region         = "us-east-1"
-    encrypt        = "true"
-    acl            = "bucket-owner-full-control"
-    dynamodb_table = "peersyst-terraform-lock"
+    encrypt      = true
+    use_lockfile = true
   }
 }
 
