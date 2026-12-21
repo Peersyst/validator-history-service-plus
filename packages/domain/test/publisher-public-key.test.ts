@@ -57,6 +57,15 @@ describe('publisher public key parsers', () => {
         expect(unwrap(parsePublisherSigningPublicKey('03' + '1'.repeat(64)))).toBe('03' + '1'.repeat(64));
     });
 
+    it('normalizes full ML-DSA-44 master and signing keys to uppercase hex', () => {
+        const hex = Buffer.from(Array.from({ length: 1312 }, (_, i) => i % 256)).toString('hex');
+        expect(unwrap(parsePublisherMasterPublicKey(hex))).toBe(hex.toUpperCase());
+        expect(unwrap(parsePublisherSigningPublicKey(hex))).toBe(hex.toUpperCase());
+        expectInvalidPublisherPublicKeys(hex.slice(2), 'bad_length');
+        expectInvalidPublisherPublicKeys(`${hex}00`, 'bad_length');
+        expectInvalidPublisherPublicKeys(`ZZ${hex.slice(2)}`, 'not_hex');
+    });
+
     it('rejects invalid publisher keys with stable reasons and length boundaries', () => {
         expectInvalidPublisherPublicKeys(42, 'not_string');
         expectInvalidPublisherPublicKeys(canonicalPublisherPublicKey.slice(0, 65), 'bad_length');

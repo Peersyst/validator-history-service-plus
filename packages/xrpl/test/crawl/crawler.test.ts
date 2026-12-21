@@ -406,7 +406,7 @@ describe('stream candidates', () => {
         expect([...candidates.keys()].sort()).toEqual(['A', 'E', 'S']);
         expect(candidates.get('A')).toEqual({ nodePublicKey: 'A', ip: '45.55.10.1', source: 'direct' });
         expect(candidates.get('E')).toEqual({ nodePublicKey: 'E', ip: '45.55.10.5', source: 'direct' });
-        // S was reached through the configured seed host, so its only candidate ip is its listing by A.
+        // S was reached through the hostname seed, so its only candidate ip is its listing by A.
         expect(candidates.get('S')).toEqual({ nodePublicKey: 'S', ip: '45.55.10.9', source: 'listed' });
     });
 
@@ -432,14 +432,14 @@ describe('stream candidates', () => {
         expect(data.streamCandidates).toEqual([]);
     });
 
-    it('does not make a configured seed host a candidate, even when the seed is a public ip', async () => {
+    it('makes a directly reached public ip seed a candidate', async () => {
         const data = await crawl(
             [{ host: '45.55.10.50', port: 51235 }],
             deps(fetcherFor({ '45.55.10.50': { thisNode: server('S', '100-200'), peers: [] } })),
         );
 
         expect(data.result).toBe('success');
-        expect(data.streamCandidates).toEqual([]);
+        expect(data.streamCandidates).toEqual([{ nodePublicKey: 'S', ip: '45.55.10.50', source: 'direct' }]);
     });
 
     it('keeps a public listed ip with an unusable crawl port as a portless candidate', async () => {

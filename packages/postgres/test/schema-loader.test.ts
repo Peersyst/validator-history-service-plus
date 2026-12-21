@@ -94,7 +94,7 @@ describe('Drizzle schema loader', () => {
     const baseline = readFileSync(join(migrationsDirectory, '0000_init.sql'), 'utf8');
     const journal = readJsonFile(join(migrationsDirectory, 'meta/_journal.json'));
     const baselineSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0000_snapshot.json'));
-    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0006_snapshot.json'));
+    const latestSnapshot = readJsonFile(join(migrationsDirectory, 'meta/0007_snapshot.json'));
     const snapshotTables = (baselineSnapshot as { tables: Record<string, { columns: Record<string, unknown> }> })
         .tables;
     const latestSnapshotTables = (
@@ -141,6 +141,7 @@ describe('Drizzle schema loader', () => {
             '0004_stream_network_mismatch.sql',
             '0005_manifest_first_relay.sql',
             '0006_manifest_observed_brin.sql',
+            '0007_ml_dsa_key_roles.sql',
         ]);
         expect(readdirSync(join(migrationsDirectory, 'meta')).sort()).toEqual([
             '0000_snapshot.json',
@@ -150,6 +151,7 @@ describe('Drizzle schema loader', () => {
             '0004_snapshot.json',
             '0005_snapshot.json',
             '0006_snapshot.json',
+            '0007_snapshot.json',
             '_journal.json',
         ]);
 
@@ -360,6 +362,7 @@ describe('Drizzle schema loader', () => {
                 { idx: 4, version: '7', tag: '0004_stream_network_mismatch', breakpoints: true },
                 { idx: 5, version: '7', tag: '0005_manifest_first_relay', breakpoints: true },
                 { idx: 6, version: '7', tag: '0006_manifest_observed_brin', breakpoints: true },
+                { idx: 7, version: '7', tag: '0007_ml_dsa_key_roles', breakpoints: true },
             ],
         });
         expect(baselineSnapshot).toMatchObject({
@@ -439,6 +442,13 @@ describe('Drizzle schema loader', () => {
             }),
         });
         expect(Object.keys(latestSnapshotTables)).toHaveLength(expectedTables.length + 4);
+        expect(latestSnapshotTables['public.node_peer_listing']).toMatchObject({
+            columns: expect.objectContaining({ id: expect.objectContaining({ primaryKey: true, notNull: true }) }),
+            indexes: expect.objectContaining({
+                node_peer_listing_epoch: expect.objectContaining({ isUnique: true }),
+                node_peer_listing_one_current: expect.objectContaining({ isUnique: true }),
+            }),
+        });
         expect(latestSnapshotTables['public.manifest']).toMatchObject({
             indexes: expect.objectContaining({
                 manifest_observed_brin: expect.objectContaining({ method: 'brin' }),

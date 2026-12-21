@@ -10,6 +10,13 @@ variable "project_name" {
   default     = "vhs-plus"
 }
 
+variable "enable_github_actions" {
+  description = "Create the GitHub Actions deployment role and its EKS access."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "github_repository" {
   description = "GitHub repository name used for Actions OIDC trust"
   type        = string

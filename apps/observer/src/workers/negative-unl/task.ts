@@ -62,6 +62,8 @@ export interface NegativeUnlRefreshTarget {
 interface NegativeUnlTaskState {
     pendingTarget: NegativeUnlRefreshTarget | null;
     handledThroughTargetLedgerIndex: LedgerIndex | null;
+    failedRunCount: number;
+    nextRetryAtMs: number | null;
 }
 
 interface NegativeUnlPoolFailure {
@@ -75,6 +77,8 @@ type NegativeUnlPoolResult =
     | { readonly kind: 'aborted' };
 
 const RETRY_DELAY_MS = 5_000;
+const FAILED_RUN_BACKOFF_BASE_MS = 1_000;
+const FAILED_RUN_BACKOFF_MAX_MS = 300_000;
 
 export function createNegativeUnlTask(deps: NegativeUnlTaskDeps): ScheduledTask {
     if (!Number.isInteger(deps.graceMs) || deps.graceMs < 0) {
@@ -84,6 +88,8 @@ export function createNegativeUnlTask(deps: NegativeUnlTaskDeps): ScheduledTask 
     const state: NegativeUnlTaskState = {
         pendingTarget: null,
         handledThroughTargetLedgerIndex: null,
+        failedRunCount: 0,
+        nextRetryAtMs: null,
     };
 
     return {
@@ -138,18 +144,21 @@ async function runNegativeUnlRefresh(
         return;
     }
 
-    // Both best-effort passes failed on transient RPC-pool conditions. Emit the diagnostic but leave the
-    // pending target in place so the next scheduled run retries it. Marking it handled here would drop the
-    // interval transition permanently if endpoints recover before the next 256-ledger target. The target is
-    // only marked handled once a snapshot is durably recorded, or once a newer agreed ledger makes it obsolete.
+    // Both best-effort passes failed. Keep the target pending but back off exponentially so a
+    // denied or unavailable endpoint cannot generate warnings on every check. The backoff survives
+    // newer targets and resets only after an endpoint answers. Only a durable snapshot marks this
+    // target handled.
+    const backoffMs = Math.min(FAILED_RUN_BACKOFF_BASE_MS * 2 ** state.failedRunCount, FAILED_RUN_BACKOFF_MAX_MS);
+    state.failedRunCount += 1;
+    state.nextRetryAtMs = deps.now().getTime() + backoffMs;
     const lastInvalidUrl = second.failure.lastInvalidUrl ?? first.failure.lastInvalidUrl;
     const attemptCount = first.failure.attemptCount + second.failure.attemptCount;
     deps.logger.warn(
         {
             module: 'negative-unl',
-            data: { targetLedgerIndex: target.targetLedgerIndex, retryDelayMs: RETRY_DELAY_MS, attemptCount },
+            data: { targetLedgerIndex: target.targetLedgerIndex, backoffMs, attemptCount },
         },
-        'negative unl target unavailable after retry, keeping pending for next run',
+        'negative unl target unavailable after retry, backing off',
     );
     deps.writer.enqueue(
         makeNegativeUnlReadRejectedEvent({
@@ -249,6 +258,9 @@ function dueNegativeUnlTarget(
     if (now.getTime() < state.pendingTarget.dueAt.getTime()) {
         return null;
     }
+    if (state.nextRetryAtMs !== null && now.getTime() < state.nextRetryAtMs) {
+        return null;
+    }
     return cloneNegativeUnlRefreshTarget(state.pendingTarget);
 }
 
@@ -272,6 +284,9 @@ async function recordSnapshot(
     signal: AbortSignal,
 ): Promise<void> {
     const ledgerIndex = ledgerIndexToNumber(snapshot.ledgerIndex);
+    // An endpoint answered, so the failure backoff resets even if the store write below fails.
+    state.failedRunCount = 0;
+    state.nextRetryAtMs = null;
 
     if (signal.aborted) {
         return;

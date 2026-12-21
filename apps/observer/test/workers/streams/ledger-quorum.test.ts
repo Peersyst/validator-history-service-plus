@@ -50,6 +50,13 @@ describe('ledger quorum', () => {
             expect(second).toBe(true);
         });
 
+        it('lets one source confirm the hash and clock when the minimum is one source', () => {
+            const quorum = createLedgerQuorum({ hotWindowLedgers: 1024, minCorroboratingSources: 1 });
+
+            expect(reportsCorroboration(quorum, node('N1'), report(100))).toBe(true);
+            expect(quorum.clockSafeAgreedLedgerIndex()).toBe(100);
+        });
+
         it('counts at most one vote per node and ledger index', () => {
             const quorum = createLedgerQuorum({ hotWindowLedgers: 1024 });
 

@@ -2,6 +2,7 @@ import { isIP } from 'node:net';
 import { parsePublisherMasterPublicKey, Result } from '@vhs-plus/domain';
 import { MAX_FACT_ROWS_PER_INSERT, VALIDATION_PARTITION_LEDGERS, type PostgresSslOptions } from '@vhs-plus/postgres';
 import { MAX_XRPL_NETWORK_ID, type CrawlSeed, type ValidatorListPublisherConfig } from '@vhs-plus/xrpl';
+import { MIN_LEDGER_BRANCH_CORROBORATING_SOURCES } from '../workers/ledger-branch-key.ts';
 import { PROBE_PING_JITTER_FRACTION } from '../workers/probe/policy.ts';
 import type { LogLevel } from './logger.ts';
 
@@ -44,6 +45,7 @@ export interface Config {
     expectedNetworkId: number | null; // NETWORK_ID (default 0 for mainnet, otherwise unset)
     streamValidationMaxLedgerLag: number; // STREAM_VALIDATION_MAX_LEDGER_LAG (default 256), stale validation cutoff behind the agreed ledger index
     validationHotWindowLedgers: number; // VALIDATION_HOT_WINDOW_LEDGERS (default 1024), ingestion window around the agreed ledger index, a multiple of the validation partition size
+    ledgerMinCorroboratingSources: number; // LEDGER_MIN_CORROBORATING_SOURCES (default 2), stream sources that must report a ledger before it is persisted
     compactionIntervalMs: number; // COMPACTION_INTERVAL_MS (default 300000)
     rollupHourlyRetentionDays: number; // ROLLUP_HOURLY_RETENTION_DAYS (default 7, floor 2 so the daily aggregation never races the prune)
     rollupDailyRetentionDays: number; // ROLLUP_DAILY_RETENTION_DAYS (default 0, 0 keeps forever)
@@ -499,6 +501,7 @@ type StreamConfig = Pick<
     | 'expectedNetworkId'
     | 'streamValidationMaxLedgerLag'
     | 'validationHotWindowLedgers'
+    | 'ledgerMinCorroboratingSources'
 >;
 
 type RetentionConfig = Pick<
@@ -782,6 +785,11 @@ function parseStreamConfig(env: NodeJS.ProcessEnv, network: string, admission: S
         expectedNetworkId: parseOptionalNonNegativeInt('NETWORK_ID', env.NETWORK_ID, defaultNetworkId(network)),
         streamValidationMaxLedgerLag: admission.streamValidationMaxLedgerLag,
         validationHotWindowLedgers: admission.validationHotWindowLedgers,
+        ledgerMinCorroboratingSources: parsePositiveInt(
+            'LEDGER_MIN_CORROBORATING_SOURCES',
+            env.LEDGER_MIN_CORROBORATING_SOURCES,
+            MIN_LEDGER_BRANCH_CORROBORATING_SOURCES,
+        ),
     };
 }
 

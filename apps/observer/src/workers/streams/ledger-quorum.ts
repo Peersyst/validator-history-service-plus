@@ -1,5 +1,9 @@
 import { ledgerHashToString, type LedgerHash, type LedgerIndex, type NodePublicKey } from '@vhs-plus/domain';
-import { ledgerBranchCorroborationThreshold, ledgerBranchKey } from '../ledger-branch-key.ts';
+import {
+    MIN_LEDGER_BRANCH_CORROBORATING_SOURCES,
+    ledgerBranchCorroborationThreshold,
+    ledgerBranchKey,
+} from '../ledger-branch-key.ts';
 import { isLedgerInValidationWindow } from './validation-window.ts';
 
 // The index and hash have deliberately different trust rules. The index keeps the existing progress
@@ -52,8 +56,9 @@ export interface LedgerQuorum {
     /** The agreed ledger index, or null before any quorum has formed. */
     agreedLedgerIndex(): LedgerIndex | null;
     /**
-     * The agreed index for monotonic clocks. It requires two current reports at or above the agreed index,
-     * so a one-node startup report cannot permanently poison a clock before the quorum self-heals.
+     * The agreed index for monotonic clocks. It requires the minimum corroborating sources (two by default)
+     * at or above the agreed index, so a one-node startup report cannot permanently poison a clock before the
+     * quorum self-heals.
      */
     clockSafeAgreedLedgerIndex(): LedgerIndex | null;
     /**
@@ -80,8 +85,12 @@ export interface LedgerQuorum {
  * Build the ledger quorum. Pure and IO-free: it owns only the per-node reported indexes and the derived
  * agreed ledger index, so every decision is unit-testable without a clock, socket, or logger.
  */
-export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }): LedgerQuorum {
+export function createLedgerQuorum(opts: {
+    readonly hotWindowLedgers: number;
+    readonly minCorroboratingSources?: number;
+}): LedgerQuorum {
     const hotWindowLedgers = opts.hotWindowLedgers;
+    const minSources = opts.minCorroboratingSources ?? MIN_LEDGER_BRANCH_CORROBORATING_SOURCES;
     // The latest valid ledger index each connected node reported. The agreed index is the k-th highest
     // value here, recomputed after every update, so a value installed while a liar dominated a tiny
     // startup quorum self-heals as more connections report. Entries are evicted when a connection is torn
@@ -111,7 +120,7 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
         if (size === 0) {
             return; // eviction leaves the last agreed index until the next report recomputes it
         }
-        const k = size === 1 ? 1 : ledgerBranchCorroborationThreshold(size);
+        const k = size === 1 ? 1 : ledgerBranchCorroborationThreshold(size, minSources);
         const descending = [...latestReportsByNode.values()].map((report) => report.ledgerIndex).sort((a, b) => b - a);
         agreedLedgerIndex = descending[k - 1] ?? null;
     }
@@ -138,7 +147,7 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
     }
 
     function hashThreshold(): number {
-        return ledgerBranchCorroborationThreshold(latestReportsByNode.size);
+        return ledgerBranchCorroborationThreshold(latestReportsByNode.size, minSources);
     }
 
     return {
@@ -222,7 +231,7 @@ export function createLedgerQuorum(opts: { readonly hotWindowLedgers: number }):
             if (agreedLedgerIndex === null) {
                 return null;
             }
-            return countReportsAtOrAbove(agreedLedgerIndex) >= 2 ? agreedLedgerIndex : null;
+            return countReportsAtOrAbove(agreedLedgerIndex) >= minSources ? agreedLedgerIndex : null;
         },
         admitValidation(ledgerIndex) {
             if (agreedLedgerIndex === null) {

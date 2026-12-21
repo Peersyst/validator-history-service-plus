@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, expect, it } from '@jest/globals';
 import {
     nodePublicKeyToString,
@@ -204,6 +205,45 @@ describeDb('node peer listing history', () => {
                     epochStart: at(5),
                     lastSeenAt: at(5),
                     supersededAt: null,
+                }),
+            ]),
+        );
+    });
+
+    it('stores ML-DSA-44 topology without oversized indexes and preserves interval uniqueness', async () => {
+        // High-entropy keys prevent TOAST compression from hiding an oversized compound index.
+        const keys = [1, 2].map((seed) =>
+            parseTestNodeKey(
+                Buffer.concat(
+                    Array.from({ length: 41 }, (_, index) => createHash('sha256').update(`${seed}:${index}`).digest()),
+                ),
+            ),
+        );
+        const source = keys[0];
+        const target = keys[1];
+        if (source === undefined || target === undefined) throw new Error('missing test keys');
+        const snapshots = [snapshot(source, [target], at(1)), snapshot(target, [source], at(1))];
+        await recordNodeObservations(h.db, [], [], snapshots);
+        await recordNodeObservations(h.db, [], [], snapshots);
+        expect(await h.db.select().from(nodePeerListingCurrent)).toHaveLength(2);
+        await expectRejectsWithCode(
+            h.db.insert(nodePeerListing).values({
+                sourceNodePublicKey: nodePublicKeyToString(source),
+                listedNodePublicKey: nodePublicKeyToString(target),
+                epochStart: at(2),
+                lastSeenAt: at(2),
+            }),
+            '23505',
+        );
+        await recordNodeObservations(h.db, [], [], [snapshot(source, [], at(2))]);
+        await recordNodeObservations(h.db, [], [], [snapshot(source, [target], at(3))]);
+        expect(await h.db.select().from(nodePeerListing)).toHaveLength(3);
+        expect(await h.db.select().from(nodePeerListingCurrent)).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    sourceNodePublicKey: nodePublicKeyToString(source),
+                    listedNodePublicKey: nodePublicKeyToString(target),
+                    epochStart: at(3),
                 }),
             ]),
         );

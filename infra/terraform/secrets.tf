@@ -1,5 +1,5 @@
 module "observer_secret" {
-  source = "git::ssh://git@github.com/Peersyst/peersyst-infra.git//tf-modules/secret?ref=main"
+  source = "./modules/secret"
 
   project_name = var.project_name
   environment  = var.environment

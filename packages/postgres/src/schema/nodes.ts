@@ -184,6 +184,7 @@ export const nodePruneEvent = pgTable(
 export const nodePeerListing = pgTable(
     'node_peer_listing',
     {
+        id: bigserial('id', { mode: 'number' }).primaryKey(),
         sourceNodePublicKey: text('source_node_public_key')
             .notNull()
             .references(() => node.publicKey),
@@ -195,13 +196,17 @@ export const nodePeerListing = pgTable(
         supersededAt: timestamp('superseded_at', { withTimezone: true }),
     },
     (t) => [
-        primaryKey({ columns: [t.sourceNodePublicKey, t.listedNodePublicKey, t.epochStart] }),
+        // Two ML-DSA node keys exceed PostgreSQL's btree tuple limit. The full identities remain
+        // stored and joined as text; SHA-256 only bounds the listed-key part of the unique indexes.
+        uniqueIndex('node_peer_listing_epoch').on(
+            t.sourceNodePublicKey,
+            sql`sha256(${t.listedNodePublicKey}::bytea)`,
+            t.epochStart,
+        ),
         uniqueIndex('node_peer_listing_one_current')
-            .on(t.sourceNodePublicKey, t.listedNodePublicKey)
+            .on(t.sourceNodePublicKey, sql`sha256(${t.listedNodePublicKey}::bytea)`)
             .where(isNull(t.supersededAt)),
-        index('node_peer_listing_current_listed')
-            .on(t.listedNodePublicKey, t.sourceNodePublicKey)
-            .where(isNull(t.supersededAt)),
+        index('node_peer_listing_current_listed').on(t.listedNodePublicKey).where(isNull(t.supersededAt)),
         index('node_peer_listing_source_watermark').on(
             t.sourceNodePublicKey,
             sql`greatest(${t.lastSeenAt}, coalesce(${t.supersededAt}, ${t.lastSeenAt}))`,

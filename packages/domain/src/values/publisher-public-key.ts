@@ -1,6 +1,6 @@
 import { Result, TaggedError } from 'better-result';
-import { describeType, parseUppercaseHex, type Parsed } from './parse.ts';
-import { isValidPublicKeyPrefix } from './public-key-bytes.ts';
+import { describeType, type Parsed } from './parse.ts';
+import { decodePublicKey, encodePublicKey } from './public-key.ts';
 
 /** Canonical uppercase hexadecimal XRPL validator-list publisher master public key bytes. */
 export type PublisherMasterPublicKey = Parsed<string, 'PublisherMasterPublicKey'>;
@@ -18,7 +18,7 @@ const InvalidPublisherPublicKeyErrorBase = TaggedError('InvalidPublisherPublicKe
 
 export class InvalidPublisherPublicKeyError extends InvalidPublisherPublicKeyErrorBase {
     constructor(args: { reason: InvalidPublisherPublicKeyReason; actualType: string }) {
-        super({ message: 'Publisher public key must be 33-byte uppercase hexadecimal public key bytes', ...args });
+        super({ message: 'Publisher public key must be supported uppercase hexadecimal public key bytes', ...args });
         this.name = 'InvalidPublisherPublicKeyError';
     }
 }
@@ -46,18 +46,19 @@ export function publisherSigningPublicKeyToString(publicKey: PublisherSigningPub
 }
 
 function parseCanonicalPublisherPublicKey(input: unknown): Result<string, InvalidPublisherPublicKeyError> {
-    const normalized = parseUppercaseHex(
-        input,
-        66,
-        (reason, actualType) => new InvalidPublisherPublicKeyError({ reason, actualType }),
-    );
-    if (Result.isError(normalized)) {
-        return normalized;
-    }
-    if (!isValidPublicKeyPrefix(Number.parseInt(normalized.value.slice(0, 2), 16))) {
+    if (typeof input !== 'string') {
         return Result.err(
-            new InvalidPublisherPublicKeyError({ reason: 'invalid_key_prefix', actualType: describeType(input) }),
+            new InvalidPublisherPublicKeyError({ reason: 'not_string', actualType: describeType(input) }),
         );
     }
-    return Result.ok(normalized.value);
+    const decoded = decodePublicKey(input, 'hex');
+    if (Result.isError(decoded)) {
+        return Result.err(
+            new InvalidPublisherPublicKeyError({
+                reason: decoded.error === 'undecodable' ? 'not_hex' : decoded.error,
+                actualType: describeType(input),
+            }),
+        );
+    }
+    return Result.ok(encodePublicKey(decoded.value, 'hex'));
 }

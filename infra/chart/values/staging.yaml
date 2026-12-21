@@ -1,6 +1,5 @@
 environment: staging
 namespace: vhs-plus-staging
-priorityClassName: priority-staging
 
 observer:
     deployment:
@@ -24,8 +23,10 @@ observer:
             crawlSeeds: CRAWL_SEEDS
             manifestRpcUrls: MANIFEST_RPC_URLS
             unlPublishers: UNL_PUBLISHERS
+            streamWsPorts: STREAM_WS_PORTS
             streamWsProtocols: STREAM_WS_PROTOCOLS
             readinessMinConnectedNodes: READINESS_MIN_CONNECTED_NODES
+            ledgerMinCorroboratingSources: LEDGER_MIN_CORROBORATING_SOURCES
     startupProbe:
         failureThreshold: 60
         periodSeconds: 5

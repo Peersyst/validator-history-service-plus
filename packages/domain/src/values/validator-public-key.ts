@@ -1,7 +1,6 @@
 import { Result, TaggedError } from 'better-result';
-import { decodeNodePublic, encodeNodePublic } from 'ripple-address-codec';
 import { describeType, type Parsed } from './parse.ts';
-import { isValidPublicKeyPrefix } from './public-key-bytes.ts';
+import { decodePublicKey, encodePublicKey } from './public-key.ts';
 
 /** A canonical base58 XRPL validator master public key. This is the durable validator identity. */
 export type ValidatorMasterPublicKey = Parsed<string, 'ValidatorMasterPublicKey'>;
@@ -28,15 +27,17 @@ export class InvalidValidatorPublicKeyError extends InvalidValidatorPublicKeyErr
 /** Parse a durable validator master key. Only this type may anchor validator rows. */
 export function parseValidatorMasterPublicKey(
     input: unknown,
+    encoding: 'base58' | 'hex' = 'base58',
 ): Result<ValidatorMasterPublicKey, InvalidValidatorPublicKeyError> {
-    return Result.map(parseCanonicalNodePublic(input), (key) => key as ValidatorMasterPublicKey);
+    return Result.map(parseCanonicalValidatorPublicKey(input, encoding), (key) => key as ValidatorMasterPublicKey);
 }
 
 /** Parse a validator signing key. Signing keys must be resolved through manifests before persistence. */
 export function parseValidatorSigningPublicKey(
     input: unknown,
+    encoding: 'base58' | 'hex' = 'base58',
 ): Result<ValidatorSigningPublicKey, InvalidValidatorPublicKeyError> {
-    return Result.map(parseCanonicalNodePublic(input), (key) => key as ValidatorSigningPublicKey);
+    return Result.map(parseCanonicalValidatorPublicKey(input, encoding), (key) => key as ValidatorSigningPublicKey);
 }
 
 /** Project a validator master key to its primitive persistence representation. */
@@ -49,27 +50,24 @@ export function validatorSigningPublicKeyToString(key: ValidatorSigningPublicKey
     return key;
 }
 
-function parseCanonicalNodePublic(input: unknown): Result<string, InvalidValidatorPublicKeyError> {
-    // XRPL streams carry validator master and signing keys as base58 with the node-public token type.
-    // Captured stream payloads show no base64 form, so there is no base64 fallback.
+function parseCanonicalValidatorPublicKey(
+    input: unknown,
+    encoding: 'base58' | 'hex',
+): Result<string, InvalidValidatorPublicKeyError> {
+    // Streams use base58; manifests, UNL and NegativeUNL use hex. Neither uses crawl's base64 key form.
     if (typeof input !== 'string') {
         return Result.err(
             new InvalidValidatorPublicKeyError({ reason: 'not_string', actualType: describeType(input) }),
         );
     }
-    try {
-        // Decode validates the checksum/token, re-encode normalizes. The codec does not check the
-        // key algorithm, so the ed25519/secp256k1 prefix byte is validated here.
-        const decoded = decodeNodePublic(input);
-        if (!isValidPublicKeyPrefix(decoded[0])) {
-            return Result.err(
-                new InvalidValidatorPublicKeyError({ reason: 'invalid_key_prefix', actualType: describeType(input) }),
-            );
-        }
-        return Result.ok(encodeNodePublic(decoded));
-    } catch {
+    const decoded = decodePublicKey(input, encoding);
+    if (Result.isError(decoded)) {
         return Result.err(
-            new InvalidValidatorPublicKeyError({ reason: 'undecodable', actualType: describeType(input) }),
+            new InvalidValidatorPublicKeyError({
+                reason: decoded.error === 'invalid_key_prefix' ? decoded.error : 'undecodable',
+                actualType: describeType(input),
+            }),
         );
     }
+    return Result.ok(encodePublicKey(decoded.value, 'base58'));
 }

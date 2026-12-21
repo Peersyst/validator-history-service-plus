@@ -17,3 +17,10 @@ variable "eks_cluster_name" {
   type        = string
   default     = "peersyst-dev"
 }
+
+variable "enable_github_actions" {
+  description = "Grant the GitHub Actions deployment group access to SecretProviderClasses."
+  type        = bool
+  default     = false
+  nullable    = false
+}

@@ -5,7 +5,7 @@ import { nodePeerListing } from '../schema/index.ts';
 
 // Row and operation types
 //
-type NodePeerListingRow = typeof nodePeerListing.$inferSelect;
+type NodePeerListingRow = Omit<typeof nodePeerListing.$inferSelect, 'id'>;
 type NodePeerListingInsert = typeof nodePeerListing.$inferInsert;
 
 interface PreparedSnapshot {

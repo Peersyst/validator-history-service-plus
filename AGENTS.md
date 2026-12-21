@@ -132,7 +132,7 @@ Do not:
 
 - Hand-roll XRPL key validation.
 - Import PostgreSQL, facts, or observer lifecycle.
-- Make configured seed hosts stream candidates by themselves.
+- Make hostname seeds stream candidates by themselves.
 - Treat crawl peer ports as WebSocket stream ports.
 - Recurse into hostnames, private IPs, loopback, link-local, multicast, or reserved ranges.
 

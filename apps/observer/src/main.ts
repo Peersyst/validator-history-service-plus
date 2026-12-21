@@ -125,7 +125,10 @@ function createStreamRuntime(args: {
     const streamHealth = createStreamHealth();
     const streamClient = createXrplStreamClient({ connectTimeoutMs: args.config.streamConnectTimeoutMs });
     const agreedLedger = createAgreedLedgerState();
-    const ledgerQuorum = createLedgerQuorum({ hotWindowLedgers: args.config.validationHotWindowLedgers });
+    const ledgerQuorum = createLedgerQuorum({
+        hotWindowLedgers: args.config.validationHotWindowLedgers,
+        minCorroboratingSources: args.config.ledgerMinCorroboratingSources,
+    });
     const messageDispatch = createMessageDispatch({
         writer: args.writer,
         health: streamHealth,
