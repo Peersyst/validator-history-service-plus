@@ -37,8 +37,8 @@ resource "aws_eks_access_entry" "deployments" {
 
   lifecycle {
     precondition {
-      condition     = data.aws_eks_cluster.this[count.index].access_config[0].authentication_mode == "API_AND_CONFIG_MAP"
-      error_message = "The EKS cluster must use API_AND_CONFIG_MAP authentication before managing access entries."
+      condition     = data.aws_eks_cluster.this[count.index].access_config[0].authentication_mode != "CONFIG_MAP"
+      error_message = "The EKS cluster must use API or API_AND_CONFIG_MAP authentication before managing access entries."
     }
   }
 }
