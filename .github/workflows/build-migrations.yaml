@@ -41,7 +41,9 @@ jobs:
 
             - name: Set image tag
               shell: bash
-              run: echo "IMAGE_TAG=${GITHUB_SHA:0:8}" >> "${GITHUB_ENV}"
+              run: |
+                  echo "IMAGE_TAG=${GITHUB_SHA:0:8}" >> "${GITHUB_ENV}"
+                  echo "REGISTRY_OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "${GITHUB_ENV}"
 
             - name: Build migrations image
               uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
@@ -51,8 +53,8 @@ jobs:
                   target: ${{ inputs.target }}
                   platforms: linux/amd64
                   push: ${{ inputs.push }}
-                  tags: ghcr.io/peersyst/vhs-plus-migrations:${{ env.IMAGE_TAG }}
+                  tags: ghcr.io/${{ env.REGISTRY_OWNER }}/vhs-plus-migrations:${{ env.IMAGE_TAG }}
                   build-args: |
-                      BASE_IMAGE=ghcr.io/peersyst/vhs-plus-base:${{ inputs.base_image }}
+                      BASE_IMAGE=ghcr.io/${{ env.REGISTRY_OWNER }}/vhs-plus-base:${{ inputs.base_image }}
                   cache-from: type=gha,scope=migrations
                   cache-to: type=gha,mode=max,scope=migrations
