@@ -56,7 +56,6 @@ spec:
                 app: '{{ .Values.observer.deployment.name }}-{{ .Values.environment }}'
         spec:
             serviceAccountName: {{ .Values.observer.serviceAccount.name }}
-            priorityClassName: {{ .Values.priorityClassName | quote }}
             automountServiceAccountToken: true
             terminationGracePeriodSeconds: 60
             securityContext:

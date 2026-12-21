@@ -1,6 +1,5 @@
 environment: staging
 namespace: vhs-plus-staging
-priorityClassName: priority-staging
 
 observer:
     deployment:
