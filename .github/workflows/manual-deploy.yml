@@ -29,7 +29,6 @@ jobs:
         name: Prepare deployment
         runs-on: ubuntu-latest
         outputs:
-            chart_tag: ${{ steps.deployment.outputs.chart_tag }}
             image_tag: ${{ steps.deployment.outputs.image_tag }}
         steps:
             - name: Define deployment values
@@ -39,8 +38,7 @@ jobs:
                   IMAGE_TAG_INPUT: ${{ inputs.image_tag }}
               run: |
                   set -euo pipefail
-                  default_tag="${GITHUB_SHA:0:8}"
-                  image_tag="${IMAGE_TAG_INPUT:-${default_tag}}"
+                  image_tag="${IMAGE_TAG_INPUT:-${GITHUB_SHA:0:8}}"
                   tag_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
 
                   if [[ ! "${image_tag}" =~ ${tag_pattern} ]]; then
@@ -48,7 +46,6 @@ jobs:
                     exit 1
                   fi
 
-                  echo "chart_tag=${default_tag}" >> "${GITHUB_OUTPUT}"
                   echo "image_tag=${image_tag}" >> "${GITHUB_OUTPUT}"
 
     build-images:
@@ -109,14 +106,10 @@ jobs:
               working-directory: ./infra/chart
               shell: bash
               env:
-                  CHART_TAG: ${{ needs.prepare.outputs.chart_tag }}
                   ENVIRONMENT: ${{ inputs.environment }}
                   IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
               run: |
                   set -euo pipefail
-                  TAG="${CHART_TAG}" envsubst < Chart.yaml > Chart.rendered.yaml
-                  mv Chart.rendered.yaml Chart.yaml
-
                   namespace="vhs-plus-${ENVIRONMENT}"
                   now="$(TZ=':Europe/Madrid' date +'%Y-%m-%dT%H:%M:%S')"
 
